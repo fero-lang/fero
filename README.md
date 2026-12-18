@@ -2,6 +2,8 @@
 
 **Fero** is a lightweight, fast-compiling systems programming language with Rust-inspired syntax, ownership and borrow checking (zero GC, no runtime), `Future`-based `async`/`await` with native `select`, and a self-hosted native compiler that builds executables directly without LLVM, a C compiler, or a system linker.
 
+> **Why the name *Fero*?** Derived from Latin *ferrum* ("iron" — the clean, unadorned metal beneath Rust) and *ferō* ("to carry, bear"), reflecting a language built to carry fast, memory-safe systems code with minimal weight.
+
 - **Package Registry & Docs**: [https://fero-lang.github.io/registry/](https://fero-lang.github.io/registry/) ([fero-lang/registry](https://github.com/fero-lang/registry))
 - **Performance Benchmarks**: [https://fero-lang.github.io/benchmark/](https://fero-lang.github.io/benchmark/) ([fero-lang/benchmark](https://github.com/fero-lang/benchmark))
 - **Official Crates**: [github.com/fero-crates](https://github.com/fero-crates)
@@ -19,7 +21,7 @@
 
 ```fero
 fn main() {
-    let items = vec!["fero", "fast", "safe"];
+    let items = vec!["Fero", "fast", "safe"];
     for (i, item) in items.iter().enumerate() {
         println!("{}: {}", i + 1, item);
     }
@@ -41,7 +43,7 @@ export PATH="$HOME/.fero/bin:$PATH"   # add to ~/.zshrc, ~/.bashrc, or ~/.profil
 irm https://raw.githubusercontent.com/fero-lang/fero/main/install.ps1 | iex
 ```
 
-The installer verifies `SHA256SUMS` and unpacks `bin/fero` and `lib/std` into `~/.fero` (`%USERPROFILE%\.fero`, overridable via `FERO_HOME`). Re-run the same command to upgrade, or pass a specific tag (e.g. `v0.3.0`). Prebuilt archives are also available on [Releases](https://github.com/fero-lang/fero/releases).
+The installer verifies `SHA256SUMS` and unpacks `bin/fero` and `lib/std` into `~/.fero` (`%USERPROFILE%\.fero`, overridable via `FERO_HOME`). Re-run the same command to upgrade, or pass a specific tag (e.g. `v0.4.0`). Prebuilt archives are also available on [Releases](https://github.com/fero-lang/fero/releases).
 
 > On macOS, if you download a tarball manually in a browser, clear the quarantine attribute before running: `xattr -dr com.apple.quarantine fero-*`.
 
