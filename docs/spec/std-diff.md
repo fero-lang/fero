@@ -49,11 +49,11 @@ Networking is async-only, with APIs modeled after common `tokio::net` types (`Tc
 | Platform extensions `std::os` (`os::fd`, `os::unix::ffi::OsStrExt`, etc.) | `os::{unix,windows}::{fs,process}` are implemented; `os::fd` and `OsStrExt` are not yet provided | Not needed yet |
 | `fero bench` (`std::bench::Bencher`) | Not yet supported | Planned |
 
-## 6. Modules Modeled After Common Crates
+## 6. Official Ecosystem Crates (Extracted from `std`)
 
-Features that live in Go's standard library but require third-party crates in Rust are included in Fero's `std`, with APIs modeled after the most widely used Rust crates (matching their signatures, lifetimes, and `Drop` semantics, following the rules in Section 1). Differences from the reference crates are listed below. `std::tls` and `std::http` sit on `std`'s async executor and provide async APIs only (matching `std::net` and `std::process`).
+Higher-level libraries that previously lived in `std` are maintained as official crates under [github.com/fero-crates](https://github.com/fero-crates) and published on the [Fero Registry](https://fero-lang.github.io/registry/), keeping `std` minimal. Their APIs are modeled after widely used Rust crates (matching their signatures, lifetimes, and `Drop` semantics, following the rules in Section 1). `tls` and `http` sit on `std`'s async executor and provide async APIs only (matching `std::net` and `std::process`).
 
-### `std::url` (`url` crate)
+### `url` (`url` crate)
 
 | Item | `url` crate | Fero | Rationale |
 |---|---|---|---|
@@ -63,16 +63,16 @@ Features that live in Go's standard library but require third-party crates in Ru
 | `percent_encoding::AsciiSet` | `&'static AsciiSet` constants | Passed and stored by value (`NON_ALPHANUMERIC`, `CONTROLS`); `add`/`remove`/`union`/`complement` are `const fn` | Set is only 16 bytes |
 | `make_relative`, `from_file_path`, `to_file_path` | Present | Omitted | Not needed yet |
 
-### `std::http` (types from `http`, client from `reqwest` async API, router from Go's `ServeMux`)
+### `http` (types from `http`, client from `reqwest` async API, router from Go's `ServeMux`)
 
 | Item | Reference | Fero | Rationale |
 |---|---|---|---|
 | Async model | `reqwest` provides both async and `blocking` | Async-only (`http::get`/`post`, `RequestBuilder::send`, `Response::bytes`/`text`/`json`, `Request::bytes`/`text`/`json`, `Server::bind`/`serve`, `Router::handle` are all `async fn`); handlers take `Request` by value and return `Future<Output = Response>` (supporting `async \|req\| {}` and `\|req\| async move {}`) | Networking is async-only |
-| TLS | `reqwest` uses `native-tls` or `rustls` (TLS 1.2 and 1.3) | HTTPS uses `std::tls` (TLS 1.3 and 1.2); `ClientBuilder::add_root_certificate`, `tls_built_in_root_certs`, `danger_accept_invalid_certs`, and `danger_accept_invalid_hostnames` match `reqwest`; certificate type is `crypto::x509::Certificate` (re-exported as `http::Certificate`) | — |
+| TLS | `reqwest` uses `native-tls` or `rustls` (TLS 1.2 and 1.3) | HTTPS uses the official `tls` crate (TLS 1.3 and 1.2); `ClientBuilder::add_root_certificate`, `tls_built_in_root_certs`, `danger_accept_invalid_certs`, and `danger_accept_invalid_hostnames` match `reqwest`; certificate type is `crypto::x509::Certificate` (re-exported as `http::Certificate`) | — |
 | `HeaderMap` | Typed `HeaderName` keys and `HeaderValue` values | String keys and values: `get` returns `Option<&str>`, `get_all` returns `Vec<&str>`; names are case-insensitive, stored lowercase, preserving multiple values in insertion order | Simplicity |
 | `Request<T>` / `Response<T>` | Generic over body type | Non-generic; body is `Body` (`Vec<u8>` or `Pin<Box<dyn AsyncRead + Send>>`); incoming bodies stream asynchronously from the connection | Simplicity |
 | `Method` | `Method::GET` constants, etc. | Same (internally `Cow<'static, str>`, zero-allocation for standard methods; `Clone` rather than `Copy`) | — |
-| Reading responses | `reqwest` `text()` / `bytes()` / `json()` | Same (async, takes `self` by value); `json::<T>()` uses `std::json` (`T: DeserializeOwned`) | — |
+| Reading responses | `reqwest` `text()` / `bytes()` / `json()` | Same (async, takes `self` by value); `json::<T>()` uses the `json` crate (`T: DeserializeOwned`) | — |
 | Building server responses | `tiny_http` `Response::from_string`, etc. | `Response::from_string`, `from_html`, `from_json(&x)`, `from_body`, `error(status, msg)` (like Go's `http.Error`), `redirect`; builder-style modifiers `with_status`, `with_header`, `with_body` | `text`/`json` are already reader methods |
 | `http::get` / `http::post` | `reqwest` constructs a new `Client` each call | Shares a default `Client` (like Go's `DefaultClient`) for connection reuse | Avoids leaking open connections per call |
 | Retrying on reused connections | Retries if request not yet written (`hyper`) | Retries only replayable requests: idempotent methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) or requests with `Idempotency-Key`, when the body can be resent (like Go's `shouldRetryRequest`); never retries on timeout | `POST` may already have been processed by the server |
@@ -85,7 +85,7 @@ Features that live in Go's standard library but require third-party crates in Ru
 | HTTP/2 | Auto-negotiated in both `reqwest` and Go | Same as Go: ALPN negotiates `h2` over TLS; cleartext requires `Protocols::set_unencrypted_http2(true)` on the server (Go 1.24 `http.Protocols`) and `http2_prior_knowledge()` on the client (`reqwest` naming); `http1_only()` disables it; no server push, priority, trailers (dropped on receipt), or `Upgrade: h2c` (removed in RFC 9113) | — |
 | Proxies, cookie jar, compression | Present in `reqwest` | Omitted | Not needed yet |
 
-### `std::tls` (API from `native-tls` / `tokio-native-tls`, implementation modeled on Go's `crypto/tls`)
+### `tls` (API from `native-tls` / `tokio-native-tls`, implementation modeled on Go's `crypto/tls`)
 
 | Item | `native-tls` | Fero | Rationale |
 |---|---|---|---|
@@ -98,7 +98,7 @@ Features that live in Go's standard library but require third-party crates in Ru
 | Session resumption, 0-RTT | Platform-dependent | Matches Go: server issues tickets by default (encrypted with a per-`TlsAcceptor` random AES-GCM key, 7-day lifetime, including client cert); client disables caching by default, enabled via `TlsConnectorBuilder::session_cache(n)` (per-server-name LRU shared across clones of a connector); `TlsStream::did_resume()` (Go's `DidResume`). TLS 1.3 uses PSK with (EC)DHE; TLS 1.2 uses RFC 5077 session tickets (sent only when caching is enabled); no 0-RTT and no TLS 1.2 session ID cache | Matches Go defaults |
 | EOF without `close_notify` | Implementation-defined | EOF on a record boundary is treated as clean end-of-stream (like Go) | Many servers close connections this way |
 
-### `std::regex` (`regex` crate)
+### `regex` (`regex` crate)
 
 Syntax and semantics match the `regex` crate (RE2-style: no backreferences or lookaround, linear-time matching in input length). Unicode tables (Unicode 15.0) are generated by `tools/genregex`.
 
@@ -112,7 +112,7 @@ Syntax and semantics match the `regex` crate (RE2-style: no backreferences or lo
 | Case folding | Simple case folding | Same | — |
 | Performance | Lazy DFA and literal optimizations | Literal prefix and first-byte skip, followed by Pike VM (bounded backtracking for short capture matches); no DFA yet | Correctness first |
 
-### `std::rand` (`rand` crate 0.9)
+### `rand` (`rand` crate 0.9)
 
 Produces identical outputs to `rand` 0.9 for the same seed (`StdRng` uses ChaCha12, `SmallRng` uses Xoshiro256++; `random_range`, `Uniform`, `shuffle`, `choose`, `WeightedIndex`, etc. match 0.9 algorithms), verified against the crate. `rand` 0.8 names (`thread_rng`, `gen`, `gen_range`, `gen_bool`) are kept as aliases.
 
@@ -123,7 +123,7 @@ Produces identical outputs to `rand` 0.9 for the same seed (`StdRng` uses ChaCha
 | `IteratorRandom::choose`, `choose_multiple`, `IndexedRandom::choose_multiple` | Present | Present with identical distributions, but different draw order (outputs differ for the same seed) | Simplicity |
 | Other `rand::distr` / `rand_distr` distributions (`Slice`, `WeightedAliasIndex`, normal, etc.) | Present | Omitted | Not needed yet |
 
-### `std::chrono` (`chrono` crate 0.4)
+### `chrono` (`chrono` crate 0.4)
 
 Formatting, parsing, RFC 3339/2822, calendar arithmetic, and `TimeDelta` match `chrono` 0.4.44 (cross-checked with identical test programs, including `Local` across multiple `TZ` values).
 
@@ -135,7 +135,7 @@ Formatting, parsing, RFC 3339/2822, calendar arithmetic, and `TimeDelta` match `
 | `StrftimeItems`, per-field setters on `Parsed`, `format::Locale`, `serde` support, `chrono-tz` | Present | Omitted (`Parsed` exposes `to_*` methods only) | Not needed yet |
 | Deprecated panicking constructors (`NaiveDate::from_ymd`, etc.) | Present (deprecated in 0.4) | Only `_opt` variants are provided | Follows modern API |
 
-### `std::base64`, `std::hex`, `std::crypto`, `std::hash::{crc32, adler32}`
+### `base64`, `hex`, `crypto`, `crc32`, `adler32`
 
 APIs follow `base64` 0.22 (`Engine`), `hex`, RustCrypto (`Digest`, `Mac`, `Hmac<D>`), `crc32fast`, and `adler32`.
 
@@ -157,7 +157,7 @@ APIs follow `base64` 0.22 (`Engine`), `hex`, RustCrypto (`Digest`, `Mac`, `Hmac<
 | PEM (`pem` crate) | `parse`, `parse_many`, `encode`, `Pem` | `std::pem`, same API; RFC 1421 headers are skipped on parse and not retained | Not needed |
 | X.509 (modeled on Go's `crypto/x509`) | `Certificate`, `CertPool`, `VerifyOptions`, `Verify`, `VerifyHostname`, `SystemCertPool` | `crypto::x509`: parsing (`Certificate::from_der` / `from_pem`) and chain verification matching Go 1.26 behavior and error messages; fields exposed as methods, timestamps in Unix seconds; supports RSA (PKCS#1 v1.5, PSS), ECDSA P-256/P-384, and Ed25519 (RFC 8410); skips certificate policies; checks DNS and IP name constraints (rejecting email/URI constraints when matching SANs exist); system root verification uses `SecTrustEvaluateWithError` on macOS, `CertGetCertificateChain` on Windows, and CA bundle files elsewhere. Includes `crypto::der` DER cursor | Covers TLS verification needs |
 
-### `std::compress` (`flate2` crate)
+### `compress` (`flate2` crate)
 
 DEFLATE, zlib, and gzip are implemented in pure Fero (no `miniz` or `zlib` dependency): encoding uses hash-chain LZ77 (lazy matching at level 4+) with dynamic Huffman coding achieving compression ratios comparable to `zlib`, and decoding supports all block types. Cross-verified against Python `zlib`/`gzip` and system `gzip`.
 
@@ -168,7 +168,7 @@ DEFLATE, zlib, and gzip are implemented in pure Fero (no `miniz` or `zlib` depen
 | Encoder `flush` | Sync flush | Same | — |
 | Performance | C (`miniz`/`zlib`) | Roughly 10x–20x slower than C (Fero does not yet inline) | — |
 
-### `std::log` (`log` + `env_logger`)
+### `log` (`log` + `env_logger`)
 
 | Item | `log` / `env_logger` | Fero | Rationale |
 |---|---|---|---|
@@ -185,7 +185,7 @@ DEFLATE, zlib, and gzip are implemented in pure Fero (no `miniz` or `zlib` depen
 | Package metadata | `env!("CARGO_PKG_NAME")`, `CARGO_PKG_VERSION`, `CARGO_PKG_DESCRIPTION`, `CARGO_PKG_AUTHORS` (`:`-joined), `LICENSE`, `REPOSITORY`, `HOMEPAGE` | `std::build::package_name()`, `package_version()`, `package_description()`, `package_authors()` (`, `-joined), `package_license()`, `package_repository()`, `package_homepage()` — compile-time constants from the calling crate's `fero.toml` | Direct typed functions instead of env-var names |
 | External build variables | Rust `option_env!("X")`; Go `-ldflags "-X main.x=..."` | `fero build --var x=...`, read via `std::build::var("x") -> Option<&str>` (literal key) | Build inputs are explicit on the CLI instead of ambient env vars; only crates referencing `std::build` include `--var` in cache keys |
 
-### `std::cli` (`clap` 4 builder API and derive)
+### `cli` (`clap` 4 builder API and derive)
 
 Help text, version output, and error diagnostics (including similar-argument suggestions, `--` hints, and usage lines) match `clap` 4.6 verbatim, cross-checked with identical programs.
 
@@ -198,13 +198,13 @@ Help text, version output, and error diagnostics (including similar-argument sug
 | Colors, terminal-width wrapping, `long_help` vs `help` | Present | No ANSI colors, no width wrapping; `render_long_help` matches `render_help` | Simplicity |
 | `allow_negative_numbers`, `ArgGroup`, `Command::mut_arg`, shell completions | Present | Omitted | Not needed yet |
 
-### `std::csv` (`csv` crate)
+### `csv` (`csv` crate)
 
 Parsing, writing, and error messages match `csv` 1.4 (cross-checked with identical programs), with the exceptions below.
 
 | Item | `csv` crate | Fero | Rationale |
 |---|---|---|---|
 | `Position` `line` and `byte` | Derived from `csv-core` state machine (`\n` of `\r\n` counted on next record; newlines inside quoted fields not counted) | Records the offset of the record's first byte and its true starting line | Matches actual record position |
-| `deserialize` / `serialize` | `serde` | Via `std::serde` (full `'de` zero-copy deserialization and `DeserializeOwned`), matching `csv`: structs match by header name (or position without headers), tuples/arrays/`Vec` by position, empty string maps to `None` for `Option` | Same |
+| `deserialize` / `serialize` | `serde` | Via the official `serde` crate (full `'de` zero-copy deserialization and `DeserializeOwned`), matching `csv`: structs match by header name (or position without headers), tuples/arrays/`Vec` by position, empty string maps to `None` for `Option` | Same |
 | Ending a record written via `write_field` | `write_record(None::<&[u8]>)` | Pass an empty iterator (e.g. an empty `Vec`) | API ergonomics |
 | `Reader::seek`, `csv::invalid_option`, etc. | Present | Omitted | Not needed yet |

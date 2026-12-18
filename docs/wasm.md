@@ -78,7 +78,7 @@ Each function's blocks are partitioned into segments. A dispatch loop (`loop` + 
 - **Float-to-int casts**: Uses `trunc_sat` instructions, matching Fero's saturating `as` semantics.
 - **Memory bulk ops**: Uses `memory.copy` and `memory.fill` directly without crossing into JS.
 - **Atomics**: Single-threaded target; lowered to plain loads and stores.
-- **`#[asm]` functions**: Pure-Fero fallbacks (`cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))`) are used automatically (e.g., in `std::crypto`).
+- **`#[asm]` functions**: Pure-Fero fallbacks (`cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))`) are used automatically (e.g., in the `crypto` crate).
 - **`name` section**: Emits function names so browser DevTools stack traces show readable Fero symbols.
 
 ## 6. Runtime and `std` Platform Layer

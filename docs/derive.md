@@ -54,7 +54,7 @@ pub fn serialize(t: &TypeInfo) -> Result<Code, Error> {
 - **`#[derive_macro(Name, attrs = [ns, ...])]`**: `Name` is the identifier written inside `#[derive(...)]`; `attrs` declares the attribute namespaces (`#[json(...)]`) that this macro claims on types, variants, and fields. Unclaimed unknown attributes produce a compile error so typos are never silently ignored.
 - **Importing**: Derive macros live in the macro namespace (`MACRO_NS`) and are imported with `use` just like other items (`use myjson::Serialize;` followed by `#[derive(Serialize)]`, or qualified as `#[derive(myjson::Serialize)]`). A trait and a derive macro with the same name share a single `use` path (trait in the type namespace, macro in the macro namespace).
 - **Visibility**: The macro function and all parent modules must be `pub`. A derive macro can only be used from another crate because its defining crate must be compiled into a host executable first.
-- **Standard derives**: The eight built-in derives (`Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) are available without importing. `Serialize` and `Deserialize` (`std::serde`) and `FromAttrs` (`std::macros`) are standard-library derive macros imported normally (`use std::serde::{Serialize, Deserialize};`). An explicit module import shadows a built-in derive of the same name; glob imports do not.
+- **Standard derives**: The eight built-in derives (`Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) are available without importing. `FromAttrs` (`std::macros`) and ecosystem derives such as `Serialize` / `Deserialize` (from the official `serde` crate) are imported normally (`use serde::{Serialize, Deserialize};`). An explicit module import shadows a built-in derive of the same name; glob imports do not.
 
 ## Generating Code with `quote!`
 
@@ -162,13 +162,13 @@ All eight built-in derives generate source code in `compiler/src/derive/mod.fr` 
 
 Variant ordering uses declaration position (not explicit discriminant values). Supertrait requirements (`Eq` requires `PartialEq`, `Ord` requires `PartialOrd` and `Eq`, etc.) are checked in `compiler/src/types/builtin.fr` (`check_derives`).
 
-## Serialization (`std::serde`)
+## Serialization (`serde` crate)
 
-Fero does not provide runtime reflection. Instead, serialization uses `std::serde`, modeled closely on Rust's `serde`:
+Fero does not provide runtime reflection. Instead, serialization uses the official `serde` crate, modeled closely on Rust's `serde`:
 
-- **`std::serde::ser`**: `Serialize`, `Serializer`, `SerializeSeq`, `SerializeMap`, `SerializeStruct`, `SerializeTuple`, `SerializeTupleStruct`, `SerializeTupleVariant`, `SerializeStructVariant`, and `ser::Error`.
-- **`std::serde::de`**: `Deserialize`, `Deserializer`, `Visitor`, `SeqAccess`, `MapAccess`, `EnumAccess`, `VariantAccess`, and `de::Error`.
+- **`serde::ser`**: `Serialize`, `Serializer`, `SerializeSeq`, `SerializeMap`, `SerializeStruct`, `SerializeTuple`, `SerializeTupleStruct`, `SerializeTupleVariant`, `SerializeStructVariant`, and `ser::Error`.
+- **`serde::de`**: `Deserialize`, `Deserializer`, `Visitor`, `SeqAccess`, `MapAccess`, `EnumAccess`, `VariantAccess`, and `de::Error`.
 - **Standard implementations**: integers, floats, `bool`, `char`, `String`, `&str` (serialize only), `Option`, `Vec`, arrays, tuples, `HashMap`, `BTreeMap`, `()`, and references.
-- **Derive macros**: `#[derive(Serialize, Deserialize)]` live in `std::serde` and support the core `#[serde(...)]` attributes: `rename`, `rename_all`, `skip`, `skip_serializing_if`, `default`, `deny_unknown_fields`, and enum tagging (`tag`, `content`, `untagged`).
-- **Data formats**: `std::json` (`to_string`, `to_string_pretty`, `to_writer`, `from_str`, `from_reader`, `json::Value`), `std::csv`, and `std::http` JSON helpers build on `Serialize` and `Deserialize`.
+- **Derive macros**: `#[derive(Serialize, Deserialize)]` live in `serde` and support the core `#[serde(...)]` attributes: `rename`, `rename_all`, `skip`, `skip_serializing_if`, `default`, `deny_unknown_fields`, and enum tagging (`tag`, `content`, `untagged`).
+- **Data formats**: official crates `json` (`to_string`, `to_string_pretty`, `to_writer`, `from_str`, `from_reader`, `json::Value`), `toml`, `csv`, and `http` JSON helpers build on `Serialize` and `Deserialize`.
 - Runtime type descriptors remain minimal (kind, size, alignment, and name) and are emitted only when referenced by `std::any::type_name`.
