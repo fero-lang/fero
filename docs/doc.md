@@ -1,118 +1,75 @@
-# navi doc
+# fero doc
 
-HTML documentation of a crate, its dependencies and std, as rustdoc's
-(`cargo doc`), and doctests: the code blocks of the documentation run by
-`navi test`, as rustdoc's.
+HTML documentation generator for a crate, its dependencies, and `std` (modeled on `rustdoc` / `cargo doc`), together with doctests run by `fero test`.
 
-## The command
+## Command
 
-    navi doc [path] [-p name] [--no-deps] [--open] [-o dir]
-
-- Documents the crate (a workspace: its members, or `-p name`), every
-  dependency and std into `target/doc/` (`-o` another directory);
-  `--no-deps` only the crate (links into the others are left out).
-- `--open` opens `target/doc/<crate>/index.html` (open, xdg-open, start).
-- std's pages are made every time (with a crate: about 1200 pages in
-  0.6s on an M4; caching them is left for when it matters).
-- Warnings, as rustdoc's: intra-doc links that name nothing (in the
-  crate documented, not its dependencies; `navi doc` in lib/std warns
-  about std's).
-
-## What is documented
-
-What another crate can name: the items a module path of `pub` modules
-reaches, with `pub` visibility (`pub(crate)` and the like are not), and
-what `pub use` re-exports. As rustdoc:
-
-- An item is documented where it is defined if that path is public; one
-  reached only by a re-export (from a private module or another crate) is
-  documented at the re-export (inlined); a re-export of an item documented
-  elsewhere is listed under "Re-exports" with a link.
-- `#[doc(hidden)]` hides an item (and what is in it).
-- A struct's private fields are shown as `/* private fields */`.
-- Impls: inherent impls on the type's page (their `pub` items), trait
-  impls on the type's page and among the trait's implementors, whatever
-  module (or documented crate) holds them. Impls on primitive types (in
-  std) make primitive pages (`primitive.str.html`).
-- Trait items: required and provided methods, associated types and
-  constants; an impl's method without docs shows the trait's.
-
-## Pages (as rustdoc's)
-
+```sh
+fero doc [path] [-p name] [--no-deps] [--open] [-o dir] [--show-coverage] [--show-missing]
 ```
+
+- Documents the crate (or workspace members, or `-p name`), all dependencies, and `std` into `target/doc/` (or `-o dir`). `--no-deps` documents only the target crate (omitting links to dependencies).
+- `--open` opens `target/doc/<crate>/index.html` in the default browser (`open`, `xdg-open`, `start`).
+- `--show-coverage` reports documentation and example coverage per file; `--show-missing` lists undocumented public items.
+- Emits warnings for broken intra-doc links in the documented crate (not in its dependencies; running `fero doc` in `lib/std` checks `std`'s links).
+
+## What Is Documented
+
+Everything reachable by another crate through a chain of `pub` modules and `pub` visibility (`pub(crate)` and private items are excluded), along with `pub use` re-exports:
+
+- An item is documented at its defining path if that path is public; an item reachable only through a re-export (from a private module or another crate) is documented inline at the re-export; a re-export of an item documented elsewhere appears under **Re-exports** with a link.
+- `#[doc(hidden)]` hides an item and its contents.
+- Private struct fields are rendered as `/* private fields */`.
+- **Impls**: inherent `impl` blocks appear on the type's page (their `pub` items); trait `impl` blocks appear both on the implementing type's page and in the trait's implementors list regardless of which module or documented crate defines them. Impls on primitive types in `std` generate primitive pages (`primitive.str.html`).
+- **Trait items**: required and provided methods, associated types, and associated constants. An `impl` method without its own doc comment inherits the trait method's documentation.
+
+## Output Structure
+
+```text
 target/doc/
-  index.html                 the documented crates
-  static/style.css, main.js  one copy for all
-  search-index.js            every crate's items (name, kind, path, summary)
-  <crate>/index.html         the crate's root module
-  <crate>/<mod>/index.html   a module
-  <crate>/<mod>/struct.Name.html  enum.  trait.  fn.  type.  constant.
-                             static.  derive.  primitive.
+  index.html                 documented crates overview
+  static/style.css, main.js  shared stylesheet and search script
+  search-index.js            all crates' items (name, kind, path, summary)
+  <crate>/index.html         crate root module
+  <crate>/<mod>/index.html   submodule
+  <crate>/<mod>/struct.Name.html  (also enum., trait., fn., type., constant.,
+                                   static., derive., primitive.)
 ```
 
-- Each page: a sidebar (the crate, the module's items or the type's
-  methods and impls), a search box, the declaration (signatures with
-  every named type linked), the documentation, then the sections.
-- A module page lists Re-exports, Modules, Structs, Enums, Traits,
-  Functions, Type Aliases, Constants, Statics, Derive Macros, each with the
-  first paragraph of its documentation.
-- Search: main.js filters search-index.js as one types (by name, then by
-  path), without a server.
-- Code in documentation and declarations is highlighted (keywords,
-  strings, comments, numbers).
+- Each page includes a sidebar (crate info, module items or type methods/impls), a search box, syntax-highlighted declarations with linked types, rendered documentation, and item sections.
+- Module pages group items into Re-exports, Modules, Structs, Enums, Traits, Functions, Type Aliases, Constants, Statics, and Derive Macros, each accompanied by the first paragraph of its documentation.
+- Client-side search (`main.js`) filters `search-index.js` by name and then by path without requiring a server.
+- Code blocks and declarations are syntax-highlighted (keywords, strings, comments, numbers).
 
-## Markdown
+## Markdown Support
 
-CommonMark's blocks and inlines that documentation uses, as rustdoc's
-(pulldown-cmark with tables and strikethrough):
+Supports the CommonMark subset used in documentation, matching `rustdoc` (including tables and strikethrough):
 
-- blocks: ATX headings, paragraphs, fenced (``` and ~~~) and indented code,
-  block quotes, lists (bullet and ordered, nested by indentation), thematic
-  breaks, GitHub tables;
-- inlines: code spans, emphasis and strong (`*`, `_`), strikethrough
-  (`~~`), links (inline, reference, autolinks), images, backslash escapes,
-  hard breaks;
-- intra-doc links: `` [`Name`] ``, `[Name]`, `[text](path::Name)` resolve as
-  a path written in the item's module would (std::vec::Vec, Self::new,
-  crate::a::B); a primitive type or its method (`u8`, `str::len`) when no
-  item has the name, or with `prim@`; `path#fragment` links to a part of
-  the page the path names (`[examples](crate#examples)`);
-- raw HTML is shown as text (escaped).
+- **Blocks**: ATX headings, paragraphs, fenced (```` ``` ```` and `~~~`) and indented code blocks, block quotes, nested bullet and ordered lists, thematic breaks, and GitHub-style tables.
+- **Inlines**: code spans, emphasis and strong (`*`, `_`), strikethrough (`~~`), inline/reference/auto links, images, backslash escapes, and hard line breaks.
+- **Intra-doc links**: `` [`Name`] ``, `[Name]`, and `[text](path::Name)` resolve relative to the item's module (`std::vec::Vec`, `Self::new`, `crate::a::B`). Primitive types and methods (`u8`, `str::len`) resolve when no item shadows them, or explicitly via `prim@`. Fragments (`[examples](crate#examples)`) link to headings on the target page.
+- Raw HTML is escaped and displayed as text.
 
 ## Doctests
 
-`navi test` runs the code blocks in the documentation (`///` and `//!`) of
-a library crate (its `src/lib.navi` tree), as rustdoc's:
+`fero test` extracts and executes code blocks from documentation comments (`///` and `//!`) in library crates (files in the `src/lib.fr` module tree):
 
-- A block without a language, or `navi` (or `rust`), is a test; other
-  languages are not code. Attributes after the language: `ignore` (not
-  built), `no_run` (built, not run), `should_panic`, `compile_fail` (built
-  alone; it must not compile).
-- A line starting with `# ` (or a lone `#`) is compiled but hidden in the
-  pages.
-- Each block becomes a `#[test]` of one program that depends on the crate:
-  its code is the body of the test unless it has `fn main`, then its items
-  are in a module of their own and the test calls its main. The crate is
-  named by its name (`use mycrate::Thing;`).
-- A test is named by its file, line and item: `src_lib_navi::line_12_thing_new`
-  (rustdoc's `src/lib.rs - Thing::new (line 12)`; the harness prints test
-  functions' paths); `navi test . name` filters them with the others;
-  `navi test --doc` runs only them. The program is written to
-  `target/doctest/<crate>/src/main.navi`, each test's lines as written
-  (not indented: a multi-line string keeps its text) after a line
-  directive (`//line src/lib.navi:12:9`, as Go's): an error or a panic in a
-  test points at the documented file.
-- Only a library's (as rustdoc's: a program's items cannot be named from
-  another crate).
+- Fenced blocks with no language tag, `fero`, or `rust` are treated as doctests; other language tags are ignored. Supported attributes after the language tag: `ignore` (skipped), `no_run` (compiled only), `should_panic`, and `compile_fail` (compiled alone and required to fail).
+- Lines starting with `# ` (or a bare `#`) are compiled in the test but hidden in rendered HTML.
+- Each doctest becomes a `#[test]` in a generated program that depends on the library crate (`use mycrate::Thing;`). If the snippet defines `fn main`, its items are placed in a dedicated module and the test calls that `main`; otherwise the snippet forms the test body directly.
+- Tests are named by file, line, and item, e.g., `src_lib_fr::line_12_thing_new` (analogous to rustdoc's `src/lib.rs - Thing::new (line 12)`). `fero test . <name>` filters them alongside other tests; `fero test --doc` runs only doctests.
+- The generated program is written to `target/doctest/<crate>/src/main.fr`, preserving original line indentation and emitting `//line src/lib.fr:12:9` directives so compiler errors and panics point directly to the documented source file.
+- Doctests apply only to library crates (binary items cannot be imported by a separate test crate).
 
-## Layout
+## Compiler Layout
 
-```
+```text
 compiler/src/doc/
-  mod.navi       the command: crates, front end, output, std's cache
-  model.navi     what is documented: modules, items, impls, URLs
-  render.navi    declarations as HTML (types linked)
-  markdown.navi  Markdown to HTML, intra-doc links, highlighting
-  page.navi      pages, sidebar, search index, CSS and JS
-  doctest.navi   doctests: blocks, the program, running it
+  mod.fr       CLI entry point, crate loading, output orchestration
+  model.fr     documented API model: modules, items, impls, URLs
+  render.fr    HTML declaration rendering with linked types
+  markdown.fr  Markdown to HTML, intra-doc link resolution, highlighting
+  page.fr      HTML page templates, sidebar, search index, CSS/JS assets
+  doctest.fr   doctest extraction, harness generation, and execution
+  coverage.fr  --show-coverage and --show-missing reporting
 ```

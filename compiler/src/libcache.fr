@@ -1,0 +1,1565 @@
+//! The compiled crates in the build cache (docs/crates.md): a crate compiled
+//! alone (its object) is stored in <key>.lib under
+//! a key made of the compiler, the target, the options and the contents of
+//! the crate's source files, and taken from there by any later build, of
+//! any program, that has the same key.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+
+use crate::{
+    arena::{Mut, alloc_mut},
+    cache,
+    obj::{self, Object},
+    sha256, util,
+};
+
+// The format of an entry (a different one is a miss).
+const MAGIC: &str = "ferolib1";
+
+/// The key of crate name, whose files are under root, compiled for target
+/// on dependencies with the given keys ("name key" each, sorted): known
+/// before the crate is read (its export data, crate::feroh, is found by
+/// it). Every .fr (and .s) file under root counts, or, for a package's
+/// crate (root_file in src/), under root/src, but a library's programs'
+/// (the files read are noted for the program's own cache, crate::cache).
+/// The object is made with debug information (a build without leaves it
+/// out when merging).
+pub fn key(
+    name: &str,
+    root: &str,
+    root_file: &str,
+    target: &str,
+    deps: &Vec<String>,
+) -> Option<String> {
+    let id = cache::compiler_id()?;
+    let mut paths: Vec<String> = Vec::new();
+    // A package's crate (its root in src/): the files of src/ (its modules
+    // are there), not tests/ or target/; its library's, not its programs'
+    // (src/main.fr, src/bin/): changing a program does not make its
+    // library another (docs/packages.md).
+    if root_file.starts_with("src/") {
+        let src = util::path_join(root, "src");
+        let mut all: Vec<String> = Vec::new();
+        source_files(src.as_str(), &mut all);
+        let main = util::path_join(src.as_str(), "main.fr");
+        let bins = format!("{}/", util::path_join(src.as_str(), "bin"));
+        for p in all.into_iter() {
+            if root_file == "src/lib.fr" && (p == main || p.starts_with(bins.as_str())) {
+                continue;
+            }
+            paths.push(p);
+        }
+    } else {
+        source_files(root, &mut paths);
+    }
+    paths.sort();
+    let mut text = format!("{} {}\ncrate {}\ntarget {}\n", MAGIC, id, name, target);
+    // The compiler's switches that change the code it makes.
+    text.push_str(crate::dflags::key().as_str());
+    for d in deps.iter() {
+        text.push_str(format!("dep {}\n", d).as_str());
+    }
+    let mut uses_build = false;
+    // Fast path: stat index cache (Cargo/Go-style). When every file's
+    // (size, mtime) in the crate matches the cached index and is strictly
+    // older than the current second (preventing coarse-mtime races), reuse
+    // the exact source manifest without reading or hashing any file.
+    if !cache::has_overlay() {
+        if let Some((cached_text, cached_uses_build)) =
+            stat_cache_try(name, root, root_file, &paths)
+        {
+            text.push_str(cached_text.as_str());
+            uses_build = cached_uses_build;
+            text.push_str(crate::driver::build_info_key(name, uses_build).as_str());
+            text.push_str(crate::buildscript::key_line(root).as_str());
+            return Some(cache::hex(&sha256::sum(text.as_bytes())));
+        }
+    }
+    // The files modules' #[path]s name outside those (and what they
+    // declare), as the source's are.
+    let mut extra: Vec<String> = Vec::new();
+    let root_path = util::path_join(root, root_file);
+    let mut parts_vec: Vec<Option<KeyPart>> = Vec::with_capacity(paths.len());
+    for _ in paths.iter() {
+        parts_vec.push(None);
+    }
+    let parts = alloc_mut(parts_vec);
+    let is_std = name == "std";
+    util::par_for(paths.len(), 1, |i| {
+        let p = &paths[i];
+        // (As parsing reads it: an editor's unsaved text counts.)
+        let src = match cache::read_source(p.as_str()) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let rel = p[root.len()..].to_string();
+        let digest = cache::hex(&sha256::sum(src.as_bytes()));
+        let line = format!("{} {}\n", digest, rel);
+        let ub = !is_std && names_build(src.as_str());
+        let mods =
+            crate::resolve::load::module_paths(p.as_str(), src.as_str(), *p == root_path, false);
+        let mut inc_lines: Vec<String> = Vec::new();
+        let mut inc_entries: Vec<(String, String, bool)> = Vec::new();
+        // The files its include_str and include_bytes calls read (or that
+        // one is not there: made later, it changes the key).
+        for inc in crate::include::scan(src.as_str()).iter() {
+            let ip = crate::include::path_of(p.as_str(), inc.as_str());
+            let (h, exists) = match std::fs::read(ip.as_str()) {
+                Ok(b) => {
+                    let hx = cache::hex(&sha256::sum(b.as_slice()));
+                    (hx, true)
+                }
+                Err(_) => ("missing".to_string(), false),
+            };
+            inc_entries.push((ip, h.clone(), exists));
+            inc_lines.push(format!("include {} {} from {}\n", h, inc, rel));
+        }
+        parts.m()[i] = Some(KeyPart {
+            digest,
+            line,
+            uses_build: ub,
+            mods,
+            inc_lines,
+            inc_entries,
+        });
+    });
+    let mut src_text = String::new();
+    let mut stat_files: Vec<(String, String, bool)> = Vec::with_capacity(paths.len());
+    for i in 0..paths.len() {
+        let part = match parts.m()[i].take() {
+            Some(x) => x,
+            None => return None,
+        };
+        src_text.push_str(part.line.as_str());
+        cache::note_hash(paths[i].as_str(), part.digest.as_str());
+        stat_files.push((paths[i].clone(), part.digest, true));
+        if part.uses_build {
+            uses_build = true;
+        }
+        for m in part.mods.iter() {
+            if !paths.contains(m) && !extra.contains(m) {
+                extra.push(m.clone());
+            }
+        }
+        for (ip, h, exists) in part.inc_entries.into_iter() {
+            if exists {
+                cache::note_hash(ip.as_str(), h.as_str());
+            }
+            stat_files.push((ip, h, exists));
+        }
+        for il in part.inc_lines.iter() {
+            src_text.push_str(il.as_str());
+        }
+    }
+    let mut k = 0;
+    while k < extra.len() {
+        let e = extra[k].clone();
+        k += 1;
+        let (h, exists) = match cache::read_source(e.as_str()) {
+            Ok(src) => {
+                let hx = cache::hex(&sha256::sum(src.as_bytes()));
+                cache::note_hash(e.as_str(), hx.as_str());
+                for m in
+                    crate::resolve::load::module_paths(e.as_str(), src.as_str(), true, true).iter()
+                {
+                    if !paths.contains(m) && !extra.contains(m) {
+                        extra.push(m.clone());
+                    }
+                }
+                (hx, true)
+            }
+            Err(_) => ("missing".to_string(), false),
+        };
+        stat_files.push((e.clone(), h.clone(), exists));
+        src_text.push_str(format!("module {} {}\n", h, e).as_str());
+    }
+    if !cache::has_overlay() {
+        stat_cache_save(
+            name,
+            root,
+            root_file,
+            &paths,
+            uses_build,
+            &stat_files,
+            &src_text,
+        );
+    }
+    text.push_str(src_text.as_str());
+    // What std::build gives the crate: its package (derives call it too),
+    // the --var values if its source may name std::build (others are not
+    // compiled again for another --var). A call through another crate's
+    // re-export changes with that crate's key, a dependency's. std defines
+    // the module and calls none.
+    text.push_str(crate::driver::build_info_key(name, uses_build).as_str());
+    // What its package's build script made (crate::buildscript).
+    text.push_str(crate::buildscript::key_line(root).as_str());
+    Some(cache::hex(&sha256::sum(text.as_bytes())))
+}
+
+struct KeyPart {
+    digest: String,
+    line: String,
+    uses_build: bool,
+    mods: Vec<String>,
+    inc_lines: Vec<String>,
+    inc_entries: Vec<(String, String, bool)>,
+}
+
+const KSTAT_MAGIC: &str = "kstat1\n";
+
+fn stat_cache_path(name: &str, root: &str, root_file: &str) -> Option<String> {
+    let d = cache::dir()?;
+    let id = format!("{}\n{}\n{}", name, root, root_file);
+    let h = cache::hex(&sha256::sum(id.as_bytes()));
+    Some(util::path_join(
+        d.as_str(),
+        format!("kstat-{}.idx", h).as_str(),
+    ))
+}
+
+fn stat_cache_try(
+    name: &str,
+    root: &str,
+    root_file: &str,
+    paths: &Vec<String>,
+) -> Option<(String, bool)> {
+    let sp = stat_cache_path(name, root, root_file)?;
+    let data = std::fs::read(sp.as_str()).ok()?;
+    let head = KSTAT_MAGIC.len();
+    if data.len() < head || &data[0..head] != KSTAT_MAGIC.as_bytes() {
+        return None;
+    }
+    let mut d = crate::feroh::Dec::new(data);
+    d.at = head;
+    let uses_build = d.b();
+    let n_paths = d.u() as usize;
+    if d.bad || n_paths != paths.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i < n_paths && !d.bad {
+        let p = d.s();
+        if p != paths[i] {
+            return None;
+        }
+        i += 1;
+    }
+    let n_files = d.u() as usize;
+    if d.bad {
+        return None;
+    }
+    let mut files: Vec<(String, String, bool, u64, u64, u32)> = Vec::with_capacity(n_files);
+    i = 0;
+    while i < n_files && !d.bad {
+        let p = d.s();
+        let h = d.s();
+        let exists = d.b();
+        let sz = d.u64();
+        let ms = d.u64();
+        let mn = d.u();
+        files.push((p, h, exists, sz, ms, mn));
+        i += 1;
+    }
+    let src_text = d.s();
+    if d.bad || d.at != d.b.len() {
+        return None;
+    }
+    let now = cache::now_secs();
+    // Verify every tracked file's metadata in parallel, scaling chunk size
+    // with available CPUs while capping stat concurrency to avoid thread
+    // oversubscription on small file lists.
+    let ok_flag = AtomicBool::new(true);
+    let max_w = std::cmp::min(util::max_workers(), 8);
+    let chunk = std::cmp::max(16, (files.len() + max_w - 1) / max_w);
+    util::par_for(files.len(), chunk, |idx| {
+        if !ok_flag.load(Ordering::Relaxed) {
+            return;
+        }
+        let (p, _, exists, sz, ms, mn) = &files[idx];
+        if *exists {
+            if *ms + 1 >= now {
+                ok_flag.store(false, Ordering::Relaxed);
+                return;
+            }
+            match cache::stat_sig(p.as_str()) {
+                Some((csz, cms, cmn)) if csz == *sz && cms == *ms && cmn == *mn => {}
+                _ => ok_flag.store(false, Ordering::Relaxed),
+            }
+        } else if std::path::Path::new(p.as_str()).exists() {
+            ok_flag.store(false, Ordering::Relaxed);
+        }
+    });
+    if !ok_flag.load(Ordering::Relaxed) {
+        return None;
+    }
+    for (p, h, exists, _, _, _) in files.iter() {
+        if *exists {
+            cache::note_hash(p.as_str(), h.as_str());
+        }
+    }
+    Some((src_text, uses_build))
+}
+
+fn stat_cache_save(
+    name: &str,
+    root: &str,
+    root_file: &str,
+    paths: &Vec<String>,
+    uses_build: bool,
+    files: &Vec<(String, String, bool)>,
+    src_text: &String,
+) {
+    let sp = match stat_cache_path(name, root, root_file) {
+        Some(p) => p,
+        None => return,
+    };
+    let now = cache::now_secs();
+    let mut e = crate::feroh::Enc::new();
+    e.b.extend_from_slice(KSTAT_MAGIC.as_bytes());
+    e.b(uses_build);
+    e.u(paths.len() as u32);
+    for p in paths.iter() {
+        e.s_str(p.as_str());
+    }
+    e.u(files.len() as u32);
+    for (p, h, exists) in files.iter() {
+        e.s_str(p.as_str());
+        e.s_str(h.as_str());
+        e.b(*exists);
+        if *exists {
+            match cache::stat_sig(p.as_str()) {
+                Some((sz, ms, mn)) => {
+                    if ms + 1 >= now {
+                        return;
+                    }
+                    e.u64(sz);
+                    e.u64(ms);
+                    e.u(mn);
+                }
+                None => return,
+            }
+        } else {
+            e.u64(0);
+            e.u64(0);
+            e.u(0);
+        }
+    }
+    e.s_str(src_text.as_str());
+    let _ = crate::driver::write_new(sp.as_str(), e.b.as_slice());
+}
+
+// Whether src has the word build (std::build, use std::{build, ..}, a
+// glob's build::var): more than a name of std::build at worst, a rebuild
+// for another --var.
+fn names_build(src: &str) -> bool {
+    let b = src.as_bytes();
+    let mut from = 0;
+    while let Some(k) = src[from..].find("build") {
+        let at = from + k;
+        let end = at + 5;
+        let before = at == 0 || !ident_byte(b[at - 1]);
+        let after = end >= b.len() || !ident_byte(b[end]);
+        if before && after {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+fn ident_byte(c: u8) -> bool {
+    c == b'_' || c >= b'0' && c <= b'9' || c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z'
+}
+
+// The .fr files under dir (dot directories left out).
+fn source_files(dir: &str, out: &mut Vec<String>) {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for e in rd {
+        let e: std::fs::DirEntry = match e {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name: String = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".") {
+            continue;
+        }
+        let p = util::path_join(dir, name.as_str());
+        if std::path::Path::new(p.as_str()).is_dir() {
+            source_files(p.as_str(), out);
+        } else if name.ends_with(".fr") || name.ends_with(".s") {
+            out.push(p);
+        }
+    }
+}
+
+fn path(key: &str) -> Option<String> {
+    let d = cache::dir()?;
+    Some(util::path_join(d.as_str(), format!("{}.lib", key).as_str()))
+}
+
+/// Whether a crate is stored under key.
+pub fn exists(key: &str) -> bool {
+    match path(key) {
+        Some(p) => std::path::Path::new(p.as_str()).exists(),
+        None => false,
+    }
+}
+
+static PREFETCH_HANDLE: Mutex<Option<thread::JoinHandle<HashMap<String, Mut<Object>>>>> =
+    Mutex::new(None);
+static PREFETCH_CACHE: Mutex<Option<HashMap<String, Mut<Object>>>> = Mutex::new(None);
+
+/// Clears any prefetched library objects (called before a new front-end run).
+pub fn prefetch_clear() {
+    let h = PREFETCH_HANDLE.lock().unwrap().take();
+    if let Some(jh) = h {
+        let _ = jh.join();
+    }
+    *PREFETCH_CACHE.lock().unwrap() = None;
+}
+
+/// Decodes cached `.lib` objects for `keys` on a background thread so they
+/// overlap with single-threaded front-end phases (`resolve` + `types`).
+pub fn prefetch_start(keys: Vec<String>) {
+    prefetch_clear();
+    if keys.len() == 0 || crate::arena::current_scope() != 0 {
+        return;
+    }
+    let jh = thread::spawn(move || -> HashMap<String, Mut<Object>> {
+        let mut out: HashMap<String, Mut<Object>> = HashMap::new();
+        for k in keys.iter() {
+            if let Some(o) = load_direct(k.as_str(), true) {
+                out.insert(k.clone(), o);
+            }
+        }
+        out
+    });
+    *PREFETCH_HANDLE.lock().unwrap() = Some(jh);
+}
+
+/// The crate stored under key (for merging; debug info omitted if !dwarf).
+pub fn load(key: &str, dwarf: bool) -> Option<Mut<Object>> {
+    let h = PREFETCH_HANDLE.lock().unwrap().take();
+    if let Some(jh) = h {
+        if let Ok(map) = jh.join() {
+            *PREFETCH_CACHE.lock().unwrap() = Some(map);
+        }
+    }
+    let hit = {
+        let mut g = PREFETCH_CACHE.lock().unwrap();
+        match g.as_mut() {
+            Some(m) => m.remove(&key.to_string()),
+            None => None,
+        }
+    };
+    if let Some(mut o) = hit {
+        if !dwarf {
+            o.lines = Vec::new();
+            o.funcs = Vec::new();
+            if let Some(mut pre) = o.pre {
+                pre.dwarf = false;
+            }
+        }
+        return Some(o);
+    }
+    load_direct(key, dwarf)
+}
+
+fn load_direct(key: &str, dwarf: bool) -> Option<Mut<Object>> {
+    let p = path(key)?;
+    let data = std::fs::read(p.as_str()).ok()?;
+    let o = decode_lazy(data, dwarf)?;
+    cache::mark_used(p.as_str());
+    Some(o)
+}
+
+/// Stores a crate under key.
+pub fn store(key: &str, o: &Object) {
+    let p = match path(key) {
+        Some(p) => p,
+        None => return,
+    };
+    let mut w: Vec<u8> = Vec::new();
+    strw(&mut w, MAGIC);
+    encode(&mut w, o);
+    if !write_whole(p.as_str(), &w) {
+        return;
+    }
+    if let Some(d) = cache::dir() {
+        cache::trim(d.as_str());
+    }
+}
+
+// Writes data to p whole, then renames it there: a reader sees the old
+// entry or the new.
+fn write_whole(p: &str, data: &Vec<u8>) -> bool {
+    let tmp = format!("{}.{}", p, std::process::id());
+    if std::fs::write(tmp.as_str(), data.as_slice()).is_err() {
+        return false;
+    }
+    if std::fs::rename(tmp.as_str(), p).is_err() {
+        let _ = std::fs::remove_file(tmp.as_str());
+        return false;
+    }
+    true
+}
+
+fn u32w(w: &mut Vec<u8>, v: u32) {
+    for i in 0..4 {
+        w.push((v >> (8 * i) as u32) as u8);
+    }
+}
+
+fn u64w(w: &mut Vec<u8>, v: u64) {
+    u32w(w, v as u32);
+    u32w(w, (v >> 32) as u32);
+}
+
+fn bytesw(w: &mut Vec<u8>, b: &[u8]) {
+    u64w(w, b.len() as u64);
+    w.extend_from_slice(b);
+}
+
+fn strw(w: &mut Vec<u8>, s: &str) {
+    bytesw(w, s.as_bytes());
+}
+
+pub const NAME_PART_LOCAL: u8 = 1;
+pub const NAME_PROGRAM_WIDE: u8 = 2;
+
+pub fn fnv1a_64(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for c in b.iter() {
+        h = (h ^ (*c as u64)).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn rd_u32(b: &[u8], a: usize) -> u32 {
+    (b[a] as u32) | ((b[a + 1] as u32) << 8) | ((b[a + 2] as u32) << 16) | ((b[a + 3] as u32) << 24)
+}
+
+fn rd_u64(b: &[u8], a: usize) -> u64 {
+    (rd_u32(b, a) as u64) | ((rd_u32(b, a + 4) as u64) << 32)
+}
+
+fn lib_program_wide(name: &str) -> bool {
+    name == "_fero_ftab" || name == "_fero_text0"
+}
+
+fn lib_numbered(name: &str, prefix: &str) -> bool {
+    if !name.starts_with(prefix) || name.len() == prefix.len() {
+        return false;
+    }
+    for c in name[prefix.len()..].bytes() {
+        if c < b'0' || c > b'9' {
+            return false;
+        }
+    }
+    true
+}
+
+fn lib_part_local(name: &str) -> bool {
+    lib_numbered(name, "_fero_str") || lib_numbered(name, "_fero_loc")
+}
+
+fn lib_inner_label(name: &str, sec: obj::Section) -> bool {
+    sec == obj::TEXT && (name.ends_with(".r") || name.ends_with(".c"))
+}
+
+fn lib_find_atom(starts: &Vec<u64>, off: u64) -> usize {
+    let mut lo = 0usize;
+    let mut hi = starts.len();
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if starts[mid] <= off {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn rd_le(b: &Vec<u8>, at: usize, n: usize) -> u64 {
+    let mut v = 0u64;
+    for i in 0..n {
+        v = v | (b[at + i] as u64) << (8 * i) as u32;
+    }
+    v
+}
+
+/// Zero-copy, pre-indexed library object (`ferolib1`). `merge::merge` queries
+/// only reachable atoms directly from `raw` without decoding unused symbols,
+/// relocations, or debug info.
+pub struct LazyLib {
+    pub raw: Vec<u8>,
+    pub dwarf: bool,
+    pub sect_from: [usize; 4],
+    pub sect_len: [usize; 4],
+    pub num_names: usize,
+    pub name_offs_at: usize,
+    pub names_blob_at: usize,
+    pub name_flags_at: usize,
+    pub local_def_at: usize,
+    pub num_def_index: usize,
+    pub def_index_at: usize,
+    pub global_syms: Vec<u32>,
+    pub register_syms: Vec<u32>,
+    pub bare: [bool; 4],
+    pub num_atoms: [usize; 4],
+    pub starts_at: [usize; 4],
+    pub sym_first_at: [usize; 4],
+    pub syms_at: [usize; 4],
+    pub reloc_first_at: [usize; 4],
+    pub relocs_at: [usize; 4],
+    pub num_dyn_slots: usize,
+    pub dyn_slots_at: usize,
+    pub ftab_atom: i64,
+    pub maps: u64,
+    pub maps_end: u64,
+    pub ftab_first_at: usize,
+    pub ftab_entries_at: usize,
+    pub undef: Vec<String>,
+    pub libs: Vec<(String, String)>,
+    pub num_files: usize,
+    pub file_offs_at: usize,
+    pub files_blob_at: usize,
+    pub line_first_at: usize,
+    pub lines_at: usize,
+    pub func_first_at: usize,
+    pub func_offs_at: usize,
+    pub funcs_blob_at: usize,
+    pub frame_first_at: usize,
+    pub frames_at: usize,
+}
+
+impl LazyLib {
+    pub fn name_bytes(&self, id: u32) -> &[u8] {
+        let i = id as usize;
+        let a = rd_u32(self.raw.as_slice(), self.name_offs_at + i * 4) as usize;
+        let b = rd_u32(self.raw.as_slice(), self.name_offs_at + (i + 1) * 4) as usize;
+        &self.raw[self.names_blob_at + a..self.names_blob_at + b]
+    }
+
+    pub fn name_str(&self, id: u32) -> &str {
+        std::str::from_utf8(self.name_bytes(id)).unwrap()
+    }
+
+    pub fn name_flags(&self, id: u32) -> u8 {
+        self.raw[self.name_flags_at + id as usize]
+    }
+
+    pub fn local_def(&self, id: u32) -> (i64, usize, usize) {
+        let v = rd_u32(self.raw.as_slice(), self.local_def_at + id as usize * 4);
+        if v == 0xFFFFFFFF {
+            return (-1, 0, 0);
+        }
+        (0, (v >> 29) as usize, (v & 0x1FFFFFFF) as usize)
+    }
+
+    /// Looks up a non-local defined symbol by exact name via binary search on
+    /// `def_index`. Returns `Some((local_name_id, sec, atom))`.
+    pub fn find_def(&self, name: &str) -> Option<(u32, usize, usize)> {
+        let n = self.num_def_index;
+        if n == 0 {
+            return None;
+        }
+        let target = name.as_bytes();
+        let h = fnv1a_64(target);
+        let b = self.raw.as_slice();
+        let base = self.def_index_at;
+        let mut lo: usize = 0;
+        let mut hi: usize = n;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let mh = rd_u64(b, base + mid * 12);
+            if mh < h {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        for i in lo..n {
+            let mh = rd_u64(b, base + i * 12);
+            if mh != h {
+                break;
+            }
+            let nid = rd_u32(b, base + i * 12 + 8);
+            if self.name_bytes(nid) == target {
+                let (_, sec, atom) = self.local_def(nid);
+                return Some((nid, sec, atom));
+            }
+        }
+        None
+    }
+
+    pub fn atom_start(&self, s: usize, a: usize) -> u64 {
+        rd_u64(self.raw.as_slice(), self.starts_at[s] + a * 8)
+    }
+
+    pub fn atom_end(&self, s: usize, a: usize) -> u64 {
+        if a + 1 < self.num_atoms[s] {
+            self.atom_start(s, a + 1)
+        } else {
+            self.sect_len[s] as u64
+        }
+    }
+
+    pub fn atom_bytes(&self, s: usize, a: usize) -> &[u8] {
+        let st = self.atom_start(s, a) as usize;
+        let en = self.atom_end(s, a) as usize;
+        &self.raw[self.sect_from[s] + st..self.sect_from[s] + en]
+    }
+
+    pub fn sym_range(&self, s: usize, a: usize) -> (usize, usize) {
+        let base = self.sym_first_at[s];
+        let b = self.raw.as_slice();
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    /// `(orig_idx, name_id, off, global)`
+    pub fn sym_at(&self, s: usize, idx: usize) -> (u32, u32, u64, bool) {
+        let p = self.syms_at[s] + idx * 20;
+        let b = self.raw.as_slice();
+        (
+            rd_u32(b, p),
+            rd_u32(b, p + 4),
+            rd_u64(b, p + 8),
+            rd_u32(b, p + 16) != 0,
+        )
+    }
+
+    pub fn reloc_range(&self, s: usize, a: usize) -> (usize, usize) {
+        let base = self.reloc_first_at[s];
+        let b = self.raw.as_slice();
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    /// `(off, kind, sym_id)`
+    pub fn reloc_at(&self, s: usize, idx: usize) -> (u32, u8, u32) {
+        let p = self.relocs_at[s] + idx * 12;
+        let b = self.raw.as_slice();
+        (rd_u32(b, p), rd_u32(b, p + 4) as u8, rd_u32(b, p + 8))
+    }
+
+    pub fn dyn_slot_of(&self, off: u64) -> Option<u32> {
+        let n = self.num_dyn_slots;
+        if n == 0 {
+            return None;
+        }
+        let b = self.raw.as_slice();
+        let base = self.dyn_slots_at;
+        let mut lo: usize = 0;
+        let mut hi: usize = n;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let mo = rd_u64(b, base + mid * 12);
+            if mo == off {
+                return Some(rd_u32(b, base + mid * 12 + 8));
+            }
+            if mo < off {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        None
+    }
+
+    pub fn ftab_range(&self, a: usize) -> (usize, usize) {
+        let b = self.raw.as_slice();
+        let base = self.ftab_first_at;
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    /// `(orig_idx, text_off, size, map_off, map_end)`
+    pub fn ftab_entry_at(&self, idx: usize) -> (u32, u64, u64, u64, u64) {
+        let p = self.ftab_entries_at + idx * 36;
+        let b = self.raw.as_slice();
+        (
+            rd_u32(b, p),
+            rd_u64(b, p + 4),
+            rd_u64(b, p + 12),
+            rd_u64(b, p + 20),
+            rd_u64(b, p + 28),
+        )
+    }
+
+    pub fn map_slice(&self, map_off: u64, map_end: u64) -> &[u8] {
+        let dc_base = self.sect_from[obj::DATA_CONST];
+        let from = dc_base + (self.maps + map_off) as usize;
+        let to = dc_base + (self.maps + map_end) as usize;
+        &self.raw[from..to]
+    }
+
+    pub fn file_str(&self, fi: u32) -> &str {
+        let i = fi as usize;
+        let a = rd_u32(self.raw.as_slice(), self.file_offs_at + i * 4) as usize;
+        let b = rd_u32(self.raw.as_slice(), self.file_offs_at + (i + 1) * 4) as usize;
+        std::str::from_utf8(&self.raw[self.files_blob_at + a..self.files_blob_at + b]).unwrap()
+    }
+
+    pub fn line_range(&self, a: usize) -> (usize, usize) {
+        let b = self.raw.as_slice();
+        let base = self.line_first_at;
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    /// `(off, file, line, inl)`
+    pub fn line_at(&self, idx: usize) -> (u64, u32, u32, i64) {
+        let p = self.lines_at + idx * 24;
+        let b = self.raw.as_slice();
+        (
+            rd_u64(b, p),
+            rd_u32(b, p + 8),
+            rd_u32(b, p + 12),
+            rd_u64(b, p + 16) as i64,
+        )
+    }
+
+    pub fn func_range(&self, a: usize) -> (usize, usize) {
+        let b = self.raw.as_slice();
+        let base = self.func_first_at;
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    pub fn decode_func(&self, idx: usize) -> (u32, obj::FuncRange) {
+        let b = self.raw.as_slice();
+        let rel = rd_u32(b, self.func_offs_at + idx * 4) as usize;
+        let mut p = self.funcs_blob_at + rel;
+        let orig_idx = rd_u32(b, p);
+        p += 4;
+        let nlen = rd_u32(b, p) as usize;
+        p += 4;
+        let name = std::str::from_utf8(&self.raw[p..p + nlen])
+            .unwrap()
+            .to_string();
+        p += nlen;
+        let off = rd_u64(b, p);
+        p += 8;
+        let size = rd_u64(b, p);
+        p += 8;
+        let ni = rd_u32(b, p) as usize;
+        p += 4;
+        let mut inl: Vec<obj::InlNode> = Vec::with_capacity(ni);
+        for _ in 0..ni {
+            let ilen = rd_u32(b, p) as usize;
+            p += 4;
+            let iname = std::str::from_utf8(&self.raw[p..p + ilen])
+                .unwrap()
+                .to_string();
+            p += ilen;
+            let parent = rd_u64(b, p) as i64;
+            p += 8;
+            let file = rd_u32(b, p);
+            p += 4;
+            let line = rd_u32(b, p);
+            p += 4;
+            inl.push(obj::InlNode {
+                name: iname,
+                parent,
+                file,
+                line,
+            });
+        }
+        (
+            orig_idx,
+            obj::FuncRange {
+                name,
+                off,
+                size,
+                inl,
+            },
+        )
+    }
+
+    pub fn frame_range(&self, a: usize) -> (usize, usize) {
+        let b = self.raw.as_slice();
+        let base = self.frame_first_at;
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    /// `(orig_idx, off, size, push)`
+    pub fn frame_at(&self, idx: usize) -> (u32, u64, u64, u64) {
+        let p = self.frames_at + idx * 28;
+        let b = self.raw.as_slice();
+        (
+            rd_u32(b, p),
+            rd_u64(b, p + 4),
+            rd_u64(b, p + 12),
+            rd_u64(b, p + 20),
+        )
+    }
+}
+
+fn encode(w: &mut Vec<u8>, o: &Object) {
+    // 1. Pre-cut atoms (exact same boundaries as merge::cut).
+    let mut starts: Vec<Vec<u64>> = Vec::new();
+    let mut s = 0;
+    while s < obj::NUM_SECTIONS {
+        starts.push(Vec::new());
+        s += 1;
+    }
+    let mut ftab_off = -1i64;
+    for sy in o.syms.iter() {
+        if sy.name == "_fero_ftab" {
+            ftab_off = sy.off as i64;
+        }
+        if (lib_program_wide(sy.name.as_str()) && sy.name != "_fero_ftab")
+            || lib_inner_label(sy.name.as_str(), sy.sec)
+        {
+            continue;
+        }
+        starts[sy.sec].push(sy.off);
+    }
+    let mut bare: Vec<bool> = Vec::new();
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        let v = &mut starts[s];
+        bare.push(!v.contains(&0));
+        v.push(0);
+        v.sort();
+        v.dedup();
+        s += 1;
+    }
+
+    // 2. Per-name flags, local_def, def_index, global_syms, register_syms.
+    let nn = o.names.len();
+    let mut name_flags: Vec<u8> = Vec::with_capacity(nn);
+    let mut local_def: Vec<u32> = Vec::with_capacity(nn);
+    let mut register_syms: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < nn {
+        let n = &o.names[i];
+        let mut fl: u8 = 0;
+        if lib_part_local(n.as_str()) {
+            fl = fl | NAME_PART_LOCAL;
+        }
+        if lib_program_wide(n.as_str()) {
+            fl = fl | NAME_PROGRAM_WIDE;
+        }
+        if n.contains("__FERO_REGISTER_") && !n.ends_with(".i") {
+            register_syms.push(i as u32);
+        }
+        name_flags.push(fl);
+        local_def.push(0xFFFFFFFF);
+        i += 1;
+    }
+    let mut global_syms: Vec<u32> = Vec::new();
+    let mut syms_by_atom: Vec<Vec<Vec<(u32, u32, u64, bool)>>> = Vec::new();
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        let mut by_a: Vec<Vec<(u32, u32, u64, bool)>> = Vec::with_capacity(starts[s].len());
+        let mut a = 0;
+        while a < starts[s].len() {
+            by_a.push(Vec::new());
+            a += 1;
+        }
+        syms_by_atom.push(by_a);
+        s += 1;
+    }
+    let mut def_index: Vec<(u64, u32)> = Vec::new();
+    i = 0;
+    while i < o.syms.len() {
+        let sy = &o.syms[i];
+        if !lib_program_wide(sy.name.as_str()) {
+            let a = lib_find_atom(&starts[sy.sec], sy.off);
+            let nid = sy.id as usize;
+            if local_def[nid] == 0xFFFFFFFF {
+                local_def[nid] = ((sy.sec as u32) << 29) | (a as u32);
+                if (name_flags[nid] & NAME_PART_LOCAL) == 0 {
+                    def_index.push((fnv1a_64(o.names[nid].as_bytes()), sy.id));
+                }
+            }
+            if sy.global {
+                global_syms.push(sy.id);
+            }
+            syms_by_atom[sy.sec][a].push((i as u32, sy.id, sy.off, sy.global));
+        }
+        i += 1;
+    }
+    def_index.sort_by(|a, b| {
+        if a.0 != b.0 {
+            a.0.cmp(&b.0)
+        } else {
+            a.1.cmp(&b.1)
+        }
+    });
+
+    // 3. Relocs grouped by (sec, atom) + sorted dyn_slots.
+    let mut relocs_by_atom: Vec<Vec<Vec<(u32, u8, u32)>>> = Vec::new();
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        let mut by_a: Vec<Vec<(u32, u8, u32)>> = Vec::with_capacity(starts[s].len());
+        let mut a = 0;
+        while a < starts[s].len() {
+            by_a.push(Vec::new());
+            a += 1;
+        }
+        relocs_by_atom.push(by_a);
+        s += 1;
+    }
+    let mut dyn_slots: Vec<(u64, u32)> = Vec::new();
+    for r in o.relocs.iter() {
+        let a = lib_find_atom(&starts[r.sec], r.off as u64);
+        relocs_by_atom[r.sec][a].push((r.off, r.kind, r.sym));
+        if r.kind == obj::DYN_SLOT {
+            dyn_slots.push((r.off as u64, r.sym));
+        }
+    }
+    dyn_slots.sort_by(|a, b| {
+        if a.0 != b.0 {
+            a.0.cmp(&b.0)
+        } else {
+            a.1.cmp(&b.1)
+        }
+    });
+
+    // 4. Stack map table entries grouped by TEXT atom with precomputed map_end.
+    let nt = starts[obj::TEXT].len();
+    let mut ftab_atom: i64 = -1;
+    let mut maps: u64 = 0;
+    let mut maps_end: u64 = 0;
+    let mut ftab_by_atom: Vec<Vec<(u32, u64, u64, u64, u64)>> = Vec::with_capacity(nt);
+    let mut a = 0;
+    while a < nt {
+        ftab_by_atom.push(Vec::new());
+        a += 1;
+    }
+    if ftab_off >= 0 {
+        let dc = &o.sects[obj::DATA_CONST];
+        let off = ftab_off as u64;
+        let fa = lib_find_atom(&starts[obj::DATA_CONST], off);
+        ftab_atom = fa as i64;
+        let n = rd_le(dc, off as usize, 4) as usize;
+        maps = off + rd_le(dc, off as usize + 16, 4);
+        maps_end = if fa + 1 < starts[obj::DATA_CONST].len() {
+            starts[obj::DATA_CONST][fa + 1]
+        } else {
+            dc.len() as u64
+        };
+        let mut raw_entries: Vec<(u64, u64, u64)> = Vec::with_capacity(n);
+        let mut mos: Vec<u64> = Vec::with_capacity(n);
+        let mut e = 0;
+        while e < n {
+            let at = off as usize + 24 + 12 * e;
+            let toff = rd_le(dc, at, 4);
+            let sz = rd_le(dc, at + 4, 4);
+            let moff = rd_le(dc, at + 8, 4);
+            raw_entries.push((toff, sz, moff));
+            mos.push(moff);
+            e += 1;
+        }
+        mos.sort();
+        mos.dedup();
+        e = 0;
+        while e < n {
+            let (toff, sz, moff) = raw_entries[e];
+            let mi = lib_find_atom(&mos, moff);
+            let mend = if mi + 1 < mos.len() {
+                mos[mi + 1]
+            } else {
+                maps_end - maps
+            };
+            let ta = lib_find_atom(&starts[obj::TEXT], toff);
+            ftab_by_atom[ta].push((e as u32, toff, sz, moff, mend));
+            e += 1;
+        }
+    }
+
+    // 5. Debug info (lines, funcs, frames) grouped by TEXT atom.
+    let mut lines_by_atom: Vec<Vec<(u64, u32, u32, i64)>> = Vec::with_capacity(nt);
+    let mut funcs_by_atom: Vec<Vec<usize>> = Vec::with_capacity(nt);
+    let mut frames_by_atom: Vec<Vec<(u32, u64, u64, u64)>> = Vec::with_capacity(nt);
+    a = 0;
+    while a < nt {
+        lines_by_atom.push(Vec::new());
+        funcs_by_atom.push(Vec::new());
+        frames_by_atom.push(Vec::new());
+        a += 1;
+    }
+    let ts = &starts[obj::TEXT];
+    let mut cur_a = 0usize;
+    for l in o.lines.iter() {
+        if l.off < ts[cur_a] || cur_a + 1 < ts.len() && l.off >= ts[cur_a + 1] {
+            cur_a = lib_find_atom(ts, l.off);
+        }
+        lines_by_atom[cur_a].push((l.off, l.file, l.line, l.inl));
+    }
+    i = 0;
+    while i < o.funcs.len() {
+        let ta = lib_find_atom(ts, o.funcs[i].off);
+        funcs_by_atom[ta].push(i);
+        i += 1;
+    }
+    i = 0;
+    while i < o.frames.len() {
+        let (off, size, push) = o.frames[i];
+        let ta = lib_find_atom(ts, off);
+        frames_by_atom[ta].push((i as u32, off, size, push));
+        i += 1;
+    }
+
+    // 6. Emit ferolib1 stream.
+    strw(w, o.arch.as_str());
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        u32w(w, o.align[s]);
+        bytesw(w, o.sects[s].as_slice());
+        s += 1;
+    }
+    // Names pool (flat offsets + UTF-8 blob + flags + local_def).
+    u64w(w, nn as u64);
+    let mut names_blob: Vec<u8> = Vec::new();
+    for n in o.names.iter() {
+        u32w(w, names_blob.len() as u32);
+        names_blob.extend_from_slice(n.as_bytes());
+    }
+    u32w(w, names_blob.len() as u32);
+    bytesw(w, names_blob.as_slice());
+    w.extend_from_slice(name_flags.as_slice());
+    for d in local_def.iter() {
+        u32w(w, *d);
+    }
+    // def_index
+    u64w(w, def_index.len() as u64);
+    for (h, nid) in def_index.iter() {
+        u64w(w, *h);
+        u32w(w, *nid);
+    }
+    // global_syms & register_syms
+    u64w(w, global_syms.len() as u64);
+    for id in global_syms.iter() {
+        u32w(w, *id);
+    }
+    u64w(w, register_syms.len() as u64);
+    for id in register_syms.iter() {
+        u32w(w, *id);
+    }
+    // Per-section atoms, syms, relocs.
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        u32w(w, if bare[s] { 1 } else { 0 });
+        let na = starts[s].len();
+        u64w(w, na as u64);
+        for st in starts[s].iter() {
+            u64w(w, *st);
+        }
+        let mut cnt: u32 = 0;
+        for v in syms_by_atom[s].iter() {
+            u32w(w, cnt);
+            cnt += v.len() as u32;
+        }
+        u32w(w, cnt);
+        u64w(w, cnt as u64);
+        for v in syms_by_atom[s].iter() {
+            for (oi, nid, off, gl) in v.iter() {
+                u32w(w, *oi);
+                u32w(w, *nid);
+                u64w(w, *off);
+                u32w(w, if *gl { 1 } else { 0 });
+            }
+        }
+        cnt = 0;
+        for v in relocs_by_atom[s].iter() {
+            u32w(w, cnt);
+            cnt += v.len() as u32;
+        }
+        u32w(w, cnt);
+        u64w(w, cnt as u64);
+        for v in relocs_by_atom[s].iter() {
+            for (off, kind, sym) in v.iter() {
+                u32w(w, *off);
+                u32w(w, *kind as u32);
+                u32w(w, *sym);
+            }
+        }
+        s += 1;
+    }
+    // dyn_slots
+    u64w(w, dyn_slots.len() as u64);
+    for (off, sym) in dyn_slots.iter() {
+        u64w(w, *off);
+        u32w(w, *sym);
+    }
+    // ftab
+    u64w(w, ftab_atom as u64);
+    u64w(w, maps);
+    u64w(w, maps_end);
+    let mut fcnt: u32 = 0;
+    for v in ftab_by_atom.iter() {
+        u32w(w, fcnt);
+        fcnt += v.len() as u32;
+    }
+    u32w(w, fcnt);
+    u64w(w, fcnt as u64);
+    for v in ftab_by_atom.iter() {
+        for (oi, toff, sz, moff, mend) in v.iter() {
+            u32w(w, *oi);
+            u64w(w, *toff);
+            u64w(w, *sz);
+            u64w(w, *moff);
+            u64w(w, *mend);
+        }
+    }
+    // undef & libs (sorted for determinism).
+    let mut undef: Vec<String> = Vec::new();
+    for (n, _) in o.undef.iter() {
+        undef.push(n.clone());
+    }
+    undef.sort();
+    u64w(w, undef.len() as u64);
+    for n in undef.iter() {
+        strw(w, n.as_str());
+    }
+    let mut libs: Vec<(String, String)> = Vec::new();
+    for (n, l) in o.libs.iter() {
+        libs.push((n.clone(), l.clone()));
+    }
+    libs.sort_by(|a, b| a.0.cmp(&b.0));
+    u64w(w, libs.len() as u64);
+    for (n, l) in libs.iter() {
+        strw(w, n.as_str());
+        strw(w, l.as_str());
+    }
+    // files pool
+    u64w(w, o.files.len() as u64);
+    let mut files_blob: Vec<u8> = Vec::new();
+    for f in o.files.iter() {
+        u32w(w, files_blob.len() as u32);
+        files_blob.extend_from_slice(f.as_bytes());
+    }
+    u32w(w, files_blob.len() as u32);
+    bytesw(w, files_blob.as_slice());
+    // lines by TEXT atom
+    let mut lcnt: u32 = 0;
+    for v in lines_by_atom.iter() {
+        u32w(w, lcnt);
+        lcnt += v.len() as u32;
+    }
+    u32w(w, lcnt);
+    u64w(w, lcnt as u64);
+    for v in lines_by_atom.iter() {
+        for (off, file, line, inl) in v.iter() {
+            u64w(w, *off);
+            u32w(w, *file);
+            u32w(w, *line);
+            u64w(w, *inl as u64);
+        }
+    }
+    // funcs by TEXT atom
+    let mut fucnt: u32 = 0;
+    for v in funcs_by_atom.iter() {
+        u32w(w, fucnt);
+        fucnt += v.len() as u32;
+    }
+    u32w(w, fucnt);
+    u64w(w, fucnt as u64);
+    let mut funcs_blob: Vec<u8> = Vec::new();
+    for v in funcs_by_atom.iter() {
+        for fi in v.iter() {
+            u32w(w, funcs_blob.len() as u32);
+            let f = &o.funcs[*fi];
+            u32w(&mut funcs_blob, *fi as u32);
+            u32w(&mut funcs_blob, f.name.len() as u32);
+            funcs_blob.extend_from_slice(f.name.as_bytes());
+            u64w(&mut funcs_blob, f.off);
+            u64w(&mut funcs_blob, f.size);
+            u32w(&mut funcs_blob, f.inl.len() as u32);
+            for n in f.inl.iter() {
+                u32w(&mut funcs_blob, n.name.len() as u32);
+                funcs_blob.extend_from_slice(n.name.as_bytes());
+                u64w(&mut funcs_blob, n.parent as u64);
+                u32w(&mut funcs_blob, n.file);
+                u32w(&mut funcs_blob, n.line);
+            }
+        }
+    }
+    bytesw(w, funcs_blob.as_slice());
+    // frames by TEXT atom
+    let mut frcnt: u32 = 0;
+    for v in frames_by_atom.iter() {
+        u32w(w, frcnt);
+        frcnt += v.len() as u32;
+    }
+    u32w(w, frcnt);
+    u64w(w, frcnt as u64);
+    for v in frames_by_atom.iter() {
+        for (oi, off, size, push) in v.iter() {
+            u32w(w, *oi);
+            u64w(w, *off);
+            u64w(w, *size);
+            u64w(w, *push);
+        }
+    }
+}
+
+struct Reader {
+    b: Vec<u8>,
+    at: usize,
+    bad: bool,
+}
+
+impl Reader {
+    fn has(&mut self, n: u64) -> bool {
+        if self.bad || n > (self.b.len() - self.at) as u64 {
+            self.bad = true;
+            return false;
+        }
+        true
+    }
+
+    fn u32_raw(&mut self) -> u32 {
+        let a = self.at;
+        self.at = a + 4;
+        rd_u32(self.b.as_slice(), a)
+    }
+
+    fn u64_raw(&mut self) -> u64 {
+        let a = self.at;
+        self.at = a + 8;
+        rd_u64(self.b.as_slice(), a)
+    }
+
+    fn u32(&mut self) -> u32 {
+        if !self.has(4) {
+            return 0;
+        }
+        self.u32_raw()
+    }
+
+    fn u64(&mut self) -> u64 {
+        if !self.has(8) {
+            return 0;
+        }
+        self.u64_raw()
+    }
+
+    fn skip(&mut self, n: u64) -> usize {
+        let start = self.at;
+        if !self.has(n) {
+            return start;
+        }
+        self.at += n as usize;
+        start
+    }
+
+    fn count(&mut self, min: u64) -> usize {
+        let n = self.u64();
+        if !self.has(n * min) {
+            return 0;
+        }
+        n as usize
+    }
+
+    fn bytes(&mut self) -> Vec<u8> {
+        let n = self.u64();
+        if !self.has(n) {
+            return Vec::new();
+        }
+        let v = self.b[self.at..self.at + n as usize].to_vec();
+        self.at += n as usize;
+        v
+    }
+
+    fn str(&mut self) -> String {
+        match String::from_utf8(self.bytes()) {
+            Ok(s) => s,
+            Err(_) => {
+                self.bad = true;
+                String::new()
+            }
+        }
+    }
+}
+
+fn decode_lazy(data: Vec<u8>, dwarf: bool) -> Option<Mut<Object>> {
+    let mut r = Reader {
+        b: data,
+        at: 0,
+        bad: false,
+    };
+    if r.str() != MAGIC {
+        return None;
+    }
+    let arch = r.str();
+    let mut o = obj::new_object(arch.as_str());
+    let mut sect_from: [usize; 4] = [0, 0, 0, 0];
+    let mut sect_len: [usize; 4] = [0, 0, 0, 0];
+    let mut s = 0;
+    while s < obj::NUM_SECTIONS {
+        o.align[s] = r.u32();
+        let n = r.u64();
+        sect_from[s] = r.skip(n);
+        sect_len[s] = n as usize;
+        s += 1;
+    }
+    let num_names = r.count(5);
+    let name_offs_at = r.skip((num_names + 1) as u64 * 4);
+    let names_blob_len = r.u64();
+    let names_blob_at = r.skip(names_blob_len);
+    let name_flags_at = r.skip(num_names as u64);
+    let local_def_at = r.skip(num_names as u64 * 4);
+
+    let num_def_index = r.count(12);
+    let def_index_at = r.skip(num_def_index as u64 * 12);
+
+    let nglob = r.count(4);
+    let mut global_syms: Vec<u32> = Vec::with_capacity(nglob);
+    let mut i = 0;
+    while i < nglob {
+        global_syms.push(r.u32_raw());
+        i += 1;
+    }
+    let nreg = r.count(4);
+    let mut register_syms: Vec<u32> = Vec::with_capacity(nreg);
+    i = 0;
+    while i < nreg {
+        register_syms.push(r.u32_raw());
+        i += 1;
+    }
+
+    let mut bare: [bool; 4] = [false, false, false, false];
+    let mut num_atoms: [usize; 4] = [0, 0, 0, 0];
+    let mut starts_at: [usize; 4] = [0, 0, 0, 0];
+    let mut sym_first_at: [usize; 4] = [0, 0, 0, 0];
+    let mut syms_at: [usize; 4] = [0, 0, 0, 0];
+    let mut reloc_first_at: [usize; 4] = [0, 0, 0, 0];
+    let mut relocs_at: [usize; 4] = [0, 0, 0, 0];
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        bare[s] = r.u32() != 0;
+        let na = r.count(8);
+        num_atoms[s] = na;
+        starts_at[s] = r.skip(na as u64 * 8);
+        sym_first_at[s] = r.skip((na + 1) as u64 * 4);
+        let ns = r.count(20);
+        syms_at[s] = r.skip(ns as u64 * 20);
+        reloc_first_at[s] = r.skip((na + 1) as u64 * 4);
+        let nr = r.count(12);
+        relocs_at[s] = r.skip(nr as u64 * 12);
+        s += 1;
+    }
+
+    let num_dyn_slots = r.count(12);
+    let dyn_slots_at = r.skip(num_dyn_slots as u64 * 12);
+
+    let ftab_atom = r.u64() as i64;
+    let maps = r.u64();
+    let maps_end = r.u64();
+    let nt = num_atoms[obj::TEXT];
+    let ftab_first_at = r.skip((nt + 1) as u64 * 4);
+    let nftab = r.count(36);
+    let ftab_entries_at = r.skip(nftab as u64 * 36);
+
+    let nu = r.count(8);
+    let mut undef: Vec<String> = Vec::with_capacity(nu);
+    i = 0;
+    while i < nu {
+        undef.push(r.str());
+        i += 1;
+    }
+    let nl = r.count(16);
+    let mut libs: Vec<(String, String)> = Vec::with_capacity(nl);
+    i = 0;
+    while i < nl {
+        let n = r.str();
+        let l = r.str();
+        libs.push((n, l));
+        i += 1;
+    }
+
+    let num_files = r.count(4);
+    let file_offs_at = r.skip((num_files + 1) as u64 * 4);
+    let files_blob_len = r.u64();
+    let files_blob_at = r.skip(files_blob_len);
+
+    let line_first_at = r.skip((nt + 1) as u64 * 4);
+    let nlines = r.count(24);
+    let lines_at = r.skip(nlines as u64 * 24);
+
+    let func_first_at = r.skip((nt + 1) as u64 * 4);
+    let nfuncs = r.count(4);
+    let func_offs_at = r.skip(nfuncs as u64 * 4);
+    let funcs_blob_len = r.u64();
+    let funcs_blob_at = r.skip(funcs_blob_len);
+
+    let frame_first_at = r.skip((nt + 1) as u64 * 4);
+    let nframes = r.count(28);
+    let frames_at = r.skip(nframes as u64 * 28);
+
+    if r.bad || r.at != r.b.len() {
+        return None;
+    }
+    o.pre = Some(alloc_mut(LazyLib {
+        raw: r.b,
+        dwarf,
+        sect_from,
+        sect_len,
+        num_names,
+        name_offs_at,
+        names_blob_at,
+        name_flags_at,
+        local_def_at,
+        num_def_index,
+        def_index_at,
+        global_syms,
+        register_syms,
+        bare,
+        num_atoms,
+        starts_at,
+        sym_first_at,
+        syms_at,
+        reloc_first_at,
+        relocs_at,
+        num_dyn_slots,
+        dyn_slots_at,
+        ftab_atom,
+        maps,
+        maps_end,
+        ftab_first_at,
+        ftab_entries_at,
+        undef,
+        libs,
+        num_files,
+        file_offs_at,
+        files_blob_at,
+        line_first_at,
+        lines_at,
+        func_first_at,
+        func_offs_at,
+        funcs_blob_at,
+        frame_first_at,
+        frames_at,
+    }));
+    Some(o)
+}

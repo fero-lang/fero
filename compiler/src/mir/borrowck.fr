@@ -1,0 +1,840 @@
+//! Borrow conflicts (docs/borrowck.md, C4), as rustc's: a borrow is in
+//! effect from where it is taken, at the points its region holds, until
+//! what it borrows is overwritten; each access to a place (a read, a write,
+//! a move, a borrow, the end of a local's storage, a drop) that conflicts
+//! with a borrow in effect is an error. A two-phase borrow (a &mut
+//! receiver) counts as shared until the call that uses it.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref},
+    diag::Sink,
+    mir::{cfg::*, movecheck::rvalue_operands, nll::Regions, own::place_type, *},
+    syntax::source::Pos,
+    types::{self, Type, collect::Info},
+};
+
+type AccessKind = u8;
+const READ: AccessKind = 0;
+const BORROW_SHARED: AccessKind = 1;
+const BORROW_MUT: AccessKind = 2;
+const WRITE: AccessKind = 3;
+const MOVE: AccessKind = 4;
+// The end of a local's storage, and a drop.
+const STORAGE_DEAD: AccessKind = 5;
+const DROP: AccessKind = 6;
+
+struct Checker<'a> {
+    info: Mut<Info>,
+    f: Mut<Func>,
+    r: &'a Regions,
+    nb: usize,
+    // By borrow: the local its reference was put in, and (two-phase)
+    // whether it is in use yet.
+    dest: Vec<usize>,
+    active: Vec<bool>,
+    has_two_phase: bool,
+    errs: Mut<Sink>,
+    // (One error a place's local, and a borrow's.)
+    reported: HashMap<usize, bool>,
+    reported_borrow: HashMap<usize, bool>,
+    // The borrows taken at each point.
+    taken_at: HashMap<usize, Vec<usize>>,
+}
+
+fn has(v: &Vec<u64>, i: usize) -> bool {
+    v[i / 64] & (1u64 << (i % 64)) != 0
+}
+
+fn set(v: &mut Vec<u64>, i: usize) {
+    v[i / 64] = v[i / 64] | (1u64 << (i % 64));
+}
+
+fn clear(v: &mut Vec<u64>, i: usize) {
+    v[i / 64] = v[i / 64] & !(1u64 << (i % 64));
+}
+
+fn union(a: &mut Vec<u64>, b: &Vec<u64>) -> bool {
+    let mut changed = false;
+    for i in 0..a.len() {
+        let n = a[i] | b[i];
+        if n != a[i] {
+            a[i] = n;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Checks f's borrows (its regions inferred: r); errors go to errs.
+pub fn check(info: Mut<Info>, f: Mut<Func>, r: &Regions, errs: Mut<Sink>) {
+    if r.borrows.len() == 0 {
+        return;
+    }
+    let mut c = Checker {
+        info,
+        f,
+        r,
+        nb: r.borrows.len(),
+        dest: Vec::new(),
+        active: Vec::new(),
+        has_two_phase: false,
+        errs,
+        reported: HashMap::new(),
+        reported_borrow: HashMap::new(),
+        taken_at: HashMap::new(),
+    };
+    for i in 0..r.borrows.len() {
+        let b = &r.borrows[i];
+        let dl = match &f.blocks[b.block].stmts[b.stmt] {
+            Stmt::Assign { place, .. } => place.local,
+            _ => 0,
+        };
+        c.dest.push(dl);
+        if b.kind == BK_TWO_PHASE {
+            c.has_two_phase = true;
+        }
+        c.active.push(b.kind != BK_TWO_PHASE);
+        let p = r.point(b.block, b.stmt);
+        if !c.taken_at.contains_key(&p) {
+            c.taken_at.insert(p, Vec::new());
+        }
+        c.taken_at.get_mut(&p).unwrap().push(i);
+    }
+    c.run();
+}
+
+// Whether places a and b may be the same memory (one within the other).
+fn overlap(a: &Place, b: &Place) -> bool {
+    if a.local != b.local {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.proj.len() && i < b.proj.len() {
+        let x = &a.proj[i];
+        let y = &b.proj[i];
+        if x.kind != y.kind {
+            return true;
+        }
+        if x.kind == P_FIELD && x.field != y.field {
+            return false;
+        }
+        if x.kind == P_DOWNCAST && x.variant != y.variant {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Whether b reaches past p through a deref (b within what p points to).
+fn deref_beyond(b: &Place, p: &Place) -> bool {
+    let mut i = p.proj.len();
+    while i < b.proj.len() {
+        if b.proj[i].kind == P_DEREF {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn through_deref(p: &Place) -> bool {
+    for x in p.proj.iter() {
+        if x.kind == P_DEREF {
+            return true;
+        }
+    }
+    false
+}
+
+impl<'a> Checker<'a> {
+    fn words(&self) -> usize {
+        (self.nb + 63) / 64
+    }
+
+    fn empty(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = Vec::new();
+        for _ in 0..self.words() {
+            v.push(0);
+        }
+        v
+    }
+
+    // The borrows reaching each block's start (taken, not yet killed by
+    // their place's overwriting or its local's end).
+    fn run(&mut self) {
+        let f = self.f;
+        let nblocks = f.blocks.len();
+        let (order, reach) = rpo(f);
+        let mut ins: Vec<Vec<u64>> = Vec::new();
+        let mut b = 0;
+        while b < nblocks {
+            ins.push(self.empty());
+            b += 1;
+        }
+        let mut dirty: Vec<bool> = Vec::new();
+        dirty.resize(nblocks, true);
+        let mut st = self.empty();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for bi in order.iter() {
+                let b = *bi;
+                if !dirty[b] {
+                    continue;
+                }
+                dirty[b] = false;
+                for w in 0..st.len() {
+                    st[w] = ins[b][w];
+                }
+                self.block(b, &mut st, false);
+                for s in successors(&f.blocks[b].term).iter() {
+                    if union(&mut ins[*s], &st) {
+                        dirty[*s] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for bi in order.iter() {
+            let b = *bi;
+            for w in 0..st.len() {
+                st[w] = ins[b][w];
+            }
+            self.block(b, &mut st, true);
+        }
+        // A borrow of a local that must outlive the function (its region
+        // holds a universal region's end: 'static's, a caller's) where no
+        // path ends the local before returning (a call that diverges,
+        // panic(s.as_str())): the local ends on the way out by unwinding
+        // too (rustc: its drop in the cleanup block).
+        let r = self.r;
+        for i in 0..self.nb {
+            let bw = &r.borrows[i];
+            if reach[bw.block]
+                && !self.reported_borrow.contains_key(&i)
+                && !self.reported.contains_key(&bw.place.local)
+                && !through_deref(&bw.place)
+                && self.escapes(bw.region)
+            {
+                self.reported_borrow.insert(i, true);
+                self.reported.insert(bw.place.local, true);
+                self.report_escape(i);
+            }
+        }
+    }
+
+    // A borrow whose region does not hold point p ends there (and stays
+    // ended, as rustc's: its region holding a later point again is another
+    // use of a reference made since).
+    fn leave_regions(&self, st: &mut Vec<u64>, p: usize) {
+        for wi in 0..st.len() {
+            let mut w = st[wi];
+            let mut keep = w;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let i = wi * 64 + bit;
+                if !self.r.holds(self.r.borrows[i].region, p) {
+                    keep &= !(1u64 << bit);
+                }
+            }
+            st[wi] = keep;
+        }
+    }
+
+    fn block(&mut self, b: usize, st: &mut Vec<u64>, check: bool) {
+        let blk = self.f.blocks[b];
+        for i in 0..blk.stmts.len() {
+            let p = self.r.point(b, i);
+            let pos = self.f.pos_of(b, i);
+            self.leave_regions(st, p);
+            match &blk.stmts[i] {
+                Stmt::Assign { place, rv } => {
+                    if check {
+                        self.rvalue(st, rv, p, pos);
+                        self.access(
+                            st,
+                            place,
+                            if place.proj.len() == 0 { WRITE } else { WRITE },
+                            p,
+                            pos,
+                        );
+                    }
+                    self.kill_overwritten(st, place);
+                    if let Some(ts) = self.taken_at.get(&p) {
+                        for t in ts.iter() {
+                            set(st, *t);
+                        }
+                    }
+                }
+                Stmt::StorageDead(l) => {
+                    if check {
+                        self.access(st, &local_place(*l), STORAGE_DEAD, p, pos);
+                    }
+                    self.kill_local(st, *l);
+                }
+                _ => {}
+            }
+        }
+        let p = self.r.point(b, blk.stmts.len());
+        let pos = self.f.term_pos_of(b);
+        self.leave_regions(st, p);
+        match &blk.term {
+            Term::Call {
+                fn_op, args, dest, ..
+            } => {
+                if check {
+                    // (A FnMut closure is borrowed mutably for its call.)
+                    let mut fn_mut = false;
+                    if fn_op.is_place() && !fn_op.is_move() {
+                        if let Some(t) = place_type(self.info, self.f, fn_op.place()) {
+                            fn_mut = t.kind == types::K_CLOSURE && !t.is_self && t.is_mut;
+                        }
+                    }
+                    if fn_mut {
+                        let fp = fn_op.place().clone();
+                        self.access(st, &fp, BORROW_MUT, p, pos);
+                    } else {
+                        self.operand(st, fn_op, p, pos);
+                    }
+                    for a in args.iter() {
+                        self.operand(st, a, p, pos);
+                    }
+                    self.access(st, dest, WRITE, p, pos);
+                }
+                self.kill_overwritten(st, dest);
+            }
+            Term::Switch { x, .. } => {
+                if check {
+                    self.operand(st, x, p, pos);
+                }
+            }
+            Term::Assert { cond, .. } => {
+                if check {
+                    self.operand(st, cond, p, pos);
+                }
+            }
+            Term::Drop { place, .. } => {
+                if check {
+                    self.access(st, place, DROP, p, pos);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rvalue(&mut self, st: &Vec<u64>, rv: &Rvalue, p: usize, pos: Pos) {
+        match rv {
+            Rvalue::Use(o)
+            | Rvalue::Un { x: o, .. }
+            | Rvalue::Cast { x: o, .. }
+            | Rvalue::Unsize { x: o, .. }
+            | Rvalue::MakeDyn { x: o, .. } => self.operand(st, o, p, pos),
+            Rvalue::Bin { x, y, .. } => {
+                self.operand(st, x, p, pos);
+                self.operand(st, y, p, pos);
+            }
+            Rvalue::Aggregate { ops, .. } => {
+                for o in ops.iter() {
+                    self.operand(st, o, p, pos);
+                }
+            }
+            Rvalue::Ref {
+                is_mut,
+                place,
+                kind,
+            } => {
+                if *kind == BK_FAKE {
+                    return;
+                }
+                let k = if *is_mut && *kind != BK_TWO_PHASE {
+                    BORROW_MUT
+                } else {
+                    BORROW_SHARED
+                };
+                self.access(st, place, k, p, pos);
+            }
+            Rvalue::Discr(pl) | Rvalue::Len(pl) => self.access(st, pl, READ, p, pos),
+        }
+    }
+
+    fn operand(&mut self, st: &Vec<u64>, o: &Operand, p: usize, pos: Pos) {
+        if !o.is_place() {
+            return;
+        }
+        let pl = o.place();
+        // A two-phase borrow's reference used: it is a &mut from now.
+        if self.has_two_phase && pl.proj.len() == 0 {
+            for wi in 0..st.len() {
+                let mut w = st[wi];
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let i = wi * 64 + bit;
+                    if !self.active[i] && self.dest[i] == pl.local {
+                        self.active[i] = true;
+                        let bp = self.r.borrows[i].place.clone();
+                        self.access_except(st, &bp, BORROW_MUT, p, pos, i);
+                    }
+                }
+            }
+        }
+        self.access(st, pl, if o.is_move() { MOVE } else { READ }, p, pos);
+    }
+
+    // The borrows a write to place ends: those of its local (not through a
+    // deref: what the old value pointed to stays) when it is all
+    // overwritten.
+    fn kill_overwritten(&mut self, st: &mut Vec<u64>, place: &Place) {
+        if place.proj.len() != 0 {
+            return;
+        }
+        for wi in 0..st.len() {
+            let mut w = st[wi];
+            let mut keep = w;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let i = wi * 64 + bit;
+                let bp = &self.r.borrows[i].place;
+                if bp.local == place.local && !through_deref(bp) {
+                    keep &= !(1u64 << bit);
+                }
+            }
+            st[wi] = keep;
+        }
+    }
+
+    fn kill_local(&mut self, st: &mut Vec<u64>, l: usize) {
+        for wi in 0..st.len() {
+            let mut w = st[wi];
+            let mut keep = w;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let i = wi * 64 + bit;
+                if self.r.borrows[i].place.local == l {
+                    keep &= !(1u64 << bit);
+                }
+            }
+            st[wi] = keep;
+        }
+    }
+
+    fn access(&mut self, st: &Vec<u64>, place: &Place, k: AccessKind, p: usize, pos: Pos) {
+        self.access_except(st, place, k, p, pos, usize::MAX);
+    }
+
+    // An access of kind k to place at point p against the borrows in effect
+    // (but skip).
+    fn access_except(
+        &mut self,
+        st: &Vec<u64>,
+        place: &Place,
+        k: AccessKind,
+        p: usize,
+        pos: Pos,
+        skip: usize,
+    ) {
+        if self.reported.contains_key(&place.local) {
+            return;
+        }
+        let r = self.r;
+        let mut wi = 0;
+        while wi < st.len() {
+            let mut w = st[wi];
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let i = wi * 64 + bit;
+                if i == skip || !r.holds(r.borrows[i].region, p) {
+                    continue;
+                }
+                let b = &r.borrows[i];
+                if !overlap(&b.place, place) {
+                    continue;
+                }
+                let bmut = b.is_mut && self.active[i];
+                // (Writing a place or ending a local leaves what it pointed to:
+                // borrows through a deref of it stay good, Rust's shallow
+                // writes.)
+                let shallow = k == WRITE || k == STORAGE_DEAD;
+                if shallow && deref_beyond(&b.place, place) {
+                    continue;
+                }
+                let conflict = match k {
+                    READ | BORROW_SHARED => bmut,
+                    _ => true,
+                };
+                if conflict {
+                    self.report(i, place, k, p, pos);
+                    return;
+                }
+            }
+            wi += 1;
+        }
+    }
+
+    // --- Diagnostics ---------------------------------------------------------
+
+    fn report(&mut self, bi: usize, place: &Place, k: AccessKind, p: usize, pos: Pos) {
+        if self.reported_borrow.contains_key(&bi) {
+            return;
+        }
+        self.reported_borrow.insert(bi, true);
+        self.reported.insert(place.local, true);
+        let r = self.r;
+        let b = &r.borrows[bi];
+        let name = self.describe(place);
+        let bkind = if b.is_mut { "mutable" } else { "immutable" };
+        let mut notes: Vec<(Pos, String)> = Vec::new();
+        notes.push((b.pos, format!("{} borrow occurs here", bkind)));
+        let later = self.later_use(bi, p);
+        let msg = match k {
+            BORROW_MUT => {
+                if b.is_mut {
+                    format!("cannot borrow {} as mutable more than once at a time", name)
+                } else {
+                    format!("cannot borrow {} as mutable because it is also borrowed as immutable", name)
+                }
+            }
+            BORROW_SHARED => {
+                format!("cannot borrow {} as immutable because it is also borrowed as mutable", name)
+            }
+            READ => format!("cannot use {} because it was mutably borrowed", name),
+            MOVE => format!("cannot move out of {} because it is borrowed", name),
+            WRITE => format!("cannot assign to {} because it is borrowed", name),
+            _ => {
+                // A local ending while borrowed: by the function returning,
+                // with its borrow in the result, or in a scope.
+                if self.escapes(b.region) {
+                    self.report_escape(bi);
+                    return;
+                } else {
+                    notes.clear();
+                    notes.push((
+                        b.pos,
+                        "borrowed value does not live long enough".to_string(),
+                    ));
+                    notes.push((pos, format!("{} dropped here while still borrowed", name)));
+                    if let Some(lp) = later {
+                        notes.push((lp, "borrow later used here".to_string()));
+                    }
+                    let n = self.describe(&local_place(b.place.local));
+                    self.errs.errorf_notes(
+                        self.f.file,
+                        b.pos,
+                        format!("{} does not live long enough", n),
+                        notes,
+                    );
+                    return;
+                }
+            }
+        };
+        if let Some(lp) = later {
+            notes.push((lp, format!("{} borrow later used here", bkind)));
+        }
+        self.errs.errorf_notes(self.f.file, pos, msg, notes);
+    }
+
+    // Borrow bi of a local must outlive the function: returned (rustc's
+    // E0515), or required by what it was passed to ('static, a caller's
+    // region: E0597).
+    fn report_escape(&mut self, bi: usize) {
+        let r = self.r;
+        let b = &r.borrows[bi];
+        let n = self.describe(&local_place(b.place.local));
+        if self.flows_to_return(bi) {
+            // (A temporary has no name: rustc's "temporary value".)
+            let temp = self.f.locals[b.place.local].name.len() == 0;
+            let msg = if b.place.proj.len() == 0 && temp {
+                "cannot return reference to temporary value".to_string()
+            } else if b.place.proj.len() == 0 {
+                format!("cannot return reference to local variable {}", n)
+            } else {
+                format!("cannot return value referencing local variable {}", n)
+            };
+            self.errs.errorf(self.f.file, b.pos, msg);
+            return;
+        }
+        let mut notes: Vec<(Pos, String)> = Vec::new();
+        notes.push((
+            b.pos,
+            "borrowed value does not live long enough".to_string(),
+        ));
+        if self.r.holds(b.region, self.r.npoints) {
+            notes.push((
+                b.pos,
+                format!("argument requires that {} is borrowed for 'static", n),
+            ));
+        }
+        self.errs.errorf_notes(
+            self.f.file,
+            b.pos,
+            format!("{} does not live long enough", n),
+            notes,
+        );
+    }
+
+    // Whether borrow bi's reference flows into the result: the result is
+    // assigned from a local holding it (the result's own regions are
+    // universal ones, not variables).
+    fn flows_to_return(&self, bi: usize) -> bool {
+        let r = self.r;
+        let flow = self.flow_of(bi);
+        let mut locals: Vec<bool> = Vec::new();
+        for t in r.ltypes.iter() {
+            let mut rs: Vec<usize> = Vec::new();
+            vars_in(*t, &mut rs);
+            let mut hit = false;
+            for x in rs.iter() {
+                if *x < flow.len() && flow[*x] {
+                    hit = true;
+                }
+            }
+            locals.push(hit);
+        }
+        let b = &r.borrows[bi];
+        for blk in self.f.blocks.iter() {
+            for st in blk.stmts.iter() {
+                if let Stmt::Assign { place, rv } = st {
+                    if place.local != 0 {
+                        continue;
+                    }
+                    if reads_any(rv, &locals) {
+                        return true;
+                    }
+                    if let Rvalue::Ref { place: bp, .. } = rv {
+                        if bp.local == b.place.local {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // The variables borrow bi's region outlives (its reference was put in
+    // them), but universal ones.
+    fn flow_of(&self, bi: usize) -> Vec<bool> {
+        let r = self.r;
+        let mut flow: Vec<bool> = Vec::new();
+        for _ in 0..r.nvars {
+            flow.push(false);
+        }
+        flow[r.borrows[bi].region] = true;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (a, b, _) in r.constraints.iter() {
+                if flow[*a] && !flow[*b] && *b >= r.nuniv {
+                    flow[*b] = true;
+                    changed = true;
+                }
+            }
+        }
+        flow
+    }
+
+    // Whether region r holds a universal region's end (the borrow flows
+    // out of the function).
+    fn escapes(&self, r: usize) -> bool {
+        for u in 0..self.r.nuniv {
+            if self.r.holds(r, self.r.npoints + u) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Where borrow bi is used after point p: the first point reachable
+    // from p that reads a local whose type has a region the borrow's flows
+    // into.
+    fn later_use(&self, bi: usize, p: usize) -> Option<Pos> {
+        let r = self.r;
+        let flow = self.flow_of(bi);
+        let mut locals: Vec<bool> = Vec::new();
+        for t in r.ltypes.iter() {
+            let mut rs: Vec<usize> = Vec::new();
+            vars_in(*t, &mut rs);
+            let mut hit = false;
+            for x in rs.iter() {
+                if *x < flow.len() && flow[*x] {
+                    hit = true;
+                }
+            }
+            locals.push(hit);
+        }
+        // From p's block on, in order.
+        let f = self.f;
+        let (pb, pi) = self.block_of(p);
+        let mut seen: Vec<bool> = Vec::new();
+        for _ in 0..f.blocks.len() {
+            seen.push(false);
+        }
+        let mut queue: Vec<(usize, usize)> = Vec::new();
+        queue.push((pb, pi + 1));
+        let mut k = 0;
+        while k < queue.len() {
+            let (qb, from) = queue[k];
+            k += 1;
+            let blk = f.blocks[qb];
+            for i in from..blk.stmts.len() {
+                if let Stmt::Assign { place, rv } = &blk.stmts[i] {
+                    // (A write through the reference uses it too.)
+                    if reads_any(rv, &locals) || place.proj.len() > 0 && locals[place.local] {
+                        return Some(f.pos_of(qb, i));
+                    }
+                }
+            }
+            if from <= blk.stmts.len() && term_reads_any(&blk.term, &locals) {
+                return Some(f.term_pos_of(qb));
+            }
+            for s in successors(&blk.term).iter() {
+                if !seen[*s] {
+                    seen[*s] = true;
+                    queue.push((*s, 0));
+                }
+            }
+        }
+        None
+    }
+
+    fn block_of(&self, p: usize) -> (usize, usize) {
+        let mut b = self.r.block_start.len();
+        while b > 0 {
+            b -= 1;
+            if self.r.block_start[b] <= p {
+                return (b, p - self.r.block_start[b]);
+            }
+        }
+        (0, 0)
+    }
+
+    fn describe(&mut self, p: &Place) -> String {
+        let name = self.f.locals[p.local].name.clone();
+        let arg = name.starts_with("arg")
+            && name.len() > 3
+            && name.as_bytes()[3..]
+                .iter()
+                .all(|c| *c >= b'0' && *c <= b'9');
+        if name.len() == 0 || arg {
+            return "value".to_string();
+        }
+        let mut s = name;
+        let mut base = local_place(p.local);
+        let mut variant: i64 = -1;
+        for pr in p.proj.iter() {
+            match pr.kind {
+                P_DEREF => {
+                    s = format!("*{}", s);
+                    variant = -1;
+                }
+                P_FIELD => {
+                    let fname = match place_type(self.info, self.f, &base) {
+                        Some(t) if t.kind == types::K_ADT => match self.info.get_adt(t.d()) {
+                            Some(ai) => {
+                                let fs = if variant >= 0 {
+                                    &ai.variants[variant as usize].fields
+                                } else {
+                                    &ai.fields
+                                };
+                                if pr.field < fs.len() {
+                                    fs[pr.field].name.clone()
+                                } else {
+                                    format!("{}", pr.field)
+                                }
+                            }
+                            None => format!("{}", pr.field),
+                        },
+                        _ => format!("{}", pr.field),
+                    };
+                    if s.starts_with("*") {
+                        s = format!("({})", s);
+                    }
+                    s = format!("{}.{}", s, fname);
+                    variant = -1;
+                }
+                P_DOWNCAST => {
+                    variant = pr.variant as i64;
+                }
+                _ => {
+                    s = format!("{}[..]", s);
+                    variant = -1;
+                }
+            }
+            base = base.with(pr.clone());
+        }
+        s
+    }
+}
+
+// The inferred region variables in t.
+fn vars_in(t: Ref<Type>, out: &mut Vec<usize>) {
+    match t.kind {
+        types::K_REGION => {
+            if t.int == types::R_VAR {
+                out.push(t.index as usize);
+            }
+        }
+        types::K_REF | types::K_DYN => {
+            if let Some(r) = t.ret {
+                vars_in(r, out);
+            }
+            if t.kind == types::K_REF {
+                vars_in(t.el(), out);
+            }
+        }
+        types::K_PTR | types::K_SLICE | types::K_ARRAY => vars_in(t.el(), out),
+        types::K_TUPLE => {
+            for e in t.elems.iter() {
+                vars_in(*e, out);
+            }
+        }
+        types::K_ADT => {
+            for a in t.args.iter() {
+                vars_in(*a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reads_any(rv: &Rvalue, locals: &Vec<bool>) -> bool {
+    match rv {
+        Rvalue::Ref { place, .. } | Rvalue::Discr(place) | Rvalue::Len(place) => {
+            locals[place.local]
+        }
+        _ => {
+            for o in rvalue_operands(rv).iter() {
+                if o.is_place() && locals[o.place().local] {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn term_reads_any(t: &Term, locals: &Vec<bool>) -> bool {
+    match t {
+        Term::Call { fn_op, args, .. } => {
+            if fn_op.is_place() && locals[fn_op.place().local] {
+                return true;
+            }
+            for a in args.iter() {
+                if a.is_place() && locals[a.place().local] {
+                    return true;
+                }
+            }
+            false
+        }
+        Term::Switch { x, .. } => x.is_place() && locals[x.place().local],
+        Term::Return => locals[0],
+        _ => false,
+    }
+}

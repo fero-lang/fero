@@ -1,0 +1,273 @@
+//! Building as Go's go command (docs/build-graph.md): the crates a build
+//! needs that the cache has not are compiled each once, in a process of its
+//! own (fero compile-crate, as Go's compile: the compiler's state is one
+//! build's), -j at a time, each after those it depends on.
+
+use crate::{
+    arena::{Ref, alloc},
+    driver,
+    resolve::CrateSpec,
+    util,
+};
+
+pub fn jobs() -> usize {
+    crate::jobserver::limit()
+}
+
+/// A crate to compile: its key, the keys of those it needs compiled first,
+/// and its specs (driver::crate_specs_text).
+pub struct Job {
+    pub key: String,
+    pub needs: Vec<String>,
+    pub text: String,
+}
+
+/// Compiles the crates specs' last depends on whose object or export data
+/// the cache has not (split_keys' keys), and whether it compiled any. One
+/// that fails is left for the build to compile from its source, which
+/// reports its errors as always (those depending on it are left too).
+pub fn build_deps(specs: &Vec<Ref<CrateSpec>>) -> bool {
+    let mut jobs: Vec<Ref<Job>> = Vec::new();
+    let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    plan(specs, &mut jobs, &mut seen);
+    run(&jobs)
+}
+
+/// Adds to jobs the crates specs' last depends on that the cache has not
+/// compiled (split_keys' keys: run first), those seen (by key) once, each
+/// after those it needs.
+pub fn plan(
+    specs: &Vec<Ref<CrateSpec>>,
+    jobs: &mut Vec<Ref<Job>>,
+    seen: &mut std::collections::HashMap<String, bool>,
+) {
+    if specs.len() < 2 || crate::dflags::on("checkstd") {
+        return;
+    }
+    let mut by_name: std::collections::HashMap<String, Ref<CrateSpec>> =
+        std::collections::HashMap::new();
+    for s in specs.iter() {
+        by_name.insert(s.name.clone(), *s);
+    }
+    let top = specs[specs.len() - 1];
+    let deps_of = |n: &str| -> Vec<String> {
+        match by_name.get(&n.to_string()) {
+            Some(c) => driver::spec_deps(*c),
+            None => Vec::new(),
+        }
+    };
+    let missing = |k: &str| -> bool { !crate::libcache::exists(k) || !crate::feroh::exists(k) };
+    for name in driver::deps_first(top.name.as_str(), deps_of).iter() {
+        let key = match driver::split_key(name.as_str()) {
+            Some(k) => k,
+            None => continue,
+        };
+        if seen.contains_key(&key) || !missing(key.as_str()) {
+            continue;
+        }
+        seen.insert(key.clone(), true);
+        let mut needs: Vec<String> = Vec::new();
+        for d in deps_of(name.as_str()).iter() {
+            if let Some(k) = driver::split_key(d.as_str()) {
+                if missing(k.as_str()) {
+                    needs.push(k);
+                }
+            }
+        }
+        // Its specs: what it depends on (each after its own), then it.
+        let mut cs: Vec<Ref<CrateSpec>> = Vec::new();
+        for n in driver::deps_first(name.as_str(), deps_of).iter() {
+            cs.push(by_name[n]);
+        }
+        cs.push(by_name[name]);
+        jobs.push(alloc(Job {
+            key: key.clone(),
+            needs,
+            text: driver::crate_specs_text(&cs, key.as_str()),
+        }));
+    }
+}
+
+/// Compiles todo (plan's jobs), -j at a time; whether any compiled.
+pub fn run(todo: &Vec<Ref<Job>>) -> bool {
+    if todo.len() == 0 {
+        return false;
+    }
+    let me = match driver::exe_path() {
+        Some(p) => p,
+        None => return false,
+    };
+    let dir = util::path_join(
+        std::env::temp_dir().to_str().unwrap_or("."),
+        format!("fero-crates-{}", std::process::id()).as_str(),
+    );
+    if std::fs::create_dir_all(dir.as_str()).is_err() {
+        return false;
+    }
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, j) in todo.iter().enumerate() {
+        index.insert(j.key.clone(), i);
+    }
+    // (0 waiting, 1 compiling, 2 done, 3 failed or left.)
+    let mut state: Vec<u8> = Vec::new();
+    let mut needs: Vec<Vec<usize>> = Vec::new();
+    for j in todo.iter() {
+        state.push(0);
+        let mut ns: Vec<usize> = Vec::new();
+        for k in j.needs.iter() {
+            if let Some(x) = index.get(k) {
+                ns.push(*x);
+            }
+        }
+        needs.push(ns);
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, bool, String)>();
+    let mut running = 0;
+    let mut built = false;
+    let limit = jobs();
+    let mut implicit_owner: Option<usize> = None;
+    let mut held: Vec<Option<crate::jobserver::Tokens>> = Vec::with_capacity(todo.len());
+    for _ in todo.iter() {
+        held.push(None);
+    }
+    loop {
+        // Those that may start (their dependencies compiled): how many
+        // compile at once now.
+        let mut ready: Vec<usize> = Vec::new();
+        for i in 0..todo.len() {
+            if state[i] != 0 {
+                continue;
+            }
+            let mut ok = true;
+            for j in needs[i].iter() {
+                if state[*j] == 3 {
+                    state[i] = 3;
+                }
+                if state[*j] != 2 {
+                    ok = false;
+                }
+            }
+            if ok && state[i] == 0 {
+                ready.push(i);
+            }
+        }
+        for i in ready.iter() {
+            let i = *i;
+            if running >= limit {
+                break;
+            }
+            // The first concurrent child uses this parent's implicit token
+            // (this thread blocks in rx.recv()); every additional concurrent
+            // child acquires a token non-blockingly from the global jobserver.
+            let mut used_implicit = false;
+            let tok = if implicit_owner.is_none() {
+                used_implicit = true;
+                None
+            } else {
+                match crate::jobserver::try_acquire() {
+                    Some(t) => Some(t),
+                    None => break,
+                }
+            };
+            let file = util::path_join(dir.as_str(), format!("{}.specs", i).as_str());
+            let out = util::path_join(dir.as_str(), format!("{}.out", i).as_str());
+            if std::fs::write(file.as_str(), todo[i].text.as_bytes()).is_err() {
+                state[i] = 3;
+                continue;
+            }
+            if used_implicit {
+                implicit_owner = Some(i);
+            } else {
+                held[i] = tok;
+            }
+            state[i] = 1;
+            running += 1;
+            let me = me.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let (ok, text) = compile(me.as_str(), file.as_str(), out.as_str());
+                let _ = tx.send((i, ok, text));
+            });
+        }
+        if running == 0 {
+            break;
+        }
+        let (i, ok, text) = match rx.recv() {
+            Ok(x) => x,
+            Err(_) => break,
+        };
+        running -= 1;
+        if implicit_owner == Some(i) {
+            implicit_owner = None;
+            // Hand our implicit token to another still-running child and
+            // immediately return its pool token so active builds can use it.
+            for k in 0..held.len() {
+                if held[k].is_some() {
+                    implicit_owner = Some(k);
+                    held[k] = None;
+                    break;
+                }
+            }
+        } else {
+            held[i] = None;
+        }
+        if ok {
+            state[i] = 2;
+            built = true;
+            // (Its warnings.)
+            if text.len() > 0 {
+                eprint!("{}", text);
+            }
+        } else {
+            state[i] = 3;
+        }
+    }
+    crate::util::remove_temp_dir(dir.as_str());
+    built
+}
+
+/// fero test's paths (docs/build-graph.md step 2): the crates their units
+/// depend on that the cache has not, compiled once each before the paths
+/// are tested in processes of their own (which find them in the cache).
+pub fn prepare_tests(paths: &Vec<String>, package: &str) {
+    let mut jobs: Vec<Ref<Job>> = Vec::new();
+    let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for p in paths.iter() {
+        // (A path that does not load is reported by its own process.)
+        if let Ok(us) = driver::units_bin(p.as_str(), package, "", true) {
+            // (Their unit tests' crates: with the dev-dependencies.)
+            for u in us.iter() {
+                driver::split_keys(&u.test_specs);
+                plan(&u.test_specs, &mut jobs, &mut seen);
+            }
+        }
+    }
+    run(&jobs);
+}
+
+// fero compile-crate file, its output (stdout and stderr) in out; whether
+// it compiled, and the output.
+fn compile(me: &str, file: &str, out: &str) -> (bool, String) {
+    let mut cmd = std::process::Command::new(me);
+    crate::jobserver::configure_command(&mut cmd);
+    cmd.arg("compile-crate").arg(file);
+    if driver::timings() {
+        cmd.arg("--timings");
+    }
+    for a in crate::dflags::args().iter() {
+        cmd.arg(a.as_str());
+    }
+    cmd.stdin(std::process::Stdio::null());
+    let res = std::task::block_on(async { cmd.output().await });
+    match res {
+        Ok(o) => {
+            let mut text = String::from_utf8_lossy(o.stdout.as_slice()).into_owned();
+            text.push_str(String::from_utf8_lossy(o.stderr.as_slice()).as_ref());
+            if crate::dflags::on("keeptemps") {
+                let _ = std::fs::write(out, text.as_bytes());
+            }
+            (o.status.success(), text)
+        }
+        Err(_) => (false, String::new()),
+    }
+}

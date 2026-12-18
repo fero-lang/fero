@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-# Sums the live heap samples a navi program prints with NAVI_DEBUG=memprof
+# Sums the live heap samples a fero program prints with FERO_DEBUG=memprof
 # (at the end of each mark: "MEMPROF cycle N mstart ADDR", then one
 # "M size pc..." line a live sample) for the cycle with the most, by the
 # functions that allocated them.
 #
-#   NAVI_DEBUG=memprof prog 2> prof.txt; tools/memprof.py prog < prof.txt [depth]
+#   FERO_DEBUG=memprof prog 2> prof.txt; tools/memprof.py prog < prof.txt [depth]
 import bisect, collections, re, subprocess, sys
 
 RATE = 262144
@@ -17,7 +17,7 @@ for line in subprocess.run(["nm", binary], capture_output=True, text=True).stdou
         syms.append((int(p[0], 16), p[2]))
 syms.sort()
 addrs = [a for a, _ in syms]
-mstart = [a for a, n in syms if n.endswith("_navi_mstart") or n == "_navi_mstart"]
+mstart = [a for a, n in syms if n.endswith("_fero_mstart") or n == "_fero_mstart"]
 
 cycles = []
 for line in sys.stdin:
@@ -37,7 +37,7 @@ def name(pc):
         return "-"
     i = bisect.bisect_right(addrs, pc - slide) - 1
     n = syms[i][1] if i >= 0 else "?"
-    return re.sub(r"\.r$", "", re.sub(r"^_navi_\d+_", "", n))
+    return re.sub(r"\.r$", "", re.sub(r"^_fero_\d+_", "", n))
 
 SKIP = {"prof_alloc", "alloc", "alloc_typed", "alloc_array_typed", "gc_alloc_typed", "gc_alloc_array", "gc_alloc", "alloc_array"}
 by = collections.Counter()

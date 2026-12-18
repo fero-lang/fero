@@ -1,0 +1,828 @@
+//! The linker for macOS (arm64 and x86-64): turns the object model into a
+//! position independent Mach-O executable that imports its C functions
+//! from libSystem, with an ad-hoc code signature (the kernel requires one
+//! on Apple silicon). It replaces `cc`/`ld` for fero's own output.
+//!
+//! Layout (16 KiB pages): __PAGEZERO; __TEXT (header and load commands,
+//! __text, __stubs, __const); __DATA_CONST (__got, __const); __DATA
+//! (__data); __DWARF (debug builds); __LINKEDIT (rebase and bind opcodes,
+//! symbol table, string table, code signature). Imported functions are
+//! called through stubs that jump via the GOT, which dyld fills (non-lazy
+//! binding); absolute pointers in data are rebased by dyld.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    link::{
+        self as l, align_up, put_be32, put_be64, put_cstr, put_name, put_uleb, put32, put64, set64,
+    },
+    obj::{self, Object},
+    sha256,
+};
+
+const PAGE: u64 = 16384;
+const BASE: u64 = 0x100000000;
+const DYLINKER: &'static str = "/usr/lib/dyld";
+const LIBSYSTEM: &'static str = "/usr/lib/libSystem.B.dylib";
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// One section of the output with its contents and address.
+struct Sect {
+    seg: &'static str,
+    name: &'static str,
+    data: Vec<u8>,
+    addr: u64,
+    off: u64,
+    /// log2 of its alignment.
+    align: u32,
+    flags: u32,
+}
+
+fn sect(seg: &'static str, name: &'static str, data: Vec<u8>, align: u32, flags: u32) -> Mut<Sect> {
+    alloc_mut(Sect {
+        seg,
+        name,
+        data,
+        addr: 0,
+        off: 0,
+        align,
+        flags,
+    })
+}
+
+// The size of a load command naming a library or the dynamic linker
+// (header bytes, then the name).
+fn name_cmd_size(header: usize, name: &str) -> u32 {
+    align_up((header + name.len() + 1) as u64, 8) as u32
+}
+
+/// Links o into an executable; identifier names it in the code signature
+/// (the output's file name, as ld does).
+pub fn link(o: &Object, identifier: &str) -> Result<Vec<u8>, String> {
+    let mut m = new_macho(o)?;
+    m.lay_out();
+    m.relocate()?;
+    m.linkedit(identifier);
+    let mut w: Vec<u8> = Vec::new();
+    let uuid_at = m.load_commands(&mut w)?;
+    m.contents(&mut w)?;
+    m.sign(&mut w, uuid_at, identifier);
+    Ok(w)
+}
+
+// The linker's state, filled in phase by phase.
+struct MachO<'a> {
+    o: &'a Object,
+    x64: bool,
+    imps: l::Imports,
+    /// The libraries of #[link] (ordinals 2..; libSystem is 1).
+    dylibs: Vec<String>,
+    /// An import's library ordinal (if not libSystem's).
+    ordinal: HashMap<String, u64>,
+    ncmds: u32,
+    cmds_size: u32,
+    // The sections.
+    text: Mut<Sect>,
+    stubs: Mut<Sect>,
+    cstr: Mut<Sect>,
+    got: Mut<Sect>,
+    dconst: Mut<Sect>,
+    data: Mut<Sect>,
+    dwarf: Vec<Mut<Sect>>,
+    // The segments' sizes and offsets (file offsets equal address offsets
+    // from BASE).
+    text_size: u64,
+    dc_off: u64,
+    dc_size: u64,
+    data_off: u64,
+    data_size: u64,
+    dwarf_off: u64,
+    dwarf_size: u64,
+    linkedit_off: u64,
+    entry: u64,
+    /// The pointers dyld rebases: (segment index, offset).
+    rebases: Vec<(u32, u64)>,
+    /// The pointers it binds to imports: (segment index, offset, name).
+    binds: Vec<(u32, u64, String)>,
+    // __LINKEDIT: its contents (all but the signature) and where its parts
+    // are.
+    le: Vec<u8>,
+    rebase_size: u64,
+    bind_size: u64,
+    sym_off: u64,
+    nsyms: u32,
+    nlocal: u32,
+    str_off: u64,
+    str_size: u64,
+    sig_off: u64,
+    sig_size: u64,
+}
+
+// Imports, libraries and the load commands' size; the sections.
+fn new_macho<'a>(o: &'a Object) -> Result<MachO<'a>, String> {
+    let x64 = o.arch == "amd64";
+    let imps = l::imports(l::undefined(o));
+    let nimp = imps.names.len() as u64;
+    let mut dylibs: Vec<String> = Vec::new();
+    for lib in o.libraries().iter() {
+        let f = obj::lib_file(lib.as_str(), "macos")?;
+        if f != LIBSYSTEM && !dylibs.contains(&f) {
+            dylibs.push(f);
+        }
+    }
+    let mut ordinal: HashMap<String, u64> = HashMap::new();
+    for (sym, lib) in o.libs.iter() {
+        let f = obj::lib_file(lib.as_str(), "macos")?;
+        for k in 0..dylibs.len() {
+            if dylibs[k] == f {
+                ordinal.insert(sym.clone(), (k + 2) as u64);
+            }
+        }
+    }
+    // Segments: __PAGEZERO, __TEXT (3 sections), __DATA_CONST (2), __DATA
+    // (1), __LINKEDIT; LC_DYLD_INFO_ONLY, LC_SYMTAB, LC_DYSYMTAB,
+    // LC_LOAD_DYLINKER, LC_UUID, LC_BUILD_VERSION, LC_MAIN, LC_LOAD_DYLIB
+    // (libSystem and each #[link] library), LC_CODE_SIGNATURE; __DWARF.
+    let mut cmds_size = 72 + 72 + 80 * 3 + 72 + 80 * 2 + 72 + 80 * 1 + 72;
+    cmds_size += 48 + 24 + 80;
+    cmds_size += name_cmd_size(12, DYLINKER);
+    cmds_size += 24 + 24 + 24;
+    cmds_size += name_cmd_size(24, LIBSYSTEM);
+    for f in dylibs.iter() {
+        cmds_size += name_cmd_size(24, f.as_str());
+    }
+    cmds_size += 16;
+    let mut ncmds = 14 + dylibs.len() as u32;
+    if o.lines.len() > 0 {
+        cmds_size += 72 + 80 * 3;
+        ncmds += 1;
+    }
+    let text_flags = 0x80000400; // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    let mut stub_data: Vec<u8> = Vec::new();
+    l::pad(&mut stub_data, nimp * l::stub_len(x64));
+    let mut got_data: Vec<u8> = Vec::new();
+    l::pad(&mut got_data, nimp * 8);
+    Ok(MachO {
+        o,
+        x64,
+        imps,
+        dylibs,
+        ordinal,
+        ncmds,
+        cmds_size,
+        text: sect(
+            "__TEXT",
+            "__text",
+            o.sects[obj::TEXT].clone(),
+            if x64 { 4 } else { 2 },
+            text_flags,
+        ),
+        stubs: sect(
+            "__TEXT",
+            "__stubs",
+            stub_data,
+            if x64 { 1 } else { 2 },
+            text_flags,
+        ),
+        cstr: sect("__TEXT", "__const", o.sects[obj::RO_DATA].clone(), 3, 0),
+        got: sect("__DATA_CONST", "__got", got_data, 3, 0),
+        dconst: sect(
+            "__DATA_CONST",
+            "__const",
+            o.sects[obj::DATA_CONST].clone(),
+            3,
+            0,
+        ),
+        data: sect("__DATA", "__data", o.sects[obj::DATA].clone(), 3, 0),
+        dwarf: Vec::new(),
+        text_size: 0,
+        dc_off: 0,
+        dc_size: 0,
+        data_off: 0,
+        data_size: 0,
+        dwarf_off: 0,
+        dwarf_size: 0,
+        linkedit_off: 0,
+        entry: 0,
+        rebases: Vec::new(),
+        binds: Vec::new(),
+        le: Vec::new(),
+        rebase_size: 0,
+        bind_size: 0,
+        sym_off: 0,
+        nsyms: 0,
+        nlocal: 0,
+        str_off: 0,
+        str_size: 0,
+        sig_off: 0,
+        sig_size: 0,
+    })
+}
+
+impl<'a> MachO<'a> {
+    // The segments and sections' offsets and addresses.
+    fn lay_out(&mut self) {
+        let mut pos = 32 + self.cmds_size as u64;
+        self.text.off = align_up(pos, 16);
+        pos = self.text.off + self.text.data.len() as u64;
+        self.stubs.off = align_up(pos, 4);
+        pos = self.stubs.off + self.stubs.data.len() as u64;
+        self.cstr.off = align_up(pos, 8);
+        pos = self.cstr.off + self.cstr.data.len() as u64;
+        self.text_size = align_up(pos, PAGE);
+        self.dc_off = self.text_size;
+        self.got.off = self.dc_off;
+        self.dconst.off = align_up(self.got.off + self.got.data.len() as u64, 8);
+        self.dc_size = max_u64(
+            align_up(
+                self.dconst.off + self.dconst.data.len() as u64 - self.dc_off,
+                PAGE,
+            ),
+            PAGE,
+        );
+        self.data_off = self.dc_off + self.dc_size;
+        self.data.off = self.data_off;
+        self.data_size = max_u64(align_up(self.data.data.len() as u64, PAGE), PAGE);
+        self.dwarf_off = self.data_off + self.data_size;
+        if self.o.lines.len() > 0 {
+            let (ab, info, line) =
+                l::dwarf(self.o, BASE + self.text.off, self.text.data.len() as u64);
+            let mut at = self.dwarf_off;
+            let mut s0 = sect("__DWARF", "__debug_abbrev", ab, 0, 0x02000000); // S_ATTR_DEBUG
+            s0.addr = BASE + at;
+            s0.off = at;
+            at += s0.data.len() as u64;
+            self.dwarf.push(s0);
+            let mut s1 = sect("__DWARF", "__debug_info", info, 0, 0x02000000);
+            s1.addr = BASE + at;
+            s1.off = at;
+            at += s1.data.len() as u64;
+            self.dwarf.push(s1);
+            let mut s2 = sect("__DWARF", "__debug_line", line, 0, 0x02000000);
+            s2.addr = BASE + at;
+            s2.off = at;
+            at += s2.data.len() as u64;
+            self.dwarf.push(s2);
+            self.dwarf_size = at - self.dwarf_off;
+        }
+        self.linkedit_off = self.dwarf_off + align_up(self.dwarf_size, PAGE);
+        self.text.addr = BASE + self.text.off;
+        self.stubs.addr = BASE + self.stubs.off;
+        self.cstr.addr = BASE + self.cstr.off;
+        self.got.addr = BASE + self.got.off;
+        self.dconst.addr = BASE + self.dconst.off;
+        self.data.addr = BASE + self.data.off;
+    }
+
+    // The stubs: adrp x16, got@PAGE; ldr x16, [x16, got@PAGEOFF]; br x16
+    // (or jmp [rip + got]). The code's relocations; the data's pointers
+    // are written and rebased (internal) or bound (imports).
+    fn relocate(&mut self) -> Result<(), String> {
+        let o = self.o;
+        let stub_size = l::stub_len(self.x64);
+        let sect_addr: [u64; 4] = [
+            self.text.addr,
+            self.cstr.addr,
+            self.dconst.addr,
+            self.data.addr,
+        ];
+        let mut syms = l::syms(o, &self.imps, stub_size);
+        syms.place(o, &sect_addr, self.stubs.addr);
+        self.entry = match l::sym_addr(o, &sect_addr, "_main") {
+            Some(a) => a,
+            None => return Err("link: no _main".to_string()),
+        };
+        let nimp = self.imps.names.len() as u64;
+        for i in 0u64..nimp {
+            let at = (i * stub_size) as usize;
+            l::put_stub(
+                &mut self.stubs.data,
+                at,
+                syms.stub(i),
+                self.got.addr + i * 8,
+                self.x64,
+                stub_size,
+            )?;
+            self.binds.push((
+                2,
+                self.got.off + i * 8 - self.dc_off,
+                self.imps.names[i as usize].clone(),
+            ));
+        }
+        let text_addr = self.text.addr;
+        let ptrs = l::relocate(o, &syms, &mut self.text.data, text_addr)?;
+        for p in ptrs.iter() {
+            let (seg_no, seg_rel) = if p.sec == obj::DATA_CONST {
+                (2u32, self.dconst.off + p.off - self.dc_off)
+            } else {
+                (3u32, self.data.off + p.off - self.data_off)
+            };
+            if p.import >= 0 {
+                self.binds
+                    .push((seg_no, seg_rel, self.imps.names[p.import as usize].clone()));
+                continue;
+            }
+            if p.sec == obj::DATA_CONST {
+                set64(&mut self.dconst.data, p.off as usize, p.target);
+            } else {
+                set64(&mut self.data.data, p.off as usize, p.target);
+            }
+            self.rebases.push((seg_no, seg_rel));
+        }
+        self.rebases.sort_by(|a, b| {
+            if a.0 != b.0 {
+                a.0.cmp(&b.0)
+            } else {
+                a.1.cmp(&b.1)
+            }
+        });
+        Ok(())
+    }
+
+    // __LINKEDIT but the signature: rebase opcodes, bind opcodes, symbols,
+    // strings; where the signature goes and its size.
+    fn linkedit(&mut self, identifier: &str) {
+        {
+            let le = &mut self.le;
+            le.push(0x11); // REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER
+            for rb in self.rebases.iter() {
+                le.push(0x20 | rb.0 as u8); // SET_SEGMENT_AND_OFFSET_ULEB
+                put_uleb(le, rb.1);
+                le.push(0x51); // DO_REBASE_IMM_TIMES 1
+            }
+            le.push(0);
+            l::pad(le, align_up(le.len() as u64, 8));
+            self.rebase_size = le.len() as u64;
+            le.push(0x51); // BIND_OPCODE_SET_TYPE_IMM POINTER
+            let mut cur_ord = 0u64;
+            for bd in self.binds.iter() {
+                let ord = ordinal_of(&self.ordinal, &bd.2);
+                if ord != cur_ord {
+                    if ord < 16 {
+                        le.push(0x10 | ord as u8); // SET_DYLIB_ORDINAL_IMM
+                    } else {
+                        le.push(0x20); // SET_DYLIB_ORDINAL_ULEB
+                        put_uleb(le, ord);
+                    }
+                    cur_ord = ord;
+                }
+                le.push(0x40); // SET_SYMBOL_TRAILING_FLAGS_IMM
+                put_cstr(le, bd.2.as_str());
+                le.push(0x70 | bd.0 as u8); // SET_SEGMENT_AND_OFFSET_ULEB
+                put_uleb(le, bd.1);
+                le.push(0x90); // DO_BIND
+            }
+            le.push(0);
+            l::pad(le, align_up(le.len() as u64, 8));
+            self.bind_size = le.len() as u64 - self.rebase_size;
+        }
+        self.symbols();
+        self.sig_off = self.linkedit_off + self.le.len() as u64;
+        let (_, _, sig_len) = sig_sizes(self.sig_off, identifier);
+        self.sig_size = align_up(sig_len, 16);
+    }
+
+    // The symbol table (the defined symbols, local but _main, then the
+    // imports) and the string table, appended to le.
+    fn symbols(&mut self) {
+        let o = self.o;
+        let le = &mut self.le;
+        let sect_addr: [u64; 4] = [
+            self.text.addr,
+            self.cstr.addr,
+            self.dconst.addr,
+            self.data.addr,
+        ];
+        self.sym_off = self.linkedit_off + le.len() as u64;
+        let mut strtab: Vec<u8> = Vec::new();
+        strtab.push(0x20);
+        strtab.push(0);
+        let mut nsyms = 0u32;
+        let mut nlocal = 0u32;
+        for pass in [false, true].iter() {
+            for sy in o.syms.iter() {
+                if sy.global != *pass {
+                    continue;
+                }
+                let sect_no: u8 = if sy.sec == obj::TEXT {
+                    1
+                } else if sy.sec == obj::RO_DATA {
+                    3
+                } else if sy.sec == obj::DATA_CONST {
+                    5
+                } else {
+                    6
+                };
+                put32(le, strtab.len() as u32);
+                le.push(if sy.global { 0x0f } else { 0x0e }); // N_SECT (| N_EXT)
+                le.push(sect_no);
+                le.push(0);
+                le.push(0);
+                put64(le, sect_addr[sy.sec] + sy.off);
+                put_cstr(&mut strtab, sy.name.as_str());
+                nsyms += 1;
+                if !sy.global {
+                    nlocal += 1;
+                }
+            }
+        }
+        for name in self.imps.names.iter() {
+            put32(le, strtab.len() as u32);
+            le.push(0x01); // N_UNDF | N_EXT
+            le.push(0);
+            le.push(0);
+            // The library ordinal (n_desc high byte).
+            le.push(ordinal_of(&self.ordinal, name) as u8);
+            put64(le, 0);
+            put_cstr(&mut strtab, name.as_str());
+            nsyms += 1;
+        }
+        self.nsyms = nsyms;
+        self.nlocal = nlocal;
+        self.str_off = self.linkedit_off + le.len() as u64;
+        le.extend_from_slice(strtab.as_slice());
+        l::pad(le, align_up(le.len() as u64, 16));
+        self.str_size = self.linkedit_off + le.len() as u64 - self.str_off;
+    }
+
+    // The header and load commands; where LC_UUID's bytes are.
+    fn load_commands(&self, w: &mut Vec<u8>) -> Result<usize, String> {
+        put32(w, 0xfeedfacf);
+        if self.x64 {
+            put32(w, 0x01000007); // CPU_TYPE_X86_64
+            put32(w, 3);
+        } else {
+            put32(w, 0x0100000c); // CPU_TYPE_ARM64
+            put32(w, 0);
+        }
+        put32(w, 2); // MH_EXECUTE
+        put32(w, self.ncmds);
+        put32(w, self.cmds_size);
+        put32(w, 0x200085); // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+        put32(w, 0);
+        let mut tsects: Vec<Mut<Sect>> = Vec::new();
+        tsects.push(self.text);
+        tsects.push(self.stubs);
+        tsects.push(self.cstr);
+        let mut dsects: Vec<Mut<Sect>> = Vec::new();
+        dsects.push(self.got);
+        dsects.push(self.dconst);
+        let mut wsects: Vec<Mut<Sect>> = Vec::new();
+        wsects.push(self.data);
+        let linkedit_size = self.le.len() as u64 + self.sig_size;
+        segment(w, "__PAGEZERO", 0, BASE, 0, 0, 0, &[]);
+        segment(
+            w,
+            "__TEXT",
+            BASE,
+            self.text_size,
+            0,
+            self.text_size,
+            5,
+            tsects.as_slice(),
+        );
+        segment(
+            w,
+            "__DATA_CONST",
+            BASE + self.dc_off,
+            self.dc_size,
+            self.dc_off,
+            self.dc_size,
+            3,
+            dsects.as_slice(),
+        );
+        segment(
+            w,
+            "__DATA",
+            BASE + self.data_off,
+            self.data_size,
+            self.data_off,
+            self.data_size,
+            3,
+            wsects.as_slice(),
+        );
+        if self.dwarf.len() > 0 {
+            segment(
+                w,
+                "__DWARF",
+                BASE + self.dwarf_off,
+                align_up(self.dwarf_size, PAGE),
+                self.dwarf_off,
+                self.dwarf_size,
+                0,
+                self.dwarf.as_slice(),
+            );
+        }
+        segment(
+            w,
+            "__LINKEDIT",
+            BASE + self.linkedit_off,
+            align_up(linkedit_size, PAGE),
+            self.linkedit_off,
+            linkedit_size,
+            1,
+            &[],
+        );
+        // LC_DYLD_INFO_ONLY: rebase and bind (no weak, lazy or export
+        // information).
+        put32(w, 0x80000022);
+        put32(w, 48);
+        put32(w, self.linkedit_off as u32);
+        put32(w, self.rebase_size as u32);
+        put32(w, (self.linkedit_off + self.rebase_size) as u32);
+        put32(w, self.bind_size as u32);
+        l::pad(w, w.len() as u64 + 24);
+        // LC_SYMTAB
+        put32(w, 0x2);
+        put32(w, 24);
+        put32(w, self.sym_off as u32);
+        put32(w, self.nsyms);
+        put32(w, self.str_off as u32);
+        put32(w, self.str_size as u32);
+        // LC_DYSYMTAB: the local symbols, the defined external ones, the
+        // undefined ones.
+        let nextdef = self.nsyms - self.nlocal - self.imps.names.len() as u32;
+        put32(w, 0xb);
+        put32(w, 80);
+        put32(w, 0);
+        put32(w, self.nlocal);
+        put32(w, self.nlocal);
+        put32(w, nextdef);
+        put32(w, self.nlocal + nextdef);
+        put32(w, self.imps.names.len() as u32);
+        l::pad(w, w.len() as u64 + 48);
+        name_cmd(w, 0xe, 12, DYLINKER, 0); // LC_LOAD_DYLINKER
+        // LC_UUID (filled in from the hash of the contents by sign)
+        put32(w, 0x1b);
+        put32(w, 24);
+        let uuid_at = w.len();
+        l::pad(w, w.len() as u64 + 16);
+        // LC_BUILD_VERSION: macOS 11.0
+        put32(w, 0x32);
+        put32(w, 24);
+        put32(w, 1);
+        put32(w, 11 << 16);
+        put32(w, 11 << 16);
+        put32(w, 0);
+        // LC_MAIN
+        put32(w, 0x80000028);
+        put32(w, 24);
+        put64(w, self.entry - BASE);
+        put64(w, 0);
+        // LC_LOAD_DYLIB libSystem (current version 1292.100.5,
+        // compatibility 1.0), then each #[link] library (versions 0: any).
+        name_cmd(w, 0xc, 24, LIBSYSTEM, 0x050c6405);
+        for f in self.dylibs.iter() {
+            name_cmd(w, 0xc, 24, f.as_str(), 0);
+        }
+        // LC_CODE_SIGNATURE
+        put32(w, 0x1d);
+        put32(w, 16);
+        put32(w, self.sig_off as u32);
+        put32(w, self.sig_size as u32);
+        if w.len() as u64 != 32 + self.cmds_size as u64 {
+            return Err("link: load command size mismatch".to_string());
+        }
+        Ok(uuid_at)
+    }
+
+    // The sections' contents and __LINKEDIT's (up to the signature).
+    fn contents(&self, w: &mut Vec<u8>) -> Result<(), String> {
+        for s in [
+            self.text,
+            self.stubs,
+            self.cstr,
+            self.got,
+            self.dconst,
+            self.data,
+        ]
+        .iter()
+        {
+            l::pad(w, s.off);
+            w.extend_from_slice(s.data.as_slice());
+        }
+        for s in self.dwarf.iter() {
+            l::pad(w, s.off);
+            w.extend_from_slice(s.data.as_slice());
+        }
+        l::pad(w, self.linkedit_off);
+        w.extend_from_slice(self.le.as_slice());
+        if w.len() as u64 != self.sig_off {
+            return Err("link: layout mismatch".to_string());
+        }
+        Ok(())
+    }
+
+    // The UUID and the ad-hoc code signature: a SuperBlob holding one
+    // CodeDirectory (big endian) with the pages' hashes. The UUID (in the
+    // first page) is the hash of the first page and the other pages'
+    // hashes, so the image is hashed once.
+    fn sign(&self, w: &mut Vec<u8>, uuid_at: usize, identifier: &str) {
+        let sig_off = self.sig_off;
+        let (n_pages, hash_off, sig_len) = sig_sizes(sig_off, identifier);
+        let cd_len = sig_len - 20;
+        let mut page_hashes = hash_pages(w, n_pages, sig_off);
+        let first_hi = if 4096 < sig_off {
+            4096usize
+        } else {
+            sig_off as usize
+        };
+        let digest = if uuid_at + 16 <= first_hi {
+            let mut ub: Vec<u8> = Vec::new();
+            ub.extend_from_slice(&w[0..first_hi]);
+            for i in 1..page_hashes.len() {
+                ub.extend_from_slice(&page_hashes[i][..]);
+            }
+            sha256::sum(ub.as_slice())
+        } else {
+            sha256::sum(w.as_slice())
+        };
+        for u in 0..16 {
+            w[uuid_at + u] = digest[u];
+        }
+        w[uuid_at + 6] = (w[uuid_at + 6] & 0x0f) | 0x40;
+        w[uuid_at + 8] = (w[uuid_at + 8] & 0x3f) | 0x80;
+        if uuid_at + 16 <= first_hi {
+            page_hashes[0] = sha256::sum(&w[0..first_hi]);
+        }
+        put_be32(w, 0xfade0cc0); // CSMAGIC_EMBEDDED_SIGNATURE
+        put_be32(w, sig_len as u32);
+        put_be32(w, 1);
+        put_be32(w, 0); // CSSLOT_CODEDIRECTORY
+        put_be32(w, 20);
+        put_be32(w, 0xfade0c02); // CSMAGIC_CODEDIRECTORY
+        put_be32(w, cd_len as u32);
+        put_be32(w, 0x20400);
+        put_be32(w, 0x20002); // CS_ADHOC | CS_LINKER_SIGNED
+        put_be32(w, hash_off as u32);
+        put_be32(w, CD_HEADER as u32);
+        put_be32(w, 0); // special slots
+        put_be32(w, n_pages as u32);
+        put_be32(w, sig_off as u32); // code limit
+        w.push(32); // hash size
+        w.push(2); // SHA-256
+        w.push(0); // platform
+        w.push(12); // page size 4096
+        put_be32(w, 0);
+        put_be32(w, 0); // scatter
+        put_be32(w, 0); // team
+        put_be32(w, 0);
+        put_be64(w, 0); // code limit 64
+        put_be64(w, 0); // exec segment base
+        put_be64(w, self.text_size); // exec segment limit
+        put_be64(w, 1); // CS_EXECSEG_MAIN_BINARY
+        put_cstr(w, identifier);
+        for h in page_hashes.iter() {
+            w.extend_from_slice(&h[..]);
+        }
+        l::pad(w, sig_off + self.sig_size);
+    }
+}
+
+// An import's library ordinal.
+fn ordinal_of(ordinal: &HashMap<String, u64>, name: &String) -> u64 {
+    match ordinal.get(name) {
+        Some(n) => *n,
+        None => 1,
+    }
+}
+
+// The CodeDirectory's header size.
+const CD_HEADER: u64 = 88;
+
+// The signature of an image of sig_off bytes: its page count, where the
+// hashes start in the CodeDirectory and the signature's length.
+fn sig_sizes(sig_off: u64, identifier: &str) -> (u64, u64, u64) {
+    let n_pages = (sig_off + 4095) / 4096;
+    let hash_off = CD_HEADER + identifier.len() as u64 + 1;
+    let cd_len = hash_off + 32 * n_pages;
+    (n_pages, hash_off, 12 + 8 + cd_len)
+}
+
+// LC_SEGMENT_64 and its sections.
+fn segment(
+    w: &mut Vec<u8>,
+    name: &str,
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    prot: u32,
+    sects: &[Mut<Sect>],
+) {
+    put32(w, 0x19);
+    put32(w, 72 + 80 * sects.len() as u32);
+    put_name(w, name.as_bytes(), 16);
+    put64(w, vmaddr);
+    put64(w, vmsize);
+    put64(w, fileoff);
+    put64(w, filesize);
+    put32(w, prot);
+    put32(w, prot);
+    put32(w, sects.len() as u32);
+    put32(w, 0);
+    for s in sects.iter() {
+        put_name(w, s.name.as_bytes(), 16);
+        put_name(w, s.seg.as_bytes(), 16);
+        put64(w, s.addr);
+        put64(w, s.data.len() as u64);
+        put32(w, s.off as u32);
+        put32(w, s.align);
+        put32(w, 0);
+        put32(w, 0);
+        put32(w, s.flags);
+        l::pad(w, w.len() as u64 + 12);
+    }
+}
+
+// A load command naming a library (header 24: with the versions, the
+// current one given) or the dynamic linker (header 12).
+fn name_cmd(w: &mut Vec<u8>, cmd: u32, header: usize, name: &str, version: u32) {
+    let start = w.len() as u64;
+    let size = name_cmd_size(header, name);
+    put32(w, cmd);
+    put32(w, size);
+    put32(w, header as u32);
+    if header == 24 {
+        put32(w, 2); // timestamp
+        put32(w, version);
+        put32(w, if version == 0 { 0 } else { 0x00010000 });
+    }
+    put_cstr(w, name);
+    l::pad(w, start + size as u64);
+}
+
+// The SHA-256 of each 4 KiB page of b[..end] (several threads hash runs of
+// pages).
+fn hash_pages(b: &Vec<u8>, n_pages: u64, end: u64) -> Vec<[u8; 32]> {
+    let next = Arc::new(AtomicUsize::new(0));
+    let mut want = crate::jobserver::limit();
+    if want as u64 > n_pages / 64 {
+        want = (n_pages / 64) as usize;
+    }
+    let _tokens = if want > 1 {
+        crate::jobserver::acquire_up_to(want - 1)
+    } else {
+        crate::jobserver::Tokens::empty()
+    };
+    let nw = if want > 1 { 1 + _tokens.count() } else { want };
+    let mut done: Vec<(u64, [u8; 32])> = Vec::new();
+    if nw <= 1 {
+        done = hash_work(b, n_pages, end, &*next);
+    } else {
+        let buf = Ref::from_ref(b);
+        let mut hs = Vec::new();
+        for _ in 0..nw {
+            let next_c = next.clone();
+            hs.push(std::thread::spawn(move || {
+                hash_work(buf.r(), n_pages, end, &*next_c)
+            }));
+        }
+        for h in hs.into_iter() {
+            for d in h.join().unwrap().iter() {
+                done.push(*d);
+            }
+        }
+    }
+    let mut out: Vec<[u8; 32]> = Vec::new();
+    for _ in 0u64..n_pages {
+        out.push([0u8; 32]);
+    }
+    for (p, h) in done.iter() {
+        out[*p as usize] = *h;
+    }
+    out
+}
+
+// A hashing thread's work: 64 pages at a time (from next) until none is
+// left; each page's number and hash.
+fn hash_work(b: &Vec<u8>, n_pages: u64, end: u64, next: &AtomicUsize) -> Vec<(u64, [u8; 32])> {
+    let mut res: Vec<(u64, [u8; 32])> = Vec::new();
+    loop {
+        let first = next.fetch_add(64, Ordering::Relaxed) as u64;
+        if first >= n_pages {
+            return res;
+        }
+        let mut p = first;
+        while p < first + 64 && p < n_pages {
+            let lo = (p * 4096) as usize;
+            let hi = if (p + 1) * 4096 < end {
+                ((p + 1) * 4096) as usize
+            } else {
+                end as usize
+            };
+            res.push((p, sha256::sum(&b[lo..hi])));
+            p += 1;
+        }
+    }
+}

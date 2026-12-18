@@ -1,0 +1,3403 @@
+//! Generic deserialization: the [`Deserialize`], [`DeserializeOwned`],
+//! [`DeserializeSeed`] and [`Deserializer`] traits, and the [`Visitor`] a
+//! type gives a deserializer.
+//!
+//! This follows Rust's `serde::de` design with the `'de` lifetime, allowing
+//! zero-copy deserialization of borrowed types such as `&'de str` and
+//! `&'de [u8]` directly from the deserializer's input buffer.
+//!
+//! Deserialization goes in two directions. A type that implements
+//! [`Deserialize<'de>`] asks a [`Deserializer<'de>`] (the data format, such
+//! as [`std::json`](crate::json)) for the kind of value it expects by calling
+//! one of its `deserialize_*` methods, and passes a [`Visitor<'de>`]. The
+//! deserializer reads the input and calls the visitor's `visit_*` method
+//! for what it actually finds; the visitor builds the value, or returns an
+//! error if it cannot accept that kind of input. Compound inputs come to
+//! the visitor as a [`SeqAccess<'de>`], a [`MapAccess<'de>`] or an
+//! [`EnumAccess<'de>`], from which it pulls the elements.
+//!
+//! A self-describing format like JSON can ignore what it is asked for and
+//! report what the input holds; the type's visitor then decides. Every
+//! `deserialize_*` method has a default implementation that calls
+//! [`Deserializer::deserialize_any`], so only that one has to be written.
+
+use crate::{
+    borrow::{Cow, ToOwned},
+    boxed::Box,
+    cmp::{Eq, Ord},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    default::Default,
+    error::Error as StdError,
+    fmt::{self, Display, Formatter},
+    hash::{BuildHasher, Hash},
+    iter::Iterator,
+    marker::{PhantomData, Sized},
+    mem::{self, MaybeUninit},
+    ops::Drop,
+    option::Option::{self, None, Some},
+    ptr,
+    rc::Rc,
+    result::Result::{self, Err, Ok},
+    str,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
+
+/// The error type a [`Deserializer`] returns, as serde's `de::Error`.
+///
+/// [`Deserialize`] implementations and [`Visitor`]s use it to make errors
+/// of whatever deserializer they are running against. Only
+/// [`custom`](Error::custom) must be implemented; the other constructors
+/// make serde's usual messages with it.
+pub trait Error: Sized + StdError {
+    /// Makes an error from a message, for a [`Deserialize`] implementation
+    /// or [`Visitor`] that fails for a reason of its own.
+    ///
+    /// The message should not be capitalized and should not end with a
+    /// period.
+    fn custom<T: Display>(msg: T) -> Self;
+
+    /// An error for input of the wrong kind: `unexp` is what was found,
+    /// `exp` what was wanted (usually the visitor, `&self`).
+    fn invalid_type(unexp: Unexpected, exp: &dyn Expected) -> Self {
+        Self::custom(crate::format_args!("invalid type: {}, expected {}", unexp, ExpectedText(exp)))
+    }
+
+    /// An error for input of the right kind but a wrong value: `unexp` is
+    /// what was found, `exp` what was wanted.
+    fn invalid_value(unexp: Unexpected, exp: &dyn Expected) -> Self {
+        Self::custom(
+            crate::format_args!("invalid value: {}, expected {}", unexp, ExpectedText(exp)),
+        )
+    }
+
+    /// An error for a sequence or map with the wrong number of elements:
+    /// `len` is how many were found, `exp` what was wanted.
+    fn invalid_length(len: usize, exp: &dyn Expected) -> Self {
+        Self::custom(crate::format_args!("invalid length {}, expected {}", len, ExpectedText(exp)))
+    }
+
+    /// An error for an enum variant that is not one of `expected`.
+    fn unknown_variant(variant: &str, expected: &[&str]) -> Self {
+        Self::custom(crate::format_args!("unknown variant `{}`, {}", variant, one_of(expected)))
+    }
+
+    /// An error for a struct field that is not one of `expected`.
+    fn unknown_field(field: &str, expected: &[&str]) -> Self {
+        Self::custom(crate::format_args!("unknown field `{}`, {}", field, one_of(expected)))
+    }
+
+    /// An error for a struct field missing from the input.
+    fn missing_field(field: &str) -> Self {
+        Self::custom(crate::format_args!("missing field `{}`", field))
+    }
+
+    /// An error for a struct field given more than once in the input.
+    fn duplicate_field(field: &str) -> Self {
+        Self::custom(crate::format_args!("duplicate field `{}`", field))
+    }
+}
+
+fn one_of(names: &[&str]) -> String {
+    if names.len() == 0 {
+        return "there are no fields".to_string();
+    }
+    let mut s = String::new();
+    s.push_str(if names.len() == 1 {
+        "expected "
+    } else {
+        "expected one of "
+    });
+    for i in 0..names.len() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push('`');
+        s.push_str(names[i]);
+        s.push('`');
+    }
+    s
+}
+
+/// What a deserializer found in the input where something else was
+/// expected, for the messages of [`Error::invalid_type`] and
+/// [`Error::invalid_value`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Unexpected<'a> {
+    /// A boolean (shown as ``boolean `true` ``).
+    Bool(bool),
+    /// An unsigned integer (shown as ``integer `1` ``).
+    Unsigned(u64),
+    /// A signed integer (shown as ``integer `-1` ``).
+    Signed(i64),
+    /// A floating-point number (shown as ``floating point `1.5` ``).
+    Float(f64),
+    /// A character (shown as ``character `c` ``).
+    Char(char),
+    /// A string (shown as `string "text"`).
+    Str(&'a str),
+    /// A byte array.
+    Bytes(&'a [u8]),
+    /// The unit value `()` (JSON's `null`).
+    Unit,
+    /// An `Option` value.
+    Option,
+    /// A newtype struct.
+    NewtypeStruct,
+    /// A sequence (JSON's array).
+    Seq,
+    /// A map (JSON's object).
+    Map,
+    /// An enum.
+    Enum,
+    /// A unit variant of an enum.
+    UnitVariant,
+    /// A newtype variant of an enum.
+    NewtypeVariant,
+    /// A tuple variant of an enum.
+    TupleVariant,
+    /// A struct variant of an enum.
+    StructVariant,
+    /// Anything else, described by the string (shown as it is).
+    Other(&'a str),
+}
+
+impl<'a> Display for Unexpected<'a> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match *self {
+            Unexpected::Bool(b) => f.write_fmt(crate::format_args!("boolean `{}`", b)),
+            Unexpected::Unsigned(n) => f.write_fmt(crate::format_args!("integer `{}`", n)),
+            Unexpected::Signed(n) => f.write_fmt(crate::format_args!("integer `{}`", n)),
+            Unexpected::Float(x) => f.write_fmt(crate::format_args!("floating point `{}`", x)),
+            Unexpected::Char(c) => f.write_fmt(crate::format_args!("character `{}`", c)),
+            Unexpected::Str(s) => f.write_fmt(crate::format_args!("string {:?}", s)),
+            Unexpected::Bytes(_) => f.write_str("byte array"),
+            Unexpected::Unit => f.write_str("unit value"),
+            Unexpected::Option => f.write_str("Option value"),
+            Unexpected::NewtypeStruct => f.write_str("newtype struct"),
+            Unexpected::Seq => f.write_str("sequence"),
+            Unexpected::Map => f.write_str("map"),
+            Unexpected::Enum => f.write_str("enum"),
+            Unexpected::UnitVariant => f.write_str("unit variant"),
+            Unexpected::NewtypeVariant => f.write_str("newtype variant"),
+            Unexpected::TupleVariant => f.write_str("tuple variant"),
+            Unexpected::StructVariant => f.write_str("struct variant"),
+            Unexpected::Other(s) => f.write_str(s),
+        }
+    }
+}
+
+/// What a deserializer expected, for the messages of [`Error`]'s
+/// constructors, as serde's `Expected`.
+///
+/// Every [`Visitor`] is one (its [`expecting`](Visitor::expecting) text),
+/// which is why visitors pass `&self` as the expected value.
+pub trait Expected {
+    /// Writes what was expected, as a phrase such as `a string` that
+    /// follows the word "expected".
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result;
+}
+
+impl<'de, V: Visitor<'de>> Expected for V {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        self.expecting(f)
+    }
+}
+
+impl Expected for str {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl<'a> Expected for &'a str {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str(self)
+    }
+}
+
+// An Expected to show in a message.
+struct ExpectedText<'a>(&'a dyn Expected);
+
+impl<'a> Display for ExpectedText<'a> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        Expected::fmt(self.0, f)
+    }
+}
+
+/// A data structure that can be deserialized from any data format
+/// supported by serde.
+pub trait Deserialize<'de>: Sized {
+    /// Deserializes a value of this type from the given deserializer.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
+}
+
+/// A data structure that can be deserialized without borrowing any data
+/// from the deserializer.
+pub trait DeserializeOwned: for<'de> Deserialize<'de> {}
+
+impl<T> DeserializeOwned for T where T: for<'de> Deserialize<'de> {}
+
+/// Stateful deserialization, as serde's `DeserializeSeed`.
+///
+/// Unlike [`Deserialize`], this trait takes `self`, allowing context to be
+/// passed into deserialization. `PhantomData<T>` implements
+/// `DeserializeSeed<'de>` for any `T: Deserialize<'de>`.
+pub trait DeserializeSeed<'de>: Sized {
+    /// The type produced by using this seed.
+    type Value;
+
+    /// Deserializes a value using this seed.
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error>;
+}
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for PhantomData<T> {
+    type Value = T;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        T::deserialize(deserializer)
+    }
+}
+
+/// A data format that can deserialize any data structure supported by
+/// serde.
+///
+/// Only [`deserialize_any`](Deserializer::deserialize_any) is required:
+/// every other method's default implementation calls it (or a related
+/// method, as noted on each).
+pub trait Deserializer<'de>: Sized {
+    /// The error type when deserialization fails.
+    type Error: Error;
+
+    /// Reads whatever value the input holds and passes it to the visitor's
+    /// matching `visit_*` method.
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error>;
+
+    /// Hints that the type expects a `bool`.
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects an `i8`.
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects an `i16`.
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects an `i32`.
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects an `i64`.
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects an `i128`.
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a `u8`.
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a `u16`.
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a `u32`.
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a `u64`.
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a `u128`.
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects an `f32`.
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects an `f64`.
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a `char`.
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a string slice (possibly borrowed for
+    /// `'de`).
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects an owned string.
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a byte slice (possibly borrowed for `'de`).
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects an owned byte buffer.
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects an optional value.
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects `()`.
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a unit struct named `name`.
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        name: &str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let _ = name;
+        self.deserialize_unit(visitor)
+    }
+
+    /// Hints that the type expects a newtype struct named `name`.
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let _ = name;
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a sequence of values.
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a sequence of `len` values.
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let _ = len;
+        self.deserialize_seq(visitor)
+    }
+
+    /// Hints that the type expects a tuple struct named `name` with `len`
+    /// fields.
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        name: &str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let _ = (name, len);
+        self.deserialize_seq(visitor)
+    }
+
+    /// Hints that the type expects a map of key-value pairs.
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects a struct named `name` with the given
+    /// field names.
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        name: &str,
+        fields: &[&str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let _ = (name, fields);
+        self.deserialize_map(visitor)
+    }
+
+    /// Hints that the type expects an enum named `name` with the given
+    /// variant names.
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &str,
+        variants: &[&str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let _ = (name, variants);
+        self.deserialize_any(visitor)
+    }
+
+    /// Hints that the type expects the name of a struct field or an enum
+    /// variant.
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_str(visitor)
+    }
+
+    /// Hints that the type will ignore the value, whatever it is.
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    /// Whether the input is in a human-readable form. The default returns
+    /// `true`.
+    fn is_human_readable(&self) -> bool {
+        true
+    }
+}
+
+/// Builds a value from what a [`Deserializer`] finds in the input, as
+/// serde's `Visitor`.
+pub trait Visitor<'de>: Sized {
+    /// The type of value this visitor builds.
+    type Value;
+
+    /// Writes what the visitor expects, for error messages: a phrase that
+    /// follows "expected", such as `a string` or `struct Point`.
+    fn expecting(&self, formatter: &mut Formatter) -> fmt::Result;
+
+    /// The input holds a `bool`. The default rejects it.
+    fn visit_bool<E: Error>(self, v: bool) -> Result<Self::Value, E> {
+        Err(E::invalid_type(Unexpected::Bool(v), &self))
+    }
+
+    /// The input holds an `i8`. The default calls
+    /// [`visit_i64`](Visitor::visit_i64).
+    fn visit_i8<E: Error>(self, v: i8) -> Result<Self::Value, E> {
+        self.visit_i64(v as i64)
+    }
+
+    /// The input holds an `i16`. The default calls
+    /// [`visit_i64`](Visitor::visit_i64).
+    fn visit_i16<E: Error>(self, v: i16) -> Result<Self::Value, E> {
+        self.visit_i64(v as i64)
+    }
+
+    /// The input holds an `i32`. The default calls
+    /// [`visit_i64`](Visitor::visit_i64).
+    fn visit_i32<E: Error>(self, v: i32) -> Result<Self::Value, E> {
+        self.visit_i64(v as i64)
+    }
+
+    /// The input holds an `i64`. The default rejects it.
+    fn visit_i64<E: Error>(self, v: i64) -> Result<Self::Value, E> {
+        Err(E::invalid_type(Unexpected::Signed(v), &self))
+    }
+
+    /// The input holds an `i128`. The default rejects it.
+    fn visit_i128<E: Error>(self, v: i128) -> Result<Self::Value, E> {
+        let s = crate::format!("integer `{}`", v);
+        Err(E::invalid_type(Unexpected::Other(s.as_str()), &self))
+    }
+
+    /// The input holds a `u8`. The default calls
+    /// [`visit_u64`](Visitor::visit_u64).
+    fn visit_u8<E: Error>(self, v: u8) -> Result<Self::Value, E> {
+        self.visit_u64(v as u64)
+    }
+
+    /// The input holds a `u16`. The default calls
+    /// [`visit_u64`](Visitor::visit_u64).
+    fn visit_u16<E: Error>(self, v: u16) -> Result<Self::Value, E> {
+        self.visit_u64(v as u64)
+    }
+
+    /// The input holds a `u32`. The default calls
+    /// [`visit_u64`](Visitor::visit_u64).
+    fn visit_u32<E: Error>(self, v: u32) -> Result<Self::Value, E> {
+        self.visit_u64(v as u64)
+    }
+
+    /// The input holds a `u64`. The default rejects it.
+    fn visit_u64<E: Error>(self, v: u64) -> Result<Self::Value, E> {
+        Err(E::invalid_type(Unexpected::Unsigned(v), &self))
+    }
+
+    /// The input holds a `u128`. The default rejects it.
+    fn visit_u128<E: Error>(self, v: u128) -> Result<Self::Value, E> {
+        let s = crate::format!("integer `{}`", v);
+        Err(E::invalid_type(Unexpected::Other(s.as_str()), &self))
+    }
+
+    /// The input holds an `f32`. The default calls
+    /// [`visit_f64`](Visitor::visit_f64).
+    fn visit_f32<E: Error>(self, v: f32) -> Result<Self::Value, E> {
+        self.visit_f64(v as f64)
+    }
+
+    /// The input holds an `f64`. The default rejects it.
+    fn visit_f64<E: Error>(self, v: f64) -> Result<Self::Value, E> {
+        Err(E::invalid_type(Unexpected::Float(v), &self))
+    }
+
+    /// The input holds a `char`. The default calls
+    /// [`visit_str`](Visitor::visit_str).
+    fn visit_char<E: Error>(self, v: char) -> Result<Self::Value, E> {
+        let mut s = String::new();
+        s.push(v);
+        self.visit_str(s.as_str())
+    }
+
+    /// The input holds a string borrowed transiently from the deserializer.
+    /// The default rejects it.
+    fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
+        Err(E::invalid_type(Unexpected::Str(v), &self))
+    }
+
+    /// The input holds a string borrowed for the `'de` lifetime of the input.
+    /// The default forwards to [`visit_str`](Visitor::visit_str).
+    fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(v)
+    }
+
+    /// The input holds an owned `String`. The default forwards to
+    /// [`visit_str`](Visitor::visit_str).
+    fn visit_string<E: Error>(self, v: String) -> Result<Self::Value, E> {
+        self.visit_str(v.as_str())
+    }
+
+    /// The input holds bytes borrowed transiently from the deserializer.
+    /// The default rejects them.
+    fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        Err(E::invalid_type(Unexpected::Bytes(v), &self))
+    }
+
+    /// The input holds bytes borrowed for the `'de` lifetime of the input.
+    /// The default forwards to [`visit_bytes`](Visitor::visit_bytes).
+    fn visit_borrowed_bytes<E: Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+        self.visit_bytes(v)
+    }
+
+    /// The input holds an owned byte buffer. The default forwards to
+    /// [`visit_bytes`](Visitor::visit_bytes).
+    fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+        self.visit_bytes(v.as_slice())
+    }
+
+    /// The input holds an absent optional value. The default rejects it.
+    fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+        Err(E::invalid_type(Unexpected::Option, &self))
+    }
+
+    /// The input holds a present optional value. The default rejects it.
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        let _ = deserializer;
+        Err(<D::Error as Error>::invalid_type(Unexpected::Option, &self))
+    }
+
+    /// The input holds `()`. The default rejects it.
+    fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+        Err(E::invalid_type(Unexpected::Unit, &self))
+    }
+
+    /// The input holds a newtype struct. The default rejects it.
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        let _ = deserializer;
+        Err(<D::Error as Error>::invalid_type(
+            Unexpected::NewtypeStruct,
+            &self,
+        ))
+    }
+
+    /// The input holds a sequence. The default rejects it.
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        let _ = seq;
+        Err(<A::Error as Error>::invalid_type(Unexpected::Seq, &self))
+    }
+
+    /// The input holds a map. The default rejects it.
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        let _ = map;
+        Err(<A::Error as Error>::invalid_type(Unexpected::Map, &self))
+    }
+
+    /// The input holds an enum variant. The default rejects it.
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        let _ = data;
+        Err(<A::Error as Error>::invalid_type(Unexpected::Enum, &self))
+    }
+}
+
+/// Gives a [`Visitor`] the elements of a sequence, one at a time.
+pub trait SeqAccess<'de> {
+    /// The error type of the deserializer.
+    type Error: Error;
+
+    /// Reads the next element using `seed`, or returns `Ok(None)` at the end
+    /// of the sequence.
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error>;
+
+    /// Reads the next element as a `T`, or returns `Ok(None)` at the end
+    /// of the sequence.
+    fn next_element<T: Deserialize<'de>>(&mut self) -> Result<Option<T>, Self::Error> {
+        self.next_element_seed(PhantomData::<T>)
+    }
+
+    /// The number of elements left, if known. The default returns `None`.
+    fn size_hint(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl<'de, 'a, A: SeqAccess<'de> + ?Sized> SeqAccess<'de> for &'a mut A {
+    type Error = A::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        (**self).next_element_seed(seed)
+    }
+
+    fn next_element<T: Deserialize<'de>>(&mut self) -> Result<Option<T>, Self::Error> {
+        (**self).next_element()
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        (**self).size_hint()
+    }
+}
+
+/// Gives a [`Visitor`] the entries of a map, each a key then its value.
+pub trait MapAccess<'de> {
+    /// The error type of the deserializer.
+    type Error: Error;
+
+    /// Reads the next key using `seed`, or returns `Ok(None)` at the end of
+    /// the map.
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error>;
+
+    /// Reads the value of the key read last, using `seed`.
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error>;
+
+    /// Reads the next key-value entry using `kseed` and `vseed`, or returns
+    /// `Ok(None)` at the end of the map.
+    fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(
+        &mut self,
+        kseed: K,
+        vseed: V,
+    ) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
+        match self.next_key_seed(kseed)? {
+            Some(key) => {
+                let value = self.next_value_seed(vseed)?;
+                Ok(Some((key, value)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Reads the next key as a `K`, or returns `Ok(None)` at the end of the
+    /// map.
+    fn next_key<K: Deserialize<'de>>(&mut self) -> Result<Option<K>, Self::Error> {
+        self.next_key_seed(PhantomData::<K>)
+    }
+
+    /// Reads the value of the key read last, as a `V`.
+    fn next_value<V: Deserialize<'de>>(&mut self) -> Result<V, Self::Error> {
+        self.next_value_seed(PhantomData::<V>)
+    }
+
+    /// Reads the next entry, or returns `Ok(None)` at the end of the map.
+    fn next_entry<K: Deserialize<'de>, V: Deserialize<'de>>(
+        &mut self,
+    ) -> Result<Option<(K, V)>, Self::Error> {
+        self.next_entry_seed(PhantomData::<K>, PhantomData::<V>)
+    }
+
+    /// The number of entries left, if known. The default returns `None`.
+    fn size_hint(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl<'de, 'a, A: MapAccess<'de> + ?Sized> MapAccess<'de> for &'a mut A {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        (**self).next_key_seed(seed)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        (**self).next_value_seed(seed)
+    }
+
+    fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(
+        &mut self,
+        kseed: K,
+        vseed: V,
+    ) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
+        (**self).next_entry_seed(kseed, vseed)
+    }
+
+    fn next_key<K: Deserialize<'de>>(&mut self) -> Result<Option<K>, Self::Error> {
+        (**self).next_key()
+    }
+
+    fn next_value<V: Deserialize<'de>>(&mut self) -> Result<V, Self::Error> {
+        (**self).next_value()
+    }
+
+    fn next_entry<K: Deserialize<'de>, V: Deserialize<'de>>(
+        &mut self,
+    ) -> Result<Option<(K, V)>, Self::Error> {
+        (**self).next_entry()
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        (**self).size_hint()
+    }
+}
+
+/// Gives a [`Visitor`] an enum variant: first which variant it is, then
+/// (through [`VariantAccess`]) its content.
+pub trait EnumAccess<'de>: Sized {
+    /// The error type of the deserializer.
+    type Error: Error;
+    /// The [`VariantAccess`] that reads the variant's content.
+    type Variant: VariantAccess<'de, Error = Self::Error>;
+
+    /// Reads which variant the input holds using `seed`, and returns it with
+    /// the access to its content.
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error>;
+
+    /// Reads which variant the input holds as a `V`, and returns it with the
+    /// access to its content.
+    fn variant<V: Deserialize<'de>>(self) -> Result<(V, Self::Variant), Self::Error> {
+        self.variant_seed(PhantomData::<V>)
+    }
+}
+
+/// Reads the content of an enum variant, as the kind of variant the
+/// [`Visitor`] expects.
+pub trait VariantAccess<'de>: Sized {
+    /// The error type of the deserializer.
+    type Error: Error;
+
+    /// Reads a unit variant (no content).
+    fn unit_variant(self) -> Result<(), Self::Error>;
+
+    /// Reads a newtype variant's one field using `seed`.
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error>;
+
+    /// Reads a newtype variant's one field as a `T`.
+    fn newtype_variant<T: Deserialize<'de>>(self) -> Result<T, Self::Error> {
+        self.newtype_variant_seed(PhantomData::<T>)
+    }
+
+    /// Reads a tuple variant's `len` fields.
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>;
+
+    /// Reads a struct variant with the given fields.
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &[&str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>;
+}
+
+/// A value of any kind, read and thrown away, as serde's `IgnoredAny`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IgnoredAny;
+
+impl<'de> Visitor<'de> for IgnoredAny {
+    type Value = IgnoredAny;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("anything at all")
+    }
+
+    fn visit_bool<E: Error>(self, _v: bool) -> Result<IgnoredAny, E> {
+        Ok(IgnoredAny)
+    }
+
+    fn visit_i64<E: Error>(self, _v: i64) -> Result<IgnoredAny, E> {
+        Ok(IgnoredAny)
+    }
+
+    fn visit_i128<E: Error>(self, _v: i128) -> Result<IgnoredAny, E> {
+        Ok(IgnoredAny)
+    }
+
+    fn visit_u64<E: Error>(self, _v: u64) -> Result<IgnoredAny, E> {
+        Ok(IgnoredAny)
+    }
+
+    fn visit_u128<E: Error>(self, _v: u128) -> Result<IgnoredAny, E> {
+        Ok(IgnoredAny)
+    }
+
+    fn visit_f64<E: Error>(self, _v: f64) -> Result<IgnoredAny, E> {
+        Ok(IgnoredAny)
+    }
+
+    fn visit_str<E: Error>(self, _v: &str) -> Result<IgnoredAny, E> {
+        Ok(IgnoredAny)
+    }
+
+    fn visit_bytes<E: Error>(self, _v: &[u8]) -> Result<IgnoredAny, E> {
+        Ok(IgnoredAny)
+    }
+
+    fn visit_none<E: Error>(self) -> Result<IgnoredAny, E> {
+        Ok(IgnoredAny)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<IgnoredAny, D::Error> {
+        IgnoredAny::deserialize(d)
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<IgnoredAny, E> {
+        Ok(IgnoredAny)
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<IgnoredAny, D::Error> {
+        IgnoredAny::deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<IgnoredAny, A::Error> {
+        while let Some(_) = seq.next_element::<IgnoredAny>()? {}
+        Ok(IgnoredAny)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<IgnoredAny, A::Error> {
+        while let Some((_, _)) = map.next_entry::<IgnoredAny, IgnoredAny>()? {}
+        Ok(IgnoredAny)
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<IgnoredAny, A::Error> {
+        let (_, v) = data.variant::<IgnoredAny>()?;
+        v.newtype_variant::<IgnoredAny>()
+    }
+}
+
+impl<'de> Deserialize<'de> for IgnoredAny {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<IgnoredAny, D::Error> {
+        d.deserialize_ignored_any(IgnoredAny)
+    }
+}
+
+// --- Helpers -----------------------------------------------------------------
+
+// Cap preallocation from untrusted size hints (1 MiB, as serde's cautious).
+fn cautious_size_hint<T>(hint: Option<usize>) -> usize {
+    let n = match hint {
+        Some(n) => n,
+        None => return 0,
+    };
+    let elem = mem::size_of::<T>();
+    let max_elems = if elem == 0 { 4096 } else { 1048576 / elem };
+    if n < max_elems { n } else { max_elems }
+}
+
+// --- std's types -------------------------------------------------------------
+
+struct BoolVisitor;
+impl<'de> Visitor<'de> for BoolVisitor {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a boolean")
+    }
+
+    fn visit_bool<E: Error>(self, v: bool) -> Result<bool, E> {
+        Ok(v)
+    }
+}
+
+impl<'de> Deserialize<'de> for bool {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        d.deserialize_bool(BoolVisitor)
+    }
+}
+
+// Integers: from any integer that fits (a float only if whole and in
+// range, as JSON numbers are), else an invalid value.
+struct IntVisitor<T> {
+    what: &'static str,
+    lo: i128,
+    hi: i128,
+    marker: PhantomData<T>,
+}
+
+trait FromI128 {
+    fn from_i128(v: i128) -> Self;
+}
+
+impl FromI128 for i8 {
+    fn from_i128(v: i128) -> i8 {
+        v as i8
+    }
+}
+
+impl FromI128 for i16 {
+    fn from_i128(v: i128) -> i16 {
+        v as i16
+    }
+}
+
+impl FromI128 for i32 {
+    fn from_i128(v: i128) -> i32 {
+        v as i32
+    }
+}
+
+impl FromI128 for i64 {
+    fn from_i128(v: i128) -> i64 {
+        v as i64
+    }
+}
+
+impl FromI128 for isize {
+    fn from_i128(v: i128) -> isize {
+        v as isize
+    }
+}
+
+impl FromI128 for u8 {
+    fn from_i128(v: i128) -> u8 {
+        v as u8
+    }
+}
+
+impl FromI128 for u16 {
+    fn from_i128(v: i128) -> u16 {
+        v as u16
+    }
+}
+
+impl FromI128 for u32 {
+    fn from_i128(v: i128) -> u32 {
+        v as u32
+    }
+}
+
+impl FromI128 for u64 {
+    fn from_i128(v: i128) -> u64 {
+        v as u64
+    }
+}
+
+impl FromI128 for usize {
+    fn from_i128(v: i128) -> usize {
+        v as usize
+    }
+}
+
+impl<'de, T: FromI128> Visitor<'de> for IntVisitor<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str(self.what)
+    }
+
+    fn visit_i64<E: Error>(self, v: i64) -> Result<T, E> {
+        let w = v as i128;
+        if w < self.lo || w > self.hi {
+            return Err(E::invalid_value(Unexpected::Signed(v), &self));
+        }
+        Ok(T::from_i128(w))
+    }
+
+    fn visit_i128<E: Error>(self, v: i128) -> Result<T, E> {
+        if v < self.lo || v > self.hi {
+            let s = crate::format!("integer `{}`", v);
+            return Err(E::invalid_value(Unexpected::Other(s.as_str()), &self));
+        }
+        Ok(T::from_i128(v))
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<T, E> {
+        let w = v as i128;
+        if w < self.lo || w > self.hi {
+            return Err(E::invalid_value(Unexpected::Unsigned(v), &self));
+        }
+        Ok(T::from_i128(w))
+    }
+
+    fn visit_u128<E: Error>(self, v: u128) -> Result<T, E> {
+        if self.hi < 0 || v > self.hi as u128 {
+            let s = crate::format!("integer `{}`", v);
+            return Err(E::invalid_value(Unexpected::Other(s.as_str()), &self));
+        }
+        let w = v as i128;
+        if w < self.lo {
+            let s = crate::format!("integer `{}`", v);
+            return Err(E::invalid_value(Unexpected::Other(s.as_str()), &self));
+        }
+        Ok(T::from_i128(w))
+    }
+
+    fn visit_f64<E: Error>(self, v: f64) -> Result<T, E> {
+        if v != v.trunc() || v < self.lo as f64 || v > self.hi as f64 {
+            return Err(E::invalid_type(Unexpected::Float(v), &self));
+        }
+        Ok(T::from_i128(v as i128))
+    }
+}
+
+fn int_visitor<T>(what: &'static str, lo: i128, hi: i128) -> IntVisitor<T> {
+    IntVisitor {
+        what,
+        lo,
+        hi,
+        marker: PhantomData,
+    }
+}
+
+impl<'de> Deserialize<'de> for i8 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
+        d.deserialize_i8(int_visitor::<i8>("i8", -128, 127))
+    }
+}
+
+impl<'de> Deserialize<'de> for i16 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<i16, D::Error> {
+        d.deserialize_i16(int_visitor::<i16>("i16", -32768, 32767))
+    }
+}
+
+impl<'de> Deserialize<'de> for i32 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
+        d.deserialize_i32(int_visitor::<i32>("i32", -2147483648, 2147483647))
+    }
+}
+
+impl<'de> Deserialize<'de> for i64 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+        d.deserialize_i64(int_visitor::<i64>(
+            "i64",
+            i64::MIN as i128,
+            i64::MAX as i128,
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for isize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<isize, D::Error> {
+        d.deserialize_i64(int_visitor::<isize>(
+            "isize",
+            isize::MIN as i128,
+            isize::MAX as i128,
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for u8 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+        d.deserialize_u8(int_visitor::<u8>("u8", 0, 255))
+    }
+}
+
+impl<'de> Deserialize<'de> for u16 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+        d.deserialize_u16(int_visitor::<u16>("u16", 0, 65535))
+    }
+}
+
+impl<'de> Deserialize<'de> for u32 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        d.deserialize_u32(int_visitor::<u32>("u32", 0, 4294967295))
+    }
+}
+
+impl<'de> Deserialize<'de> for u64 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        d.deserialize_u64(int_visitor::<u64>("u64", 0, u64::MAX as i128))
+    }
+}
+
+impl<'de> Deserialize<'de> for usize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+        d.deserialize_u64(int_visitor::<usize>("usize", 0, usize::MAX as i128))
+    }
+}
+
+// i128 and u128: from any integer that fits.
+struct Int128Visitor;
+
+impl<'de> Visitor<'de> for Int128Visitor {
+    type Value = i128;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("i128")
+    }
+
+    fn visit_i64<E: Error>(self, v: i64) -> Result<i128, E> {
+        Ok(v as i128)
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<i128, E> {
+        Ok(v as i128)
+    }
+
+    fn visit_i128<E: Error>(self, v: i128) -> Result<i128, E> {
+        Ok(v)
+    }
+
+    fn visit_u128<E: Error>(self, v: u128) -> Result<i128, E> {
+        if v > i128::MAX as u128 {
+            return Err(E::custom(
+                crate::format_args!("integer {} out of range for i128", v),
+            ));
+        }
+        Ok(v as i128)
+    }
+}
+
+impl<'de> Deserialize<'de> for i128 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<i128, D::Error> {
+        d.deserialize_i128(Int128Visitor)
+    }
+}
+
+struct Uint128Visitor;
+
+impl<'de> Visitor<'de> for Uint128Visitor {
+    type Value = u128;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("u128")
+    }
+
+    fn visit_i64<E: Error>(self, v: i64) -> Result<u128, E> {
+        if v < 0 {
+            return Err(E::invalid_value(Unexpected::Signed(v), &self));
+        }
+        Ok(v as u128)
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<u128, E> {
+        Ok(v as u128)
+    }
+
+    fn visit_i128<E: Error>(self, v: i128) -> Result<u128, E> {
+        if v < 0 {
+            return Err(E::custom(
+                crate::format_args!("integer {} out of range for u128", v),
+            ));
+        }
+        Ok(v as u128)
+    }
+
+    fn visit_u128<E: Error>(self, v: u128) -> Result<u128, E> {
+        Ok(v)
+    }
+}
+
+impl<'de> Deserialize<'de> for u128 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
+        d.deserialize_u128(Uint128Visitor)
+    }
+}
+
+struct F64Visitor;
+impl<'de> Visitor<'de> for F64Visitor {
+    type Value = f64;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a number")
+    }
+
+    fn visit_i64<E: Error>(self, v: i64) -> Result<f64, E> {
+        Ok(v as f64)
+    }
+
+    fn visit_i128<E: Error>(self, v: i128) -> Result<f64, E> {
+        Ok(v as f64)
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<f64, E> {
+        Ok(v as f64)
+    }
+
+    fn visit_u128<E: Error>(self, v: u128) -> Result<f64, E> {
+        Ok(v as f64)
+    }
+
+    fn visit_f64<E: Error>(self, v: f64) -> Result<f64, E> {
+        Ok(v)
+    }
+
+    // (A format without NaN and the infinities writes them as null.)
+    fn visit_unit<E: Error>(self) -> Result<f64, E> {
+        Ok(0.0 / 0.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for f64 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        d.deserialize_f64(F64Visitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for f32 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+        let v = d.deserialize_f32(F64Visitor)?;
+        Ok(v as f32)
+    }
+}
+
+struct CharVisitor;
+impl<'de> Visitor<'de> for CharVisitor {
+    type Value = char;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a character")
+    }
+
+    fn visit_char<E: Error>(self, v: char) -> Result<char, E> {
+        Ok(v)
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<char, E> {
+        let mut it = v.chars();
+        match (it.next(), it.next()) {
+            (Some(c), None) => Ok(c),
+            _ => Err(E::invalid_value(Unexpected::Str(v), &self)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for char {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<char, D::Error> {
+        d.deserialize_char(CharVisitor)
+    }
+}
+
+struct StringVisitor;
+impl<'de> Visitor<'de> for StringVisitor {
+    type Value = String;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<String, E> {
+        Ok(v.to_string())
+    }
+
+    fn visit_string<E: Error>(self, v: String) -> Result<String, E> {
+        Ok(v)
+    }
+
+    fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<String, E> {
+        match str::from_utf8(v) {
+            Ok(s) => Ok(s.to_string()),
+            Err(_) => Err(E::invalid_value(Unexpected::Bytes(v), &self)),
+        }
+    }
+
+    fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<String, E> {
+        match String::from_utf8(v) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                let bytes = e.into_bytes();
+                Err(E::invalid_value(Unexpected::Bytes(bytes.as_slice()), &self))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for String {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        d.deserialize_string(StringVisitor)
+    }
+}
+
+// Zero-copy borrowed &str and &[u8] (borrowing directly from the 'de input).
+struct StrVisitor;
+impl<'de> Visitor<'de> for StrVisitor {
+    type Value = &'de str;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a borrowed string")
+    }
+
+    fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<&'de str, E> {
+        Ok(v)
+    }
+
+    fn visit_borrowed_bytes<E: Error>(self, v: &'de [u8]) -> Result<&'de str, E> {
+        match str::from_utf8(v) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(E::invalid_value(Unexpected::Bytes(v), &self)),
+        }
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for &'a str {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<&'a str, D::Error> {
+        match d.deserialize_str(StrVisitor) {
+            Ok(s) => Ok(s),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+struct BytesVisitor;
+impl<'de> Visitor<'de> for BytesVisitor {
+    type Value = &'de [u8];
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a borrowed byte array")
+    }
+
+    fn visit_borrowed_bytes<E: Error>(self, v: &'de [u8]) -> Result<&'de [u8], E> {
+        Ok(v)
+    }
+
+    fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<&'de [u8], E> {
+        Ok(v.as_bytes())
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for &'a [u8] {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<&'a [u8], D::Error> {
+        match d.deserialize_bytes(BytesVisitor) {
+            Ok(b) => Ok(b),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+struct UnitVisitor;
+impl<'de> Visitor<'de> for UnitVisitor {
+    type Value = ();
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("unit")
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for () {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+        d.deserialize_unit(UnitVisitor)
+    }
+}
+
+// Smart pointers and wrappers.
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Box<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Box<T>, D::Error> {
+        Ok(Box::new(T::deserialize(d)?))
+    }
+}
+
+impl<'de> Deserialize<'de> for Box<str> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Box<str>, D::Error> {
+        Ok(String::deserialize(d)?.into_boxed_str())
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Box<[T]> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Box<[T]>, D::Error> {
+        Ok(Vec::<T>::deserialize(d)?.into_boxed_slice())
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Rc<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Rc<T>, D::Error> {
+        Ok(Rc::new(T::deserialize(d)?))
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Arc<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Arc<T>, D::Error> {
+        Ok(Arc::new(T::deserialize(d)?))
+    }
+}
+
+impl<'de, 'a, T: ?Sized + ToOwned> Deserialize<'de> for Cow<'a, T>
+where
+    <T as ToOwned>::Owned: Deserialize<'de>,
+{
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Cow<'a, T>, D::Error> {
+        let v: T::Owned = Deserialize::deserialize(d)?;
+        Ok(Cow::Owned(v))
+    }
+}
+
+struct PhantomDataVisitor<T: ?Sized> {
+    marker: PhantomData<T>,
+}
+
+impl<'de, T: ?Sized> Visitor<'de> for PhantomDataVisitor<T> {
+    type Value = PhantomData<T>;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("unit")
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<PhantomData<T>, E> {
+        Ok(PhantomData)
+    }
+}
+
+impl<'de, T: ?Sized> Deserialize<'de> for PhantomData<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<PhantomData<T>, D::Error> {
+        d.deserialize_unit_struct(
+            "PhantomData",
+            PhantomDataVisitor::<T> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+// Option<T> and Result<T, E>.
+
+struct OptionVisitor<T> {
+    marker: PhantomData<T>,
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for OptionVisitor<T> {
+    type Value = Option<T>;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("option")
+    }
+
+    fn visit_none<E: Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Option<T>, D::Error> {
+        Ok(Some(T::deserialize(d)?))
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Option<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+        d.deserialize_option(OptionVisitor::<T> {
+            marker: PhantomData,
+        })
+    }
+}
+
+enum ResultField {
+    Ok,
+    Err,
+}
+
+struct ResultFieldVisitor;
+
+impl<'de> Visitor<'de> for ResultFieldVisitor {
+    type Value = ResultField;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("`Ok` or `Err`")
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<ResultField, E> {
+        match v {
+            0 => Ok(ResultField::Ok),
+            1 => Ok(ResultField::Err),
+            _ => Err(E::invalid_value(Unexpected::Unsigned(v), &self)),
+        }
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<ResultField, E> {
+        match v {
+            "Ok" => Ok(ResultField::Ok),
+            "Err" => Ok(ResultField::Err),
+            _ => Err(E::unknown_variant(v, &["Ok", "Err"])),
+        }
+    }
+
+    fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<ResultField, E> {
+        match v {
+            b"Ok" => Ok(ResultField::Ok),
+            b"Err" => Ok(ResultField::Err),
+            _ => match str::from_utf8(v) {
+                Ok(s) => Err(E::unknown_variant(s, &["Ok", "Err"])),
+                Err(_) => Err(E::invalid_value(Unexpected::Bytes(v), &self)),
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ResultField {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<ResultField, D::Error> {
+        d.deserialize_identifier(ResultFieldVisitor)
+    }
+}
+
+struct ResultVisitor<T, E> {
+    marker: PhantomData<(T, E)>,
+}
+
+impl<'de, T: Deserialize<'de>, E: Deserialize<'de>> Visitor<'de> for ResultVisitor<T, E> {
+    type Value = Result<T, E>;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("enum Result")
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Result<T, E>, A::Error> {
+        match data.variant::<ResultField>()? {
+            (ResultField::Ok, v) => Ok(Ok(v.newtype_variant::<T>()?)),
+            (ResultField::Err, v) => Ok(Err(v.newtype_variant::<E>()?)),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>, E: Deserialize<'de>> Deserialize<'de> for Result<T, E> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Result<T, E>, D::Error> {
+        d.deserialize_enum(
+            "Result",
+            &["Ok", "Err"],
+            ResultVisitor::<T, E> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+// Collections.
+
+struct VecVisitor<T> {
+    marker: PhantomData<T>,
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for VecVisitor<T> {
+    type Value = Vec<T>;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+        let mut out = Vec::with_capacity(cautious_size_hint::<T>(seq.size_hint()));
+        while let Some(x) = seq.next_element::<T>()? {
+            out.push(x);
+        }
+        Ok(out)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Vec<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+        d.deserialize_seq(VecVisitor::<T> {
+            marker: PhantomData,
+        })
+    }
+}
+
+struct VecDequeVisitor<T> {
+    marker: PhantomData<T>,
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for VecDequeVisitor<T> {
+    type Value = VecDeque<T>;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<VecDeque<T>, A::Error> {
+        let mut out = VecDeque::with_capacity(cautious_size_hint::<T>(seq.size_hint()));
+        while let Some(x) = seq.next_element::<T>()? {
+            out.push_back(x);
+        }
+        Ok(out)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for VecDeque<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<VecDeque<T>, D::Error> {
+        d.deserialize_seq(VecDequeVisitor::<T> {
+            marker: PhantomData,
+        })
+    }
+}
+
+struct HashSetVisitor<T, S> {
+    marker: PhantomData<(T, S)>,
+}
+
+impl<'de, T: Deserialize<'de> + Hash + Eq, S: BuildHasher + Default> Visitor<'de>
+    for HashSetVisitor<T, S>
+{
+    type Value = HashSet<T, S>;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<HashSet<T, S>, A::Error> {
+        let mut out = HashSet::with_capacity_and_hasher(
+            cautious_size_hint::<T>(seq.size_hint()),
+            S::default(),
+        );
+        while let Some(x) = seq.next_element::<T>()? {
+            out.insert(x);
+        }
+        Ok(out)
+    }
+}
+
+impl<'de, T: Deserialize<'de> + Hash + Eq, S: BuildHasher + Default> Deserialize<'de>
+    for HashSet<T, S>
+{
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<HashSet<T, S>, D::Error> {
+        d.deserialize_seq(HashSetVisitor::<T, S> {
+            marker: PhantomData,
+        })
+    }
+}
+
+struct BTreeSetVisitor<T> {
+    marker: PhantomData<T>,
+}
+
+impl<'de, T: Deserialize<'de> + Ord> Visitor<'de> for BTreeSetVisitor<T> {
+    type Value = BTreeSet<T>;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<BTreeSet<T>, A::Error> {
+        let mut out = BTreeSet::new();
+        while let Some(x) = seq.next_element::<T>()? {
+            out.insert(x);
+        }
+        Ok(out)
+    }
+}
+
+impl<'de, T: Deserialize<'de> + Ord> Deserialize<'de> for BTreeSet<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<BTreeSet<T>, D::Error> {
+        d.deserialize_seq(BTreeSetVisitor::<T> {
+            marker: PhantomData,
+        })
+    }
+}
+
+struct HashMapVisitor<K, V, S> {
+    marker: PhantomData<(K, V, S)>,
+}
+
+impl<'de, K: Deserialize<'de> + Hash + Eq, V: Deserialize<'de>, S: BuildHasher + Default>
+    Visitor<'de> for HashMapVisitor<K, V, S>
+{
+    type Value = HashMap<K, V, S>;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<HashMap<K, V, S>, A::Error> {
+        let mut out = HashMap::with_capacity_and_hasher(
+            cautious_size_hint::<(K, V)>(map.size_hint()),
+            S::default(),
+        );
+        while let Some((k, v)) = map.next_entry::<K, V>()? {
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+}
+
+impl<'de, K: Deserialize<'de> + Hash + Eq, V: Deserialize<'de>, S: BuildHasher + Default>
+    Deserialize<'de> for HashMap<K, V, S>
+{
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<HashMap<K, V, S>, D::Error> {
+        d.deserialize_map(HashMapVisitor::<K, V, S> {
+            marker: PhantomData,
+        })
+    }
+}
+
+struct BTreeMapVisitor<K, V> {
+    marker: PhantomData<(K, V)>,
+}
+
+impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> Visitor<'de> for BTreeMapVisitor<K, V> {
+    type Value = BTreeMap<K, V>;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BTreeMap<K, V>, A::Error> {
+        let mut out = BTreeMap::new();
+        while let Some((k, v)) = map.next_entry::<K, V>()? {
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+}
+
+impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> Deserialize<'de> for BTreeMap<K, V> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<BTreeMap<K, V>, D::Error> {
+        d.deserialize_map(BTreeMapVisitor::<K, V> {
+            marker: PhantomData,
+        })
+    }
+}
+
+// Arrays: a sequence of exactly their length (panic- and error-safe via drop
+// guard).
+struct ArrayGuard<T> {
+    ptr: *mut T,
+    init: usize,
+}
+
+impl<T> Drop for ArrayGuard<T> {
+    fn drop(&mut self) {
+        for i in 0..self.init {
+            unsafe {
+                ptr::drop_in_place(self.ptr.add(i));
+            }
+        }
+    }
+}
+
+struct ArrayVisitor<T, const N: usize> {
+    marker: PhantomData<T>,
+}
+
+impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for ArrayVisitor<T, N> {
+    type Value = [T; N];
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_fmt(crate::format_args!("an array of length {}", N))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<[T; N], A::Error> {
+        let mut arr = MaybeUninit::<[T; N]>::uninit();
+        let mut guard = ArrayGuard::<T> {
+            ptr: arr.as_mut_ptr() as *mut T,
+            init: 0,
+        };
+        while guard.init < N {
+            match seq.next_element::<T>()? {
+                Some(x) => {
+                    unsafe {
+                        ptr::write(guard.ptr.add(guard.init), x);
+                    }
+                    guard.init += 1;
+                }
+                None => {
+                    let n = guard.init;
+                    return Err(<A::Error as Error>::invalid_length(n, &self));
+                }
+            }
+        }
+        mem::forget(guard);
+        Ok(unsafe { arr.assume_init() })
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for [T; N] {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<[T; N], D::Error> {
+        d.deserialize_tuple(
+            N,
+            ArrayVisitor::<T, N> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+// Tuples of 1 to 16 elements (as serde's).
+
+struct Tuple1Visitor<T0> {
+    marker: PhantomData<(T0,)>,
+}
+
+impl<'de, T0: Deserialize<'de>> Visitor<'de> for Tuple1Visitor<T0> {
+    type Value = (T0,);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 1")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<(T0,), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        Ok((v0,))
+    }
+}
+
+impl<'de, T0: Deserialize<'de>> Deserialize<'de> for (T0,) {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<(T0,), D::Error> {
+        d.deserialize_tuple(
+            1,
+            Tuple1Visitor::<T0> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple2Visitor<A, B> {
+    marker: PhantomData<(A, B)>,
+}
+
+impl<'de, A: Deserialize<'de>, B: Deserialize<'de>> Visitor<'de> for Tuple2Visitor<A, B> {
+    type Value = (A, B);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 2")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<(A, B), S::Error> {
+        let a = match s.next_element::<A>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let b = match s.next_element::<B>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        Ok((a, b))
+    }
+}
+
+impl<'de, A: Deserialize<'de>, B: Deserialize<'de>> Deserialize<'de> for (A, B) {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<(A, B), D::Error> {
+        d.deserialize_tuple(
+            2,
+            Tuple2Visitor::<A, B> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple3Visitor<A, B, C> {
+    marker: PhantomData<(A, B, C)>,
+}
+
+impl<'de, A: Deserialize<'de>, B: Deserialize<'de>, C: Deserialize<'de>> Visitor<'de>
+    for Tuple3Visitor<A, B, C>
+{
+    type Value = (A, B, C);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 3")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<(A, B, C), S::Error> {
+        let a = match s.next_element::<A>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let b = match s.next_element::<B>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let c = match s.next_element::<C>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        Ok((a, b, c))
+    }
+}
+
+impl<'de, A: Deserialize<'de>, B: Deserialize<'de>, C: Deserialize<'de>> Deserialize<'de>
+    for (A, B, C)
+{
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<(A, B, C), D::Error> {
+        d.deserialize_tuple(
+            3,
+            Tuple3Visitor::<A, B, C> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple4Visitor<T0, T1, T2, T3> {
+    marker: PhantomData<(T0, T1, T2, T3)>,
+}
+
+impl<'de, T0: Deserialize<'de>, T1: Deserialize<'de>, T2: Deserialize<'de>, T3: Deserialize<'de>>
+    Visitor<'de> for Tuple4Visitor<T0, T1, T2, T3>
+{
+    type Value = (T0, T1, T2, T3);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 4")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<(T0, T1, T2, T3), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        Ok((v0, v1, v2, v3))
+    }
+}
+
+impl<'de, T0: Deserialize<'de>, T1: Deserialize<'de>, T2: Deserialize<'de>, T3: Deserialize<'de>>
+    Deserialize<'de> for (T0, T1, T2, T3)
+{
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<(T0, T1, T2, T3), D::Error> {
+        d.deserialize_tuple(
+            4,
+            Tuple4Visitor::<T0, T1, T2, T3> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple5Visitor<T0, T1, T2, T3, T4> {
+    marker: PhantomData<(T0, T1, T2, T3, T4)>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+> Visitor<'de> for Tuple5Visitor<T0, T1, T2, T3, T4>
+{
+    type Value = (T0, T1, T2, T3, T4);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 5")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<(T0, T1, T2, T3, T4), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        Ok((v0, v1, v2, v3, v4))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+> Deserialize<'de> for (T0, T1, T2, T3, T4)
+{
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<(T0, T1, T2, T3, T4), D::Error> {
+        d.deserialize_tuple(
+            5,
+            Tuple5Visitor::<T0, T1, T2, T3, T4> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple6Visitor<T0, T1, T2, T3, T4, T5> {
+    marker: PhantomData<(T0, T1, T2, T3, T4, T5)>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+> Visitor<'de> for Tuple6Visitor<T0, T1, T2, T3, T4, T5>
+{
+    type Value = (T0, T1, T2, T3, T4, T5);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 6")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<(T0, T1, T2, T3, T4, T5), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        Ok((v0, v1, v2, v3, v4, v5))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+> Deserialize<'de> for (T0, T1, T2, T3, T4, T5)
+{
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<(T0, T1, T2, T3, T4, T5), D::Error> {
+        d.deserialize_tuple(
+            6,
+            Tuple6Visitor::<T0, T1, T2, T3, T4, T5> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple7Visitor<T0, T1, T2, T3, T4, T5, T6> {
+    marker: PhantomData<(T0, T1, T2, T3, T4, T5, T6)>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+> Visitor<'de> for Tuple7Visitor<T0, T1, T2, T3, T4, T5, T6>
+{
+    type Value = (T0, T1, T2, T3, T4, T5, T6);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 7")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(
+        self,
+        mut s: S,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        let v6 = match s.next_element::<T6>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(6, &self)),
+        };
+        Ok((v0, v1, v2, v3, v4, v5, v6))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+> Deserialize<'de> for (T0, T1, T2, T3, T4, T5, T6)
+{
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<(T0, T1, T2, T3, T4, T5, T6), D::Error> {
+        d.deserialize_tuple(
+            7,
+            Tuple7Visitor::<T0, T1, T2, T3, T4, T5, T6> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple8Visitor<T0, T1, T2, T3, T4, T5, T6, T7> {
+    marker: PhantomData<(T0, T1, T2, T3, T4, T5, T6, T7)>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+> Visitor<'de> for Tuple8Visitor<T0, T1, T2, T3, T4, T5, T6, T7>
+{
+    type Value = (T0, T1, T2, T3, T4, T5, T6, T7);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 8")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(
+        self,
+        mut s: S,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        let v6 = match s.next_element::<T6>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(6, &self)),
+        };
+        let v7 = match s.next_element::<T7>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(7, &self)),
+        };
+        Ok((v0, v1, v2, v3, v4, v5, v6, v7))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+> Deserialize<'de> for (T0, T1, T2, T3, T4, T5, T6, T7)
+{
+    fn deserialize<D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7), D::Error> {
+        d.deserialize_tuple(
+            8,
+            Tuple8Visitor::<T0, T1, T2, T3, T4, T5, T6, T7> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple9Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8> {
+    marker: PhantomData<(T0, T1, T2, T3, T4, T5, T6, T7, T8)>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+> Visitor<'de> for Tuple9Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8>
+{
+    type Value = (T0, T1, T2, T3, T4, T5, T6, T7, T8);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 9")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(
+        self,
+        mut s: S,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        let v6 = match s.next_element::<T6>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(6, &self)),
+        };
+        let v7 = match s.next_element::<T7>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(7, &self)),
+        };
+        let v8 = match s.next_element::<T8>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(8, &self)),
+        };
+        Ok((v0, v1, v2, v3, v4, v5, v6, v7, v8))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+> Deserialize<'de> for (T0, T1, T2, T3, T4, T5, T6, T7, T8)
+{
+    fn deserialize<D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8), D::Error> {
+        d.deserialize_tuple(
+            9,
+            Tuple9Visitor::<T0, T1, T2, T3, T4, T5, T6, T7, T8> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple10Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9> {
+    marker: PhantomData<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9)>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+> Visitor<'de> for Tuple10Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9>
+{
+    type Value = (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 10")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(
+        self,
+        mut s: S,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        let v6 = match s.next_element::<T6>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(6, &self)),
+        };
+        let v7 = match s.next_element::<T7>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(7, &self)),
+        };
+        let v8 = match s.next_element::<T8>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(8, &self)),
+        };
+        let v9 = match s.next_element::<T9>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(9, &self)),
+        };
+        Ok((v0, v1, v2, v3, v4, v5, v6, v7, v8, v9))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+> Deserialize<'de> for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9)
+{
+    fn deserialize<D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9), D::Error> {
+        d.deserialize_tuple(
+            10,
+            Tuple10Visitor::<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple11Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> {
+    marker: PhantomData<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10)>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+> Visitor<'de> for Tuple11Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10>
+{
+    type Value = (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 11")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(
+        self,
+        mut s: S,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        let v6 = match s.next_element::<T6>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(6, &self)),
+        };
+        let v7 = match s.next_element::<T7>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(7, &self)),
+        };
+        let v8 = match s.next_element::<T8>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(8, &self)),
+        };
+        let v9 = match s.next_element::<T9>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(9, &self)),
+        };
+        let v10 = match s.next_element::<T10>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(10, &self)),
+        };
+        Ok((v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+> Deserialize<'de> for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10)
+{
+    fn deserialize<D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10), D::Error> {
+        d.deserialize_tuple(
+            11,
+            Tuple11Visitor::<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple12Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11> {
+    marker: PhantomData<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11)>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+    T11: Deserialize<'de>,
+> Visitor<'de> for Tuple12Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11>
+{
+    type Value = (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 12")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(
+        self,
+        mut s: S,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        let v6 = match s.next_element::<T6>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(6, &self)),
+        };
+        let v7 = match s.next_element::<T7>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(7, &self)),
+        };
+        let v8 = match s.next_element::<T8>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(8, &self)),
+        };
+        let v9 = match s.next_element::<T9>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(9, &self)),
+        };
+        let v10 = match s.next_element::<T10>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(10, &self)),
+        };
+        let v11 = match s.next_element::<T11>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(11, &self)),
+        };
+        Ok((v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+    T11: Deserialize<'de>,
+> Deserialize<'de> for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11)
+{
+    fn deserialize<D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11), D::Error> {
+        d.deserialize_tuple(
+            12,
+            Tuple12Visitor::<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple13Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12> {
+    marker: PhantomData<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12)>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+    T11: Deserialize<'de>,
+    T12: Deserialize<'de>,
+> Visitor<'de> for Tuple13Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12>
+{
+    type Value = (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 13")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(
+        self,
+        mut s: S,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        let v6 = match s.next_element::<T6>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(6, &self)),
+        };
+        let v7 = match s.next_element::<T7>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(7, &self)),
+        };
+        let v8 = match s.next_element::<T8>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(8, &self)),
+        };
+        let v9 = match s.next_element::<T9>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(9, &self)),
+        };
+        let v10 = match s.next_element::<T10>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(10, &self)),
+        };
+        let v11 = match s.next_element::<T11>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(11, &self)),
+        };
+        let v12 = match s.next_element::<T12>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(12, &self)),
+        };
+        Ok((v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+    T11: Deserialize<'de>,
+    T12: Deserialize<'de>,
+> Deserialize<'de> for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12)
+{
+    fn deserialize<D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12), D::Error> {
+        d.deserialize_tuple(
+            13,
+            Tuple13Visitor::<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple14Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13> {
+    marker: PhantomData<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13)>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+    T11: Deserialize<'de>,
+    T12: Deserialize<'de>,
+    T13: Deserialize<'de>,
+> Visitor<'de> for Tuple14Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13>
+{
+    type Value = (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 14")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(
+        self,
+        mut s: S,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13), S::Error> {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        let v6 = match s.next_element::<T6>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(6, &self)),
+        };
+        let v7 = match s.next_element::<T7>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(7, &self)),
+        };
+        let v8 = match s.next_element::<T8>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(8, &self)),
+        };
+        let v9 = match s.next_element::<T9>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(9, &self)),
+        };
+        let v10 = match s.next_element::<T10>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(10, &self)),
+        };
+        let v11 = match s.next_element::<T11>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(11, &self)),
+        };
+        let v12 = match s.next_element::<T12>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(12, &self)),
+        };
+        let v13 = match s.next_element::<T13>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(13, &self)),
+        };
+        Ok((v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+    T11: Deserialize<'de>,
+    T12: Deserialize<'de>,
+    T13: Deserialize<'de>,
+> Deserialize<'de> for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13)
+{
+    fn deserialize<D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13), D::Error> {
+        d.deserialize_tuple(
+            14,
+            Tuple14Visitor::<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple15Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14> {
+    marker: PhantomData<(
+        T0,
+        T1,
+        T2,
+        T3,
+        T4,
+        T5,
+        T6,
+        T7,
+        T8,
+        T9,
+        T10,
+        T11,
+        T12,
+        T13,
+        T14,
+    )>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+    T11: Deserialize<'de>,
+    T12: Deserialize<'de>,
+    T13: Deserialize<'de>,
+    T14: Deserialize<'de>,
+> Visitor<'de> for Tuple15Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14>
+{
+    type Value = (
+        T0,
+        T1,
+        T2,
+        T3,
+        T4,
+        T5,
+        T6,
+        T7,
+        T8,
+        T9,
+        T10,
+        T11,
+        T12,
+        T13,
+        T14,
+    );
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 15")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(
+        self,
+        mut s: S,
+    ) -> Result<
+        (
+            T0,
+            T1,
+            T2,
+            T3,
+            T4,
+            T5,
+            T6,
+            T7,
+            T8,
+            T9,
+            T10,
+            T11,
+            T12,
+            T13,
+            T14,
+        ),
+        S::Error,
+    > {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        let v6 = match s.next_element::<T6>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(6, &self)),
+        };
+        let v7 = match s.next_element::<T7>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(7, &self)),
+        };
+        let v8 = match s.next_element::<T8>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(8, &self)),
+        };
+        let v9 = match s.next_element::<T9>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(9, &self)),
+        };
+        let v10 = match s.next_element::<T10>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(10, &self)),
+        };
+        let v11 = match s.next_element::<T11>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(11, &self)),
+        };
+        let v12 = match s.next_element::<T12>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(12, &self)),
+        };
+        let v13 = match s.next_element::<T13>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(13, &self)),
+        };
+        let v14 = match s.next_element::<T14>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(14, &self)),
+        };
+        Ok((
+            v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14,
+        ))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+    T11: Deserialize<'de>,
+    T12: Deserialize<'de>,
+    T13: Deserialize<'de>,
+    T14: Deserialize<'de>,
+> Deserialize<'de>
+    for (
+        T0,
+        T1,
+        T2,
+        T3,
+        T4,
+        T5,
+        T6,
+        T7,
+        T8,
+        T9,
+        T10,
+        T11,
+        T12,
+        T13,
+        T14,
+    )
+{
+    fn deserialize<D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<
+        (
+            T0,
+            T1,
+            T2,
+            T3,
+            T4,
+            T5,
+            T6,
+            T7,
+            T8,
+            T9,
+            T10,
+            T11,
+            T12,
+            T13,
+            T14,
+        ),
+        D::Error,
+    > {
+        d.deserialize_tuple(
+            15,
+            Tuple15Visitor::<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14> {
+                marker: PhantomData,
+            },
+        )
+    }
+}
+
+struct Tuple16Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> {
+    marker: PhantomData<(
+        T0,
+        T1,
+        T2,
+        T3,
+        T4,
+        T5,
+        T6,
+        T7,
+        T8,
+        T9,
+        T10,
+        T11,
+        T12,
+        T13,
+        T14,
+        T15,
+    )>,
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+    T11: Deserialize<'de>,
+    T12: Deserialize<'de>,
+    T13: Deserialize<'de>,
+    T14: Deserialize<'de>,
+    T15: Deserialize<'de>,
+> Visitor<'de>
+    for Tuple16Visitor<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15>
+{
+    type Value = (
+        T0,
+        T1,
+        T2,
+        T3,
+        T4,
+        T5,
+        T6,
+        T7,
+        T8,
+        T9,
+        T10,
+        T11,
+        T12,
+        T13,
+        T14,
+        T15,
+    );
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a tuple of size 16")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(
+        self,
+        mut s: S,
+    ) -> Result<
+        (
+            T0,
+            T1,
+            T2,
+            T3,
+            T4,
+            T5,
+            T6,
+            T7,
+            T8,
+            T9,
+            T10,
+            T11,
+            T12,
+            T13,
+            T14,
+            T15,
+        ),
+        S::Error,
+    > {
+        let v0 = match s.next_element::<T0>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(0, &self)),
+        };
+        let v1 = match s.next_element::<T1>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(1, &self)),
+        };
+        let v2 = match s.next_element::<T2>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(2, &self)),
+        };
+        let v3 = match s.next_element::<T3>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(3, &self)),
+        };
+        let v4 = match s.next_element::<T4>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(4, &self)),
+        };
+        let v5 = match s.next_element::<T5>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(5, &self)),
+        };
+        let v6 = match s.next_element::<T6>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(6, &self)),
+        };
+        let v7 = match s.next_element::<T7>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(7, &self)),
+        };
+        let v8 = match s.next_element::<T8>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(8, &self)),
+        };
+        let v9 = match s.next_element::<T9>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(9, &self)),
+        };
+        let v10 = match s.next_element::<T10>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(10, &self)),
+        };
+        let v11 = match s.next_element::<T11>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(11, &self)),
+        };
+        let v12 = match s.next_element::<T12>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(12, &self)),
+        };
+        let v13 = match s.next_element::<T13>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(13, &self)),
+        };
+        let v14 = match s.next_element::<T14>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(14, &self)),
+        };
+        let v15 = match s.next_element::<T15>()? {
+            Some(x) => x,
+            None => return Err(<S::Error as Error>::invalid_length(15, &self)),
+        };
+        Ok((
+            v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+        ))
+    }
+}
+
+impl<
+    'de,
+    T0: Deserialize<'de>,
+    T1: Deserialize<'de>,
+    T2: Deserialize<'de>,
+    T3: Deserialize<'de>,
+    T4: Deserialize<'de>,
+    T5: Deserialize<'de>,
+    T6: Deserialize<'de>,
+    T7: Deserialize<'de>,
+    T8: Deserialize<'de>,
+    T9: Deserialize<'de>,
+    T10: Deserialize<'de>,
+    T11: Deserialize<'de>,
+    T12: Deserialize<'de>,
+    T13: Deserialize<'de>,
+    T14: Deserialize<'de>,
+    T15: Deserialize<'de>,
+> Deserialize<'de>
+    for (
+        T0,
+        T1,
+        T2,
+        T3,
+        T4,
+        T5,
+        T6,
+        T7,
+        T8,
+        T9,
+        T10,
+        T11,
+        T12,
+        T13,
+        T14,
+        T15,
+    )
+{
+    fn deserialize<D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<
+        (
+            T0,
+            T1,
+            T2,
+            T3,
+            T4,
+            T5,
+            T6,
+            T7,
+            T8,
+            T9,
+            T10,
+            T11,
+            T12,
+            T13,
+            T14,
+            T15,
+        ),
+        D::Error,
+    > {
+        d.deserialize_tuple(
+            16,
+            Tuple16Visitor::<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> {
+                marker: PhantomData,
+            },
+        )
+    }
+}

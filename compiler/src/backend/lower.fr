@@ -1,0 +1,749 @@
+//! Turns the code generation plan into machine code and data for any
+//! architecture: lowers MIR to the abstract operations of a Machine and
+//! lays out vtables, locations, statics and strings in a
+//! format-neutral object.
+//!
+//! The calling convention (all fero functions, closures and shims) is
+//! crate::backend::abi's: CTX is a closure's environment (other functions
+//! ignore it), RET the address of the result slot, LOC the caller location
+//! for #[track_caller]; arguments are on the caller's stack at sp+off, each
+//! rounded up to 8 bytes (the callee sees them at FP+16+off; direct calls
+//! pass the first words in registers). Functions are made from SSA
+//! (crate::ssa, ssagen): its register allocator keeps values in the saved
+//! registers (S0 on, which calls preserve: the prologue saves those used)
+//! and the caller-saved ones between calls, the rest in frame slots. The
+//! frame: FP-8 context, FP-16 result slot address, FP-24 caller location,
+//! FP-32 head of the defer list, then the locals kept in memory (address
+//! taken, aggregates), spill slots, defer records, the call result buffer
+//! and the staging buffer; SP+0 is the outgoing argument area. Every
+//! operation is an SSA op (intrinsics, closures, defer records and C calls
+//! included): the code of each takes its operands from where the
+//! allocator put them.
+
+use std::{boxed::Box, collections::HashMap, sync::Mutex};
+
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
+    backend::{fngen::*, machine::*, parallel::*},
+    codegen::{Group, Inst, Plan},
+    layout::{Computer, Layout},
+    mir::Func,
+    obj::{self, Object},
+    resolve::{Def, Module, Node},
+    syntax::{
+        ast::{ExprKind, Item, LitKind},
+        source::{File, Pos},
+    },
+    types::{self, Type},
+};
+
+/// The platform conventions that matter to lowering (the architecture's
+/// are the Machine's TargetInfo).
+#[derive(Clone)]
+pub struct TargetConv {
+    /// Prepended to C symbol names ("_" on macOS).
+    pub c_prefix: String,
+    /// The C function writing to a file descriptor.
+    pub write: String,
+    /// macos, linux or windows.
+    pub os: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct LocData {
+    /// Its symbol (_fero_loc<n>); in a function's flocs, its key.
+    pub(crate) sym: String,
+    pub(crate) file: String,
+    pub(crate) line: i64,
+    pub(crate) col: i64,
+    /// The module path of the file (Location's module; "" until merge
+    /// names the location).
+    pub(crate) module: String,
+    /// The source of the call's arguments if it calls a #[caller_args]
+    /// function (Location's args), else "".
+    pub(crate) args: String,
+}
+
+pub struct Gen {
+    /// Ownership semantics: the function's frame size and its landing pads'
+    /// offsets (FnGen::unw_pads), for its unwind record (frame::own_meta).
+    pub(crate) cur_frame: i64,
+    pub(crate) cur_unw_pads: Vec<i64>,
+    /// The functions placed with unwind records: (text offset, size,
+    /// record offset), in text order.
+    pub(crate) ftab: Vec<(u64, u64, u64)>,
+    /// The unwind records, one after another (ftab has each one's offset).
+    pub(crate) fmeta: Vec<u8>,
+    /// Placeholder names (%S<k>, %L<k>), made once for each k.
+    ph_s: Vec<String>,
+    ph_l: Vec<String>,
+    /// A number for each file name.
+    file_no: HashMap<String, u32>,
+    /// The function's locations by file number and position.
+    pub(crate) floc_pos: HashMap<u64, usize>,
+    /// -d ssacheck: build and check every function's SSA form (2: also
+    /// report the ones not built); -d ssadump: print the SSA form of the
+    /// functions whose names contain it.
+    pub(crate) ssa_check: i64,
+    pub(crate) ssa_dump: String,
+    /// -d nossaopt: without the SSA optimizations.
+    pub(crate) ssa_noopt: bool,
+    /// -d ssatime: report the time of the SSA backend's phases.
+    pub(crate) ssa_time: bool,
+    /// Where the current function's register entry (.r) starts.
+    pub(crate) cur_reg_off: i64,
+    pub(crate) cur_c_off: i64,
+
+    /// This thread's reusable SSA values and blocks, and register
+    /// allocation.
+    pub ssa_cache: Mut<crate::ssa::Cache>,
+    pub(crate) ssa_ra: Mut<crate::ssa::regalloc::Alloc>,
+
+    pub p: Mut<Plan>,
+    pub(crate) o: Mut<Object>,
+    pub(crate) m: Mut<Box<dyn Machine>>,
+    pub(crate) tgt: TargetConv,
+    /// The target's facts (m's).
+    pub(crate) ti: TargetInfo,
+    /// Whether to record DWARF (functions and line rows): fero build -s
+    /// leaves it out.
+    pub(crate) dwarf: bool,
+    pub(crate) lay: Mut<Computer>,
+    /// The locations merge has named (_fero_loc<n>), for gen_data.
+    pub(crate) loc_list: Vec<LocData>,
+    // Each source file's module path (built when a location first needs it).
+    file_mods: Option<HashMap<String, String>>,
+    /// Symbol numbers of locations (by key) and strings, given by merge.
+    pub(crate) loc_ids: HashMap<String, u32>,
+    pub(crate) str_ids: HashMap<Vec<u8>, u32>,
+    pub(crate) statics: Mut<HashMap<String, String>>,
+    /// Cached object file_id per File.name (avoids repeated display_path
+    /// allocation on every DWARF line row in merge).
+    pub(crate) file_obj_ids: HashMap<String, u32>,
+    pub(crate) last_file_id: Option<(Ref<File>, u32)>,
+    pub(crate) errs: Vec<String>,
+    /// The current function's line rows (code offset, file, position in
+    /// it, inlined call) and file, recorded for DWARF and call stacks.
+    pub(crate) cur_lines: Vec<(usize, Ref<File>, Pos, i64)>,
+    /// The calls inlined into it (function, parent, file, position).
+    pub(crate) cur_inl: Vec<(String, i64, Ref<File>, Pos)>,
+    pub(crate) cur_file: Option<Ref<File>>,
+    pub(crate) cur_name: String,
+    /// Held while lowering uses state shared by the threads: the type
+    /// context (concrete types are interned), the layouts and the type
+    /// checker's caches.
+    pub(crate) lock: Ref<Mutex<()>>,
+    /// Shared read-only snapshot of plan layouts (zero-copy across workers).
+    pub(crate) base_lays: Option<Ref<HashMap<u32, Mut<Layout>>>>,
+    /// The layouts this generator has used (read without the lock).
+    pub(crate) lays: HashMap<u32, Mut<Layout>>,
+    /// Field types by (type id, variant), arena-allocated to avoid cloning Vec
+    /// on every field access.
+    ftypes: HashMap<u64, Ref<Vec<Ref<Type>>>>,
+    /// Memoized ABI register classification per concrete type id.
+    pub(crate) classes: HashMap<u32, crate::backend::abi::Class>,
+    /// Memoized ssagen aggregate splittability per concrete type id.
+    pub(crate) agg_ok: HashMap<u32, bool>,
+    pub(crate) loc_ty: Ref<Type>,
+    /// The current function's strings, locations (named %S<k> and %L<k>
+    /// by index), C symbols and their libraries, collected for its FuncOut:
+    /// merge names them (the main thread's functions as the workers').
+    pub(crate) fstrs: Vec<Vec<u8>>,
+    pub(crate) fstr_ix: HashMap<Vec<u8>, usize>,
+    pub(crate) flocs: Vec<LocData>,
+    pub(crate) floc_ix: HashMap<String, usize>,
+    pub(crate) fundef: Vec<String>,
+    pub(crate) flibs: Vec<(String, String)>,
+    /// The symbol numbers given before the workers started (read only, shared).
+    pub(crate) main_ids: Option<Ref<HashMap<String, u32>>>,
+}
+
+pub(crate) fn round8(n: i64) -> i64 {
+    (n + 7) & !7
+}
+
+pub(crate) fn int_min(size: i64) -> i64 {
+    -1i64 << (size * 8 - 1) as u32
+}
+
+/// The C symbol of an extern function (#[link_name = "..."]).
+fn link_name(d: Mut<Def>) -> String {
+    if d.krate.preloaded {
+        if d.link_name.len() > 0 {
+            return d.link_name.clone();
+        }
+        return d.name.clone();
+    }
+    if let Node::Item(Item::Fn(f)) = d.node {
+        for a in f.base.attrs.iter() {
+            if a.path.segments.len() == 1 && a.path.segments[0].name.value == "link_name" {
+                if let Some(v) = a.value {
+                    if let ExprKind::Lit { kind, value, .. } = &v.kind {
+                        if *kind == LitKind::Str {
+                            return String::from_utf8_lossy(
+                                crate::mir::expr::unquote(value.as_str()).as_slice(),
+                            )
+                            .to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    d.name.clone()
+}
+
+pub(crate) fn new_gen(
+    p: Mut<Plan>,
+    mut m: Mut<Box<dyn Machine>>,
+    tgt: TargetConv,
+    dwarf: bool,
+    lock: Ref<Mutex<()>>,
+    loc_ty: Ref<Type>,
+) -> Mut<Gen> {
+    let ti = m.info();
+    // (arm64 without static LSE: atomics test std's flag; not with
+    // -d llsc, which tests the load-exclusive loops.)
+    if ti.arch == "arm64" && !crate::dflags::on("llsc") {
+        if let Some(d) = crate::resolve::std_item(
+            &p.info.res.crates,
+            "rt::native::LSE",
+            crate::resolve::VALUE_NS,
+        ) {
+            m.set_lse_flag(&crate::symbols::symbol(
+                "_fero_s_",
+                d.name.as_str(),
+                crate::symbols::def_id(d).as_str(),
+            ));
+        }
+    }
+    alloc_mut(Gen {
+        p,
+        o: obj::new_object(ti.arch.as_str()),
+        m,
+        tgt,
+        ti,
+        dwarf,
+        lay: p.lay,
+        loc_list: Vec::new(),
+        file_mods: None,
+        loc_ids: HashMap::new(),
+        str_ids: HashMap::new(),
+        statics: alloc_mut(HashMap::new()),
+        file_obj_ids: HashMap::new(),
+        last_file_id: None,
+        errs: Vec::new(),
+        cur_lines: Vec::new(),
+        cur_inl: Vec::new(),
+        cur_file: None,
+        cur_name: String::new(),
+        lock,
+        base_lays: None,
+        lays: HashMap::new(),
+        ftypes: HashMap::new(),
+        classes: HashMap::new(),
+        agg_ok: HashMap::new(),
+        loc_ty,
+        fstrs: Vec::new(),
+        fstr_ix: HashMap::new(),
+        flocs: Vec::new(),
+        floc_ix: HashMap::new(),
+        fundef: Vec::new(),
+        flibs: Vec::new(),
+        main_ids: None,
+        cur_frame: 0,
+        cur_unw_pads: Vec::new(),
+        ftab: Vec::new(),
+        fmeta: Vec::new(),
+        ph_s: Vec::new(),
+        ph_l: Vec::new(),
+        file_no: HashMap::new(),
+        floc_pos: HashMap::new(),
+        ssa_check: match crate::dflags::value("ssacheck") {
+            Some(v) => {
+                if v == "2" {
+                    2
+                } else if v == "3" {
+                    3
+                } else {
+                    1
+                }
+            }
+            None => 0,
+        },
+        ssa_dump: match crate::dflags::value("ssadump") {
+            Some(v) => v,
+            None => String::new(),
+        },
+        ssa_noopt: crate::dflags::on("nossaopt"),
+        ssa_time: crate::dflags::on("ssatime"),
+        ssa_cache: crate::ssa::new_cache(),
+        ssa_ra: crate::ssa::regalloc::empty(),
+        cur_reg_off: 0,
+        cur_c_off: -1,
+    })
+}
+
+/// Lowers the plan into a new object for the machines' architecture: main
+/// is the main thread's machine, which also makes the runtime routines, and
+/// new_m makes one for each worker thread; the functions are lowered by as
+/// many threads as can run at once (std::thread::available_parallelism)
+/// and placed in the object in order.
+pub fn generate<M: RtRoutines, F: FnMut() -> Mut<Box<dyn Machine>>>(
+    p: Mut<Plan>,
+    main: Mut<M>,
+    mut new_m: F,
+    tgt: TargetConv,
+    dwarf: bool,
+) -> Result<Mut<Object>, String> {
+    let m = into_machine(main);
+    let rt: &mut dyn RtRoutines = main.m();
+    generate_dyn(p, m, rt, &mut new_m, tgt, dwarf)
+}
+
+// generate, new_m called through a reference (one copy of it for every
+// target); m and rt are the main thread's machine.
+fn generate_dyn(
+    mut p: Mut<Plan>,
+    m: Mut<Box<dyn Machine>>,
+    rt: &mut dyn RtRoutines,
+    new_m: &mut dyn FnMut() -> Mut<Box<dyn Machine>>,
+    tgt: TargetConv,
+    dwarf: bool,
+) -> Result<Mut<Object>, String> {
+    if p.errors.len() > 0 {
+        return Err(p.errors.join("\n"));
+    }
+    check_symbols(p)?;
+    let lock = alloc(Mutex::new(()));
+    let loc_def = p.info.lang_def("Location").unwrap();
+    let loc_ty = p.info.ctx.adt(loc_def, Vec::new());
+    let mut g = new_gen(p, m, tgt.clone(), dwarf, lock, loc_ty);
+    g.name_statics();
+    let mut jobs = g.jobs();
+    g.number_symbols(&jobs);
+    g.lower_all(&mut jobs, new_m);
+    g.gen_runtime(rt);
+    g.gen_data();
+    if g.errs.len() > 0 {
+        return Err(g.errs.join("\n"));
+    }
+    g.report_ssa();
+    Ok(g.o)
+}
+
+// The stable names (crate::symbols) of distinct things must differ: a
+// clash would bind references to the wrong definition.
+fn check_symbols(p: Mut<Plan>) -> Result<(), String> {
+    let mut seen: HashMap<String, bool> = HashMap::new();
+    for g in p.groups.iter() {
+        if g.external {
+            continue;
+        }
+        add_symbol(&mut seen, &g.sym)?;
+    }
+    for d in p.desc_list.iter() {
+        add_symbol(&mut seen, &d.sym)?;
+    }
+    for v in p.vtable_list.iter() {
+        add_symbol(&mut seen, &v.sym)?;
+    }
+    Ok(())
+}
+
+fn add_symbol(seen: &mut HashMap<String, bool>, s: &String) -> Result<(), String> {
+    if seen.contains_key(s) {
+        return Err(format!("internal error: two definitions named {}", s));
+    }
+    seen.insert(s.clone(), true);
+    Ok(())
+}
+
+// Whether t is its own concrete type in every instance: no type
+// parameters, projections or opaque types in it (read only: types never
+// change).
+fn ground(t: Ref<Type>) -> bool {
+    match t.kind {
+        types::K_PARAM
+        | types::K_PROJ
+        | types::K_OPAQUE
+        | types::K_DYN
+        | types::K_INFER
+        | types::K_CONST => false,
+        types::K_REF | types::K_PTR | types::K_SLICE => ground(t.el()),
+        types::K_ARRAY => t.ret.is_none() && ground(t.el()),
+        types::K_TUPLE => ground_list(&t.elems),
+        types::K_FN => ground_list(&t.elems) && ground(t.ret.unwrap()),
+        types::K_CLOSURE => ground(t.el()) && ground_list(&t.args),
+        types::K_ADT => ground_list(&t.args),
+        _ => true,
+    }
+}
+
+fn ground_list(ts: &Vec<Ref<Type>>) -> bool {
+    for t in ts.iter() {
+        if !ground(*t) {
+            return false;
+        }
+    }
+    true
+}
+
+// Records the files of m and the modules below it with their module paths
+// (a file keeps the first, outermost module: those declared inline in it
+// share it).
+fn add_file_mods(m: Mut<Module>, out: &mut HashMap<String, String>) {
+    if let Some(f) = m.file {
+        if !m.anonymous && !out.contains_key(&f.name) {
+            out.insert(f.name.clone(), m.path());
+        }
+    }
+    for c in m.children.iter() {
+        add_file_mods(*c, out);
+    }
+}
+
+impl Gen {
+    pub(crate) fn errorf(&mut self, msg: String) {
+        self.errs.push(msg);
+    }
+
+    /// The statics' symbols, by key (codegen::Static).
+    fn name_statics(&mut self) {
+        let p = self.p;
+        for st in p.statics.iter() {
+            self.statics.insert(st.key.clone(), st.sym.clone());
+        }
+        for d in p.ext_statics.iter() {
+            self.statics
+                .insert(crate::codegen::item_key(*d), crate::codegen::item_sym(*d));
+        }
+    }
+
+    /// The layout of t (each worker owns its own Computer, so no lock needed).
+    pub fn lay_of(&mut self, t: Ref<Type>) -> Mut<Layout> {
+        if let Some(l) = self.lays.get(&t.id) {
+            return *l;
+        }
+        if let Some(base) = self.base_lays {
+            if let Some(l) = base.get(&t.id) {
+                return *l;
+            }
+        }
+        let l = self.lay.of(t);
+        self.lays.insert(t.id, l);
+        l
+    }
+
+    pub fn field_types(&mut self, t: Ref<Type>, variant: i64) -> Ref<Vec<Ref<Type>>> {
+        let k = (t.id as u64) << 24 | (variant + 1) as u64;
+        if let Some(r) = self.ftypes.get(&k) {
+            return *r;
+        }
+        let r = alloc(self.lay.field_types(t, variant));
+        self.ftypes.insert(k, r);
+        r
+    }
+
+    pub(crate) fn hidden_of(&mut self, t: Ref<Type>) -> Option<Ref<Type>> {
+        self.p.info.hidden_of(t)
+    }
+
+    pub(crate) fn concrete(&mut self, i: Mut<Inst>, t: Ref<Type>) -> Ref<Type> {
+        if ground(t) {
+            return t;
+        }
+        i.concrete(self.p.info, t)
+    }
+
+    pub(crate) fn fn_sig_of(&mut self, d: Mut<Def>) -> Mut<types::FnSig> {
+        self.p.info.fn_sig_of(d)
+    }
+
+    /// The symbol of a C function, declared undefined when the function
+    /// naming it is placed (merge).
+    pub(crate) fn extern_sym(&mut self, name: &str) -> String {
+        let sym = format!("{}{}", self.tgt.c_prefix, name);
+        self.fundef.push(sym.clone());
+        // (wasm: the functions the compiler calls itself are the glue's,
+        // module fero.)
+        if self.ti.wasm {
+            self.flibs.push((sym.clone(), "wasm:fero".to_string()));
+        }
+        sym
+    }
+
+    /// The symbol of an extern function, declared undefined with its
+    /// library (as extern_sym).
+    pub(crate) fn extern_def_sym(&mut self, d: Mut<Def>) -> String {
+        let sym = self.extern_sym(link_name(d).as_str());
+        // (wasm: an extern block without #[link(wasm_import_module)] imports
+        // from env, as Rust's.)
+        if self.ti.wasm && d.link.len() == 0 {
+            self.flibs.push((sym.clone(), "wasm:env".to_string()));
+        }
+        if d.link.len() > 0 {
+            self.flibs.push((sym.clone(), d.link.clone()));
+        }
+        sym
+    }
+
+    /// Declares the C symbols named since the last function was placed
+    /// (gen_data's, for the vtables' extern functions).
+    pub(crate) fn declare_externs(&mut self) {
+        let undef = std::mem::take(&mut self.fundef);
+        let libs = std::mem::take(&mut self.flibs);
+        self.declare(&undef, &libs);
+    }
+
+    /// Declares C symbols undefined, with their libraries.
+    pub(crate) fn declare(&mut self, undef: &Vec<String>, libs: &Vec<(String, String)>) {
+        for u in undef.iter() {
+            self.o.undefined(u.as_str());
+        }
+        for l in libs.iter() {
+            self.o.import_from(l.0.as_str(), l.1.as_str());
+        }
+    }
+
+    /// The symbol of a static Location (a placeholder, %L<k>); args: the
+    /// source of the call's arguments if it calls a #[caller_args]
+    /// function, else "".
+    pub(crate) fn loc(&mut self, file: Option<Ref<File>>, pos: Pos, args: &str) -> String {
+        match file {
+            Some(f) => {
+                // A location found again is not formatted again.
+                let key = (self.file_number(&f.name) as u64) << 32 | pos as u64;
+                if let Some(k) = self.floc_pos.get(&key) {
+                    return self.placeholder(2, *k);
+                }
+                let ps = f.position(pos);
+                let k = self.loc_index(
+                    crate::util::display_path(ps.file.as_str()).as_str(),
+                    ps.line as i64,
+                    ps.col as i64,
+                    args,
+                );
+                self.floc_pos.insert(key, k);
+                self.placeholder(2, k)
+            }
+            None => self.loc_at("<unknown>", 0, 0),
+        }
+    }
+
+    pub(crate) fn loc_at(&mut self, file: &str, line: i64, col: i64) -> String {
+        let k = self.loc_index(file, line, col, "");
+        self.placeholder(2, k)
+    }
+
+    // The index of a location in the function's (flocs).
+    fn loc_index(&mut self, file: &str, line: i64, col: i64, args: &str) -> usize {
+        let key = if args.len() == 0 {
+            format!("{}:{}:{}", file, line, col)
+        } else {
+            format!("{}:{}:{}:{}", file, line, col, args)
+        };
+        if let Some(k) = self.floc_ix.get(&key) {
+            return *k;
+        }
+        let k = self.flocs.len();
+        self.floc_ix.insert(key.clone(), k);
+        // sym: the key, for merge.
+        self.flocs.push(LocData {
+            sym: key,
+            file: file.to_string(),
+            line,
+            col,
+            module: String::new(),
+            args: args.to_string(),
+        });
+        k
+    }
+
+    /// The symbol of a location merge meets first (_fero_loc<n>; its data
+    /// is gen_data's).
+    pub(crate) fn loc_symbol(&mut self, l: &LocData) -> String {
+        let s = format!("_fero_loc{}", self.loc_list.len());
+        let module = self.module_of_file(l.file.as_str());
+        self.p.str_sym(&module.as_bytes().to_vec());
+        self.loc_list.push(LocData {
+            sym: s.clone(),
+            file: l.file.clone(),
+            line: l.line,
+            col: l.col,
+            module,
+            args: l.args.clone(),
+        });
+        self.p.str_sym(&l.file.as_bytes().to_vec());
+        if l.args.len() > 0 {
+            self.p.str_sym(&l.args.as_bytes().to_vec());
+        }
+        s
+    }
+
+    // The module path of the module a source file holds (crate::a::b; a
+    // module declared inline in it counts as the file's), or "".
+    fn module_of_file(&mut self, file: &str) -> String {
+        if self.file_mods.is_none() {
+            let mut m: HashMap<String, String> = HashMap::new();
+            for c in self.p.info.res.crates.iter() {
+                if let Some(r) = c.root {
+                    add_file_mods(r, &mut m);
+                }
+            }
+            self.file_mods = Some(m);
+        }
+        match self.file_mods.as_ref().unwrap().get(&file.to_string()) {
+            Some(p) => p.clone(),
+            None => String::new(),
+        }
+    }
+
+    pub(crate) fn str_sym(&mut self, s: &str) -> String {
+        self.str_bytes(&s.as_bytes().to_vec())
+    }
+
+    /// The symbol of a string (a placeholder, %S<k>).
+    pub(crate) fn str_bytes(&mut self, b: &Vec<u8>) -> String {
+        if let Some(k) = self.fstr_ix.get(b) {
+            return self.placeholder(1, *k);
+        }
+        let k = self.fstrs.len();
+        self.fstr_ix.insert(b.clone(), k);
+        self.fstrs.push(b.clone());
+        self.placeholder(1, k)
+    }
+
+    // %S<k> (kind 1) or %L<k> (2), made once for each k.
+    fn placeholder(&mut self, kind: u8, k: usize) -> String {
+        let v = if kind == 1 {
+            &mut self.ph_s
+        } else {
+            &mut self.ph_l
+        };
+        while v.len() <= k {
+            let n = v.len();
+            v.push(if kind == 1 {
+                format!("%S{}", n)
+            } else {
+                format!("%L{}", n)
+            });
+        }
+        v[k].clone()
+    }
+
+    fn file_number(&mut self, name: &String) -> u32 {
+        if let Some(n) = self.file_no.get(name) {
+            return *n;
+        }
+        let n = self.file_no.len() as u32;
+        self.file_no.insert(name.clone(), n);
+        n
+    }
+
+    pub(crate) fn size_of(&mut self, t: Option<Ref<Type>>) -> i64 {
+        let ty = match t {
+            Some(x) => x,
+            None => return 0,
+        };
+        if ty.kind == types::K_NEVER {
+            return 0;
+        }
+        let l = self.lay_of(ty);
+        if l.unsized {
+            self.errorf(format!("size of unsized type {}", ty));
+            return 0;
+        }
+        l.size
+    }
+
+    /// A worker's function lowered, to be placed by merge.
+    pub(crate) fn gen_func(&mut self, grp: Mut<Group>, f: Mut<Func>, sym: String) -> Mut<FuncOut> {
+        // (A function too long for a conditional branch to reach its
+        // label is made again with long ones: making one changes only the
+        // current function's state.)
+        self.m.long_branches(crate::dflags::on("longbranch"));
+        self.gen_func_once(grp, f);
+        if !self.m.branches_fit() {
+            self.m.long_branches(true);
+            self.gen_func_once(grp, f);
+        }
+        self.m.long_branches(false);
+        self.func_out(sym.as_str(), false)
+    }
+
+    fn gen_func_once(&mut self, grp: Mut<Group>, f: Mut<Func>) {
+        self.m.begin();
+        self.cur_reg_off = 0;
+        self.cur_lines = Vec::new();
+        self.cur_file = f.file;
+        self.cur_name = f.name.clone();
+        self.cur_inl = Vec::new();
+        if self.dwarf {
+            if let (Some(d), Some(fl)) = (f.def, f.file) {
+                self.cur_lines.push((0, fl, d.pos, -1));
+            }
+            for c in f.inl.iter() {
+                let (fl, p) = f.file_pos(c.pos);
+                if let Some(fl) = fl {
+                    self.cur_inl.push((c.name.clone(), c.parent, fl, p));
+                } else if let Some(fl) = f.file {
+                    self.cur_inl.push((c.name.clone(), c.parent, fl, 0));
+                }
+            }
+        }
+        let mut fg = alloc_mut(FnGen {
+            g: Mut::from_mut(self),
+            m: self.m,
+            grp,
+            inst: grp.rep,
+            f,
+            ltypes: Vec::new(),
+            loff: Vec::new(),
+            res_off: 0,
+            tmp_off: 0,
+            stubs: HashMap::new(),
+            stub_list: Vec::new(),
+            saved: Vec::new(),
+            concs: HashMap::new(),
+            frame: 0,
+            ssa_alloc: crate::ssa::regalloc::empty(),
+            ssa_slots: 0,
+            cur_unw: -1,
+            cur_val_unw: -1,
+            unw_of: std::collections::HashMap::new(),
+            unw_pads: Vec::new(),
+            ssa_var0: false,
+            ssa_sel0: Vec::new(),
+            ssa_sel1: Vec::new(),
+            ssa_func: None,
+            ssa_chained: Vec::new(),
+            ssa_need_carry: Vec::new(),
+            sig: crate::backend::abi::empty_sig(),
+        });
+        fg.gen();
+        self.cur_frame = fg.frame;
+        self.cur_unw_pads = fg.unw_pads.clone();
+        if c_entry(f.def) {
+            fg.gen_c_entry();
+        }
+    }
+}
+
+/// Whether d is a fero function with the C ABI (extern "C" fn with a body):
+/// its code gets a C entry (sym.c), which is its value.
+pub(crate) fn c_entry(d: Option<Mut<Def>>) -> bool {
+    match d {
+        Some(d) => d.is_c_entry(),
+        None => false,
+    }
+}
+
+/// The symbol of an #[asm] function.
+pub fn asm_sym(d: Mut<Def>) -> String {
+    crate::symbols::symbol(
+        "_fero_asm_",
+        d.name.as_str(),
+        crate::symbols::def_id(d).as_str(),
+    )
+}

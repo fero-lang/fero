@@ -1,0 +1,846 @@
+//! Dependencies, written as Cargo's and built from source as Go's modules:
+//! a crate's fero.toml lists them in [dependencies], each a local path or a
+//! git repository at a tag (or a commit, or its default branch):
+//!
+//!     [dependencies]
+//!     foo = { path = "../foo" }
+//!     bar = { git = "https://github.com/x/bar", tag = "v1.2.0" }
+//!
+//! The key is the name the crate uses (`use bar::...`); a dependency is a
+//! library crate (src/lib.fr), in a git repository the one at its root or
+//! the workspace member of that name. { workspace = true } takes the
+//! dependency from the workspace's [workspace.dependencies]. Two versions of
+//! one repository can both be in a program (as Cargo's): they are different
+//! crates (the second named bar@v1.3.0 in messages). The commit each git
+//! dependency resolved to is kept in fero.lock at the project's root (one
+//! for a whole workspace), so that a moved tag does not change a build;
+//! `fero update` resolves them again. Checkouts are shared by every project:
+//! one per repository and commit in the cache's pkg directory (or
+//! $FERO_PKG). git runs them (as for Go).
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
+    manifest::Dep,
+    project::{self, Member, Project, canonical},
+    resolve::CrateSpec,
+    util,
+};
+
+/// A git dependency's resolved commit (an entry of fero.lock).
+#[derive(Clone)]
+struct Locked {
+    url: String,
+    tag: String,
+    rev: String,
+    commit: String,
+}
+
+struct Graph {
+    // The dependencies loaded so far, a crate per directory (or checkout).
+    specs: Vec<Mut<CrateSpec>>,
+    by_dir: HashMap<String, String>,
+    names: HashMap<String, bool>,
+    // The members' directories and names.
+    members: HashMap<String, String>,
+    // The directories being loaded (a dependency cycle comes back to one).
+    stack: Vec<String>,
+    old: Vec<Locked>,
+    used: Vec<Locked>,
+    offline: bool,
+    // The packages loaded with a build script (members and dependencies).
+    scripts: Vec<Ref<Member>>,
+}
+
+// Which of a manifest's dependency tables (Graph::deps_list).
+const NORMAL: u8 = 0;
+const DEV: u8 = 1;
+const BUILD: u8 = 2;
+
+/// A package's build script (crate::buildscript): the package, and its
+/// [build-dependencies] loaded, as "alias=crate".
+pub struct Script {
+    pub member: Ref<Member>,
+    pub deps: Vec<String>,
+}
+
+/// The crates of a project: std, the dependencies of its members and the
+/// members' libraries and programs, each crate after those it uses (and,
+/// loaded for tests, the members' dev-dependencies).
+pub struct Loaded {
+    pub specs: Vec<Ref<CrateSpec>>,
+    // Each member's dev-dependencies (by directory), as "alias=crate";
+    // loaded for tests only.
+    dev: HashMap<String, Vec<String>>,
+    /// The build scripts of the packages loaded (each before those of
+    /// the packages that depend on it, as their crates come first; their
+    /// build-dependencies' crates are in specs).
+    pub scripts: Vec<Ref<Script>>,
+}
+
+impl Loaded {
+    /// The dev-dependencies of the member in dir, as "alias=crate" (none
+    /// unless loaded for tests).
+    pub fn dev_deps(&self, dir: &str) -> Vec<String> {
+        match self.dev.get(&dir.to_string()) {
+            Some(d) => d.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// std and the crates names reach (they too), each after those it
+    /// uses.
+    pub fn closure(&self, names: &Vec<String>) -> Vec<Ref<CrateSpec>> {
+        let mut want: HashMap<String, bool> = HashMap::new();
+        let mut work: Vec<String> = names.clone();
+        while let Some(n) = work.pop() {
+            if want.contains_key(&n) {
+                continue;
+            }
+            want.insert(n.clone(), true);
+            for s in self.specs.iter() {
+                if s.name != n {
+                    continue;
+                }
+                for d in s.deps.iter() {
+                    if let Some((_, c)) = d.split_once('=') {
+                        work.push(c.to_string());
+                    }
+                }
+            }
+        }
+        let mut out: Vec<Ref<CrateSpec>> = Vec::new();
+        for s in self.specs.iter() {
+            if s.name == "std" || want.contains_key(&s.name) {
+                out.push(*s);
+            }
+        }
+        out
+    }
+
+    /// The crates of the unit tests of crate name, the member in dir's
+    /// library or program: std, what it and its dev-dependencies reach,
+    /// and last it with them too, compiled with cfg(test). One its
+    /// dev-dependencies reach (as Cargo, a test helper depending back on
+    /// the package) is there as it is, and the one tested is a crate of
+    /// its own (NAME__test, shown as NAME): the package compiled twice.
+    pub fn test_program(&self, name: &str, dir: &str) -> Vec<Ref<CrateSpec>> {
+        let dev = self.dev_deps(dir);
+        if dev.len() == 0 {
+            return program(Ref::from_ref(self), name);
+        }
+        let mut dev_crates: Vec<String> = Vec::new();
+        for d in dev.iter() {
+            if let Some((_, c)) = d.split_once('=') {
+                dev_crates.push(c.to_string());
+            }
+        }
+        let back = self
+            .closure(&dev_crates)
+            .iter()
+            .any(|s: &Ref<CrateSpec>| -> bool { s.name == name });
+        let mut names = dev_crates.clone();
+        names.push(name.to_string());
+        let mut out: Vec<Ref<CrateSpec>> = Vec::new();
+        let mut tested: Option<Ref<CrateSpec>> = None;
+        for s in self.closure(&names).iter() {
+            if s.name == name {
+                tested = Some(*s);
+                if !back {
+                    continue;
+                }
+            }
+            out.push(*s);
+        }
+        if let Some(t) = tested {
+            let mut deps = t.deps.clone();
+            for d in dev.iter() {
+                if !deps.contains(d) {
+                    deps.push(d.clone());
+                }
+            }
+            let tname = if back {
+                format!("{}__test", name)
+            } else {
+                name.to_string()
+            };
+            crate::driver::copy_package(name, tname.as_str());
+            out.push(alloc(CrateSpec {
+                name: tname,
+                display: t.display.clone(),
+                fs_root: t.fs_root.clone(),
+                root: t.root.clone(),
+                deps,
+                dir: t.dir.clone(),
+            }));
+        }
+        out
+    }
+}
+
+/// The crates of the program of the crate at path (a crate's directory, or
+/// a directory in it, or a single .fr file), std first and the crate
+/// last, with every dependency fetched and fero.lock up to date.
+/// offline: only what fero.lock and the checkouts already have (fero lsp);
+/// update: every git dependency resolved again (fero update).
+pub fn load_graph(path: &str, offline: bool, update: bool) -> Result<Vec<Ref<CrateSpec>>, String> {
+    if !std::path::Path::new(path).is_dir() {
+        let mut specs: Vec<Ref<CrateSpec>> = Vec::new();
+        specs.push(crate::driver::std_crate());
+        specs.push(crate::driver::load_crate(path)?);
+        return Ok(specs);
+    }
+    let p = project::find(path)?;
+    if p.selected.len() != 1 {
+        return Err(
+            format!("{}: the root of a workspace: name one of its members ({})", path, member_names(p)),
+        );
+    }
+    let l = load_project(p, offline, update, false)?;
+    Ok(program(l, p.selected[0].default_target().krate.as_str()))
+}
+
+/// The members' names, for messages.
+pub fn member_names(p: Ref<Project>) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for m in p.members.iter() {
+        names.push(m.manifest.name.clone());
+    }
+    names.join(", ")
+}
+
+/// Loads every crate of project p (see load_graph); with dev, for tests,
+/// the members' dev-dependencies too (else they are neither read nor
+/// fetched, and fero.lock keeps what it has for them).
+pub fn load_project(
+    p: Ref<Project>,
+    offline: bool,
+    update: bool,
+    dev: bool,
+) -> Result<Ref<Loaded>, String> {
+    let lock = util::path_join(p.root.as_str(), "fero.lock");
+    let lock_text = match std::fs::read_to_string(lock.as_str()) {
+        Ok(t) => t,
+        Err(_) => String::new(),
+    };
+    // A changed fero.lock is a different build (see cache::lookup).
+    if lock_text.len() > 0 {
+        crate::cache::note(lock.as_str(), &lock_text);
+    }
+    let old = if update {
+        Vec::new()
+    } else {
+        parse_lock(lock_text.as_str(), lock.as_str())?
+    };
+    let mut g = Graph {
+        specs: Vec::new(),
+        by_dir: HashMap::new(),
+        names: HashMap::new(),
+        members: HashMap::new(),
+        stack: Vec::new(),
+        old,
+        used: Vec::new(),
+        offline,
+        scripts: Vec::new(),
+    };
+    g.names.insert("std".to_string(), true);
+    for m in p.members.iter() {
+        // (Its targets' crates, and the copies their unit tests may make:
+        // Loaded::test_program.)
+        for t in m.targets().iter() {
+            g.names.insert(t.krate.clone(), true);
+            g.names.insert(format!("{}__test", t.krate), true);
+        }
+        g.members.insert(m.dir.clone(), m.name.clone());
+    }
+    for m in p.members.iter() {
+        // Its library (unless another member's dependency loaded it), then
+        // its programs: the package's dependencies, and its library under
+        // the package's name (docs/packages.md).
+        let existing = g.by_dir.get(&m.dir).cloned();
+        let deps = if let Some(n) = existing {
+            let mut d: Vec<String> = Vec::new();
+            for s in g.specs.iter() {
+                if s.name == n {
+                    d = s.deps.clone();
+                }
+            }
+            d
+        } else {
+            g.by_dir.insert(m.dir.clone(), m.name.clone());
+            g.stack.push(m.dir.clone());
+            let d = g.deps_of(m.dir.as_str())?;
+            g.stack.pop();
+            if m.build {
+                g.scripts.push(*m);
+            }
+            if m.has_lib() {
+                let mut spec = spec_of(*m);
+                spec.deps = d.clone();
+                g.specs.push(spec);
+            }
+            d
+        };
+        for b in m.bins.iter() {
+            let mut bd = deps.clone();
+            if m.has_lib() {
+                bd.push(format!("{}={}", m.name, m.name));
+            }
+            crate::driver::note_package(b.krate.as_str(), *m);
+            g.specs.push(alloc_mut(CrateSpec {
+                name: b.krate.clone(),
+                display: b.name.replace("-", "_"),
+                fs_root: m.dir.clone(),
+                root: b.root.clone(),
+                deps: bd,
+                dir: m.dir.clone(),
+            }));
+        }
+    }
+    // (After every member: a dev-dependency may depend on its package's
+    // library, loaded by then.)
+    let mut dev_map: HashMap<String, Vec<String>> = HashMap::new();
+    if dev {
+        for m in p.members.iter() {
+            let d = g.deps_list(m.dir.as_str(), DEV)?;
+            // (A dev-dependency named as a dependency is that one.)
+            let normal = g.deps_list_loaded(m.dir.as_str());
+            let mut out: Vec<String> = Vec::new();
+            for x in d.iter() {
+                let alias = x
+                    .split_once('=')
+                    .map(|(a, _)| a.to_string())
+                    .unwrap_or(String::new());
+                let alias_eq = format!("{}=", alias);
+                match normal
+                    .iter()
+                    .find(|n: &&String| -> bool { n.starts_with(alias_eq.as_str()) })
+                {
+                    Some(n) if *n != *x => {
+                        return Err(
+                            format!("{}: dev-dependency {} is another package than dependency {}", m.dir, alias, alias),
+                        );
+                    }
+                    Some(_) => {}
+                    None => out.push(x.clone()),
+                }
+            }
+            dev_map.insert(m.dir.clone(), out);
+        }
+    }
+    // The build scripts' [build-dependencies] (which may have scripts
+    // too: those come after, and run first, crate::buildscript).
+    let mut scripts: Vec<Ref<Script>> = Vec::new();
+    for si in 0..g.scripts.len() {
+        let m = g.scripts[si];
+        let d = g.deps_list(m.dir.as_str(), BUILD)?;
+        scripts.push(alloc(Script { member: m, deps: d }));
+    }
+    if !offline {
+        // (Without the dev-dependencies, what fero.lock has for them
+        // stays: a build does not drop what a test locked.)
+        let mut lock_used = g.used.clone();
+        if !dev && !update {
+            for o in g.old.iter() {
+                let known = lock_used.iter().any(|u: &Locked| -> bool {
+                    u.url == o.url && u.tag == o.tag && u.rev == o.rev
+                });
+                if !known {
+                    lock_used.push(o.clone());
+                }
+            }
+        }
+        let text = render_lock(&lock_used);
+        if text != lock_text && (g.used.len() > 0 || lock_text.len() > 0) {
+            if let Err(e) = std::fs::write(lock.as_str(), text.as_bytes()) {
+                return Err(format!("{}: {}", lock, e));
+            }
+            crate::cache::note(lock.as_str(), &text);
+        }
+    }
+    let mut specs: Vec<Ref<CrateSpec>> = Vec::new();
+    // (std's own project, lib/std, is std: not loaded twice, and the same
+    // spec as std's when it is that std, so its code is the same: symbols
+    // are named by where things are in it, and the build cache keeps one.)
+    let std = crate::driver::std_crate();
+    let canon = |p: &str| -> String {
+        match std::fs::canonicalize(p) {
+            Ok(c) => c.to_str().unwrap_or(p).to_string(),
+            Err(_) => p.to_string(),
+        }
+    };
+    let mut own_std = false;
+    for sp in g.specs.iter() {
+        if sp.name == "std" {
+            own_std = true;
+            if canon(sp.fs_root.as_str()) == canon(std.fs_root.as_str()) {
+                specs.push(std);
+                continue;
+            }
+        }
+        specs.push((*sp).as_ref());
+    }
+    if !own_std {
+        specs.insert(0, std);
+    }
+    let l = alloc(Loaded {
+        specs,
+        dev: dev_map,
+        scripts,
+    });
+    // The packages' build scripts, before any of their crates is read
+    // (offline, as the language server loads: what they made before).
+    if offline {
+        crate::buildscript::use_existing(l);
+    } else if !update {
+        crate::buildscript::run_all(l)?;
+    }
+    Ok(l)
+}
+
+/// The crates the program of crate name (a member's library or program)
+/// needs: std, the crates it reaches and it last.
+pub fn program(l: Ref<Loaded>, name0: &str) -> Vec<Ref<CrateSpec>> {
+    let name = name0.to_string();
+    let mut want: HashMap<String, bool> = HashMap::new();
+    let mut work: Vec<String> = Vec::new();
+    work.push(name.clone());
+    while let Some(n) = work.pop() {
+        if want.contains_key(&n) {
+            continue;
+        }
+        want.insert(n.clone(), true);
+        for s in l.specs.iter() {
+            if s.name != n {
+                continue;
+            }
+            for d in s.deps.iter() {
+                if let Some((_, c)) = d.split_once('=') {
+                    work.push(c.to_string());
+                }
+            }
+        }
+    }
+    let mut out: Vec<Ref<CrateSpec>> = Vec::new();
+    let mut last: Option<Ref<CrateSpec>> = None;
+    for s in l.specs.iter() {
+        if s.name == "std" {
+            out.push(*s);
+            continue;
+        }
+        if !want.contains_key(&s.name) {
+            continue;
+        }
+        if s.name == name {
+            last = Some(*s);
+        } else {
+            out.push(*s);
+        }
+    }
+    if let Some(s) = last {
+        out.push(s);
+    }
+    out
+}
+
+// A package's library crate.
+fn spec_of(m: Ref<Member>) -> Mut<CrateSpec> {
+    crate::driver::note_package(m.name.as_str(), m);
+    alloc_mut(CrateSpec {
+        name: m.name.clone(),
+        display: m.name.clone(),
+        fs_root: m.dir.clone(),
+        root: m.lib.clone(),
+        deps: Vec::new(),
+        dir: m.dir.clone(),
+    })
+}
+
+impl Graph {
+    /// The dependencies of the crate in dir, as "alias=crate" (see
+    /// resolve::resolve).
+    fn deps_of(&mut self, dir: &str) -> Result<Vec<String>, String> {
+        self.deps_list(dir, NORMAL)
+    }
+
+    /// The crate in dir's [dependencies], [dev-dependencies] or
+    /// [build-dependencies] (which), loaded, as "alias=crate".
+    fn deps_list(&mut self, dir: &str, which: u8) -> Result<Vec<String>, String> {
+        let m = match crate::manifest::load(dir)? {
+            Some(m) => m,
+            None => return Ok(Vec::new()),
+        };
+        let mut out: Vec<String> = Vec::new();
+        let list = match which {
+            DEV => m.dev_deps.clone(),
+            BUILD => m.build_deps.clone(),
+            _ => m.deps.clone(),
+        };
+        for dd in list.iter() {
+            let d = if dd.workspace {
+                inherited(dir, *dd)?
+            } else {
+                *dd
+            };
+            let c = self.package(dir, d)?;
+            out.push(format!("{}={}", d.alias.replace("-", "_"), c));
+        }
+        Ok(out)
+    }
+
+    /// The member in dir's dependencies as its crates have them (its
+    /// library's, else a program's).
+    fn deps_list_loaded(&self, dir: &str) -> Vec<String> {
+        for s in self.specs.iter() {
+            if s.dir == dir {
+                return s.deps.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    /// The crate of dependency d of the crate in dir (loaded once per
+    /// directory or checkout).
+    fn package(&mut self, dir: &str, d: Ref<Dep>) -> Result<String, String> {
+        let pdir = if d.path.len() > 0 {
+            let p = if is_absolute(d.path.as_str()) {
+                d.path.clone()
+            } else {
+                util::path_join(dir, d.path.as_str())
+            };
+            match canonical(p.as_str()) {
+                Ok(c) => c,
+                Err(_) => {
+                    return Err(format!("{}: dependency {}: no directory {}", dir, d.alias, p));
+                }
+            }
+        } else {
+            project::package_in(self.checkout(d)?.as_str(), d.alias.as_str())?
+        };
+        if let Some(c) = self.by_dir.get(&pdir) {
+            if self.stack.contains(&pdir) {
+                return Err(format!("{}: a dependency cycle reaches this crate again", pdir));
+            }
+            return Ok(c.clone());
+        }
+        let mem = project::crate_at(pdir.as_str())?;
+        if !mem.has_lib() {
+            return Err(
+                format!("{}: dependency {} is not a library (no src/lib.fr)", pdir, d.alias),
+            );
+        }
+        let mut spec = spec_of(mem);
+        // A member of the project keeps its name; a name another crate has
+        // (another version of it) becomes name@version.
+        let mut name = spec.name.clone();
+        if let Some(n) = self.members.get(&pdir) {
+            name = n.clone();
+        } else if self.names.contains_key(&name) {
+            let label = if d.tag.len() > 0 {
+                d.tag.clone()
+            } else if d.rev.len() > 0 {
+                d.rev[0..d.rev.len().min(12)].to_string()
+            } else {
+                "path".to_string()
+            };
+            name = format!("{}@{}", spec.name, label);
+            let mut k = 2;
+            while self.names.contains_key(&name) {
+                name = format!("{}@{}-{}", spec.name, label, k);
+                k += 1;
+            }
+        }
+        self.names.insert(name.clone(), true);
+        spec.name = name.clone();
+        spec.display = name.clone();
+        self.by_dir.insert(pdir.clone(), name.clone());
+        self.stack.push(pdir.clone());
+        spec.deps = self.deps_of(pdir.as_str())?;
+        self.stack.pop();
+        self.specs.push(spec);
+        if mem.build {
+            self.scripts.push(mem);
+        }
+        Ok(name)
+    }
+
+    /// The checkout of git dependency d (fetched if missing).
+    fn checkout(&mut self, d: Ref<Dep>) -> Result<String, String> {
+        let commit = self.commit_of(d)?;
+        let base = match crate::cache::pkg_dir() {
+            Some(b) => b,
+            None => return Err("no directory for dependencies (set FERO_PKG)".to_string()),
+        };
+        let repo = util::path_join(
+            base.as_str(),
+            format!("git/{}", short_hash(d.git.as_str())).as_str(),
+        );
+        let dir = util::path_join(repo.as_str(), commit.as_str());
+        let ok = util::path_join(dir.as_str(), ".fero-ok");
+        if std::path::Path::new(ok.as_str()).exists() {
+            return Ok(canonical(dir.as_str())?);
+        }
+        if self.offline {
+            return Err(format!("{} {}: not fetched yet (run fero build)", d.git, describe(d)));
+        }
+        eprintln!("fero: fetching {} {}", d.git, describe(d));
+        let tmp = format!("{}.tmp{}", dir, std::process::id());
+        let _ = std::fs::remove_dir_all(tmp.as_str());
+        if let Err(e) = std::fs::create_dir_all(tmp.as_str()) {
+            return Err(format!("{}: {}", tmp, e));
+        }
+        git(&["init", "-q", tmp.as_str()])?;
+        // The commit alone; servers that refuse that send everything.
+        if git(&[
+            "-C",
+            tmp.as_str(),
+            "fetch",
+            "-q",
+            "--depth",
+            "1",
+            d.git.as_str(),
+            commit.as_str(),
+        ])
+        .is_err()
+        {
+            git(&[
+                "-C",
+                tmp.as_str(),
+                "fetch",
+                "-q",
+                d.git.as_str(),
+                "+refs/heads/*:refs/remotes/origin/*",
+                "+refs/tags/*:refs/tags/*",
+            ])?;
+        }
+        git(&[
+            "-C",
+            tmp.as_str(),
+            "-c",
+            "advice.detachedHead=false",
+            "checkout",
+            "-q",
+            commit.as_str(),
+        ])?;
+        if let Err(e) = std::fs::write(
+            util::path_join(tmp.as_str(), ".fero-ok").as_str(),
+            commit.as_bytes(),
+        ) {
+            return Err(format!("{}: {}", tmp, e));
+        }
+        // Another fero may have fetched it meanwhile.
+        if std::fs::rename(tmp.as_str(), dir.as_str()).is_err() {
+            let _ = std::fs::remove_dir_all(tmp.as_str());
+            if !std::path::Path::new(ok.as_str()).exists() {
+                return Err(format!("{}: cannot move the checkout there", dir));
+            }
+        }
+        Ok(canonical(dir.as_str())?)
+    }
+
+    /// The commit git dependency d stands for: fero.lock's, else its rev,
+    /// else what its tag (or the default branch) names now.
+    fn commit_of(&mut self, d: Ref<Dep>) -> Result<String, String> {
+        for l in self.used.iter() {
+            if l.url == d.git && l.tag == d.tag && l.rev == d.rev {
+                return Ok(l.commit.clone());
+            }
+        }
+        let mut commit = String::new();
+        for l in self.old.iter() {
+            if l.url == d.git && l.tag == d.tag && l.rev == d.rev {
+                commit = l.commit.clone();
+            }
+        }
+        if commit.len() == 0 {
+            if d.rev.len() > 0 {
+                if d.rev.len() != 40 || !d.rev.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(
+                        format!("{}: rev {} must be a full commit hash (40 hex digits)", d.git, util::quote(d.rev.as_str())),
+                    );
+                }
+                commit = d.rev.to_lowercase();
+            } else if self.offline {
+                return Err(
+                    format!("{} {}: not in fero.lock (run fero build)", d.git, describe(d)),
+                );
+            } else {
+                commit = remote_commit(d)?;
+            }
+        }
+        self.used.push(Locked {
+            url: d.git.clone(),
+            tag: d.tag.clone(),
+            rev: d.rev.clone(),
+            commit: commit.clone(),
+        });
+        Ok(commit)
+    }
+}
+
+fn describe(d: Ref<Dep>) -> String {
+    if d.tag.len() > 0 {
+        format!("tag {}", d.tag)
+    } else if d.rev.len() > 0 {
+        format!("rev {}", d.rev)
+    } else {
+        "(default branch)".to_string()
+    }
+}
+
+// What d's tag (or the remote's HEAD) names now: the commit, an annotated
+// tag peeled.
+fn remote_commit(d: Ref<Dep>) -> Result<String, String> {
+    let out = if d.tag.len() > 0 {
+        let r = format!("refs/tags/{}", d.tag);
+        let peeled = format!("refs/tags/{}^{{}}", d.tag);
+        git(&["ls-remote", d.git.as_str(), r.as_str(), peeled.as_str()])?
+    } else {
+        git(&["ls-remote", d.git.as_str(), "HEAD"])?
+    };
+    let mut commit = String::new();
+    for line in out.lines() {
+        let (sha, name) = match line.split_once('\t') {
+            Some(p) => p,
+            None => continue,
+        };
+        // The peeled line (the commit of an annotated tag) wins.
+        if commit.len() == 0 || name.ends_with("^{}") {
+            commit = sha.to_string();
+        }
+    }
+    if commit.len() == 0 {
+        return Err(format!("{}: no {}", d.git, describe(d)));
+    }
+    Ok(commit)
+}
+
+// Runs git (no prompts: a build must not wait for a password); its output.
+fn git(args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    for a in args.iter() {
+        cmd.arg(*a);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    let res = std::task::block_on(async { cmd.output().await });
+    match res {
+        Ok(o) => {
+            if o.status.success() {
+                return Ok(String::from_utf8_lossy(o.stdout.as_slice()).into_owned());
+            }
+            let msg = String::from_utf8_lossy(o.stderr.as_slice()).into_owned();
+            Err(format!("git {}: {}", args.join(" "), msg.trim()))
+        }
+        Err(e) => Err(format!("git: {} (dependencies from git need git installed)", e)),
+    }
+}
+
+// fero.lock: [[git]] tables of url, tag, rev and commit.
+fn parse_lock(text: &str, file: &str) -> Result<Vec<Locked>, String> {
+    let mut out: Vec<Locked> = Vec::new();
+    let t = match crate::toml::parse(text) {
+        Ok(t) => t,
+        Err(e) => return Err(format!("{}: {} (fero update writes it again)", file, e)),
+    };
+    if let Some(crate::toml::Value::Array(a)) = t.get("git") {
+        for v in a.iter() {
+            if let crate::toml::Value::Table(g) = v {
+                let l = Locked {
+                    url: str_or_empty(g.r(), "url"),
+                    tag: str_or_empty(g.r(), "tag"),
+                    rev: str_or_empty(g.r(), "rev"),
+                    commit: str_or_empty(g.r(), "commit"),
+                };
+                if l.url.len() > 0 && l.commit.len() > 0 {
+                    out.push(l);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// The string at k in g ("" if none).
+fn str_or_empty(g: &crate::toml::Table, k: &str) -> String {
+    match g.str(k) {
+        Some(s) => s.to_string(),
+        None => String::new(),
+    }
+}
+
+// d ({ workspace = true } in the crate in dir) as the workspace declares
+// it, a path relative to the workspace's root.
+fn inherited(dir: &str, d: Ref<Dep>) -> Result<Ref<Dep>, String> {
+    let (root, rm, w) = match project::workspace_of(dir)? {
+        Some(x) => x,
+        None => {
+            return Err(
+                format!("{}: dependency {}: {{ workspace = true }} outside a workspace", dir, d.alias),
+            );
+        }
+    };
+    for wd in w.deps.iter() {
+        if wd.alias != d.alias {
+            continue;
+        }
+        let path = if wd.path.len() > 0 && !is_absolute(wd.path.as_str()) {
+            util::path_join(root.as_str(), wd.path.as_str())
+        } else {
+            wd.path.clone()
+        };
+        return Ok(alloc(Dep {
+            alias: d.alias.clone(),
+            path,
+            git: wd.git.clone(),
+            tag: wd.tag.clone(),
+            rev: wd.rev.clone(),
+            workspace: false,
+        }));
+    }
+    Err(format!("{}: dependency {}: not in [workspace.dependencies] of {}", dir, d.alias, rm.file))
+}
+
+fn render_lock(used: &Vec<Locked>) -> String {
+    let mut ls: Vec<Locked> = used.clone();
+    ls.sort_by(|a, b| {
+        if a.url != b.url {
+            return a.url.cmp(&b.url);
+        }
+        if a.tag != b.tag {
+            return a.tag.cmp(&b.tag);
+        }
+        a.rev.cmp(&b.rev)
+    });
+    let mut s = "# The commits of the git dependencies (written by fero: keep it with the code;\n# fero update resolves them again).\n".to_string();
+    for l in ls.iter() {
+        s.push_str(format!("\n[[git]]\nurl = {}\n", crate::toml::quote(l.url.as_str())).as_str());
+        if l.tag.len() > 0 {
+            s.push_str(format!("tag = {}\n", crate::toml::quote(l.tag.as_str())).as_str());
+        }
+        if l.rev.len() > 0 {
+            s.push_str(format!("rev = {}\n", crate::toml::quote(l.rev.as_str())).as_str());
+        }
+        s.push_str(format!("commit = {}\n", crate::toml::quote(l.commit.as_str())).as_str());
+    }
+    s
+}
+
+fn is_absolute(p: &str) -> bool {
+    p.starts_with("/")
+        || p.len() > 2
+            && p.as_bytes()[1] == b':'
+            && (p.as_bytes()[2] == b'/' || p.as_bytes()[2] == b'\\')
+}
+
+// A directory name for a repository URL: 16 hex digits of its SHA-256.
+fn short_hash(url: &str) -> String {
+    let d = crate::sha256::sum(url.as_bytes());
+    let digits = "0123456789abcdef".as_bytes();
+    let mut s = String::new();
+    for i in 0..8 {
+        s.push(digits[(d[i] >> 4) as usize] as char);
+        s.push(digits[(d[i] & 15) as usize] as char);
+    }
+    s
+}

@@ -1,0 +1,498 @@
+//! Calls through closure values the function itself made, as Go's
+//! devirtualization of the closures it can see: the called place has one
+//! assignment that can reach it (followed through copies, struct and tuple
+//! fields and references to locals), which made a closure, so the call runs
+//! that closure's body and the inliner may copy it (Filter::next's
+//! (self.pred)(&x) once count and next are inlined into the function that
+//! made the closure, which Rust gets from monomorphized closure types).
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref},
+    mir::{visit::Visitor, *},
+    resolve,
+    types::{self, Type},
+};
+
+/// A call through a closure value whose closure is known: the block ending
+/// with the call, the closure's function and where its captures are in the
+/// caller (what the closure's (*env).k is).
+pub struct Known {
+    pub block: usize,
+    pub closure: Mut<Func>,
+    pub env: Vec<Place>,
+}
+
+// A local and the fields below it.
+#[derive(Clone)]
+struct Path {
+    local: usize,
+    fields: Vec<usize>,
+}
+
+// A write to a local or below it: the fields down to it, whether more
+// projections follow (an element, a variant: below those fields), and the
+// statement (block, index; -1: a call's result, -2: a Box).
+struct Write {
+    fields: Vec<usize>,
+    deeper: bool,
+    block: usize,
+    stmt: i64,
+}
+
+struct Facts {
+    f: Mut<Func>,
+    writes: Vec<Vec<Write>>,
+    // Locals holding a reference to a path (assigned once).
+    alias: HashMap<usize, Path>,
+    // Per local: the paths whose address is used other than through
+    // aliases.
+    exposed: Vec<Vec<Vec<usize>>>,
+    // Blocks that may run again (in a cycle).
+    cyclic: Vec<bool>,
+}
+
+// Whether one of two field paths is a prefix of the other.
+fn overlap(a: &Vec<usize>, b: &Vec<usize>) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+impl Facts {
+    // The path of place p and the projections after its fields (through an
+    // alias for a dereference of one), or none (through another pointer).
+    fn norm(&self, p: &Place) -> Option<(Path, usize)> {
+        let mut path = Path {
+            local: p.local,
+            fields: Vec::new(),
+        };
+        let mut i = 0;
+        if p.proj.len() > 0 && p.proj[0].kind == P_DEREF {
+            match self.alias.get(&p.local) {
+                Some(a) => {
+                    path = a.clone();
+                    i = 1;
+                }
+                None => return None,
+            }
+        }
+        while i < p.proj.len() && p.proj[i].kind == P_FIELD {
+            path.fields.push(p.proj[i].field);
+            i += 1;
+        }
+        Some((path, p.proj.len() - i))
+    }
+
+    fn write(&mut self, p: &Place, block: usize, stmt: i64) {
+        if let Some((path, rest)) = self.norm(p) {
+            self.writes[path.local].push(Write {
+                fields: path.fields,
+                deeper: rest > 0,
+                block,
+                stmt,
+            });
+        }
+    }
+
+    fn expose(&mut self, p: &Place) {
+        match self.norm(p) {
+            Some((path, _)) => self.exposed[path.local].push(path.fields),
+            None => {}
+        }
+    }
+
+    // An operand read: a whole alias used as a value exposes its path.
+    fn use_op(&mut self, o: &Operand) {
+        if o.is_place() && o.place().proj.len() == 0 {
+            if let Some(a) = self.alias.get(&o.place().local) {
+                let a = a.clone();
+                self.exposed[a.local].push(a.fields);
+            }
+        }
+    }
+
+    // The aliases: a local assigned once, to a reference to a path or a
+    // copy of an alias.
+    fn find_aliases(&mut self, counts: &Vec<usize>) {
+        let f = self.f;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in f.blocks.iter() {
+                for s in b.stmts.iter() {
+                    if let Stmt::Assign { place, rv } = s {
+                        if place.proj.len() > 0
+                            || counts[place.local] != 1
+                            || place.local <= f.nargs
+                            || self.alias.contains_key(&place.local)
+                        {
+                            continue;
+                        }
+                        let target = match rv {
+                            Rvalue::Ref { place: q, .. } => match self.norm(q) {
+                                Some((path, 0)) => Some(path),
+                                _ => None,
+                            },
+                            Rvalue::Use(o) => {
+                                if o.is_place() && o.place().proj.len() == 0 {
+                                    match self.alias.get(&o.place().local) {
+                                        Some(a) => Some(a.clone()),
+                                        None => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(t) = target {
+                            self.alias.insert(place.local, t);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan(&mut self) {
+        let f = self.f;
+        for bi in 0..f.blocks.len() {
+            let b = f.blocks[bi];
+            for si in 0..b.stmts.len() {
+                match &b.stmts[si] {
+                    Stmt::Assign { place, rv } => {
+                        self.write(place, bi, si as i64);
+                        match rv {
+                            Rvalue::Ref { place: q, .. } => {
+                                // (An alias's own reference is followed.)
+                                let own =
+                                    place.proj.len() == 0 && self.alias.contains_key(&place.local);
+                                if !own {
+                                    self.expose(q);
+                                }
+                            }
+                            Rvalue::Use(o) => {
+                                let own =
+                                    place.proj.len() == 0 && self.alias.contains_key(&place.local);
+                                if !own {
+                                    self.use_op(o);
+                                }
+                            }
+                            Rvalue::Bin { x, y, .. } => {
+                                self.use_op(x);
+                                self.use_op(y);
+                            }
+                            Rvalue::Un { x, .. } => self.use_op(x),
+                            Rvalue::Cast { x, .. } => self.use_op(x),
+                            Rvalue::Aggregate { ops, .. } => {
+                                for o in ops.iter() {
+                                    self.use_op(o);
+                                }
+                            }
+                            Rvalue::Unsize { x, .. } => self.use_op(x),
+                            Rvalue::MakeDyn { x, .. } => self.use_op(x),
+                            _ => {}
+                        }
+                    }
+                    Stmt::SetDiscr { place, .. } => self.write(place, bi, si as i64),
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Term::Call {
+                    fn_op, args, dest, ..
+                } => {
+                    self.use_op(fn_op);
+                    for o in args.iter() {
+                        self.use_op(o);
+                    }
+                    self.write(dest, bi, -1);
+                }
+                Term::Switch { x, .. } => self.use_op(x),
+                Term::Assert { cond, bounds, .. } => {
+                    self.use_op(cond);
+                    if let Some((len, index)) = bounds {
+                        self.use_op(len);
+                        self.use_op(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // The closure (its function, the aggregate's operands and block) the
+    // value at path p can only be.
+    fn resolve(&self, p: &Path, depth: usize) -> Option<(Mut<Func>, Vec<Operand>, usize)> {
+        if depth > 16 || p.local <= self.f.nargs {
+            return None;
+        }
+        for e in self.exposed[p.local].iter() {
+            if overlap(e, &p.fields) {
+                return None;
+            }
+        }
+        let mut found: Option<&Write> = None;
+        for w in self.writes[p.local].iter() {
+            if overlap(&w.fields, &p.fields) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(w);
+            }
+        }
+        let w = found?;
+        if w.deeper || w.stmt < 0 || w.fields.len() > p.fields.len() {
+            return None;
+        }
+        let rv = match &self.f.blocks[w.block].stmts[w.stmt as usize] {
+            Stmt::Assign { rv, .. } => rv,
+            _ => return None,
+        };
+        let k = w.fields.len();
+        match rv {
+            Rvalue::Aggregate {
+                kind,
+                ty,
+                ops,
+                closure,
+                ..
+            } => {
+                if k == p.fields.len() {
+                    if *kind == AGG_CLOSURE {
+                        if let Some(cf) = closure {
+                            return Some((*cf, ops.clone(), w.block));
+                        }
+                    }
+                    return None;
+                }
+                if *kind == AGG_ADT && !is_struct(*ty) {
+                    return None;
+                }
+                if *kind != AGG_ADT && *kind != AGG_TUPLE {
+                    return None;
+                }
+                let fi = p.fields[k];
+                if fi >= ops.len() {
+                    return None;
+                }
+                self.follow(&ops[fi], &p.fields[k + 1..].to_vec(), depth)
+            }
+            Rvalue::Use(o) => self.follow(o, &p.fields[k..].to_vec(), depth),
+            _ => None,
+        }
+    }
+
+    fn follow(
+        &self,
+        o: &Operand,
+        more: &Vec<usize>,
+        depth: usize,
+    ) -> Option<(Mut<Func>, Vec<Operand>, usize)> {
+        if !o.is_place() {
+            return None;
+        }
+        let (mut path, rest) = self.norm(o.place())?;
+        if rest > 0 {
+            return None;
+        }
+        for x in more.iter() {
+            path.fields.push(*x);
+        }
+        self.resolve(&path, depth + 1)
+    }
+
+    // Where a capture of the closure is when it is called: a cell made
+    // once (a Box in a block that runs at most once), or the caller's own
+    // environment (the caller a closure too).
+    fn capture(&self, o: &Operand) -> Option<Place> {
+        if !o.is_place() {
+            return None;
+        }
+        let p = o.place();
+        if p.proj.len() == 0 {
+            if p.local <= self.f.nargs {
+                return None;
+            }
+            // The local's heap cell (a Box), or its address (&x, as
+            // closures capture), made once.
+            let ws = &self.writes[p.local];
+            if ws.len() == 1 && !ws[0].deeper && ws[0].fields.len() == 0 {
+                // A closure value's environment (crate::mir::mono): the same on
+                // every way round a loop.
+                if ws[0].stmt >= 0 {
+                    if let Stmt::Assign { rv, .. } =
+                        &self.f.blocks[ws[0].block].stmts[ws[0].stmt as usize]
+                    {
+                        if let Rvalue::Cast { kind, .. } = rv {
+                            if *kind == CAST_FN_ENV {
+                                return Some(p.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if ws.len() != 1 || ws[0].deeper || ws[0].fields.len() > 0 || self.cyclic[ws[0].block] {
+                return None;
+            }
+            if ws[0].stmt == -2 {
+                return Some(p.clone());
+            }
+            if ws[0].stmt >= 0 {
+                if let Stmt::Assign { rv, .. } =
+                    &self.f.blocks[ws[0].block].stmts[ws[0].stmt as usize]
+                {
+                    if let Rvalue::Ref { place, .. } = rv {
+                        if place.proj.len() == 0 {
+                            return Some(p.clone());
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        if self.f.closure
+            && p.local == 1
+            && p.proj.len() == 2
+            && p.proj[0].kind == P_DEREF
+            && p.proj[1].kind == P_FIELD
+            && self.writes[1].len() == 0
+        {
+            return Some(p.clone());
+        }
+        None
+    }
+}
+
+fn is_struct(t: Ref<Type>) -> bool {
+    t.kind == types::K_ADT && t.d().kind == resolve::DEF_STRUCT
+}
+
+// Whether the closure's body uses its environment only as (*env).k.
+struct EnvUses {
+    ok: bool,
+}
+
+impl visit::Visitor for EnvUses {
+    fn place(&mut self, p: &Place, how: visit::Access) {
+        if p.local == 1
+            && !(p.proj.len() >= 2 && p.proj[0].kind == P_DEREF && p.proj[1].kind == P_FIELD)
+        {
+            self.ok = false;
+        }
+    }
+}
+
+fn env_fields_only(cf: Mut<Func>) -> bool {
+    let mut v = EnvUses { ok: true };
+    for b in cf.blocks.iter() {
+        for s in b.stmts.iter() {
+            visit::walk_stmt(&mut v, s);
+        }
+        visit::walk_term(&mut v, &b.term);
+    }
+    v.ok
+}
+
+// Whether the closure's types mean the same in the caller: it was made in
+// the same generic scope, or mentions no generic parameters.
+fn same_scope(caller: Mut<Func>, cf: Mut<Func>) -> bool {
+    let same = match (caller.owner, cf.owner) {
+        (Some(a), Some(b)) => a.id == b.id,
+        _ => false,
+    };
+    if same {
+        return true;
+    }
+    for l in cf.locals.iter() {
+        if types::lower::mentions(l.ty, types::K_PARAM, false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The calls of f through closure values whose closure is known, with
+/// where each closure's captures are; ok says which closures may be
+/// copied.
+pub fn known_calls<F: FnMut(Mut<Func>) -> bool>(f: Mut<Func>, mut ok: F) -> Vec<Known> {
+    let mut out: Vec<Known> = Vec::new();
+    let mut any = false;
+    for b in f.blocks.iter() {
+        if let Term::Call { fn_op, .. } = &b.term {
+            if fn_op.is_place() {
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return out;
+    }
+    let n = f.locals.len();
+    let mut counts: Vec<usize> = Vec::new();
+    counts.resize(n, 0);
+    for b in f.blocks.iter() {
+        for s in b.stmts.iter() {
+            match s {
+                Stmt::Assign { place, .. } => counts[place.local] += 1,
+                Stmt::SetDiscr { place, .. } => counts[place.local] += 1,
+                _ => {}
+            }
+        }
+        if let Term::Call { dest, .. } = &b.term {
+            counts[dest.local] += 1;
+        }
+    }
+    let mut facts = Facts {
+        f,
+        writes: Vec::new(),
+        alias: HashMap::new(),
+        exposed: Vec::new(),
+        cyclic: crate::mir::cfg::loop_blocks(f),
+    };
+    for _ in 0..n {
+        facts.writes.push(Vec::new());
+        facts.exposed.push(Vec::new());
+    }
+    facts.find_aliases(&counts);
+    facts.scan();
+    for bi in 0..f.blocks.len() {
+        if let Term::Call { fn_op, .. } = &f.blocks[bi].term {
+            if fn_op.is_place() {
+                if let Some((path, 0)) = facts.norm(fn_op.place()) {
+                    if let Some((cf, ops, _)) = facts.resolve(&path, 0) {
+                        if !cf.is_same(f) && ok(cf) && same_scope(f, cf) && env_fields_only(cf) {
+                            // (The environment's address: the captures are its
+                            // fields after the dictionary's.)
+                            let mut env: Vec<Place> = Vec::new();
+                            let mut whole = false;
+                            if ops.len() == 1 {
+                                if let Some(p) = facts.capture(&ops[0]) {
+                                    for k in 0..cf.captures.len() {
+                                        env.push(p.clone().deref().field(k + 1));
+                                    }
+                                    whole = true;
+                                }
+                            }
+                            if whole {
+                                out.push(Known {
+                                    block: bi,
+                                    closure: cf,
+                                    env,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

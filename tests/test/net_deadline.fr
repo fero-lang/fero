@@ -1,0 +1,350 @@
+// Timeouts on network operations (std::time::timeout, timeout_at; as
+// tokio): a timeout on each read starts anew where one on the whole
+// exchange (a deadline) does not move; a waiting read ended by a deadline
+// moved nearer, by another task, or by its task aborted, the stream
+// usable after; a deadline already passed; timeouts on connect and on a
+// write that cannot go on; a line read within a time through any reader.
+//
+// (From tests/run/net_deadline.fr, whose Go-style deadlines set on the
+// stream (set_deadline, set_read_deadline, ...) are timeouts on the
+// operations here. Left out: Dialer's keepalive (std2's TcpStream has no
+// keepalive setting); the Conn trait and TLS (std2 has no TLS), the
+// generic reader stands for them. As with tokio, a timeout polls its
+// future first: a read whose deadline has passed still gets the bytes
+// already there (Go's fails), checked below.)
+use std::{
+    future::{Either, select},
+    io::{self, AsyncRead, AsyncReadExt, AsyncWriteExt, ErrorKind},
+    net::{SocketAddr, TcpListener, TcpStream},
+    pin::pin,
+    sync::{
+        Arc,
+        aio::{Notify, oneshot},
+    },
+    task::{self, JoinHandle, block_on},
+    time::{self, Duration, Instant},
+};
+
+// A server sending one byte every 20 ms, n times, on each connection.
+async fn trickler(n: usize) -> (SocketAddr, JoinHandle<()>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = task::spawn(async move {
+        loop {
+            let (mut s, _) = match l.accept().await {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            task::spawn(async move {
+                for _ in 0..n {
+                    time::sleep(Duration::from_millis(20)).await;
+                    if s.write_all(b"x").await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, h)
+}
+
+#[test]
+fn a_deadline_bounds_the_whole_exchange() {
+    block_on(async {
+        // A timeout on each read: each waits for its byte (20 ms apart; 2 s
+        // at most, for slow machines), so all 30 bytes come.
+        let (addr, srv) = trickler(30).await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut all = 0;
+        let mut buf = [0u8; 8];
+        loop {
+            let n = time::timeout(Duration::from_secs(2), s.read(&mut buf))
+                .await
+                .expect("a read timed out")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            all += n;
+        }
+        assert_eq!(all, 30);
+        srv.abort();
+
+        // A deadline 150 ms away: the bytes keep coming (100 of them, over
+        // 2 s), but it does not move. (Set once the first byte came: the
+        // stream flows.)
+        let (addr, srv) = trickler(100).await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut first = [0u8; 1];
+        time::timeout(Duration::from_secs(10), s.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(150);
+        let mut got = 1;
+        loop {
+            match time::timeout_at(deadline, s.read(&mut buf)).await {
+                Ok(Ok(0)) => panic!("the stream ended before the deadline"),
+                Ok(Ok(n)) => got += n,
+                Ok(Err(e)) => panic!("read: {}", e),
+                Err(_) => break,
+            }
+        }
+        let took = t0.elapsed();
+        assert!(got > 0 && got < 100);
+        assert!(took >= Duration::from_millis(150) && took < Duration::from_secs(5));
+        // Passed, with bytes there: the read gets them (tokio's timeout
+        // polls the read first). (readable may say so before they are:
+        // tried again then.)
+        let t1 = Instant::now();
+        loop {
+            assert!(t1.elapsed() < Duration::from_secs(10));
+            s.readable().await.unwrap();
+            if let Ok(r) = time::timeout_at(deadline, s.read(&mut buf)).await {
+                let n = r.unwrap();
+                assert!(n > 0);
+                got += n;
+                break;
+            }
+        }
+        // No deadline: reading goes on to the end.
+        let mut rest: Vec<u8> = Vec::new();
+        time::timeout(Duration::from_secs(20), s.read_to_end(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got + rest.len(), 100);
+        srv.abort();
+    });
+}
+
+#[test]
+fn a_waiting_read_ended() {
+    block_on(async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut s = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = l.accept().await.unwrap();
+        let mut buf = [0u8; 4];
+
+        // A deadline far away, brought near while the read waits: the same
+        // read goes on waiting, then the moved deadline ends it.
+        {
+            let mut dl = pin(time::sleep(Duration::from_secs(60)));
+            let mut rd = pin(s.read(&mut buf));
+            match select(rd.as_mut(), time::sleep(Duration::from_millis(50))).await {
+                Either::Left(_) => panic!("nothing was sent"),
+                Either::Right(_) => {}
+            }
+            let t0 = Instant::now();
+            dl.as_mut()
+                .reset(Instant::now() + Duration::from_millis(50));
+            match select(rd.as_mut(), dl.as_mut()).await {
+                Either::Left(_) => panic!("nothing was sent"),
+                Either::Right(_) => {}
+            }
+            let took = t0.elapsed();
+            assert!(took >= Duration::from_millis(50) && took < Duration::from_secs(5));
+        }
+
+        // Another task ends a waiting read (a deadline of 60 s).
+        let stop = Arc::new(Notify::new());
+        let stop2 = stop.clone();
+        let reader = task::spawn(async move {
+            let t0 = Instant::now();
+            let mut b = [0u8; 4];
+            let r = {
+                let rd = pin(time::timeout(Duration::from_secs(60), s.read(&mut b)));
+                let st = pin(stop2.notified());
+                match select(rd, st).await {
+                    Either::Left(_) => "read",
+                    Either::Right(_) => "stopped",
+                }
+            };
+            (r, t0.elapsed(), s)
+        });
+        time::sleep(Duration::from_millis(50)).await;
+        stop.notify_one();
+        let (r, took, s2) = reader.await.unwrap();
+        assert_eq!(r, "stopped");
+        assert!(took < Duration::from_secs(5));
+        let mut s = s2;
+
+        // A task waiting to read, aborted.
+        let reader = task::spawn(async move {
+            let mut b = [0u8; 4];
+            s.read(&mut b).await
+        });
+        time::sleep(Duration::from_millis(30)).await;
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+
+        // A deadline in the past ends a read at once.
+        let mut s = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (mut peer2, _) = l.accept().await.unwrap();
+        let t0 = Instant::now();
+        assert!(time::timeout_at(Instant::now(), s.read(&mut buf))
+                .await
+                .is_err());
+        assert!(t0.elapsed() < Duration::from_secs(5));
+
+        // Writing is not affected; and the stream reads what comes next.
+        s.write_all(b"x").await.unwrap();
+        let mut one = [0u8; 1];
+        peer2.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"x");
+        peer2.write_all(b"y").await.unwrap();
+        s.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"y");
+        drop(s);
+        // The first peer: its connection ended with the aborted task's
+        // stream.
+        let mut rest = Vec::new();
+        time::timeout(Duration::from_secs(10), peer.read_to_end(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rest.len(), 0);
+    });
+}
+
+#[test]
+fn connect_and_write_timeouts() {
+    block_on(async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let s = time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut peer, _) = l.accept().await.unwrap();
+        // A deadline already passed: the connect is tried first (as
+        // tokio), so it either connected at once or timed out; at once
+        // either way.
+        let t0 = Instant::now();
+        let _ = time::timeout_at(
+            Instant::now() - Duration::from_millis(1),
+            TcpStream::connect(addr),
+        )
+        .await;
+        assert!(t0.elapsed() < Duration::from_secs(5));
+
+        // Writes the peer does not read: they stop when the buffers are
+        // full (4 MB at a time, as many times as it takes), and the timeout
+        // ends them.
+        let mut w = s;
+        let chunk = vec_of(4 << 20);
+        let mut chunks = 0;
+        let t0 = Instant::now();
+        let r = time::timeout(Duration::from_millis(200), async {
+            while chunks < 1000 {
+                w.write_all(&chunk).await.unwrap();
+                chunks += 1;
+            }
+        })
+        .await;
+        assert!(r.is_err());
+        assert!(t0.elapsed() >= Duration::from_millis(200));
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        // What was written comes whole, in order.
+        drop(w);
+        let mut got = Vec::new();
+        time::timeout(Duration::from_secs(20), peer.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got.len() > 0
+                && got.len() >= chunks * chunk.len()
+                && got.len() < (chunks + 1) * chunk.len());
+        for i in 0..got.len() {
+            if got[i] != chunk[i % chunk.len()] {
+                panic!("byte {} differs", i);
+            }
+        }
+        drop(l);
+
+        // Nothing listening: the address's error, within the timeout.
+        let e = time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ConnectionRefused);
+    });
+}
+
+// Reads a line through any reader, within d (TimedOut after).
+async fn line_within<R: AsyncRead + Unpin + ?Sized>(r: &mut R, d: Duration) -> io::Result<String> {
+    let mut out: Vec<u8> = Vec::new();
+    match time::timeout(d, read_line(r, &mut out)).await {
+        Ok(r) => r?,
+        Err(_) => return Err(io::Error::new(ErrorKind::TimedOut, "line_within")),
+    }
+    Ok(String::from_utf8_lossy(out.as_slice()).to_string())
+}
+
+async fn read_line<R: AsyncRead + Unpin + ?Sized>(r: &mut R, out: &mut Vec<u8>) -> io::Result<()> {
+    let mut b = [0u8; 1];
+    loop {
+        if r.read(&mut b).await? == 0 || b[0] == b'\n' {
+            return Ok(());
+        }
+        out.push(b[0]);
+    }
+}
+
+#[test]
+fn a_line_within_a_time_through_any_reader() {
+    block_on(async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<String>();
+        let (go_tx, go_rx) = oneshot::channel::<u8>();
+        let srv = task::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            // A line, silent until told, then a line; then reads until the
+            // client's end.
+            s.write_all(b"ready\n").await.unwrap();
+            go_rx.await.unwrap();
+            s.write_all(b"hello\n").await.unwrap();
+            let mut rest: Vec<u8> = Vec::new();
+            let r = s.read_to_end(&mut rest).await;
+            let msg = match r {
+                Ok(n) => format!("eof {}", n),
+                Err(e) => format!("error {}", e),
+            };
+            tx.send(msg).unwrap();
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (r, w) = tcp.into_split();
+        // As a reader of any type.
+        let mut c: Box<dyn AsyncRead + Unpin + Send> = Box::new(r);
+        assert_eq!(line_within(&mut *c, Duration::from_secs(10)).await.unwrap(), "ready");
+        // Nothing comes: the timeout ends the read (between bytes: the
+        // stream stays usable).
+        let t0 = Instant::now();
+        let e = line_within(&mut *c, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        go_tx.send(1).unwrap();
+        assert_eq!(line_within(&mut *c, Duration::from_secs(10)).await.unwrap(), "hello");
+        // Both halves dropped: closed (the server reads the end).
+        drop(c);
+        drop(w);
+        let got = time::timeout(Duration::from_secs(10), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, "eof 0");
+        srv.await.unwrap();
+    });
+}
+
+fn vec_of(n: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(n);
+    for i in 0..n {
+        v.push((i % 251) as u8);
+    }
+    v
+}

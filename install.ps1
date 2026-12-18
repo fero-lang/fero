@@ -1,10 +1,10 @@
-# Installs navi, or upgrades it to the latest release (Windows):
+# Installs fero, or upgrades it to the latest release (Windows):
 #
-#   irm https://raw.githubusercontent.com/sunli829/navi-lang/main/install.ps1 | iex
-#   & ([scriptblock]::Create((irm .../install.ps1))) v0.0.5     (a given release)
+#   irm https://raw.githubusercontent.com/fero-lang/fero/main/install.ps1 | iex
+#   & ([scriptblock]::Create((irm .../install.ps1))) v0.3.0     (a given release)
 #
-# The release's package (bin\navi.exe and lib\std) goes to $env:NAVI_HOME
-# (%USERPROFILE%\.navi by default), replacing what is there; its SHA-256 is
+# The release's package (bin\fero.exe and lib\std) goes to $env:FERO_HOME
+# (%USERPROFILE%\.fero by default), replacing what is there; its SHA-256 is
 # checked against the release's SHA256SUMS; its bin is added to the user's
 # PATH.
 
@@ -12,12 +12,12 @@ param([string]$Version = "")
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
-$repo = "https://github.com/sunli829/navi-lang"
-$navihome = if ($env:NAVI_HOME) { $env:NAVI_HOME } else { Join-Path $env:USERPROFILE ".navi" }
+$repo = "https://github.com/fero-lang/fero"
+$ferohome = if ($env:FERO_HOME) { $env:FERO_HOME } else { Join-Path $env:USERPROFILE ".fero" }
 
-if (-not [Environment]::Is64BitOperatingSystem) { throw "navi install: no release for 32-bit Windows" }
+if (-not [Environment]::Is64BitOperatingSystem) { throw "fero install: no release for 32-bit Windows" }
 $arch = $env:PROCESSOR_ARCHITECTURE
-if ($arch -ne "AMD64" -and $arch -ne "ARM64") { throw "navi install: no release for $arch" }
+if ($arch -ne "AMD64" -and $arch -ne "ARM64") { throw "fero install: no release for $arch" }
 # (Windows on Arm runs the x64 package.)
 
 if ($Version -eq "") {
@@ -25,11 +25,11 @@ if ($Version -eq "") {
     $r = Invoke-WebRequest -Uri "$repo/releases/latest" -Method Head -UseBasicParsing
     $url = if ($r.BaseResponse.ResponseUri) { $r.BaseResponse.ResponseUri.AbsoluteUri } else { $r.BaseResponse.RequestMessage.RequestUri.AbsoluteUri }
     $Version = $url.Split("/")[-1]
-    if (-not $Version.StartsWith("v")) { throw "navi install: no release found at $repo" }
+    if (-not $Version.StartsWith("v")) { throw "fero install: no release found at $repo" }
 }
 
-$pkg = "navi-$Version-windows-x64"
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ("navi-install-" + [Guid]::NewGuid())
+$pkg = "fero-$Version-windows-x64"
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("fero-install-" + [Guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     Write-Host "Downloading $pkg"
@@ -39,7 +39,7 @@ try {
         Invoke-WebRequest -Uri "$repo/releases/download/$Version/$pkg.zip" -OutFile $zip -UseBasicParsing
         Invoke-WebRequest -Uri "$repo/releases/download/$Version/SHA256SUMS" -OutFile $sums -UseBasicParsing
     } catch {
-        throw "navi install: no package $pkg in release $Version"
+        throw "fero install: no package $pkg in release $Version"
     }
     $want = ""
     foreach ($line in Get-Content $sums) {
@@ -47,22 +47,22 @@ try {
         if ($f.Length -ge 2 -and $f[1] -eq "$pkg.zip") { $want = $f[0].ToLower() }
     }
     $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-    if ($want -eq "" -or $want -ne $got) { throw "navi install: checksum mismatch for $pkg.zip" }
+    if ($want -eq "" -or $want -ne $got) { throw "fero install: checksum mismatch for $pkg.zip" }
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
 
     # The new bin and lib replace the old ones (an upgrade leaves no old std).
-    New-Item -ItemType Directory -Force -Path $navihome | Out-Null
+    New-Item -ItemType Directory -Force -Path $ferohome | Out-Null
     foreach ($d in @("bin", "lib")) {
-        $dst = Join-Path $navihome $d
+        $dst = Join-Path $ferohome $d
         if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
         Move-Item (Join-Path (Join-Path $tmp $pkg) $d) $dst
     }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
-Write-Host "navi $Version installed in $navihome"
+Write-Host "fero $Version installed in $ferohome"
 
-$bin = Join-Path $navihome "bin"
+$bin = Join-Path $ferohome "bin"
 $path = [Environment]::GetEnvironmentVariable("Path", "User")
 if (-not $path) { $path = "" }
 if (-not ($path.Split(";") -contains $bin)) {

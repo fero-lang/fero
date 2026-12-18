@@ -1,189 +1,91 @@
-# 设计：全量单态化 + Fn trait（同 Rust）
+# Monomorphization and Function Traits
 
-2026-11-30。实现进展见文末。
+Fero uses full monomorphization for generics together with per-closure anonymous types and the `Fn*` traits (following Rust's model). Every concrete instantiation of a generic function receives its own specialized MIR and machine code, and every closure expression has its own distinct type, allowing higher-order generic functions to specialize per closure and inline closure calls directly.
 
-## 目标
+## Why Both Are Needed
 
-泛型和闭包的生成代码达到 Rust 的水平：
+Full monomorphization and `Fn*` traits reinforce each other:
 
-- 泛型函数对每组具体类型实参各生成一份。
-- 每个闭包有自己的类型，传给泛型函数时按闭包各生成一份，闭包调用变成直接调用，可以内联。
+- **Monomorphization alone is not enough**: if closures all share a single erased function-pointer type `fn(A) -> B`, a higher-order generic function such as `slice::sort_by` only produces a single instantiation and still dispatches every comparison indirectly.
+- **Per-closure types alone are not enough**: without specializing generic functions per concrete type argument, trait calls such as `FnMut::call_mut`, `PartialEq::eq`, or `Ord::cmp` inside generic bodies cannot resolve to concrete implementations or be inlined.
 
-这样做替换掉计划里的两条决定：
+Doing both together turns generic trait calls and closure calls into direct calls before MIR optimization runs, enabling inlining, SROA, copy propagation, and bounds-check elimination across abstraction boundaries.
 
-- 第 2 节“GC shape 共享 + 字典”；
-- 1.6“闭包统一为 `fn(A) -> B` 类型，没有 `Fn*` trait”。
+## MIR-Level Monomorphization
 
-## 为什么两件事一起做
+Monomorphization runs in [`compiler/src/mir/mono.fr`](../compiler/src/mir/mono.fr) after MIR construction and before MIR optimization passes (`inlining`, `builtin` lowering, `copyprop`, `refprop`, `sroa`, etc.):
 
-只做单态化不够。`docs/generics-eval.md`（在 mono-exp 分支）量过：现在值类型本来就按类型各生成一份，全量单态化只能把编译器里 171 处字典调用变成直接调用。慢的是闭包：比较用闭包的排序慢 6.5 倍。闭包是 `fn(A) -> B` 类型的值，即使单态化了，被调函数也只有一份，闭包调用仍然是间接的。
+1. **Reachability walk**: starting from program roots (`main`, test harnesses, library roots, and runtime entry points), the pass discovers every reachable concrete instantiation `(Def, type_args, Self)`.
+2. **Concrete instantiation**: each generic instantiation produces a concrete `Func` with:
+   - type substitution, normalization (`normalize`), and opaque-type revelation (`reveal_all`) via the copier shared with inlining;
+   - trait method calls on concrete types resolved directly to their corresponding `impl` methods;
+   - nested closures instantiated alongside their enclosing generic function;
+   - builtin impl shims, constructor thunks, intrinsic fallbacks, and vtable methods generated up front so they also pass through MIR optimizations.
+3. **Non-generic functions**: kept in place without copying.
+4. **Template retention**: generic `Func` bodies remain untouched as templates for downstream instantiation and never proceed to code generation directly.
+5. **Recursion limit**: polymorphic recursion (for example, `f::<T>` calling `f::<(T, T)>`) is caught when instantiation depth exceeds `MAX_DEPTH` (`128`), reporting a compile error along the instantiation chain.
 
-只做 Fn trait 也不够。闭包的类型是装捕获变量的结构体，按 shape 分组时，捕获情况相同的两个闭包会共用一份代码，闭包调用又要查字典。所以这两件事必须一起做。
+Because every concrete instance maps one-to-one to generated code, the backend emits direct calls, direct vtable references, and direct type metadata with no dictionary parameters or shape grouping.
 
-## 现状（要改的地方）
+### Separate Compilation
 
-- MIR 按定义各建一份，泛型函数的 MIR 里留着类型参数。
-- 内联、闭包去虚化、逃逸分析、装箱、copyprop、SROA 都在这份泛型 MIR 上做（`mir/build.navi` 的 `build_program`）。因此：
-  - 泛型函数体里对 `T` 的 trait 调用（`x.eq(y)`、`T::cmp`）解析不到具体实现，内联不了；
-  - `T` 类型的局部变量布局未知，SROA 拆不开；
-  - 逃逸分析只能合并所有可能实现的摘要，结果偏保守。
-- `codegen.navi` 从 main 出发，按具体类型遍历实例，再按 shape 分组（`shape_key`）。组内依赖具体类型的调用和 vtable 分配字典槽（`assign_slots`、`dict_entries`），后端通过字典调用这些槽。
-- 闭包值是（代码，环境指针）。环境是堆上的 `[字典, 捕获0, ..]`，被捕获的变量装箱成单元（`docs/closures.md`）。
-- 分开编译（`docs/crates.md`）：泛型函数的函数体放在导出数据里，由下游实例化。
+- Generic function bodies exported in `.feroh` metadata (`compiler/src/feroh.fr`) are stored as pre-optimization MIR templates so downstream crates can instantiate them cleanly.
+- Instances using only types from the defining crate (such as `Vec<u8>` in `std`) are compiled into that crate's object file. Instances parameterized by downstream types are instantiated in the downstream crate.
+- Duplicate instantiations produced across separate compilation units share canonical instance symbol names and are deduplicated during object merging (`compiler/src/merge.fr`).
 
-## 一、MIR 层的单态化
+## Function Traits and Closures
 
-在 MIR 建好之后、优化之前，新增一个阶段 `mir/mono.navi`：
+### Language Model
 
-1. 从根出发遍历：根是 main、测试或库的根，加上运行时入口。遍历逻辑从 `codegen.navi` 的 walk 挪过来，规则不变。
-2. 每个实例（定义、类型实参、Self）生成一个具体的 `Func`：
-   - 类型替换、`normalize`、`reveal_all` 复用内联的 `Copier`；
-   - 对具体类型的 trait 调用改成直接调用对应 impl 的方法，复用 `callee_of`；
-   - 函数里的闭包随实例复制一份，复用 mono-exp 分支上的 `Copier::closure_for`。
-3. 非泛型函数直接用原来的 `Func`，不复制。
-4. 后面的优化（内联、去虚化、builtin 降级、逃逸、装箱、SROA）只处理具体的 `Func`。泛型的 `Func` 只作为实例化的模板，不再优化，也不生成代码。
+`std::ops` (`lib/std/src/ops.fr`) defines the standard function trait hierarchy:
 
-codegen 随之简化：
+```fero
+pub trait FnOnce<Args> {
+    type Output;
+    fn call_once(self, args: Args) -> Self::Output
+    where
+        Self: Sized;
+}
 
-- 实例和代码一一对应，`Group` 只剩一个成员；
-- 删除 `shape_key`、`shape_walk`、`canon_*`、`assign_slots`、`dict_entries`；
-- 后端不再给函数传字典参数，闭包环境里也不再存字典；
-- `type_desc` 和 vtable 都改成直接引用。
+pub trait FnMut<Args>: FnOnce<Args> {
+    fn call_mut(&mut self, args: Args) -> Self::Output;
+}
 
-多态递归（`f::<T>` 里调用 `f::<(T, T)>`）会无限实例化。实例链深度超过 128 时报错，并指出产生这条链的调用（同 Rust 的 recursion limit）。先确认现在的实现遇到这种代码时是什么行为。
+pub trait Fn<Args>: FnMut<Args> {
+    fn call(&self, args: Args) -> Self::Output;
+}
+```
 
-分开编译：
+Parenthesized trait bounds such as `F: Fn(&T) -> bool` are syntax sugar for `F: Fn<(&T,), Output = bool>` (with `Output = ()` when omitted).
 
-- 导出数据里的泛型函数体必须是优化前的 MIR。现在导出的是什么阶段的 MIR，要先查清。
-- 只用到 std 自身类型的实例（如 `Vec<u8>`），照旧编进 std 的目标文件。用到下游类型的实例在下游生成。重复生成的同名实例在链接时只留一份，`merge.navi` 已经支持。
-- 泛型实例的逃逸摘要在下游算，不导出。
+- **Anonymous closure types**: each closure expression produces its own unique, unnameable type parameterized by the enclosing function's generics. Its layout is a struct/tuple holding its captured variables.
+- **Trait inference from captures**:
+  - a closure that moves out of a captured variable implements `FnOnce`;
+  - a closure that mutates captured variables (without moving out) implements `FnMut` and `FnOnce`;
+  - a closure that only reads captured variables implements `Fn`, `FnMut`, and `FnOnce`.
+- **Function items and `fn` pointers**:
+  - `fn(A) -> B` is a plain function pointer—a single code address (8 bytes on 64-bit targets) with no environment pointer.
+  - `fn(A) -> B` implements `Fn(A) -> B`, `FnMut(A) -> B`, and `FnOnce(A) -> B`.
+  - Function items and non-capturing closures coerce to `fn(A) -> B` (with a reification thunk when adapting a closure body's signature). Capturing closures cannot coerce to `fn(A) -> B`; use a generic bound `F: Fn(...)` or type erasure via `&dyn Fn(...)` / `Box<dyn Fn(...)>`.
+- **Type erasure and `impl Trait`**:
+  - Heterogeneous collections or runtime-selected callbacks use `&dyn Fn(A) -> B`, `&mut dyn FnMut(A) -> B`, or `Box<dyn FnOnce(A) -> B>` via standard vtable dispatch.
+  - Returning unboxed closures uses `impl Fn(A) -> B`, `impl FnMut(A) -> B`, or `impl FnOnce(A) -> B`.
+- **Call dispatch for `f(x)`**:
+  - known closure or function item → direct call;
+  - `fn(A) -> B` function pointer → indirect call through the code pointer;
+  - `dyn Fn*` trait object → vtable call;
+  - generic `F: Fn*` parameter → call to `Fn::call` / `FnMut::call_mut` / `FnOnce::call_once`, which monomorphization turns into a direct call.
 
-## 二、Fn trait
+### Type Checking
 
-### 语言
+- **Closure signature deduction**: closure parameter types are inferred from the expected type. When the expected type is a generic type parameter constrained by `F: Fn*(A) -> B`, the type checker extracts the parameter and return types from the pending trait obligation for `F`. If the parameter types still cannot be determined from context, the compiler reports an error asking for explicit type annotations.
+- **Builtin trait solving**: the compiler synthesizes `Fn` / `FnMut` / `FnOnce` implementations for closure types and function pointers through the same builtin-impl path used for derived traits.
+- **Diagnostics**: anonymous closure types render in error messages as `{closure@file:line}`.
 
-- `std::ops` 里加两个 trait（2026-11-30 定，不要 `FnOnce`）：
+### MIR and Backend Representation
 
-  ```rust
-  pub trait FnMut<Args> { type Output; fn call_mut(&mut self, args: Args) -> Self::Output; }
-  pub trait Fn<Args>: FnMut<Args> { fn call(&self, args: Args) -> Self::Output; }
-  ```
-
-  约束写成 `F: Fn(&T) -> bool`。这是语法糖，等价于 `F: Fn<(&T,)>` 再加上 `Output = bool`，`Output` 省略时是 `()`。
-
-- **`Fn` 和 `FnMut` 的区别来自 `&T` 的降级规则（1.3），不是来自所有权。** 闭包按引用捕获，捕获的变量在闭包里相当于 `&mut` 字段（指向变量的单元）。通过 `&self` 调用时，这些字段按规则降级成 `&`，和拿着 `&S` 不能写 `*s.p` 一样：
-  - 闭包体里写了捕获的变量（`n += x`、对捕获的 `v` 调 `&mut self` 方法、对它取 `&mut`），这个闭包只实现 `FnMut`；
-  - 只读捕获变量的闭包同时实现 `Fn` 和 `FnMut`；
-  - 调用只实现 `FnMut` 的闭包时，接收者要能取 `&mut`：变量用 `let mut` 绑定，或者是 `&mut F`（同 Rust）。
-
-  和其他 `&T` 一样，这只是浅只读：把闭包拷贝一份（`let mut g = *f;`）再调用，还是会改到原来的变量。这和 `let mut c = r.items; c.push(1)` 属于同一类情况，spec 里一起说明。
-- **不要 `FnOnce`。** 调用不会 move 走任何东西，`FnOnce` 和 `FnMut` 没有区别。Rust 里写 `FnOnce` 的签名（`Option::map`、`thread::spawn`、`unwrap_or_else` 等）改用 `FnMut`，调用方传的闭包不用改。记进 `std-diff.md`。
-- **每个闭包表达式有自己的类型**（匿名，不能写出名字），由所在函数的类型参数参数化（同 Rust）。闭包值就是装捕获变量的结构体，结构体里放被捕获变量的单元指针，按引用捕获的语义不变。
-- **每个函数项有自己的零大小类型**（同 Rust），所以 `iter.map(parse)` 也是直接调用。
-- **擦除闭包类型用 `&dyn`，`fn(A) -> B` 只是函数指针（同 Rust，2026-11-30 定）：**
-  - 需要擦除具体闭包时（放进 `Vec`、运行时才决定用哪个），写 `&dyn Fn(A) -> B` 或 `&mut dyn FnMut(A) -> B`，闭包写成 `&|x| ..` 或 `&mut |x| ..`。两个 trait 都满足对象安全，走现有的 vtable 机制；
-  - `fn(A) -> B` 变成 Rust 的函数指针：只能装函数项和不捕获变量的闭包，实现 `Fn(A) -> B`，值只有代码指针。带捕获的闭包不能转换成它，报错时提示改用泛型 `F: Fn(..)` 或 `&dyn Fn(..)`；
-  - 这样没有特例：`&mut dyn FnMut` 字段通过 `&self` 读出来时按规则降级成 `&dyn FnMut`，不能调用，和其他 `&mut` 字段一样。
-- 返回值可以写 `impl Fn(A) -> B` 或 `impl FnMut(A) -> B`（复用现有的 impl Trait）。
-- 调用表达式 `f(x)`：
-  - `f` 的类型是闭包或函数项时，直接调用；是 `fn` 指针时，经代码指针调用；是 `&dyn Fn`/`&mut dyn FnMut` 时，经 vtable 调用；
-  - `f` 的类型是带 `Fn` 或 `FnMut` 约束的类型参数时，调用 `Fn::call` 或 `FnMut::call_mut`，实例化以后就是直接调用。
-
-### 类型检查
-
-- 闭包参数的类型从期望类型推出。现在的期望类型是 `fn(A) -> B`；改完以后，期望类型也可能是一个带 `F: Fn(A) -> B` 约束的类型参数。这时要从调用的待解约束里找出 `F` 的 `Fn` 约束，从中取出签名（同 Rust 的 closure signature deduction）。这是类型检查里改动最大的一处。
-- 闭包实现哪个 trait 由函数体决定：类型检查完闭包体后，看它有没有写捕获的变量（规则同上）。函数项总是 `Fn`。
-- trait 求解：闭包类型和函数项类型对 `Fn`/`FnMut` 的实现由编译器内置生成，和现在 derive 生成的 builtin impl 走同一条路径。
-- 闭包类型在报错信息里显示为 `{closure@file:line}`。
-
-### MIR 和后端
-
-- 闭包表达式生成闭包类型的结构体值，不再生成（代码，环境）对。
-- 对闭包类型调用 `Fn::call`，实例化以后是对闭包体的直接调用：闭包体以环境结构体的引用作为第一个参数。
-- 闭包转换成 `&dyn Fn`：闭包结构体按普通值取引用（逃逸分析决定放栈上还是堆上），配上这个闭包类型的 vtable。
-- 不捕获变量的闭包和函数项转换成 `fn` 指针：取闭包体（或函数）的代码地址。函数指针不再带环境，后端的（代码，环境）表示和闭包环境里的字典一起去掉。
-- 逃逸分析：闭包调用是直接调用，可以使用闭包体的逃逸摘要。只在本函数内使用的闭包，捕获的变量可以不装箱。这顺带解决 refactor.md 的 D5，以及 `docs/closures.md` 里 C2/C3 要做的事。
-
-## 三、std 和编译器源码的迁移
-
-高阶 API 的签名改成和 Rust 一样，例如：
-
-- `Iterator::map<B, F: FnMut(Self::Item) -> B>(self, f: F) -> Map<Self, F>`（照搬 Rust）；
-- `sort_by<F: FnMut(&T, &T) -> Ordering>`；
-- `Option::map`、`Result::and_then`、`retain`、`thread::spawn<F: FnMut() -> T>`（Rust 是 `FnOnce`），等等。
-
-规模：
-
-- std 里有 46 个文件、约 200 处 `fn(` 类型，大部分是这类参数和适配器字段。
-- 编译器有 10 个文件、25 处。
-- 调用方几乎不用改：传闭包字面量的地方在新签名下照样能通过。要改的是把带捕获的闭包存进 `fn` 类型字段的地方（结构体字段改成类型参数 `F` 或 `&dyn Fn`），以及 `tests/` 里 13 个用到 `fn(` 的文件。
-
-自举的限制：
-
-- `tools/bootstrap.sh` 用上一个发布版、配合本仓库的 std 来编 stage1，所以 std 和编译器在新功能发布之前不能用它。
-- 因此分两次发布：
-  1. 编译器先支持 Fn trait（std 暂不用），发布；
-  2. `bootstrap-version` 切到这个版本以后，再迁移 std。
-
-## 四、步骤
-
-每步单独验证：bootstrap 到 fixpoint、`tools/test.sh`、`tools/wasm_test.sh`，CI 通过后再进行下一步。
-
-| 步 | 内容 | 验收 |
-|---|---|---|
-| 0 | 量基线：编译器自编的时间和峰值内存、二进制大小，以及闭包基准（排序、迭代器链、`map().filter().sum()`）。先确认导出 MIR 的阶段和多态递归现在的行为 | 写进本文 |
-| 1 | MIR 单态化（第一节），删除 shape 和字典；闭包仍是现在的 `fn` 类型 | 输出不变；编译时间和代码大小的变化写进本文；mono-exp 的三处实验在这一步里重新评估（排序的 `#[inline(always)]` 等特殊处理应该不再需要） |
-| 2 | 编译器支持 Fn trait：闭包类型、函数项类型、语法糖、签名推断、转换成 `&dyn Fn` 和 `fn` 指针；std 加 `Fn`、`FnMut`。过渡期内带捕获的闭包仍可转换成 `fn` 类型（旧的 std 还要用），走旧的（代码，环境）表示 | 新增 `tests/run`、`tests/types` 用例；std 不变也能全部通过 |
-| 3 | 发布新版本，`bootstrap-version` 切过去 | 发布版 CI 通过 |
-| 4 | 迁移 std 的高阶 API，以及所有带捕获的 `fn` 字段和参数（改成泛型或 `&dyn`）（迭代器适配器、`Option`/`Result`、`slice`、`Vec`、集合、`thread`、`sync`），再迁移编译器源码；都不再依赖以后，去掉过渡：带捕获的闭包转换成 `fn` 报错，`fn` 只剩代码指针 | 闭包基准接近手写循环；编译器体积和编译时间在可接受范围内（见下） |
-| 5 | 文档：计划第 2 节和 1.6、`spec/`、`std-diff.md`、`docs/closures.md` | |
-
-## 风险和代价
-
-- **编译时间**：后端和 MIR 优化要处理的函数变多。泛型实例由 6730 个代码组变成 6730 个实例，另外再加上按闭包生成的实例。估计编译器自编会慢 10%–25%，第 0 步和第 1 步之后实测。接受的上限需要你定，建议不超过 +20%。
-- **代码大小**：Rust 的老问题。上限同样需要你定，建议不超过 +15%。超出时的办法是：闭包体很大、调用又不热的实例，由编译器在内部改走 vtable 调用、不再按闭包复制（语义不变）。
-- **类型检查**：签名推断要处理待解约束。顺序不对时，闭包参数类型推不出来，用户就得写类型标注。Rust 有同样的限制，报错信息要明确指出需要标注。
-- **改动面**：codegen、后端（字典参数、闭包表示）、wasm 后端、导出数据格式、缓存键都要动。第 1 步可以单独回退。
-- **mono-exp 分支**：上面的实验（内联时复制闭包、`Ord::cmp` 降级、排序内联）不合入。第 1 步之后再看哪些还有用：`Ord::cmp` 降级很可能还有用，`closure_for` 会直接复用到第一节里。
-
-## 进展（2026-11-30，分支 mono）
-
-**第 1 步完成**（c408cc2、902a590）：
-
-- 单态化在 MIR 优化之前进行（`mir/mono.navi`）。
-- codegen 阶段才遇到的实例在那里从模板生成，包括 vtable、内建 impl 和运行时的泛型内建函数。
-- shape、字典槽和字典符号都已删除。实例按精确类型命名。
-- 实例化深度超过 128 层时报错。
-
-数据（编译器自编，同一台机器）：
-
-| | 之前 | 之后 |
-|---|---|---|
-| 自编耗时 | 约 3.5–3.8 s | 约 3.8 s（开关单态化相比 +8%–10%；单态化编出的编译器自身快约 3%，两者相抵） |
-| 编译器体积 | 15.43 MB | 16.15 MB（+4.7%） |
-| 峰值内存 | 约 5.3 GB | 约 6 GB |
-
-**第 2 步（编译器部分）**（8b10e8c 及之后）：
-
-- `Fn`、`FnMut`，以及 `Fn(A) -> B` 写法。
-- 闭包自己的类型（`K_CLOSURE`）。只在闭包传给带 `Fn`/`FnMut` 约束的类型参数时才给，其余情况仍是 `fn` 类型，这样现有代码不受影响。
-- 可以调用的值：`F`、`&F`、`impl Fn`、`&dyn Fn`、`&mut dyn FnMut`。
-- `FnMut` 规则：修改了捕获变量的闭包只实现 `FnMut`，调用它需要可变的位置。
-- 单态化之后，对闭包类型值的调用会从值的环境重建闭包（`CAST_FN_ENV`），已有的闭包内联机制就能把闭包体复制进实例。
-- 整数的 `Ord::cmp` 和 `Ordering ==` 降级成比较（来自 mono-exp）。
-
-std 的排序改成 `F: FnMut` 签名以后（补丁 `~/.navi-wip/fn-slice-port.patch`，要等发版后才能提交），100 万个 `i64`：
-
-| 基准 | 之前 | 之后 |
-|---|---|---|
-| `sort` | 161 ms | 110 ms |
-| `sort_by` | 159 ms | 110 ms |
-| `sort_unstable` | 149 ms | 112 ms |
-
-比较已经内联成一条比较指令，剩下的差距在越界检查等一般代码质量上。
-
-**还没做：**
-
-- 函数项自己的类型。
-- 带捕获的闭包不能再转换成 `fn` 类型（要等 std 迁移完）。
-- 发版，然后迁移 std（迭代器适配器、`Option`/`Result`、`Vec`、集合、`thread`），以及第 5 步的文档。
+- A closure expression constructs a value of its anonymous environment struct/tuple directly.
+- Calling a closure passes its environment as the first argument (`&env` for `Fn`, `&mut env` for `FnMut`, or `env` by value for `FnOnce`).
+- Coercing a closure to `&dyn Fn` or `Box<dyn Fn>` pairs a pointer to the closure value with the vtable generated for that closure type.
+- Coercing a non-capturing closure to `fn(A) -> B` yields the address of a thin reification thunk (`Program::reify_thunk`) matching the plain function-pointer ABI.
+- After monomorphization, higher-order calls such as `Iterator::map`, `slice::sort_by`, `Option::map`, and `Result::and_then` become direct calls to the concrete closure body, allowing the MIR inliner to fold small closures (such as integer comparisons) into single machine instructions.

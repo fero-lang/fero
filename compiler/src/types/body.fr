@@ -1,0 +1,943 @@
+//! Body type checking: the per-body context and the stored results.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_box, alloc_mut},
+    diag::Sink,
+    resolve::{self, Def, Local, Module, Node},
+    syntax::{
+        ast::{self, Expr, ExprKind, Item, Pat},
+        source::{File, Pos},
+    },
+    types::{collect::*, infer::*, lower::*, solve::Obligation, *},
+};
+
+/// The type-checking results of one function, constant or static body.
+/// All types are fully resolved. Maps are keyed by node (or local) id.
+pub struct BodyInfo {
+    pub owner: Mut<Def>,
+    pub types: HashMap<u32, Ref<Type>>,
+    pub locals: HashMap<u32, Ref<Type>>,
+    /// What a path expression or method call refers to.
+    pub callees: HashMap<u32, Mut<Callee>>,
+    /// The field index of field expressions (after autoderef).
+    pub fields: HashMap<u32, i32>,
+    pub adjust: HashMap<u32, Mut<Adjust>>,
+    pub pats: HashMap<u32, Ref<Type>>,
+    /// Bindings that bind by reference because a non-reference pattern
+    /// matched a reference (match ergonomics).
+    pub ref_bindings: HashMap<u32, bool>,
+    /// Whether a template string is a String or Arguments.
+    pub templates: HashMap<u32, Ref<Type>>,
+    // Recording order (for deterministic diagnostics).
+    pub type_order: Vec<Ref<Expr>>,
+    pub local_order: Vec<Mut<Local>>,
+    pub pat_order: Vec<Ref<Pat>>,
+    pub callee_order: Vec<Ref<Expr>>,
+}
+
+/// The resolved target of a path or method call.
+pub struct Callee {
+    pub def: Mut<Def>,
+    /// Generic arguments for all generics in scope of def.
+    pub args: Vec<Ref<Type>>,
+    /// The self type for trait items (Trait::f, methods via traits).
+    pub self_ty: Option<Ref<Type>>,
+    /// How a method call's receiver is adjusted.
+    pub recv: Option<Mut<Adjust>>,
+}
+
+/// Implicit conversions applied to an expression.
+pub struct Adjust {
+    /// Number of dereferences (builtin or Deref::deref).
+    pub derefs: i32,
+    /// 0: none, 1: &, 2: &mut.
+    pub autoref: i32,
+    /// [T; N] to [T] (after autoref).
+    pub unsize: bool,
+    pub to_dyn: Option<Ref<Type>>,
+}
+
+pub fn new_adjust() -> Mut<Adjust> {
+    alloc_mut(Adjust {
+        derefs: 0,
+        autoref: 0,
+        unsize: false,
+        to_dyn: None,
+    })
+}
+
+/// A check that runs once types are resolved: exhaustiveness of a match
+/// (arms set) or irrefutability of a pattern (pat set).
+pub struct Deferred {
+    pub pos: Pos,
+    pub arms: Vec<Ref<ast::MatchArm>>,
+    pub pat: Option<Ref<Pat>>,
+    pub ty: Ref<Type>,
+    pub what: String,
+}
+
+pub struct LoopCtx {
+    pub node: u32,
+    pub is_loop: bool,
+    pub break_ty: Option<Ref<Type>>,
+    pub has_break: bool,
+}
+
+/// Type-checks one body.
+pub struct FnCtx {
+    pub c: Mut<Collector>,
+    pub info: Mut<Info>,
+    pub inf: Mut<Infer>,
+    pub file: Option<Ref<File>>,
+    pub owner: Mut<Def>,
+    pub module: Option<Mut<Module>>,
+    pub env: Option<Env>,
+    pub preds: Vec<Ref<TraitRef>>,
+    pub traits: Vec<Mut<Def>>,
+    pub body: Mut<BodyInfo>,
+    /// The return type of the innermost function or closure.
+    pub ret: Option<Ref<Type>>,
+    pub loops: Vec<Mut<LoopCtx>>,
+    pub pending: Vec<Mut<Obligation>>,
+    /// The type parameter each inference variable stands for (by variable).
+    pub var_origin: Vec<Option<Mut<TypeParam>>>,
+    pub cur_pos: Pos,
+    pub unsafe_depth: i32,
+    /// Paths to unsafe functions outside unsafe blocks: an error if called
+    /// (call), not if used as values (a function pointer).
+    pub unsafe_paths: Vec<(u32, Pos, String)>,
+    pub in_const: bool,
+    /// Opaque return types (by id) -> hidden-type variables.
+    pub opaques: HashMap<u32, Ref<Type>>,
+    pub opaque_order: Vec<Ref<Type>>,
+    /// Checks that need resolved types (exhaustiveness).
+    pub deferred: Vec<Ref<Deferred>>,
+    /// Casts to a type still to be inferred (`x as _`): checked at the end,
+    /// once what the cast goes to has fixed it (as rustc's deferred cast
+    /// checks).
+    pub casts: Vec<(Ref<ast::Type>, Ref<Type>, Ref<Type>)>,
+    /// To suppress follow-on "annotations needed" errors.
+    pub errs_at_start: usize,
+    /// The closures being checked, innermost last: each one's expression
+    /// and whether it assigns to what it captures (then it is FnMut only).
+    pub closures: Vec<(u32, bool)>,
+    /// Whether the innermost body being checked is an async one (an async
+    /// block's, not a closure's in it): where .await may be.
+    pub in_async: Vec<bool>,
+    /// By closure expression: whether it captures a variable (then it is
+    /// not a fn value, as in Rust).
+    pub closure_caps: HashMap<u32, bool>,
+    /// Active (trait_def.id, self_ty.id) auto-trait goals being proved
+    /// coinductively (Send, Sync, Unpin on recursive ADTs through Box/Vec/etc.).
+    pub auto_stack: HashMap<(u32, u32), bool>,
+}
+
+fn new_body(d: Mut<Def>) -> Mut<BodyInfo> {
+    alloc_box(BodyInfo {
+        owner: d,
+        types: HashMap::new(),
+        locals: HashMap::new(),
+        callees: HashMap::new(),
+        fields: HashMap::new(),
+        adjust: HashMap::new(),
+        pats: HashMap::new(),
+        ref_bindings: HashMap::new(),
+        templates: HashMap::new(),
+        type_order: Vec::new(),
+        local_order: Vec::new(),
+        pat_order: Vec::new(),
+        callee_order: Vec::new(),
+    })
+}
+
+/// A function context for solving outside any body.
+pub fn bare_ctx(c: Mut<Collector>, owner: Mut<Def>, file: Option<Ref<File>>) -> Mut<FnCtx> {
+    let inf = new_infer(c.info.ctx);
+    alloc_box(FnCtx {
+        c,
+        info: c.info,
+        inf,
+        file,
+        owner,
+        module: None,
+        env: None,
+        preds: Vec::new(),
+        traits: Vec::new(),
+        body: new_body(owner),
+        ret: None,
+        loops: Vec::new(),
+        pending: Vec::new(),
+        var_origin: Vec::new(),
+        cur_pos: 0,
+        unsafe_depth: 0,
+        unsafe_paths: Vec::new(),
+        in_const: false,
+        opaques: HashMap::new(),
+        opaque_order: Vec::new(),
+        deferred: Vec::new(),
+        casts: Vec::new(),
+        errs_at_start: 0,
+        closures: Vec::new(),
+        in_async: Vec::new(),
+        closure_caps: HashMap::new(),
+        auto_stack: HashMap::new(),
+    })
+}
+
+/// A point to undo inference to (FnCtx::snap): the variables bound since
+/// and the obligations added (a probe's would refer to its undone
+/// bindings and the variables it made).
+#[derive(Clone)]
+pub struct Snap {
+    n: usize,
+    pending: Vec<Mut<Obligation>>,
+}
+
+impl FnCtx {
+    pub fn snap(&self) -> Snap {
+        Snap {
+            n: self.inf.snapshot(),
+            pending: self.pending.clone(),
+        }
+    }
+
+    pub fn undo(&mut self, s: Snap) {
+        self.inf.rollback(s.n);
+        self.pending = s.pending;
+    }
+
+    pub fn errorf(&mut self, pos: Pos, msg: String) {
+        self.c.errorf(self.file, pos, msg);
+    }
+    pub fn warnf(&mut self, pos: Pos, msg: String) {
+        self.c.warnf(self.file, pos, msg);
+    }
+
+    pub fn ctx(&mut self) -> Mut<Ctx> {
+        self.inf.ctx
+    }
+
+    pub fn lang(&self, name: &str) -> Option<Mut<Def>> {
+        self.info.lang_def(name)
+    }
+
+    pub fn lang_name(&self, d: Mut<Def>) -> String {
+        self.c.lang_name(d)
+    }
+
+    /// Reports a call of Drop::drop (or an impl's): only the compiler runs
+    /// destructors (Rust's E0040).
+    pub fn no_destructor_call(&mut self, f: Mut<Def>, pos: Pos) {
+        if f.name != "drop" {
+            return;
+        }
+        let p = match f.parent {
+            Some(x) => x,
+            None => return,
+        };
+        let is_drop = if p.kind == resolve::DEF_TRAIT {
+            self.lang_name(p) == "Drop"
+        } else if p.kind == resolve::DEF_IMPL {
+            match self.c.impl_info(p).trait_ref {
+                Some(tr) => self.lang_name(tr.trait_def()) == "Drop",
+                None => false,
+            }
+        } else {
+            false
+        };
+        if is_drop {
+            self.errorf(
+                pos,
+                "explicit use of destructor method: use std::mem::drop(x) to drop a value early"
+                    .to_string(),
+            );
+        }
+    }
+
+    pub fn ret_ty(&self) -> Ref<Type> {
+        self.ret.unwrap()
+    }
+}
+
+impl Collector {
+    /// Type-checks every function, constant and static body.
+    /// The bodies are checked by as many threads as can run, each with its
+    /// own Collector (see Collector::worker); type interning is the only
+    /// shared write. The results and errors are recorded in the order of
+    /// the definitions.
+    pub fn check_bodies(&mut self) {
+        let defs = self.info.res.defs.clone();
+        let mut todo: Vec<Mut<Def>> = Vec::new();
+        for d in defs.iter() {
+            if self.info.lazy_std && d.krate.lazy() {
+                continue;
+            }
+            todo.push(*d);
+        }
+        self.check_defs(todo);
+    }
+
+    /// Checks the bodies of todo (see check_bodies).
+    pub fn check_defs(&mut self, list: Vec<Mut<Def>>) {
+        let mut want = crate::jobserver::limit();
+        if want > list.len() / 16 {
+            want = list.len() / 16;
+        }
+        let _tokens = if want > 1 {
+            crate::jobserver::acquire_up_to(want - 1)
+        } else {
+            crate::jobserver::Tokens::empty()
+        };
+        let nw = if want > 1 { 1 + _tokens.count() } else { want };
+        if nw <= 1 {
+            for d in list.iter() {
+                self.check_body_of(*d);
+            }
+            return;
+        }
+        // Built once here: workers only read it.
+        let unit = self.info.ctx.unit;
+        self.inherent_impls(unit);
+        let todo = alloc(list);
+        let next = alloc(std::sync::atomic::AtomicUsize::new(0));
+        self.info.ctx.enter_threads();
+        let scope = crate::arena::current_scope();
+        let mut hs = Vec::new();
+        for _ in 0..nw {
+            let w = self.worker();
+            hs.push(std::thread::spawn(move || {
+                let _sg = crate::arena::enter_worker_scope(scope);
+                check_some(w, todo, next)
+            }));
+        }
+        let mut done: Vec<Option<Mut<Checked>>> = Vec::new();
+        for _ in todo.iter() {
+            done.push(None);
+        }
+        for h in hs {
+            for (i, r) in h.join().unwrap().iter() {
+                done[*i] = Some(*r);
+            }
+        }
+        self.info.ctx.leave_threads();
+        for r in done.iter() {
+            let c = r.unwrap();
+            for e in c.errs.sorted().iter() {
+                self.errs.add(e.clone());
+            }
+            for (id, b) in c.bodies.iter() {
+                self.info.bodies.insert(*id, *b);
+            }
+            for (id, t) in c.hidden.iter() {
+                self.info.hidden.insert(*id, *t);
+            }
+        }
+    }
+
+    /// Type-checks the body of d, if it has one.
+    pub fn check_body_of(&mut self, d: Mut<Def>) {
+        resolve::ensure_loaded(self.info.res, d);
+        match &d.node {
+            Node::Item(Item::Fn(n)) => {
+                if n.body.is_some()
+                    && (d.kind == resolve::DEF_FN || d.kind == resolve::DEF_ASSOC_FN)
+                {
+                    self.check_fn_body(d, *n);
+                }
+            }
+            Node::Item(Item::Const(n)) => {
+                if let Some(v) = n.value {
+                    self.check_const_body(d, v);
+                }
+            }
+            Node::Item(Item::Static(n)) => {
+                if let Some(v) = n.value {
+                    // What threads share is Sync, as Rust's statics; a static
+                    // mut is the program's care.
+                    self.check_static_body(d, v, !n.is_mut);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn new_fn_ctx(&mut self, d: Mut<Def>) -> Mut<FnCtx> {
+        let mut fc = bare_ctx(Mut::from_mut(self), d, d.file);
+        fc.module = resolve::module_of(d);
+        fc.env = Some(self.env_for(d));
+        if let Some(m) = fc.module {
+            fc.traits = m.traits_in_scope();
+        }
+        fc.errs_at_start = self.errs.len();
+        let g = self.generics_of(d);
+        let mut preds: Vec<Ref<TraitRef>> = Vec::new();
+        for p in g.all_preds().iter() {
+            preds.push(p.trait_ref);
+        }
+        let owner = if is_assoc(d) { d.parent.unwrap() } else { d };
+        if owner.kind == resolve::DEF_TRAIT {
+            preds.push(self.self_trait_ref(owner));
+        }
+        fc.preds = self.elaborate(&preds);
+        fc
+    }
+
+    fn check_fn_body(&mut self, d: Mut<Def>, n: Mut<ast::FnDecl>) {
+        if n.elided {
+            panic!("internal error: the body of {} is not in {}'s export data", d.name, d.krate.name);
+        }
+        let fs = self.fn_sig(d);
+        let mut fc = self.new_fn_ctx(d);
+        let body = n.body.unwrap();
+        let blk = body.block();
+        fc.cur_pos = blk.lbrace;
+        if n.is_unsafe {
+            fc.unsafe_depth += 1;
+        }
+        fc.in_const = n.is_const;
+        // Inside the defining function an opaque return type stands for a
+        // hidden type that the body determines.
+        for o in fs.opaques.iter() {
+            let v = fc.inf.fresh();
+            fc.opaques.insert(o.id, v);
+            fc.opaque_order.push(*o);
+        }
+        let ret = fc.replace_opaques(fs.ret);
+        fc.ret = Some(fc.normalize(ret));
+        if let Some(l) = self.info.res.get_self_local(n.base.id) {
+            if let Some(st) = fs.self_ty {
+                let t = fc.normalize(st);
+                fc.set_local(l, t);
+            }
+        }
+        for i in 0..n.params.len() {
+            if i < fs.params.len() {
+                let t = fc.normalize(fs.params[i]);
+                fc.check_pat(n.params[i].pat, t, false);
+            }
+        }
+        // (The hidden types' bounds known from the start, as rustc's item
+        // bounds: what they say guides the body's inference, a closure's
+        // signature, an async block's Output.)
+        for o in fc.opaque_order.clone().iter() {
+            let v = fc.opaques[&o.id];
+            for b in o.bounds.iter() {
+                // (Without regions, as the type checker's types: an async
+                // fn's Output = G<'_>.)
+                let mut args: Vec<Ref<Type>> = Vec::new();
+                for a in b.args.iter() {
+                    args.push(crate::types::erased(*a));
+                }
+                let mut bindings: Vec<AssocBinding> = Vec::new();
+                for bd in b.bindings.iter() {
+                    bindings.push(AssocBinding {
+                        name: bd.name.clone(),
+                        args: crate::types::erase_list(&bd.args),
+                        ty: crate::types::erased(bd.ty),
+                    });
+                }
+                let tr = alloc(TraitRef {
+                    tdef: Some(b.trait_def()),
+                    self_ty: Some(v),
+                    args,
+                    bindings,
+                });
+                fc.require(tr, n.name.pos);
+            }
+        }
+        // (Recorded: MIR applies the coercion of the block's value, as
+        // &T to &dyn Trait, by its type.)
+        let fc_ret = fc.ret;
+        let t = fc.check_block(body, fc_ret);
+        fc.record(body, t);
+        let ret_ty = fc.ret_ty();
+        fc.coerce_to(body, t, ret_ty, blk.rbrace);
+        fc.finish();
+        for o in fc.r().opaque_order.iter() {
+            let op = fc.opaques[&o.id];
+            let h = fc.inf.resolve(op);
+            self.set_hidden(o.id, h);
+        }
+    }
+
+    fn check_const_body(&mut self, d: Mut<Def>, x: Ref<Expr>) {
+        self.check_static_body(d, x, false);
+    }
+
+    // A const's or static's initializer; sync: its type must be Sync.
+    fn check_static_body(&mut self, d: Mut<Def>, x: Ref<Expr>, sync: bool) {
+        let ci = self.const_info(d);
+        let mut fc = self.new_fn_ctx(d);
+        fc.in_const = true;
+        fc.cur_pos = x.pos();
+        fc.ret = Some(ci.ty);
+        fc.check(x, ci.ty);
+        if sync {
+            if let Some(sd) = fc.lang("Sync") {
+                let tr = alloc(TraitRef {
+                    tdef: Some(sd),
+                    self_ty: Some(ci.ty),
+                    args: Vec::new(),
+                    bindings: Vec::new(),
+                });
+                fc.require(tr, x.pos());
+            }
+        }
+        fc.finish();
+    }
+
+    /// Adds the predicates implied by preds: supertraits, and the bounds
+    /// declared on associated types (I: IntoIterator implies
+    /// <I as IntoIterator>::IntoIter: Iterator<Item = I::Item>).
+    pub fn elaborate(&mut self, preds: &Vec<Ref<TraitRef>>) -> Vec<Ref<TraitRef>> {
+        let mut out: Vec<Ref<TraitRef>> = Vec::new();
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        for p in preds.iter() {
+            self.elaborate_add(*p, 0, &mut seen, &mut out);
+        }
+        out
+    }
+
+    fn elaborate_add(
+        &mut self,
+        tr: Ref<TraitRef>,
+        depth: i32,
+        seen: &mut HashMap<String, bool>,
+        out: &mut Vec<Ref<TraitRef>>,
+    ) {
+        for s in self.supertraits(tr).iter() {
+            let key = trait_key(Some(*s));
+            if seen.contains_key(&key) {
+                continue;
+            }
+            seen.insert(key, true);
+            out.push(*s);
+            if depth > 4 {
+                continue;
+            }
+            let ti = match self.trait_info(s.trait_def()) {
+                Some(t) => t,
+                None => continue,
+            };
+            let m = param_map(Some(ti.generics), &s.args);
+            for it in ti.order.iter() {
+                if it.kind != resolve::DEF_ASSOC_TYPE {
+                    continue;
+                }
+                let ai = self.assoc_type(*it);
+                if ai.bounds.len() == 0 || ai.generics.params.len() > 0 {
+                    continue;
+                }
+                let ptr = alloc(TraitRef {
+                    tdef: Some(s.trait_def()),
+                    self_ty: s.self_ty,
+                    args: s.args.clone(),
+                    bindings: Vec::new(),
+                });
+                let self_ty = self.ctx().proj(*it, ptr);
+                for b in ai.bounds.iter() {
+                    let nb = subst_trait_ref(self.ctx(), *b, &m, s.self_ty);
+                    let nb2 = alloc(TraitRef {
+                        tdef: Some(nb.trait_def()),
+                        self_ty: Some(self_ty),
+                        args: nb.args.clone(),
+                        bindings: nb.bindings.clone(),
+                    });
+                    self.elaborate_add(nb2, depth + 1, seen, out);
+                }
+            }
+        }
+    }
+}
+
+/// Replaces every occurrence of old in t by new.
+pub fn replace_type(ctx: Mut<Ctx>, t: Ref<Type>, old: Ref<Type>, new: Ref<Type>) -> Ref<Type> {
+    crate::types::lower::fold_type(ctx, t, |x| if same(x, old) { Some(new) } else { None })
+}
+
+/// Replaces the variable name (not a longer one with the same prefix) in s.
+fn replace_var(s0: &str, name: &str, with: &str) -> String {
+    let mut b = String::new();
+    let mut s = s0;
+    loop {
+        let i = match s.find(name) {
+            None => {
+                b.push_str(s);
+                return b;
+            }
+            Some(i) => i,
+        };
+        let end = i + name.len();
+        let bs = s.as_bytes();
+        if end < bs.len() && bs[end] >= b'0' && bs[end] <= b'9' {
+            b.push_str(&s[..end]);
+            s = &s[end..];
+            continue;
+        }
+        b.push_str(&s[..i]);
+        b.push_str(with);
+        s = &s[end..];
+    }
+}
+
+impl FnCtx {
+    /// Substitutes the hidden-type variables for opaque types.
+    pub fn replace_opaques(&mut self, t0: Ref<Type>) -> Ref<Type> {
+        let mut t = t0;
+        for o in self.opaque_order.iter() {
+            // (The same opaque type with its regions or without: an async
+            // fn's impl Future<Output = G<'_>>.)
+            let new = self.opaques[&o.id];
+            let oe = crate::types::erased(*o);
+            t = crate::types::lower::fold_type(self.inf.ctx, t, |x| {
+                if same(x, *o) || x.kind == K_OPAQUE && same(crate::types::erased(x), oe) {
+                    Some(new)
+                } else {
+                    None
+                }
+            });
+        }
+        t
+    }
+
+    /// Solves the remaining obligations, applies literal defaults and stores
+    /// fully resolved results.
+    // Integer literals must fit their types (-128i8: the literal of a
+    // negation may be one more than the largest positive value).
+    fn check_int_literals(&mut self) {
+        let body = self.body;
+        let mut negated: HashMap<u32, bool> = HashMap::new();
+        for x in body.type_order.iter() {
+            if let ExprKind::Unary { op, x: inner, .. } = &x.kind {
+                if *op == crate::syntax::token::MINUS {
+                    if let ExprKind::Lit {
+                        kind: ast::LitKind::Int,
+                        ..
+                    } = &inner.kind
+                    {
+                        negated.insert(inner.id, true);
+                    }
+                }
+            }
+        }
+        for x in body.type_order.iter() {
+            let (pos, value) = match &x.kind {
+                ExprKind::Lit {
+                    pos,
+                    kind: ast::LitKind::Int,
+                    value,
+                } => (*pos, value),
+                _ => continue,
+            };
+            let t = body.types[&x.id];
+            if t.kind != K_INT {
+                continue;
+            }
+            let bits = crate::layout::int_size(t.int) * 8;
+            let signed = t.int <= ISIZE || t.int == I128;
+            let (hi, lo, ok) = crate::types::consteval::parse_int_bits128(value.as_str());
+            if !ok {
+                // More than 128 bits.
+                self.errorf(pos, format!("literal out of range for {}", t));
+                continue;
+            }
+            // The largest magnitude: 2^bits - 1, or 2^(bits-1) - 1 (one more
+            // when negated) for signed types, as (high, low) halves.
+            let width = if signed { bits - 1 } else { bits };
+            let (mhi, mlo) = if width >= 128 {
+                (u64::MAX, u64::MAX)
+            } else if width >= 64 {
+                ((1u64 << (width - 64) as u64) - 1, u64::MAX)
+            } else {
+                (0u64, (1u64 << width as u64) - 1)
+            };
+            let mut fits = hi < mhi || (hi == mhi && lo <= mlo);
+            if !fits && signed && negated.contains_key(&x.id) {
+                // mag + 1 = 2^(bits-1).
+                let (ehi, elo) = if mlo == u64::MAX {
+                    (mhi + 1, 0u64)
+                } else {
+                    (mhi, mlo + 1)
+                };
+                fits = hi == ehi && lo == elo;
+            }
+            if !fits {
+                self.errorf(pos, format!("literal out of range for {}", t));
+            }
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.solve_pending(false);
+        // Literal fallback: integers default to i32, floats to f64.
+        let i32_ = self.ctx().int(I32);
+        let f64_ = self.ctx().f64;
+        for i in 0..self.inf.vars.len() {
+            let mut v = self.inf.vars[i];
+            if v.bound.is_none() {
+                match v.kind {
+                    VAR_INT => {
+                        v.bound = Some(i32_);
+                    }
+                    VAR_FLOAT => {
+                        v.bound = Some(f64_);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // A function whose body never returns (todo(), loop {}) leaves its
+        // opaque return type undetermined; it is ! then.
+        let nv = self.ctx().never;
+        for o in self.opaque_order.iter() {
+            let r = self.inf.shallow(self.opaques[&o.id]);
+            if r.kind == K_INFER {
+                self.inf.unify(r, nv);
+            }
+        }
+        // A variable only ! was coerced to (the result of a closure that
+        // never returns) is (), as Rust's never type fallback (edition 2021).
+        // (Also when it was unified with another variable since: that one
+        // is.)
+        let unit = self.ctx().unit;
+        for i in 0..self.inf.vars.len() {
+            let v = self.inf.vars[i];
+            if v.diverging {
+                let r = self.inf.shallow(v.t);
+                if r.kind == K_INFER {
+                    let mut rv = self.inf.vars[r.var as usize];
+                    if rv.bound.is_none() && rv.kind == VAR_GENERAL {
+                        rv.bound = Some(unit);
+                    }
+                }
+            }
+        }
+        self.solve_pending(false);
+        let mut k = 0;
+        while k < self.casts.len() {
+            let (ty, from, to) = self.casts[k];
+            // (Still unknown: nothing said what it is; reported below as
+            // any unresolved type is, not taken to be the source's.)
+            if self.inf.var_kind_of(self.inf.shallow(to)) != Some(VAR_GENERAL) {
+                self.check_cast(ty, from, to);
+            }
+            k += 1;
+        }
+        let tainted = self.c.errs.len() > self.errs_at_start;
+        if tainted {
+            // Earlier errors leave types unknown; reporting the resulting
+            // ambiguities would only add noise.
+            self.c.quiet += 1;
+        }
+        self.solve_pending(true);
+        if !tainted {
+            let mut k = 0;
+            while k < self.deferred.len() {
+                let d = self.deferred[k];
+                self.run_deferred(d);
+                k += 1;
+            }
+        }
+        let mut reported = tainted;
+        let mut body = self.body;
+        for x in body.r().type_order.iter() {
+            let t = self.res_final(body.types[&x.id], x.pos(), &mut reported);
+            body.types.insert(x.id, t);
+        }
+        if !tainted {
+            self.check_int_literals();
+        }
+        for l in body.r().local_order.iter() {
+            let t = self.res_final(body.locals[&l.id], l.pos, &mut reported);
+            body.locals.insert(l.id, t);
+        }
+        for p in body.r().pat_order.iter() {
+            let t = self.res_final(body.pats[&p.id], p.pos(), &mut reported);
+            body.pats.insert(p.id, t);
+        }
+        let tids: Vec<u32> = body.templates.keys().map(|k| *k).collect();
+        for id in tids.iter() {
+            let t = self.inf.resolve(body.templates[id]);
+            body.templates.insert(*id, t);
+        }
+        for x in body.r().callee_order.iter() {
+            let mut cl = body.callees[&x.id];
+            for j in 0..cl.args.len() {
+                let arg = cl.args[j];
+                cl.args[j] = self.res_final(arg, x.pos(), &mut reported);
+            }
+            if let Some(s) = cl.self_ty {
+                cl.self_ty = Some(self.res_final(s, x.pos(), &mut reported));
+            }
+        }
+        for (_, a) in body.adjust.iter_mut() {
+            if let Some(td) = a.to_dyn {
+                a.to_dyn = Some(self.inf.resolve(td));
+            }
+        }
+        if tainted {
+            self.c.quiet -= 1;
+        }
+        self.c.set_body(self.owner.id, body);
+    }
+
+    fn res_final(&mut self, t: Ref<Type>, pos: Pos, reported: &mut bool) -> Ref<Type> {
+        let r = self.inf.resolve(t);
+        if has_infer(r) {
+            if !*reported {
+                self.errorf(
+                    pos,
+                    format!("type annotations needed: cannot infer the type {}", r),
+                );
+                *reported = true;
+            }
+            return self.ctx().err;
+        }
+        r
+    }
+
+    /// Stores the type of an expression.
+    pub fn record(&mut self, x: Ref<Expr>, t: Ref<Type>) -> Ref<Type> {
+        if !self.body.types.contains_key(&x.id) {
+            self.body.type_order.push(x);
+        }
+        self.body.types.insert(x.id, t);
+        t
+    }
+
+    /// Stores the type of a local variable.
+    pub fn set_local(&mut self, l: Mut<Local>, t: Ref<Type>) {
+        if !self.body.locals.contains_key(&l.id) {
+            self.body.local_order.push(l);
+        }
+        self.body.locals.insert(l.id, t);
+    }
+
+    /// Stores the type of a pattern.
+    pub fn set_pat(&mut self, p: Ref<Pat>, t: Ref<Type>) {
+        if !self.body.pats.contains_key(&p.id) {
+            self.body.pat_order.push(p);
+        }
+        self.body.pats.insert(p.id, t);
+    }
+
+    /// Records the callee of a path expression or method call.
+    pub fn set_callee(&mut self, x: Ref<Expr>, cl: Mut<Callee>) {
+        if !self.body.callees.contains_key(&x.id) {
+            self.body.callee_order.push(x);
+        }
+        self.body.callees.insert(x.id, cl);
+    }
+
+    /// Lowers a type written inside the body (let annotations, casts,
+    /// turbofish, closure parameters) and normalizes it.
+    /// A `_` in it (anywhere) is a fresh variable.
+    pub fn lower(&mut self, t: Ref<ast::Type>) -> Ref<Type> {
+        let mut e = self.env.clone().unwrap().no_impl("function bodies");
+        e.holes = Some(self.inf);
+        let lt = self.c.lower_type(e, t);
+        self.normalize(lt)
+    }
+
+    /// Lowers t, a missing type being a fresh variable.
+    pub fn lower_or_infer(&mut self, t: Option<Ref<ast::Type>>) -> Ref<Type> {
+        match t {
+            None => self.inf.fresh(),
+            Some(x) => self.lower(x),
+        }
+    }
+
+    /// Reports a mismatch between expected and found.
+    pub fn mismatch(&mut self, pos: Pos, want: Ref<Type>, got: Ref<Type>) {
+        let w = self.inf.resolve(want);
+        let g = self.inf.resolve(got);
+        if w.kind == K_ERROR || g.kind == K_ERROR {
+            return;
+        }
+        let mut ws = self.show(w);
+        let mut gs = self.show(g);
+        // Same names from different crates (two versions of one, say): with
+        // their crates.
+        if ws == gs {
+            if let (Some(a), Some(b)) = (w.def, g.def) {
+                if a.krate.name != b.krate.name {
+                    ws = format!("{}::{}", a.krate.name, ws);
+                    gs = format!("{}::{}", b.krate.name, gs);
+                }
+            }
+        }
+        self.errorf(
+            pos,
+            format!("mismatched types: expected {}, found {}", ws, gs),
+        );
+    }
+
+    /// Renders a type for messages, writing unresolved literal variables as
+    /// {integer} and {float}.
+    pub fn show(&mut self, t: Ref<Type>) -> String {
+        let mut s = type_string(self.inf.resolve(t));
+        if !s.contains('?') {
+            return s;
+        }
+        let mut i = self.inf.vars.len() as i32 - 1;
+        while i >= 0 {
+            let v = self.inf.vars[i as usize];
+            let name = format!("?{}", i);
+            if v.bound.is_none() {
+                match v.kind {
+                    VAR_INT => {
+                        s = replace_var(s.as_str(), name.as_str(), "{integer}");
+                    }
+                    VAR_FLOAT => {
+                        s = replace_var(s.as_str(), name.as_str(), "{float}");
+                    }
+                    _ => {}
+                }
+            }
+            i -= 1;
+        }
+        s
+    }
+}
+
+/// What checking one body produced (on a worker).
+pub struct Checked {
+    errs: Mut<Sink>,
+    bodies: Vec<(u32, Mut<BodyInfo>)>,
+    hidden: Vec<(u32, Ref<Type>)>,
+}
+
+// Checks bodies of todo, 8 at a time, until none is left.
+fn check_some(
+    mut w: Mut<Collector>,
+    todo: Ref<Vec<Mut<Def>>>,
+    next: Ref<std::sync::atomic::AtomicUsize>,
+) -> Vec<(usize, Mut<Checked>)> {
+    let mut res: Vec<(usize, Mut<Checked>)> = Vec::new();
+    loop {
+        let start = next.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+        if start >= todo.len() {
+            return res;
+        }
+        let mut i = start;
+        while i < start + 8 && i < todo.len() {
+            w.errs = Sink::new();
+            w.new_bodies = Vec::new();
+            w.new_hidden = Vec::new();
+            w.check_body_of(todo[i]);
+            let bodies = std::mem::replace(&mut w.new_bodies, Vec::new());
+            let hidden = std::mem::replace(&mut w.new_hidden, Vec::new());
+            res.push((
+                i,
+                alloc_mut(Checked {
+                    errs: w.errs,
+                    bodies,
+                    hidden,
+                }),
+            ));
+            i += 1;
+        }
+    }
+}

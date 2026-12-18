@@ -1,0 +1,1349 @@
+//! Windows (Win32, kernel32): handles, file information, directories, the
+//! environment, CreateProcess and pipes. OS errors are GetLastError codes.
+//! Strings go to and come from the W (UTF-16) functions as Rust's std's
+//! do: an OsStr holds WTF-8 (UTF-8 that may encode unpaired surrogates),
+//! which converts to and from any UTF-16.
+
+use crate::{
+    ffi::{OsStr, OsString},
+    io::{self, Error, ErrorKind},
+    string::String,
+    sys::{DirEnt, FileAttr, rd_u16, rd_u32, rd_u64, split_env, wr_u32, wr_u64, zeroed},
+    vec::Vec,
+};
+
+extern "C" {
+    fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
+    fn DuplicateHandle(
+        src_process: usize,
+        src: usize,
+        dst_process: usize,
+        dst: *mut usize,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
+    fn GetCurrentProcess() -> usize;
+    fn FormatMessageW(
+        flags: u32,
+        src: *const u8,
+        id: u32,
+        lang: u32,
+        buf: *mut u16,
+        size: u32,
+        args: *const u8,
+    ) -> u32;
+    fn SetFilePointerEx(h: usize, dist: i64, newpos: *mut u8, method: u32) -> i32;
+    fn CloseHandle(h: usize) -> i32;
+    fn GetFileInformationByHandle(h: usize, info: *mut u8) -> i32;
+    fn SetFileInformationByHandle(h: usize, class: u32, info: *const u8, size: u32) -> i32;
+    fn GetFileAttributesExW(name: *const u16, level: u32, info: *mut u8) -> i32;
+    fn GetFileAttributesW(name: *const u16) -> u32;
+    fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
+    fn DeleteFileW(name: *const u16) -> i32;
+    fn RemoveDirectoryW(name: *const u16) -> i32;
+    fn CreateDirectoryW(name: *const u16, sa: *const u8) -> i32;
+    fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    fn CreateHardLinkW(link: *const u16, existing: *const u16, sa: *const u8) -> i32;
+    fn CreateSymbolicLinkW(link: *const u16, target: *const u16, flags: u32) -> u8;
+    fn GetFinalPathNameByHandleW(h: usize, buf: *mut u16, size: u32, flags: u32) -> u32;
+    fn DeviceIoControl(
+        h: usize,
+        code: u32,
+        inbuf: *const u8,
+        insize: u32,
+        outbuf: *mut u8,
+        outsize: u32,
+        ret: *mut u8,
+        ov: usize,
+    ) -> i32;
+    fn FindFirstFileW(pattern: *const u16, data: *mut u8) -> usize;
+    fn FindNextFileW(h: usize, data: *mut u8) -> i32;
+    fn FindClose(h: usize) -> i32;
+    fn GetCurrentDirectoryW(size: u32, buf: *mut u16) -> u32;
+    fn SetCurrentDirectoryW(path: *const u16) -> i32;
+    fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, size: u32) -> u32;
+    fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32;
+    fn GetEnvironmentStringsW() -> *const u16;
+    fn FreeEnvironmentStringsW(p: *const u16) -> i32;
+    fn GetModuleFileNameW(module: usize, buf: *mut u16, size: u32) -> u32;
+    fn GetTempPathW(size: u32, buf: *mut u16) -> u32;
+    fn GetCommandLineW() -> *const u16;
+    fn GetCurrentProcessId() -> u32;
+    fn GetStdHandle(n: u32) -> usize;
+    fn GetConsoleMode(h: usize, mode: *mut u8) -> i32;
+    fn CreatePipe(r: *mut u8, w: *mut u8, sa: *const u8, size: u32) -> i32;
+    fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32;
+    fn CreateProcessW(
+        app: usize,
+        cmdline: *mut u16,
+        psa: usize,
+        tsa: usize,
+        inherit: i32,
+        flags: u32,
+        env: *const u16,
+        cwd: *const u16,
+        si: *const u8,
+        pi: *mut u8,
+    ) -> i32;
+    fn GetExitCodeProcess(h: usize, code: *mut u8) -> i32;
+    fn TerminateProcess(h: usize, code: u32) -> i32;
+}
+extern "C" {
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        sa: *const u8,
+        disp: u32,
+        flags: u32,
+        tmpl: usize,
+    ) -> usize;
+    fn ReadFile(h: usize, buf: *mut u8, n: u32, done: *mut u8, ov: *mut u8) -> i32;
+    fn WriteFile(h: usize, buf: *const u8, n: u32, done: *mut u8, ov: *mut u8) -> i32;
+    fn FlushFileBuffers(h: usize) -> i32;
+    fn WaitForSingleObject(h: usize, ms: u32) -> u32;
+}
+
+/// s (WTF-8) as a nul-terminated UTF-16 string (what the W functions
+/// take): InvalidInput if it has a nul.
+pub fn wide(s: &OsStr) -> io::Result<Vec<u16>> {
+    let mut v = to_wide(s);
+    if v.contains(&0) {
+        return Err(Error::from_static(
+            ErrorKind::InvalidInput,
+            "file name contained an unexpected NUL byte",
+        ));
+    }
+    v.push(0);
+    Ok(v)
+}
+
+/// s (WTF-8) as UTF-16 units.
+pub fn to_wide(s: &OsStr) -> Vec<u16> {
+    let b = s.as_encoded_bytes();
+    let mut v: Vec<u16> = Vec::with_capacity(b.len() + 1);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as u32;
+        let (cp, n) = if c < 0x80 {
+            (c, 1)
+        } else if c < 0xE0 {
+            ((c & 0x1F) << 6 | (b[i + 1] as u32 & 0x3F), 2)
+        } else if c < 0xF0 {
+            (
+                (c & 0x0F) << 12 | (b[i + 1] as u32 & 0x3F) << 6 | (b[i + 2] as u32 & 0x3F),
+                3,
+            )
+        } else {
+            (
+                (c & 0x07) << 18
+                    | (b[i + 1] as u32 & 0x3F) << 12
+                    | (b[i + 2] as u32 & 0x3F) << 6
+                    | (b[i + 3] as u32 & 0x3F),
+                4,
+            )
+        };
+        if cp >= 0x10000 {
+            let x = cp - 0x10000;
+            v.push((0xD800 + (x >> 10)) as u16);
+            v.push((0xDC00 + (x & 0x3FF)) as u16);
+        } else {
+            v.push(cp as u16);
+        }
+        i += n;
+    }
+    v
+}
+
+/// UTF-16 units as an OsString (WTF-8: an unpaired surrogate is kept).
+pub fn from_wide(units: &[u16]) -> OsString {
+    let mut out: Vec<u8> = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i] as u32;
+        let mut cp = u;
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < units.len() {
+            let l = units[i + 1] as u32;
+            if l >= 0xDC00 && l < 0xE000 {
+                cp = 0x10000 + ((u - 0xD800) << 10) + (l - 0xDC00);
+                i += 1;
+            }
+        }
+        if cp < 0x80 {
+            out.push(cp as u8);
+        } else if cp < 0x800 {
+            out.push((0xC0 | cp >> 6) as u8);
+            out.push((0x80 | cp & 0x3F) as u8);
+        } else if cp < 0x10000 {
+            out.push((0xE0 | cp >> 12) as u8);
+            out.push((0x80 | cp >> 6 & 0x3F) as u8);
+            out.push((0x80 | cp & 0x3F) as u8);
+        } else {
+            out.push((0xF0 | cp >> 18) as u8);
+            out.push((0x80 | cp >> 12 & 0x3F) as u8);
+            out.push((0x80 | cp >> 6 & 0x3F) as u8);
+            out.push((0x80 | cp & 0x3F) as u8);
+        }
+        i += 1;
+    }
+    OsString::from_vec(out)
+}
+
+fn last_error() -> u32 {
+    unsafe { GetLastError() }
+}
+
+// A zeroed buffer of n UTF-16 units.
+fn wzeroed(n: usize) -> Vec<u16> {
+    crate::vec::from_elem(0u16, n)
+}
+
+// The nul-terminated UTF-16 string at p.
+fn from_wide_ptr(p: *const u16) -> OsString {
+    let mut n = 0;
+    unsafe {
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        from_wide(crate::slice::from_raw_parts(p, n))
+    }
+}
+
+// A string a W function writes into a buffer: f(buf, size) returns the
+// length written (less than size), the size needed (not less), or 0 on
+// failure.
+fn fill_wide<F: FnMut(*mut u16, u32) -> u32>(f: F) -> io::Result<OsString> {
+    let mut f = f;
+    let mut size = 512u32;
+    loop {
+        let buf = wzeroed(size as usize);
+        unsafe {
+            SetLastError(0);
+        }
+        let n = f(buf.as_ptr() as *mut u16, size);
+        if n == 0 {
+            let e = last_error();
+            if e != 0 {
+                return Err(os_err(e));
+            }
+            return Ok(OsString::new());
+        }
+        if n < size {
+            return Ok(from_wide(&buf[0..n as usize]));
+        }
+        // GetModuleFileNameW returns size when it truncates.
+        size = if n == size { size * 2 } else { n + 1 };
+    }
+}
+
+const INVALID: usize = 18446744073709551615;
+const GENERIC_READ: u32 = 0x80000000;
+const GENERIC_WRITE: u32 = 0x40000000;
+const APPEND_ACCESS: u32 = 0x120114; // FILE_GENERIC_WRITE without FILE_WRITE_DATA
+const SHARE_ALL: u32 = 7;
+const FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+const ATTR_READONLY: u32 = 1;
+const ATTR_DIRECTORY: u32 = 0x10;
+const ATTR_NORMAL: u32 = 0x80;
+const ATTR_REPARSE_POINT: u32 = 0x400;
+const ERROR_BROKEN_PIPE: u32 = 109;
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+pub const EBADF: i32 = 6; // ERROR_INVALID_HANDLE
+pub const EINVAL_CODE: i32 = 87; // ERROR_INVALID_PARAMETER
+
+// --- Errors ------------------------------------------------------------------
+
+fn last() -> Error {
+    Error::from_raw_os_error(last_error() as i32)
+}
+
+fn os_err(code: u32) -> Error {
+    Error::from_raw_os_error(code as i32)
+}
+
+// --- Files -------------------------------------------------------------------
+
+pub fn open(path: &OsStr, access: u8, append: bool, creation: u8, mode: u32) -> io::Result<i64> {
+    open_ext(
+        path, access, append, creation, mode, None, SHARE_ALL, 0, 0, 0,
+    )
+}
+
+/// open with what os::windows::fs::OpenOptionsExt sets: the access mode
+/// (instead of access's), the share mode, flags and attributes ORed in, and
+/// the security QoS flags (with SECURITY_SQOS_PRESENT).
+pub fn open_ext(
+    path: &OsStr,
+    access: u8,
+    append: bool,
+    creation: u8,
+    mode: u32,
+    access_mode: Option<u32>,
+    share: u32,
+    flags: u32,
+    attributes: u32,
+    sqos: u32,
+) -> io::Result<i64> {
+    let c = wide(path)?;
+    let acc = match access_mode {
+        Some(a) => a,
+        None => match access {
+            0 => GENERIC_READ,
+            1 => {
+                if append {
+                    APPEND_ACCESS
+                } else {
+                    GENERIC_WRITE
+                }
+            }
+            _ => {
+                if append {
+                    GENERIC_READ | APPEND_ACCESS
+                } else {
+                    GENERIC_READ | GENERIC_WRITE
+                }
+            }
+        },
+    };
+    let disp = match creation {
+        1 => 4, // OPEN_ALWAYS
+        2 => 5, // TRUNCATE_EXISTING
+        3 => 2, // CREATE_ALWAYS
+        4 => 1, // CREATE_NEW
+        _ => 3, // OPEN_EXISTING
+    };
+    let attrs = if mode & 0o222 == 0 {
+        ATTR_READONLY
+    } else {
+        ATTR_NORMAL
+    };
+    // (SECURITY_SQOS_PRESENT: the QoS flags count only with it.)
+    let qos = if sqos != 0 { sqos | 0x00100000 } else { 0 };
+    let h = unsafe {
+        CreateFileW(
+            c.as_ptr(),
+            acc,
+            share,
+            0 as *const u8,
+            disp,
+            attrs | attributes | flags | qos | FLAG_BACKUP_SEMANTICS,
+            0,
+        )
+    };
+    let e = last_error();
+    if h == INVALID {
+        return Err(os_err(e));
+    }
+    Ok(h as i64)
+}
+
+// An OVERLAPPED for offset off (ReadFile and WriteFile on a handle opened
+// for synchronous I/O: at off, the file's position moved after it).
+fn overlapped(off: u64) -> Vec<u8> {
+    let mut ov = zeroed(32);
+    wr_u32(&mut ov, 16, off & 0xffffffff);
+    wr_u32(&mut ov, 20, off >> 32);
+    ov
+}
+
+/// Reads at offset off (os::windows::fs::FileExt::seek_read).
+pub fn pread(fd: i64, buf: &mut [u8], off: u64) -> io::Result<usize> {
+    let p = buf.as_mut_ptr();
+    let n = if buf.len() > 0x7fffffff {
+        0x7fffffff
+    } else {
+        buf.len()
+    };
+    let done = zeroed(8);
+    let ov = overlapped(off);
+    let ok = unsafe {
+        ReadFile(
+            fd as usize,
+            p,
+            n as u32,
+            done.as_ptr() as *mut u8,
+            ov.as_ptr() as *mut u8,
+        )
+    };
+    let e = last_error();
+    if ok == 0 {
+        // (ERROR_HANDLE_EOF: at or past the end.)
+        if e == ERROR_BROKEN_PIPE || e == 38 {
+            return Ok(0);
+        }
+        return Err(os_err(e));
+    }
+    Ok(rd_u32(&done, 0) as usize)
+}
+
+/// Writes at offset off (os::windows::fs::FileExt::seek_write).
+pub fn pwrite(fd: i64, buf: &[u8], off: u64) -> io::Result<usize> {
+    let n = if buf.len() > 0x7fffffff {
+        0x7fffffff
+    } else {
+        buf.len()
+    };
+    let done = zeroed(8);
+    let ov = overlapped(off);
+    let ok = unsafe {
+        WriteFile(
+            fd as usize,
+            buf.as_ptr(),
+            n as u32,
+            done.as_ptr() as *mut u8,
+            ov.as_ptr() as *mut u8,
+        )
+    };
+    let e = last_error();
+    if ok == 0 {
+        return Err(os_err(e));
+    }
+    Ok(rd_u32(&done, 0) as usize)
+}
+
+pub fn read(fd: i64, buf: &mut [u8]) -> io::Result<usize> {
+    let p = buf.as_mut_ptr();
+    let n = if buf.len() > 0x7fffffff {
+        0x7fffffff
+    } else {
+        buf.len()
+    };
+    let done = zeroed(8);
+    let ok = unsafe {
+        ReadFile(
+            fd as usize,
+            p,
+            n as u32,
+            done.as_ptr() as *mut u8,
+            0 as *mut u8,
+        )
+    };
+    let e = last_error();
+    if ok == 0 {
+        if e == ERROR_BROKEN_PIPE {
+            return Ok(0);
+        } // the writer closed its end
+        return Err(os_err(e));
+    }
+    Ok(rd_u32(&done, 0) as usize)
+}
+
+pub fn write(fd: i64, buf: &[u8]) -> io::Result<usize> {
+    let n = if buf.len() > 0x7fffffff {
+        0x7fffffff
+    } else {
+        buf.len()
+    };
+    let done = zeroed(8);
+    let ok = unsafe {
+        WriteFile(
+            fd as usize,
+            buf.as_ptr(),
+            n as u32,
+            done.as_ptr() as *mut u8,
+            0 as *mut u8,
+        )
+    };
+    let e = last_error();
+    if ok == 0 {
+        return Err(os_err(e));
+    }
+    Ok(rd_u32(&done, 0) as usize)
+}
+
+pub fn seek(fd: i64, off: i64, whence: i32) -> io::Result<u64> {
+    let pos = zeroed(8);
+    let ok = unsafe { SetFilePointerEx(fd as usize, off, pos.as_ptr() as *mut u8, whence as u32) };
+    if ok == 0 {
+        return Err(last());
+    }
+    Ok(rd_u64(&pos, 0))
+}
+
+pub fn close(fd: i64) -> io::Result<()> {
+    if unsafe { CloseHandle(fd as usize) } == 0 {
+        return Err(last());
+    }
+    Ok(())
+}
+
+/// A second handle for fd's file (not inheritable).
+pub fn dup(fd: i64) -> io::Result<i64> {
+    let mut h: usize = 0;
+    let me = unsafe { GetCurrentProcess() };
+    // DUPLICATE_SAME_ACCESS
+    if unsafe { DuplicateHandle(me, fd as usize, me, &mut h as *mut usize, 0, 0, 2) } == 0 {
+        return Err(last());
+    }
+    Ok(h as i64)
+}
+
+/// (Nothing to set up: no SIGPIPE.)
+pub fn init() {}
+
+pub fn sync(fd: i64) -> io::Result<()> {
+    let ok = unsafe { FlushFileBuffers(fd as usize) };
+    let e = last_error();
+    if ok == 0 { Err(os_err(e)) } else { Ok(()) }
+}
+
+pub fn truncate(fd: i64, len: u64) -> io::Result<()> {
+    let mut b = zeroed(8);
+    wr_u64(&mut b, 0, len);
+    if unsafe { SetFileInformationByHandle(fd as usize, 6, b.as_ptr(), 8) } == 0 {
+        return Err(last());
+    } // FileEndOfFileInfo
+    Ok(())
+}
+
+fn unix_to_filetime(n: i128) -> u64 {
+    (n / 100 + 116444736000000000) as u64
+}
+
+fn filetime_to_unix(ft: u64) -> i128 {
+    (ft as i128 - 116444736000000000) * 100
+}
+
+// Sets FILE_BASIC_INFO (zero: unchanged).
+fn set_basic(fd: i64, atime: u64, mtime: u64, attrs: u32) -> io::Result<()> {
+    let mut b = zeroed(40);
+    wr_u64(&mut b, 8, atime);
+    wr_u64(&mut b, 16, mtime);
+    wr_u32(&mut b, 32, attrs as u64);
+    if unsafe { SetFileInformationByHandle(fd as usize, 0, b.as_ptr(), 40) } == 0 {
+        return Err(last());
+    } // FileBasicInfo
+    Ok(())
+}
+
+pub fn set_times(fd: i64, atime: Option<i128>, mtime: Option<i128>) -> io::Result<()> {
+    let a = match atime {
+        Some(n) => unix_to_filetime(n),
+        None => 0,
+    };
+    let m = match mtime {
+        Some(n) => unix_to_filetime(n),
+        None => 0,
+    };
+    set_basic(fd, a, m, 0)
+}
+
+pub fn fchmod(fd: i64, mode: u32) -> io::Result<()> {
+    let a = fstat(fd)?;
+    let mut attrs = a.attrib;
+    if mode & 0o222 == 0 {
+        attrs = attrs | ATTR_READONLY;
+    } else {
+        attrs = attrs & !ATTR_READONLY;
+    }
+    if attrs == 0 {
+        attrs = ATTR_NORMAL;
+    }
+    set_basic(fd, 0, 0, attrs)
+}
+
+pub fn isatty(fd: i64) -> bool {
+    let m = zeroed(8);
+    unsafe { GetConsoleMode(fd as usize, m.as_ptr() as *mut u8) != 0 }
+}
+
+/// The standard streams' handles (0 stdin, 1 stdout, 2 stderr).
+pub fn stdio_fd(n: i32) -> i64 {
+    unsafe { GetStdHandle((-10 - n) as u32) as i64 }
+}
+
+// --- Metadata ----------------------------------------------------------------
+
+fn make_attr(attrs: u32, size: u64, ct: u64, at: u64, wt: u64, follow: bool) -> FileAttr {
+    let typ = if !follow && attrs & ATTR_REPARSE_POINT != 0 {
+        crate::sys::S_IFLNK
+    } else if attrs & ATTR_DIRECTORY != 0 {
+        crate::sys::S_IFDIR
+    } else {
+        crate::sys::S_IFREG
+    };
+    let perm = if attrs & ATTR_READONLY != 0 {
+        0o444
+    } else {
+        0o666
+    };
+    FileAttr {
+        mode: typ | perm,
+        size,
+        atime: filetime_to_unix(at),
+        mtime: filetime_to_unix(wt),
+        ctime: filetime_to_unix(wt),
+        btime: filetime_to_unix(ct),
+        has_btime: true,
+        dev: 0,
+        ino: 0,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 4096,
+        blocks: 0,
+        attrib: attrs,
+    }
+}
+
+pub fn fstat(fd: i64) -> io::Result<FileAttr> {
+    let b = zeroed(56);
+    if unsafe { GetFileInformationByHandle(fd as usize, b.as_ptr() as *mut u8) } == 0 {
+        return Err(last());
+    }
+    let mut a = make_attr(
+        rd_u32(&b, 0) as u32,
+        rd_u32(&b, 32) << 32 | rd_u32(&b, 36),
+        rd_u64(&b, 4),
+        rd_u64(&b, 12),
+        rd_u64(&b, 20),
+        true,
+    );
+    a.dev = rd_u32(&b, 28);
+    a.nlink = rd_u32(&b, 40);
+    a.ino = rd_u32(&b, 44) << 32 | rd_u32(&b, 48);
+    Ok(a)
+}
+
+fn open_any(path: &OsStr) -> io::Result<usize> {
+    open_flags(path, FLAG_BACKUP_SEMANTICS)
+}
+
+fn open_flags(path: &OsStr, flags: u32) -> io::Result<usize> {
+    let c = wide(path)?;
+    let h = unsafe { CreateFileW(c.as_ptr(), 0, SHARE_ALL, 0 as *const u8, 3, flags, 0) };
+    if h == INVALID {
+        return Err(last());
+    }
+    Ok(h)
+}
+
+pub fn stat(path: &OsStr, follow: bool) -> io::Result<FileAttr> {
+    if follow {
+        let h = open_any(path)?;
+        let r = fstat(h as i64);
+        unsafe {
+            CloseHandle(h);
+        }
+        return r;
+    }
+    let c = wide(path)?;
+    let b = zeroed(40);
+    if unsafe { GetFileAttributesExW(c.as_ptr(), 0, b.as_ptr() as *mut u8) } == 0 {
+        return Err(last());
+    }
+    Ok(make_attr(
+        rd_u32(&b, 0) as u32,
+        rd_u32(&b, 28) << 32 | rd_u32(&b, 32),
+        rd_u64(&b, 4),
+        rd_u64(&b, 12),
+        rd_u64(&b, 20),
+        false,
+    ))
+}
+
+// --- Paths and directories ---------------------------------------------------
+
+fn path_call(path: &OsStr, f: fn(*const u16) -> i32) -> io::Result<()> {
+    let c = wide(path)?;
+    if f(c.as_ptr()) == 0 {
+        return Err(last());
+    }
+    Ok(())
+}
+
+pub fn unlink(path: &OsStr) -> io::Result<()> {
+    path_call(path, |p| unsafe { DeleteFileW(p) })
+}
+
+/// Removes a symbolic link: a directory link is removed as a directory.
+pub fn unlink_link(path: &OsStr, attr: &FileAttr) -> io::Result<()> {
+    if attr.attrib & ATTR_DIRECTORY != 0 {
+        rmdir(path)
+    } else {
+        unlink(path)
+    }
+}
+
+pub fn rmdir(path: &OsStr) -> io::Result<()> {
+    path_call(path, |p| unsafe { RemoveDirectoryW(p) })
+}
+
+pub fn mkdir(path: &OsStr, mode: u32) -> io::Result<()> {
+    path_call(path, |p| unsafe { CreateDirectoryW(p, 0 as *const u8) })
+}
+
+pub fn rename(from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let a = wide(from)?;
+    let b = wide(to)?;
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 1) } == 0 {
+        return Err(last());
+    } // MOVEFILE_REPLACE_EXISTING
+    Ok(())
+}
+
+pub fn link(from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let a = wide(from)?;
+    let b = wide(to)?;
+    if unsafe { CreateHardLinkW(b.as_ptr(), a.as_ptr(), 0 as *const u8) } == 0 {
+        return Err(last());
+    }
+    Ok(())
+}
+
+pub fn symlink(target: &OsStr, link: &OsStr, dir: bool) -> io::Result<()> {
+    // Windows takes \ in link targets (a relative target with / does not
+    // resolve).
+    let mut t = to_wide(target);
+    for u in t.iter_mut() {
+        if *u == b'/' as u16 {
+            *u = b'\\' as u16;
+        }
+    }
+    if t.contains(&0) {
+        return Err(Error::from_static(
+            ErrorKind::InvalidInput,
+            "file name contained an unexpected NUL byte",
+        ));
+    }
+    t.push(0);
+    let a = t;
+    let b = wide(link)?;
+    // SYMBOLIC_LINK_FLAG_DIRECTORY, ALLOW_UNPRIVILEGED_CREATE
+    let flags = if dir { 3 } else { 2 };
+    if unsafe { CreateSymbolicLinkW(b.as_ptr(), a.as_ptr(), flags) } == 0 {
+        return Err(last());
+    }
+    Ok(())
+}
+
+// The final path of an open handle (with the \\?\ prefix, as Rust's
+// canonicalize returns it).
+fn final_path(h: usize) -> io::Result<OsString> {
+    fill_wide(|buf, size| unsafe { GetFinalPathNameByHandleW(h, buf, size, 0) })
+}
+
+/// What a symbolic link (or a junction) contains: its reparse point's
+/// print name (what it was made with), else its substitute name without
+/// the \??\ prefix.
+pub fn readlink(path: &OsStr) -> io::Result<OsString> {
+    // FILE_FLAG_OPEN_REPARSE_POINT: the link, not its target.
+    let h = open_flags(path, FLAG_BACKUP_SEMANTICS | 0x00200000)?;
+    let buf = zeroed(16384);
+    let ret = zeroed(8);
+    // FSCTL_GET_REPARSE_POINT
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            0x000900A8,
+            0 as *const u8,
+            0,
+            buf.as_ptr() as *mut u8,
+            16384,
+            ret.as_ptr() as *mut u8,
+            0,
+        )
+    };
+    let e = last_error();
+    unsafe {
+        CloseHandle(h);
+    }
+    if ok == 0 {
+        return Err(os_err(e));
+    }
+    let tag = rd_u32(&buf, 0) as u32;
+    // A symbolic link's names follow its flags; a junction's do not.
+    let names = if tag == 0xA000000C {
+        20
+    } else if tag == 0xA0000003 {
+        16
+    } else {
+        return Err(Error::from_static(
+            ErrorKind::InvalidInput,
+            "not a symbolic link",
+        ));
+    };
+    let print = utf16_at(
+        &buf,
+        names + rd_u16(&buf, 12) as usize,
+        rd_u16(&buf, 14) as usize,
+    );
+    if print.len() > 0 {
+        return Ok(print);
+    }
+    let sub = utf16_at(
+        &buf,
+        names + rd_u16(&buf, 8) as usize,
+        rd_u16(&buf, 10) as usize,
+    );
+    let b = sub.as_encoded_bytes();
+    if b.starts_with(b"\\??\\") {
+        return Ok(OsString::from_vec(b[4..].to_vec()));
+    }
+    Ok(sub)
+}
+
+// The UTF-16 string of len bytes at at in b.
+fn utf16_at(b: &[u8], at: usize, len: usize) -> OsString {
+    let mut units: Vec<u16> = Vec::new();
+    let mut i = 0;
+    while i < len / 2 {
+        units.push(rd_u16(b, at + 2 * i) as u16);
+        i += 1;
+    }
+    from_wide(units.as_slice())
+}
+
+pub fn realpath(path: &OsStr) -> io::Result<OsString> {
+    let h = open_any(path)?;
+    let r = final_path(h);
+    unsafe {
+        CloseHandle(h);
+    }
+    r
+}
+
+/// Sets or clears the read-only attribute (the rest of mode is ignored).
+pub fn chmod(path: &OsStr, mode: u32, readonly: bool) -> io::Result<()> {
+    let c = wide(path)?;
+    let a = unsafe { GetFileAttributesW(c.as_ptr()) };
+    if a == 4294967295 {
+        return Err(last());
+    }
+    let mut na = if readonly {
+        a | ATTR_READONLY
+    } else {
+        a & !ATTR_READONLY
+    };
+    if na == 0 {
+        na = ATTR_NORMAL;
+    }
+    if unsafe { SetFileAttributesW(c.as_ptr(), na) } == 0 {
+        return Err(last());
+    }
+    Ok(())
+}
+
+/// An open directory search, read an entry at a time (closed when
+/// dropped).
+pub struct Dir {
+    h: usize,
+    // WIN32_FIND_DATAW of the next entry (first: FindFirstFileW's).
+    data: Vec<u8>,
+    first: bool,
+    done: bool,
+}
+
+impl Dir {
+    pub fn open(path: &OsStr) -> io::Result<Dir> {
+        let mut pat = to_wide(path);
+        let sep = |u: u16| u == b'\\' as u16 || u == b'/' as u16;
+        if pat.len() == 0 || !sep(pat[pat.len() - 1]) {
+            pat.push(b'\\' as u16);
+        }
+        pat.push(b'*' as u16);
+        if pat.contains(&0) {
+            return Err(Error::from_static(
+                ErrorKind::InvalidInput,
+                "file name contained an unexpected NUL byte",
+            ));
+        }
+        pat.push(0);
+        let data = zeroed(600); // WIN32_FIND_DATAW
+        let h = unsafe { FindFirstFileW(pat.as_ptr(), data.as_ptr() as *mut u8) };
+        if h == INVALID {
+            return Err(last());
+        }
+        Ok(Dir {
+            h,
+            data,
+            first: true,
+            done: false,
+        })
+    }
+
+    /// The next entry (without . and ..), None at the end.
+    pub fn next(&mut self) -> Option<io::Result<DirEnt>> {
+        loop {
+            if self.done {
+                return None;
+            }
+            if !self.first {
+                if unsafe { FindNextFileW(self.h, self.data.as_ptr() as *mut u8) } == 0 {
+                    self.done = true;
+                    let e = last_error();
+                    if e == ERROR_NO_MORE_FILES {
+                        return None;
+                    }
+                    return Some(Err(os_err(e)));
+                }
+            }
+            self.first = false;
+            // cFileName: 260 UTF-16 units at 44.
+            let name = from_wide_ptr(unsafe { self.data.as_ptr().add(44) } as *const u16);
+            if name == "." || name == ".." {
+                continue;
+            }
+            let attrs = rd_u32(&self.data, 0) as u32;
+            let typ = if attrs & ATTR_REPARSE_POINT != 0 {
+                crate::sys::S_IFLNK
+            } else if attrs & ATTR_DIRECTORY != 0 {
+                crate::sys::S_IFDIR
+            } else {
+                crate::sys::S_IFREG
+            };
+            return Some(Ok(DirEnt { name, typ }));
+        }
+    }
+}
+
+impl crate::ops::Drop for Dir {
+    fn drop(&mut self) {
+        unsafe {
+            FindClose(self.h);
+        }
+    }
+}
+
+pub fn getcwd() -> io::Result<OsString> {
+    fill_wide(|buf, size| unsafe { GetCurrentDirectoryW(size, buf) })
+}
+
+pub fn chdir(path: &OsStr) -> io::Result<()> {
+    path_call(path, |p| unsafe { SetCurrentDirectoryW(p) })
+}
+
+// --- Environment -------------------------------------------------------------
+
+pub fn getenv(name: &OsStr) -> Option<OsString> {
+    let c = match wide(name) {
+        Ok(c) => c,
+        Err(_) => return None,
+    };
+    match fill_wide(|buf, size| unsafe { GetEnvironmentVariableW(c.as_ptr(), buf, size) }) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            if e.raw_os_error() == Some(ERROR_ENVVAR_NOT_FOUND as i32) {
+                None
+            } else {
+                Some(OsString::new())
+            }
+        }
+    }
+}
+
+fn check_env_name(name: &OsStr) -> io::Result<()> {
+    let b = name.as_encoded_bytes();
+    if b.len() == 0 || b[1..].contains(&b'=') {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            crate::format!("invalid environment variable name: {:?}", name),
+        ));
+    }
+    Ok(())
+}
+
+pub fn setenv(name: &OsStr, value: &OsStr) -> io::Result<()> {
+    check_env_name(name)?;
+    let n = wide(name)?;
+    let v = wide(value)?;
+    if unsafe { SetEnvironmentVariableW(n.as_ptr(), v.as_ptr()) } == 0 {
+        return Err(last());
+    }
+    Ok(())
+}
+
+pub fn unsetenv(name: &OsStr) -> io::Result<()> {
+    check_env_name(name)?;
+    let n = wide(name)?;
+    if unsafe { SetEnvironmentVariableW(n.as_ptr(), 0 as *const u16) } == 0 {
+        let e = last_error();
+        if e != ERROR_ENVVAR_NOT_FOUND {
+            return Err(os_err(e));
+        }
+    }
+    Ok(())
+}
+
+pub fn environ() -> Vec<(OsString, OsString)> {
+    let mut out: Vec<(OsString, OsString)> = Vec::new();
+    let block = unsafe { GetEnvironmentStringsW() };
+    if block.is_null() {
+        return out;
+    }
+    let mut p = block;
+    loop {
+        let mut n = 0;
+        unsafe {
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        let s = from_wide(unsafe { crate::slice::from_raw_parts(p, n) });
+        p = unsafe { p.add(n + 1) };
+        if let Some(kv) = split_env(&s) {
+            out.push(kv);
+        }
+    }
+    unsafe {
+        FreeEnvironmentStringsW(block);
+    }
+    out
+}
+
+/// Whether two variable names are the same (case does not matter).
+pub fn env_name_eq(a: &OsStr, b: &OsStr) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+pub fn home_dir() -> Option<OsString> {
+    match getenv(OsStr::new("USERPROFILE")) {
+        Some(h) => {
+            if h.len() > 0 {
+                Some(h)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+pub fn current_exe() -> io::Result<OsString> {
+    fill_wide(|buf, size| unsafe { GetModuleFileNameW(0, buf, size) })
+}
+
+/// GetTempPathW's directory (TMP, TEMP, USERPROFILE or the Windows
+/// directory), without its trailing \.
+pub fn temp_dir() -> OsString {
+    match fill_wide(|buf, size| unsafe { GetTempPathW(size, buf) }) {
+        Ok(t) => {
+            let b = t.as_encoded_bytes();
+            if b.len() > 3 && b[b.len() - 1] == b'\\' {
+                OsString::from_vec(b[0..b.len() - 1].to_vec())
+            } else {
+                t
+            }
+        }
+        Err(_) => OsString::from("C:\\Windows\\Temp"),
+    }
+}
+
+/// The command line's arguments (from GetCommandLineW, split as the C
+/// runtime splits them, as Rust's std).
+pub fn args() -> Vec<OsString> {
+    let p = unsafe { GetCommandLineW() };
+    let mut n = 0;
+    unsafe {
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+    }
+    let mut out: Vec<OsString> = Vec::new();
+    for a in split_command_line(unsafe { crate::slice::from_raw_parts(p, n) }).iter() {
+        out.push(from_wide(a));
+    }
+    out
+}
+
+// The C runtime's rules: the program name ends at the next space (or at
+// its closing quote); then arguments are separated by spaces and tabs,
+// quotes group, and backslashes escape a quote (2n backslashes and a quote
+// are n backslashes and a group's edge, 2n+1 are n and a literal quote).
+fn split_command_line(cs: &[u16]) -> Vec<Vec<u16>> {
+    let mut out: Vec<Vec<u16>> = Vec::new();
+    let mut i = 0;
+    let mut prog = Vec::new();
+    if i < cs.len() && cs[i] == b'"' as u16 {
+        i += 1;
+        while i < cs.len() && cs[i] != b'"' as u16 {
+            prog.push(cs[i]);
+            i += 1;
+        }
+        if i < cs.len() {
+            i += 1;
+        }
+    } else {
+        while i < cs.len() && cs[i] != b' ' as u16 && cs[i] != b'\t' as u16 {
+            prog.push(cs[i]);
+            i += 1;
+        }
+    }
+    out.push(prog);
+    loop {
+        while i < cs.len() && (cs[i] == b' ' as u16 || cs[i] == b'\t' as u16) {
+            i += 1;
+        }
+        if i >= cs.len() {
+            break;
+        }
+        let mut arg = Vec::new();
+        let mut quoted = false;
+        while i < cs.len() {
+            let c = cs[i];
+            if !quoted && (c == b' ' as u16 || c == b'\t' as u16) {
+                break;
+            }
+            if c == b'\\' as u16 {
+                let mut n = 0;
+                while i < cs.len() && cs[i] == b'\\' as u16 {
+                    n += 1;
+                    i += 1;
+                }
+                if i < cs.len() && cs[i] == b'"' as u16 {
+                    let mut k = 0;
+                    while k < n / 2 {
+                        arg.push(b'\\' as u16);
+                        k += 1;
+                    }
+                    if n % 2 == 1 {
+                        arg.push(b'"' as u16);
+                        i += 1;
+                    }
+                } else {
+                    for _ in 0..n {
+                        arg.push(b'\\' as u16);
+                    }
+                }
+                continue;
+            }
+            if c == b'"' as u16 {
+                // "" inside a group is a literal quote.
+                if quoted && i + 1 < cs.len() && cs[i + 1] == b'"' as u16 {
+                    arg.push(b'"' as u16);
+                    i += 2;
+                    continue;
+                }
+                quoted = !quoted;
+                i += 1;
+                continue;
+            }
+            arg.push(c);
+            i += 1;
+        }
+        out.push(arg);
+    }
+    out
+}
+
+pub fn getpid() -> u32 {
+    unsafe { GetCurrentProcessId() }
+}
+
+// --- Processes ---------------------------------------------------------------
+
+/// A pipe (read end, write end); neither end is inheritable (spawn makes
+/// the child's end so for the child).
+pub fn pipe_pair() -> io::Result<(i64, i64)> {
+    let r = zeroed(8);
+    let w = zeroed(8);
+    let mut sa = zeroed(24);
+    wr_u32(&mut sa, 0, 24);
+    if unsafe { CreatePipe(r.as_ptr() as *mut u8, w.as_ptr() as *mut u8, sa.as_ptr(), 0) } == 0 {
+        return Err(last());
+    }
+    Ok((rd_u64(&r, 0) as i64, rd_u64(&w, 0) as i64))
+}
+
+// Appends an argument quoted as the C runtime parses command lines.
+fn append_arg(cmd: &mut Vec<u8>, arg: &OsStr, force: bool) {
+    let a = arg.as_encoded_bytes();
+    let quote = force || a.len() == 0 || a.contains(&b' ') || a.contains(&b'\t');
+    if quote {
+        cmd.push(b'"');
+    }
+    let mut backslashes = 0;
+    for c in a.iter() {
+        if *c == b'\\' {
+            backslashes += 1;
+        } else {
+            if *c == b'"' {
+                for _ in 0..backslashes + 1 {
+                    cmd.push(b'\\');
+                }
+            }
+            backslashes = 0;
+        }
+        cmd.push(*c);
+    }
+    if quote {
+        for _ in 0..backslashes {
+            cmd.push(b'\\');
+        }
+        cmd.push(b'"');
+    }
+}
+
+// Rust's CREATE_PROCESS_LOCK: handles are made inheritable for one
+// CreateProcessW at a time (another child would inherit them too).
+static CREATE_PROCESS_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+
+/// Starts program with argv, env (NAME=value) and cwd; the standard
+/// streams inherited, NUL or the given handles. Returns (pid, process
+/// handle).
+pub fn spawn(
+    program: &OsStr,
+    argv: &[OsString],
+    env: &[OsString],
+    cwd: Option<&OsStr>,
+    kinds: &[u8],
+    fds: &[i64],
+) -> io::Result<(i64, i64)> {
+    spawn_ext(program, argv, &[], 0, env, cwd, kinds, fds)
+}
+
+/// spawn with what os::windows::process::CommandExt sets: arguments that
+/// go into the command line as they are (raw), and creation flags ORed
+/// into CreateProcessW's.
+pub fn spawn_ext(
+    program: &OsStr,
+    argv: &[OsString],
+    raw: &[bool],
+    flags: u32,
+    env: &[OsString],
+    cwd: Option<&OsStr>,
+    kinds: &[u8],
+    fds: &[i64],
+) -> io::Result<(i64, i64)> {
+    let _ = program;
+    let mut cmd: Vec<u8> = Vec::new();
+    for i in 0..argv.len() {
+        if i > 0 {
+            cmd.push(b' ');
+        }
+        if i < raw.len() && raw[i] {
+            cmd.extend_from_slice(argv[i].as_encoded_bytes());
+        } else {
+            append_arg(&mut cmd, &argv[i], i == 0);
+        }
+    }
+    let cmdline = wide(OsStr::from_bytes(&cmd))?;
+    // The environment block: NAME=value strings (sorted by name, as
+    // Command keeps them), then an empty one (UTF-16:
+    // CREATE_UNICODE_ENVIRONMENT).
+    let mut block: Vec<u16> = Vec::new();
+    for s in env.iter() {
+        let w = wide(s)?;
+        block.extend_from_slice(&w);
+    }
+    if env.len() == 0 {
+        block.push(0);
+    }
+    block.push(0);
+    let dir = match cwd {
+        Some(d) => Some(wide(d)?),
+        None => None,
+    };
+    let mut sa = zeroed(24);
+    wr_u32(&mut sa, 0, 24);
+    wr_u32(&mut sa, 16, 1); // inheritable
+    let mut si = zeroed(104);
+    wr_u32(&mut si, 0, 104);
+    wr_u32(&mut si, 60, 0x100); // STARTF_USESTDHANDLES
+    let mut opened: Vec<usize> = Vec::new();
+    let nul = wide(OsStr::new("NUL"))?;
+    let _lock = CREATE_PROCESS_LOCK.lock();
+    let mut k = 0;
+    while k < 3 {
+        let h = if kinds[k] == crate::sys::STDIO_NULL {
+            let acc = if k == 0 { GENERIC_READ } else { GENERIC_WRITE };
+            let h = unsafe { CreateFileW(nul.as_ptr(), acc, SHARE_ALL, sa.as_ptr(), 3, 0, 0) };
+            if h != INVALID {
+                opened.push(h);
+            }
+            h
+        } else if kinds[k] == crate::sys::STDIO_FD {
+            fds[k] as usize
+        } else {
+            unsafe { GetStdHandle((-10 - k as i32) as u32) }
+        };
+        if h != INVALID && h != 0 {
+            unsafe {
+                SetHandleInformation(h, 1, 1);
+            }
+        } // HANDLE_FLAG_INHERIT
+        wr_u64(&mut si, 80 + 8 * k, h as u64);
+        k += 1;
+    }
+    let pi = zeroed(24);
+    let cwdp = match &dir {
+        Some(d) => d.as_ptr(),
+        None => 0 as *const u16,
+    };
+    // CREATE_UNICODE_ENVIRONMENT
+    let ok = unsafe {
+        CreateProcessW(
+            0,
+            cmdline.as_ptr() as *mut u16,
+            0,
+            0,
+            1,
+            0x400 | flags,
+            block.as_ptr(),
+            cwdp,
+            si.as_ptr(),
+            pi.as_ptr() as *mut u8,
+        )
+    };
+    let e = last_error();
+    // The handles given to the child are not inherited by later children.
+    k = 0;
+    while k < 3 {
+        if kinds[k] == crate::sys::STDIO_FD {
+            unsafe {
+                SetHandleInformation(fds[k] as usize, 1, 0);
+            }
+        }
+        k += 1;
+    }
+    for h in opened.iter() {
+        unsafe {
+            CloseHandle(*h);
+        }
+    }
+    if ok == 0 {
+        return Err(os_err(e));
+    }
+    unsafe {
+        CloseHandle(rd_u64(&pi, 8) as usize);
+    }
+    Ok((rd_u32(&pi, 16) as i64, rd_u64(&pi, 0) as i64))
+}
+
+/// Waits for a child (block: until it ends); the status is its exit code.
+pub fn wait(pid: i64, handle: i64, block: bool) -> io::Result<Option<i32>> {
+    let r = unsafe { WaitForSingleObject(handle as usize, if block { 0xffffffff } else { 0 }) };
+    let e = last_error();
+    if r == 258 {
+        return Ok(None);
+    } // WAIT_TIMEOUT
+    if r != 0 {
+        return Err(os_err(e));
+    }
+    let code = zeroed(8);
+    if unsafe { GetExitCodeProcess(handle as usize, code.as_ptr() as *mut u8) } == 0 {
+        return Err(last());
+    }
+    Ok(Some(rd_u32(&code, 0) as i32))
+}
+
+pub fn kill(pid: i64, handle: i64) -> io::Result<()> {
+    if unsafe { TerminateProcess(handle as usize, 1) } == 0 {
+        return Err(last());
+    }
+    Ok(())
+}
+
+pub fn close_process(handle: i64) {
+    unsafe {
+        CloseHandle(handle as usize);
+    }
+}

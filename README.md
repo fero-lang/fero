@@ -1,54 +1,81 @@
-# navi
+# Fero
 
-navi 是一门语法和 Rust 高度相似、基于所有权与借用检查（无 GC）的编程语言，支持基于 Future 的异步编程与原生 `select`，AOT 编译为原生二进制或 WebAssembly，编译速度对标 Go。
+**Fero** is a lightweight, fast-compiling systems programming language with Rust-inspired syntax, ownership and borrow checking (zero GC, no runtime), `Future`-based `async`/`await` with native `select`, and a self-hosted native compiler that builds executables directly without LLVM, a C compiler, or a system linker.
 
-- 语言规范：[docs/spec/language.md](docs/spec/language.md)
-- 和 Rust std 的差异：[docs/spec/std-diff.md](docs/spec/std-diff.md)
-- 实施计划与里程碑：[docs/plan.md](docs/plan.md)，进度：[docs/progress.md](docs/progress.md)
+## Highlights
 
-编译器 navi 用 navi 写成（`compiler/`），能编译自身；自研后端和链接器直接生成可执行文件，不需要 C 编译器和系统链接器，任何平台都能生成其余平台的可执行文件。
+- **Ownership without GC** — Move semantics, borrow checking, deterministic `Drop`, and unwinding, with no garbage collector or heavyweight runtime.
+- **Fast native compilation** — Purpose-built SSA backend, built-in object/linker pipeline (PE, ELF, Mach-O, WebAssembly), incremental crate caching, and parallel compilation.
+- **Effortless cross-compilation** — Build for any supported target from any host OS with a single `--target` flag and no external toolchain.
+- **Batteries-included standard library** — Collections, `async` I/O, TCP/UDP/TLS, HTTP/1.1 & HTTP/2, JSON, regex, crypto, CLI parsing, logging, and browser WebAssembly bindings (`std::js`).
+- **Integrated tooling** — `fero build`, `fero run`, `fero test` (unit, integration, and doctests), `fero fmt`, `fero doc`, `fero new`/`init`, and `fero lsp` in one self-contained binary.
+- **Macros** — Module-scoped `macro_rules!`, built-in `format!` / `println!` / `panic!` / `quote!` / `stringify!`, `#[derive(...)]`, and attribute macros.
 
-## 安装
+## Example
 
-macOS、Linux：
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/sunli829/navi-lang/main/install.sh | sh
-export PATH="$HOME/.navi/bin:$PATH"     # 写进 ~/.zshrc、~/.bashrc 或 ~/.profile
+```fero
+fn main() {
+    let items = vec!["fero", "fast", "safe"];
+    for (i, item) in items.iter().enumerate() {
+        println!("{}: {}", i + 1, item);
+    }
+}
 ```
 
-Windows（PowerShell）：
+## Installation
+
+### macOS & Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fero-lang/fero/main/install.sh | sh
+export PATH="$HOME/.fero/bin:$PATH"   # add to ~/.zshrc, ~/.bashrc, or ~/.profile
+```
+
+### Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/sunli829/navi-lang/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/fero-lang/fero/main/install.ps1 | iex
 ```
 
-脚本下载最新 release 里对应平台的包，按 `SHA256SUMS` 校验后装到 `~/.navi`（`%USERPROFILE%\.navi`；`NAVI_HOME` 可以改），里面是 `bin/navi` 和 `lib/std`（navi 在自己旁边找 std，也可以用 `NAVI_STD` 指定）；Windows 上把 `bin` 加进用户的 PATH。**升级**就是再运行一次；装指定版本：`curl -fsSL .../install.sh | sh -s -- v0.0.5`，PowerShell 里 `& ([scriptblock]::Create((irm .../install.ps1))) v0.0.5`。也可以从 [Releases](https://github.com/sunli829/navi-lang/releases) 手动下载解开。
+The installer verifies `SHA256SUMS` and unpacks `bin/fero` and `lib/std` into `~/.fero` (`%USERPROFILE%\.fero`, overridable via `FERO_HOME`). Re-run the same command to upgrade, or pass a specific tag (e.g. `v0.3.0`). Prebuilt archives are also available on [Releases](https://github.com/fero-lang/fero/releases).
+
+> On macOS, if you download a tarball manually in a browser, clear the quarantine attribute before running: `xattr -dr com.apple.quarantine fero-*`.
+
+## Quick Start
 
 ```sh
-navi new hello && cd hello    # navi.toml、src/main.navi（同 cargo new）
-navi run                      # 构建到 target/hello 并运行
-navi test                     # 单元测试、tests/ 里的集成测试和库的文档测试
-navi doc --open               # 本 crate、依赖和 std 的 HTML 文档（同 cargo doc）
-navi build --target linux-x64 # 交叉编译到 target/linux-x64/hello（也可用 -o 指定路径）
-navi run hello.navi           # 单个文件不需要项目（同 go run）
+fero new hello && cd hello       # creates fero.toml and src/main.fr
+fero run                         # builds target/hello and runs it
+fero test                        # runs unit tests, tests/*.fr, and doctests
+fero doc --open                  # generates HTML docs for the crate, deps, and std
+fero build --target linux-x64    # cross-compiles to target/linux-x64/hello
+fero run script.fr               # runs a single .fr file without a project
 ```
 
-macOS 上用浏览器手动下载的包带隔离标记（脚本安装的没有），第一次运行前执行 `xattr -dr com.apple.quarantine navi-*`（navi 只有 ad-hoc 签名）。
+## Supported Targets
 
-## 从源码构建
+- `macos-arm64`, `macos-x64`
+- `linux-x64` (glibc), `linux-arm64` (glibc)
+- `windows-x64`
+- `android-arm64` (bionic)
+- `js-wasm32` (browser WebAssembly with generated JS/TypeScript bindings)
 
-用上一个 release 的 navi 引导（同 Go 用旧版 Go 编译自己），不需要 Go 和 C 工具链：
+## Documentation
+
+- [Language Specification](docs/spec/language.md)
+- [Standard Library Differences from Rust `std`](docs/spec/std-diff.md)
+- [Packages, Workspaces & Build Scripts](docs/packages.md)
+- [Async & Futures](docs/async.md)
+- [Borrow Checker & Drop Elaboration](docs/borrowck.md)
+- [Macros](docs/macros.md) & [Derive Macros](docs/derive.md)
+- [WebAssembly](docs/wasm.md) & [JS Bindings](docs/wasm-bindgen.md)
+- [Compiler Architecture](docs/ssa.md) (`ssa`, `mono`, `feroh`, `crates`, `build-graph`)
+
+## Building from Source
 
 ```sh
-tools/bootstrap.sh build                        # 下载 tools/bootstrap-version 指定的 release，自举到定点
-build/stage2/navi test compiler                 # 编译器单元测试与集成测试
-build/stage2/navi test tests/test/*.navi        # 语言与标准库测试
-build/stage2/navi test --doc lib/std            # 标准库文档测试
+tools/bootstrap.sh build                    # bootstraps to a fixed point (stage2 == stage3)
+build/stage2/fero test compiler             # compiler unit and integration tests
+build/stage2/fero test tests/test/*.fr      # language and standard library tests
+build/stage2/fero test --doc lib/std        # standard library doctests
 ```
-
-所以 `compiler/` 和 `lib/std` 只能使用那个 release 已经支持的语言功能和 intrinsic：新功能要等发布了支持它的版本、`tools/bootstrap-version` 改到那个版本之后才能在这两处使用。也可以用 `NAVI_BOOTSTRAP=某个 navi` 指定引导用的编译器。
-
-## 目标平台
-
-windows-x64、macos-x64、macos-arm64、linux-x64（glibc）、linux-arm64（glibc）、js-wasm32（浏览器 WebAssembly）；Android arm64 用 `--target android-arm64`（linux-arm64 的代码，链接到 bionic）。

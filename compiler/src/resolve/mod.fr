@@ -1,0 +1,1519 @@
+//! Name resolution: loads crates (following mod declarations and
+//! #[cfg]), builds the module tree and resolves every name to its
+//! definition.
+
+pub mod body;
+pub mod cfg;
+pub mod expand;
+pub mod imports;
+pub mod load;
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
+    diag::{Error, Sink},
+    syntax::{
+        ast::*,
+        source::{File, Pos},
+    },
+};
+
+pub type DefKind = u8;
+pub const DEF_MOD: DefKind = 0;
+pub const DEF_STRUCT: DefKind = 1;
+pub const DEF_ENUM: DefKind = 2;
+pub const DEF_VARIANT: DefKind = 3;
+pub const DEF_TRAIT: DefKind = 4;
+pub const DEF_TYPE_ALIAS: DefKind = 5;
+pub const DEF_FN: DefKind = 6;
+pub const DEF_CONST: DefKind = 7;
+pub const DEF_STATIC: DefKind = 8;
+pub const DEF_IMPL: DefKind = 9;
+pub const DEF_ASSOC_FN: DefKind = 10;
+pub const DEF_ASSOC_CONST: DefKind = 11;
+pub const DEF_ASSOC_TYPE: DefKind = 12;
+pub const DEF_TYPE_PARAM: DefKind = 13;
+pub const DEF_EXTERN_FN: DefKind = 14;
+pub const DEF_EXTERN_STATIC: DefKind = 15;
+/// A lifetime parameter (made by the type checker, docs/ownership.md B3).
+pub const DEF_LIFETIME_PARAM: DefKind = 16;
+/// A declarative macro (`macro_rules!`).
+pub const DEF_MACRO: DefKind = 17;
+
+const DEF_KIND_NAMES: [&'static str; 18] = [
+    "module",
+    "struct",
+    "enum",
+    "variant",
+    "trait",
+    "type alias",
+    "function",
+    "constant",
+    "static",
+    "impl",
+    "associated function",
+    "associated constant",
+    "associated type",
+    "type parameter",
+    "extern function",
+    "extern static",
+    "lifetime parameter",
+    "macro",
+];
+
+pub fn def_kind_name(k: DefKind) -> &'static str {
+    DEF_KIND_NAMES[k as usize]
+}
+
+/// The declaring AST node of a definition or local.
+#[derive(Copy, Clone)]
+pub enum Node {
+    None,
+    Item(Item),
+    Variant(Ref<Variant>),
+    Param(Ref<GenericParam>),
+    Expr(Ref<Expr>),
+    Type(Ref<Type>),
+}
+
+impl Node {
+    pub fn id(&self) -> u32 {
+        match self {
+            Node::None => 0,
+            Node::Item(it) => it.id(),
+            Node::Variant(v) => v.id,
+            Node::Param(p) => p.id,
+            Node::Expr(x) => x.id,
+            Node::Type(t) => t.id,
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        match self {
+            Node::None => true,
+            _ => false,
+        }
+    }
+
+    pub fn fn_decl(&self) -> Option<Mut<FnDecl>> {
+        match self {
+            Node::Item(Item::Fn(f)) => Some(*f),
+            _ => None,
+        }
+    }
+}
+
+pub const DEF_FLAG_BODY_KEPT: u32 = 1 << 0;
+pub const DEF_FLAG_HAS_BODY: u32 = 1 << 1;
+pub const DEF_FLAG_INLINE_HINT: u32 = 1 << 2;
+pub const DEF_FLAG_INLINE_ALWAYS: u32 = 1 << 3;
+pub const DEF_FLAG_INLINE_NEVER: u32 = 1 << 4;
+pub const DEF_FLAG_INTRINSIC: u32 = 1 << 5;
+pub const DEF_FLAG_ASM: u32 = 1 << 6;
+pub const DEF_FLAG_TRACK_CALLER: u32 = 1 << 7;
+pub const DEF_FLAG_CALLER_ARGS: u32 = 1 << 8;
+pub const DEF_FLAG_ALLOCATOR_ENTRY: u32 = 1 << 9;
+pub const DEF_FLAG_MAY_DANGLE: u32 = 1 << 10;
+pub const DEF_FLAG_TRAIT_STATIC: u32 = 1 << 11;
+pub const DEF_FLAG_UNSAFE_TRAIT: u32 = 1 << 12;
+pub const DEF_FLAG_HAS_DEFAULT: u32 = 1 << 13;
+pub const DEF_FLAG_UNIT_CTOR: u32 = 1 << 14;
+pub const DEF_FLAG_CONST_PARAM: u32 = 1 << 15;
+pub const DEF_FLAG_C_ENTRY: u32 = 1 << 16;
+pub const DEF_FLAG_LINK_SECTION: u32 = 1 << 17;
+pub const DEF_FLAG_STATIC_MUT: u32 = 1 << 18;
+
+/// Computes the serialized property bitmask and optional `#[link_name]` for
+/// `d`.
+pub fn compute_def_flags(d: Mut<Def>, kept_body: bool) -> (u32, String) {
+    let mut f: u32 = 0;
+    let mut ln = String::new();
+    match &d.node {
+        Node::Item(Item::Fn(fd)) => {
+            if fd.body.is_some() && kept_body {
+                f = f | DEF_FLAG_BODY_KEPT;
+            }
+            if fd.body.is_some() && (d.kind == DEF_FN || d.kind == DEF_ASSOC_FN) {
+                f = f | DEF_FLAG_HAS_BODY;
+            }
+            if fd.body.is_some() {
+                f = f | DEF_FLAG_HAS_DEFAULT;
+                if fd.abi == "C" && (d.kind == DEF_FN || d.kind == DEF_ASSOC_FN) {
+                    f = f | DEF_FLAG_C_ENTRY;
+                }
+            }
+            let mut has_inline = false;
+            let mut inline_never = false;
+            let mut inline_always = false;
+            for a in fd.base.attrs.iter() {
+                if a.path.segments.len() != 1 {
+                    continue;
+                }
+                match a.path.segments[0].name.value.as_str() {
+                    "inline" => {
+                        has_inline = true;
+                        for t in a.args.iter() {
+                            if t.text == "never" {
+                                inline_never = true;
+                            } else if t.text == "always" {
+                                inline_always = true;
+                            }
+                        }
+                    }
+                    "intrinsic" => f = f | DEF_FLAG_INTRINSIC,
+                    "asm" => f = f | DEF_FLAG_ASM,
+                    "track_caller" => f = f | DEF_FLAG_TRACK_CALLER,
+                    "caller_args" => f = f | DEF_FLAG_CALLER_ARGS,
+                    "allocator_entry" => f = f | DEF_FLAG_ALLOCATOR_ENTRY,
+                    "link_name" => {
+                        if let Some(v) = a.value {
+                            if let ExprKind::Lit { kind, value, .. } = &v.kind {
+                                if *kind == LitKind::Str {
+                                    ln = String::from_utf8_lossy(
+                                        crate::mir::expr::unquote(value.as_str()).as_slice(),
+                                    )
+                                    .to_string();
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_inline && !inline_never {
+                f = f | DEF_FLAG_INLINE_HINT;
+            }
+            if inline_always {
+                f = f | DEF_FLAG_INLINE_ALWAYS;
+            }
+            if inline_never {
+                f = f | DEF_FLAG_INLINE_NEVER;
+            }
+        }
+        Node::Item(Item::Const(c)) => {
+            if c.value.is_some() {
+                f = f | DEF_FLAG_HAS_BODY | DEF_FLAG_HAS_DEFAULT;
+            }
+        }
+        Node::Item(Item::Static(s)) => {
+            if s.value.is_some() {
+                f = f | DEF_FLAG_HAS_BODY;
+            }
+            if s.is_mut {
+                f = f | DEF_FLAG_STATIC_MUT;
+            }
+            for a in s.base.attrs.iter() {
+                if a.path.segments.len() == 1 && a.path.segments[0].name.value == "link_section" {
+                    f = f | DEF_FLAG_LINK_SECTION;
+                    break;
+                }
+            }
+        }
+        Node::Item(Item::TypeAlias(t)) => {
+            if t.ty.is_some() {
+                f = f | DEF_FLAG_HAS_DEFAULT;
+            }
+        }
+        Node::Item(Item::Struct(sd)) => {
+            if sd.kind == StructKind::Unit {
+                f = f | DEF_FLAG_UNIT_CTOR;
+            }
+        }
+        Node::Variant(v) => {
+            if v.kind == StructKind::Unit {
+                f = f | DEF_FLAG_UNIT_CTOR;
+            }
+        }
+        Node::Param(gp) => {
+            if gp.ty.is_some() {
+                f = f | DEF_FLAG_CONST_PARAM;
+            }
+        }
+        Node::Item(Item::Impl(im)) => {
+            for a in im.base.attrs.iter() {
+                if a.path.segments.len() == 1 && a.path.segments[0].name.value == "may_dangle" {
+                    f = f | DEF_FLAG_MAY_DANGLE;
+                    break;
+                }
+            }
+        }
+        Node::Item(Item::Trait(tr)) => {
+            if tr.is_unsafe {
+                f = f | DEF_FLAG_UNSAFE_TRAIT;
+            }
+            for b in tr.supers.iter() {
+                if let Bound::Lifetime(l) = b.r() {
+                    if l.value == "static" {
+                        f = f | DEF_FLAG_TRAIT_STATIC;
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (f, ln)
+}
+
+/// A named (or, for impls, anonymous) definition.
+pub struct Def {
+    pub id: u32,
+    pub kind: DefKind,
+    pub name: String,
+    pub krate: Mut<Crate>,
+    pub file: Option<Ref<File>>,
+    pub pos: Pos,
+    pub node: Node,
+    pub parent: Option<Mut<Def>>,
+    pub vis: Visibility,
+    pub module: Option<Mut<Module>>,
+    pub ctor: bool,
+    // An extern function marked #[nonblocking] (on it or its extern block):
+    // calls to it are not wrapped in enter_blocked/exit_blocked.
+    pub nonblocking: bool,
+    // An extern function's library (#[link] on its extern block): "kind:name"
+    // ("dylib:z", "framework:Cocoa"), or "" for the system C library.
+    pub link: String,
+    // Optional #[link_name = "..."] on an extern fn (cached for preloaded defs).
+    pub link_name: String,
+    // Cached AST attribute/property flags for preloaded defs (DEF_FLAG_*).
+    pub flags: u32,
+    // File index in Preloaded for lazily decoded AST/tables (-1: loaded or not lazy).
+    pub lazy_file: i32,
+}
+
+impl Def {
+    pub fn is(&self, other: Mut<Def>) -> bool {
+        self.id == other.id
+    }
+
+    pub fn is_intrinsic(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_INTRINSIC) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(fd)) => {
+                crate::types::collect::has_attr(&fd.base.attrs, "intrinsic")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_asm(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_ASM) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(fd)) => crate::types::collect::has_attr(&fd.base.attrs, "asm"),
+            _ => false,
+        }
+    }
+
+    pub fn is_track_caller(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_TRACK_CALLER) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(fd)) => {
+                crate::types::collect::has_attr(&fd.base.attrs, "track_caller")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_caller_args(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_CALLER_ARGS) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(fd)) => {
+                crate::types::collect::has_attr(&fd.base.attrs, "caller_args")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_inline_hint(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_INLINE_HINT) != 0;
+        }
+        let attrs = match &self.node {
+            Node::Item(Item::Fn(fd)) => &fd.base.attrs,
+            _ => return false,
+        };
+        for a in attrs.iter() {
+            if a.path.segments.len() == 1 && a.path.segments[0].name.value == "inline" {
+                for t in a.args.iter() {
+                    if t.text == "never" {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_inline_always(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_INLINE_ALWAYS) != 0;
+        }
+        let attrs = match &self.node {
+            Node::Item(Item::Fn(fd)) => &fd.base.attrs,
+            _ => return false,
+        };
+        for a in attrs.iter() {
+            if a.path.segments.len() == 1 && a.path.segments[0].name.value == "inline" {
+                for t in a.args.iter() {
+                    if t.text == "always" {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn is_inline_never(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_INLINE_NEVER) != 0;
+        }
+        let attrs = match &self.node {
+            Node::Item(Item::Fn(fd)) => &fd.base.attrs,
+            _ => return false,
+        };
+        for a in attrs.iter() {
+            if a.path.segments.len() == 1 && a.path.segments[0].name.value == "inline" {
+                for t in a.args.iter() {
+                    if t.text == "never" {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn is_allocator_entry(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_ALLOCATOR_ENTRY) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(fd)) => {
+                crate::types::collect::has_attr(&fd.base.attrs, "allocator_entry")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn has_may_dangle(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_MAY_DANGLE) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Impl(im)) => {
+                crate::types::collect::has_attr(&im.base.attrs, "may_dangle")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_trait_static(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_TRAIT_STATIC) != 0;
+        }
+        if let Node::Item(Item::Trait(t)) = &self.node {
+            for b in t.supers.iter() {
+                if let Bound::Lifetime(l) = b.r() {
+                    if l.value == "static" {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn is_unsafe_trait(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_UNSAFE_TRAIT) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Trait(t)) => t.is_unsafe,
+            _ => false,
+        }
+    }
+
+    pub fn has_default_item(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_HAS_DEFAULT) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(n)) => n.body.is_some(),
+            Node::Item(Item::Const(n)) => n.value.is_some(),
+            Node::Item(Item::TypeAlias(n)) => n.ty.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn body_kept_flag(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_BODY_KEPT) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(n)) => n.body.is_some() && !n.elided,
+            _ => false,
+        }
+    }
+
+    pub fn has_body_flag(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_HAS_BODY) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(n)) => {
+                n.body.is_some() && (self.kind == DEF_FN || self.kind == DEF_ASSOC_FN)
+            }
+            Node::Item(Item::Const(n)) => n.value.is_some(),
+            Node::Item(Item::Static(n)) => n.value.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn is_unit_ctor(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_UNIT_CTOR) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Struct(sd)) => sd.kind == StructKind::Unit,
+            Node::Variant(v) => v.kind == StructKind::Unit,
+            _ => false,
+        }
+    }
+
+    pub fn is_const_param(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_CONST_PARAM) != 0;
+        }
+        match &self.node {
+            Node::Param(gp) => gp.ty.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn is_c_entry(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_C_ENTRY) != 0;
+        }
+        if self.kind != DEF_FN && self.kind != DEF_ASSOC_FN {
+            return false;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(f)) => f.abi == "C" && f.body.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn has_link_section(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_LINK_SECTION) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Static(st)) => {
+                crate::types::collect::has_attr(&st.base.attrs, "link_section")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_static_mut(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_STATIC_MUT) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Static(s)) => s.is_mut,
+            _ => true,
+        }
+    }
+}
+
+/// Ensures `d`'s AST node and enclosing file's resolution tables are loaded
+/// when `d` belongs to a lazily preloaded crate. Safe to call while threads
+/// share `info` (`info.shared`): concurrent loads serialize on `overlay.lock`
+/// and publish into `overlay` so the main resolution maps are never mutated
+/// concurrently with readers.
+pub fn ensure_loaded(info: Mut<Info>, d: Mut<Def>) {
+    if !d.krate.preloaded {
+        return;
+    }
+    if !info.shared {
+        if d.lazy_file < 0 {
+            return;
+        }
+        crate::feroh_res::load_lazy_file(info, d, false);
+        return;
+    }
+    let lock = info.overlay.lock;
+    let _g = lock.r().lock().unwrap();
+    if d.lazy_file < 0 {
+        return;
+    }
+    crate::feroh_res::load_lazy_file(info, d, true);
+}
+
+pub fn same_def(a: Option<Mut<Def>>, b: Option<Mut<Def>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.id == y.id,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+pub type Namespace = usize;
+pub const TYPE_NS: Namespace = 0;
+pub const VALUE_NS: Namespace = 1;
+/// Derive and attribute macros (#[derive_macro(Name)] and
+/// #[attr_macro(name)] functions, by the name they are used by).
+pub const MACRO_NS: Namespace = 2;
+pub const NS_COUNT: usize = 3;
+
+/// Where a definition or import can be named from: anywhere (pub) or
+/// inside a module and its descendants.
+#[derive(Copy, Clone)]
+pub struct Visibility {
+    pub restricted: Option<Mut<Module>>,
+}
+
+pub fn public() -> Visibility {
+    Visibility { restricted: None }
+}
+
+impl Visibility {
+    pub fn accessible_from(&self, m: Mut<Module>) -> bool {
+        match self.restricted {
+            None => true,
+            Some(r) => m.is_descendant_of(r),
+        }
+    }
+}
+
+/// A module, a crate root, an enum (holding its variants) or the
+/// anonymous scope of a block that declares items.
+pub struct Module {
+    pub id: u32,
+    pub def: Option<Mut<Def>>,
+    pub krate: Mut<Crate>,
+    pub parent: Option<Mut<Module>>,
+    pub name: String,
+    pub anonymous: bool,
+    pub is_enum: bool,
+    pub dir: String,
+    /// What a #[path] on a module declared in it is relative to (as
+    /// Rust's): the directory of its file for a module of its own file,
+    /// else (an inline module) dir.
+    pub path_dir: String,
+    pub bindings: Vec<HashMap<String, Mut<Binding>>>,
+    pub globs: Vec<HashMap<String, Vec<Mut<Binding>>>>,
+    pub glob_srcs: Vec<Mut<Import>>,
+    pub children: Vec<Mut<Module>>,
+    pub file: Option<Ref<File>>,
+    pub items: Vec<Item>,
+    pub underscore_traits: Vec<Mut<Def>>,
+}
+
+static NEXT_MODULE: AtomicUsize = AtomicUsize::new(1);
+
+pub fn new_module(c: Mut<Crate>, parent: Option<Mut<Module>>, name: &str) -> Mut<Module> {
+    let mut b = Vec::new();
+    let mut g = Vec::new();
+    for _ in 0..NS_COUNT {
+        b.push(HashMap::new());
+        g.push(HashMap::new());
+    }
+    let m = alloc_mut(Module {
+        id: NEXT_MODULE.fetch_add(1, Ordering::Relaxed) as u32,
+        def: None,
+        krate: c,
+        parent,
+        name: name.to_string(),
+        anonymous: false,
+        is_enum: false,
+        dir: String::new(),
+        path_dir: String::new(),
+        bindings: b,
+        globs: g,
+        glob_srcs: Vec::new(),
+        children: Vec::new(),
+        file: None,
+        items: Vec::new(),
+        underscore_traits: Vec::new(),
+    });
+    if let Some(mut p) = parent {
+        p.children.push(m);
+    }
+    m
+}
+
+impl Module {
+    pub fn is(&self, other: Mut<Module>) -> bool {
+        self.id == other.id
+    }
+
+    /// The module's path such as std::fmt.
+    pub fn path(&self) -> String {
+        match self.parent {
+            None => self.krate.display.clone(),
+            Some(p) => {
+                if self.anonymous {
+                    format!("{}::{{block}}", p.path())
+                } else {
+                    format!("{}::{}", p.path(), self.name)
+                }
+            }
+        }
+    }
+
+    pub fn is_descendant_of(&self, anc: Mut<Module>) -> bool {
+        if self.id == anc.id {
+            return true;
+        }
+        let mut x = self.parent;
+        while let Some(m) = x {
+            if m.id == anc.id {
+                return true;
+            }
+            x = m.parent;
+        }
+        false
+    }
+
+    /// m, or the closest enclosing non-block module.
+    pub fn nearest_named(&self) -> Mut<Module> {
+        let mut m = Mut::from_ref(self);
+        while m.anonymous {
+            m = m.parent.unwrap();
+        }
+        m
+    }
+
+    /// The binding of name in ns, ignoring visibility: an item or single
+    /// import, else an unambiguous glob import.
+    pub fn lookup(&self, name: &str, ns: Namespace) -> Option<Mut<Binding>> {
+        if let Some(b) = self.bindings[ns].get(&name.to_string()) {
+            return Some(*b);
+        }
+        if let Some(gs) = self.globs[ns].get(&name.to_string()) {
+            if gs.len() > 0 {
+                for i in 1..gs.len() {
+                    if !same_res(&gs[i].res, &gs[0].res) {
+                        return None;
+                    }
+                }
+                return Some(gs[0]);
+            }
+        }
+        None
+    }
+
+    /// The traits whose methods can be called in m: traits named in m (and
+    /// enclosing block scopes), imported with `as _`, or in the prelude.
+    /// Sorted by definition id for a stable order.
+    pub fn traits_in_scope(&self) -> Vec<Mut<Def>> {
+        let mut seen: HashMap<u32, bool> = HashMap::new();
+        let mut out: Vec<Mut<Def>> = Vec::new();
+        let mut x: Option<Mut<Module>> = Some(Mut::from_ref(self));
+        while let Some(m) = x {
+            add_module_traits(m, &mut seen, &mut out);
+            if !m.anonymous {
+                break;
+            }
+            x = m.parent;
+        }
+        if let Some(p) = self.krate.prelude {
+            add_module_traits(p, &mut seen, &mut out);
+        }
+        out.sort_by_key(|d| d.id);
+        out
+    }
+}
+
+fn add_module_traits(x: Mut<Module>, seen: &mut HashMap<u32, bool>, out: &mut Vec<Mut<Def>>) {
+    for (_, b) in x.bindings[TYPE_NS].iter() {
+        add_trait(b.res.def, seen, out);
+    }
+    for (_, bs) in x.globs[TYPE_NS].iter() {
+        for b in bs.iter() {
+            add_trait(b.res.def, seen, out);
+        }
+    }
+    for d in x.underscore_traits.iter() {
+        add_trait(Some(*d), seen, out);
+    }
+}
+
+fn add_trait(d: Option<Mut<Def>>, seen: &mut HashMap<u32, bool>, out: &mut Vec<Mut<Def>>) {
+    if let Some(def) = d {
+        if def.kind == DEF_TRAIT && !seen.contains_key(&def.id) {
+            seen.insert(def.id, true);
+            out.push(def);
+        }
+    }
+}
+
+/// The module a definition is declared in.
+pub fn module_of(d: Mut<Def>) -> Option<Mut<Module>> {
+    let mut x = d.parent;
+    while let Some(p) = x {
+        if p.kind == DEF_MOD {
+            if let Some(m) = p.module {
+                return Some(m);
+            }
+        }
+        x = p.parent;
+    }
+    if d.kind == DEF_MOD {
+        return d.module;
+    }
+    None
+}
+
+/// A name bound in a module: an item defined there, or an import.
+pub struct Binding {
+    pub res: Res,
+    pub vis: Visibility,
+    pub import: Option<Mut<Import>>,
+}
+
+/// One leaf of a use tree.
+pub struct Import {
+    pub module: Mut<Module>,
+    pub file: Ref<File>,
+    pub segs: Vec<Ref<Name>>,
+    pub name: String,
+    pub pos: Pos,
+    pub glob: bool,
+    pub vis: Visibility,
+    pub done: bool,
+}
+
+pub type ResKind = u8;
+pub const RES_ERR: ResKind = 0;
+pub const RES_DEF: ResKind = 1;
+pub const RES_LOCAL: ResKind = 2;
+pub const RES_PRIM: ResKind = 3;
+pub const RES_SELF_TY: ResKind = 4;
+pub const RES_CRATE: ResKind = 5;
+pub const RES_QUALIFIED: ResKind = 6;
+
+/// The result of resolving a path. rest holds trailing segments naming
+/// associated items (Vec::new, T::Item); the type checker resolves them.
+#[derive(Clone)]
+pub struct Res {
+    pub kind: ResKind,
+    pub def: Option<Mut<Def>>,
+    pub local: Option<Mut<Local>>,
+    pub prim: String,
+    pub rest: Vec<Ref<PathSegment>>,
+}
+
+pub fn res_err() -> Res {
+    Res {
+        kind: RES_ERR,
+        def: None,
+        local: None,
+        prim: String::new(),
+        rest: Vec::new(),
+    }
+}
+pub fn res_def(d: Mut<Def>) -> Res {
+    Res {
+        kind: RES_DEF,
+        def: Some(d),
+        local: None,
+        prim: String::new(),
+        rest: Vec::new(),
+    }
+}
+pub fn res_kind_def(kind: ResKind, d: Mut<Def>) -> Res {
+    Res {
+        kind,
+        def: Some(d),
+        local: None,
+        prim: String::new(),
+        rest: Vec::new(),
+    }
+}
+
+pub fn same_res(a: &Res, b: &Res) -> bool {
+    a.kind == b.kind && same_def(a.def, b.def) && a.prim == b.prim
+}
+
+/// A local variable, parameter or pattern binding.
+pub struct Local {
+    pub id: u32,
+    pub name: String,
+    pub pos: Pos,
+    pub is_mut: bool,
+    /// The function or closure that declares the local.
+    pub fn_node: Node,
+}
+
+pub fn is_primitive(name: &str) -> bool {
+    match name {
+        "i8" | "i16" | "i32" | "i64" | "isize" | "i128" | "u8" | "u16" | "u32" | "u64"
+        | "usize" | "u128" | "f32" | "f64" | "bool" | "char" | "str" => true,
+        _ => false,
+    }
+}
+
+/// A crate to load: Root is the path of the root file inside FsRoot.
+pub struct CrateSpec {
+    /// Its identity in the program (resolution, symbols, cfg(test)): no
+    /// two crates of a program share one.
+    pub name: String,
+    /// What it is shown as (module paths, log targets, messages): its
+    /// name, or a package's program's (whose crate is named apart from the
+    /// package's library: project::Bin).
+    pub display: String,
+    pub fs_root: String,
+    pub root: String,
+    pub deps: Vec<String>,
+    pub dir: String,
+}
+
+/// A loaded crate.
+pub struct Crate {
+    pub name: String,
+    /// What it is shown as (CrateSpec::display).
+    pub display: String,
+    pub dir: String,
+    pub fs_root: String,
+    pub root: Option<Mut<Module>>,
+    pub files: Vec<Ref<SourceFile>>,
+    pub deps: HashMap<String, Mut<Crate>>,
+    pub is_std: bool,
+    pub prelude: Option<Mut<Module>>,
+    /// Its files by path in the crate (what its export data holds,
+    /// crate::feroh).
+    pub sources: HashMap<String, Ref<SourceFile>>,
+    /// Its files came from its export data (crate::feroh).
+    pub preloaded: bool,
+    /// Its name resolution results came from export data (crate::feroh_res).
+    pub preloaded_resolve: bool,
+    /// Its collected type signatures came from export data (crate::feroh_types).
+    pub preloaded_types: bool,
+}
+
+impl Crate {
+    /// Whether its bodies are checked only when needed, and its items not
+    /// checked again (std, and a crate from its export data: they were
+    /// checked when compiled alone, -d checkstd checks std's).
+    pub fn lazy(&self) -> bool {
+        self.is_std || self.preloaded
+    }
+}
+
+/// Thread-safe overlay populated when a lazily preloaded file is materialized
+/// during a parallel phase (`Info::shared`). Drained into `Info`'s main maps
+/// when threads finish so single-threaded readers hit the main maps directly.
+pub struct LazyOverlay {
+    pub lock: Ref<Mutex<()>>,
+    pub active: Ref<AtomicBool>,
+    pub def_of: HashMap<u32, Mut<Def>>,
+    pub paths: HashMap<u32, Res>,
+    pub bindings: HashMap<u32, Mut<Local>>,
+    pub pat_consts: HashMap<u32, Res>,
+    pub self_locals: HashMap<u32, Mut<Local>>,
+    pub labels: HashMap<u32, Node>,
+    pub block_modules: HashMap<u32, Mut<Module>>,
+    pub files: Vec<(Mut<Def>, Ref<File>)>,
+}
+
+pub fn new_lazy_overlay() -> Mut<LazyOverlay> {
+    alloc_mut(LazyOverlay {
+        lock: alloc(Mutex::new(())),
+        active: alloc(AtomicBool::new(false)),
+        def_of: HashMap::new(),
+        paths: HashMap::new(),
+        bindings: HashMap::new(),
+        pat_consts: HashMap::new(),
+        self_locals: HashMap::new(),
+        labels: HashMap::new(),
+        block_modules: HashMap::new(),
+        files: Vec::new(),
+    })
+}
+
+/// The results of name resolution.
+pub struct Info {
+    pub crates: Vec<Mut<Crate>>,
+    pub defs: Vec<Mut<Def>>,
+    pub def_of: HashMap<u32, Mut<Def>>,
+    pub paths: HashMap<u32, Res>,
+    pub path_files: HashMap<u32, Ref<File>>,
+    pub bindings: HashMap<u32, Mut<Local>>,
+    pub pat_consts: HashMap<u32, Res>,
+    pub self_locals: HashMap<u32, Mut<Local>>,
+    pub labels: HashMap<u32, Node>,
+    /// Each derive and attribute macro used (for fero lsp).
+    pub macro_uses: Vec<expand::MacroUse>,
+    /// The anonymous module of each block (by its expression's id) that
+    /// declares items: the type checker finds the traits it imports there.
+    pub block_modules: HashMap<u32, Mut<Module>>,
+    /// Lazily preloaded crates whose per-file ASTs and body resolution tables
+    /// are decoded on demand (crate::feroh_res::load_lazy_file).
+    pub lazy_crates: HashMap<String, Mut<crate::feroh_res::LazyCrate>>,
+    /// True while worker threads share `Info` (synchronized with `Ctx::threads`).
+    pub shared: bool,
+    /// Overlay tables for lazy loads occurring while `shared` is true.
+    pub overlay: Mut<LazyOverlay>,
+}
+
+impl Info {
+    pub fn drain_lazy_overlay(&mut self) {
+        if !self.overlay.active.r().load(Ordering::Relaxed) {
+            return;
+        }
+        let ov = self.overlay.m();
+        for (k, v) in std::mem::take(&mut ov.def_of).into_iter() {
+            self.def_of.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.paths).into_iter() {
+            self.paths.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.bindings).into_iter() {
+            self.bindings.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.pat_consts).into_iter() {
+            self.pat_consts.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.self_locals).into_iter() {
+            self.self_locals.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.labels).into_iter() {
+            self.labels.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.block_modules).into_iter() {
+            self.block_modules.insert(k, v);
+        }
+        for (mut dd, f) in std::mem::take(&mut ov.files).into_iter() {
+            dd.file = Some(f);
+        }
+        ov.active.r().store(false, Ordering::Relaxed);
+    }
+
+    pub fn get_def_of(&self, id: u32) -> Option<Mut<Def>> {
+        if let Some(d) = self.def_of.get(&id) {
+            return Some(*d);
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.def_of.get(&id).map(|d| *d);
+        }
+        None
+    }
+
+    pub fn get_path(&self, id: u32) -> Option<Res> {
+        if let Some(r) = self.paths.get(&id) {
+            return Some(r.clone());
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.paths.get(&id).map(|r| r.clone());
+        }
+        None
+    }
+
+    pub fn get_binding(&self, id: u32) -> Option<Mut<Local>> {
+        if let Some(l) = self.bindings.get(&id) {
+            return Some(*l);
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.bindings.get(&id).map(|l| *l);
+        }
+        None
+    }
+
+    pub fn get_pat_const(&self, id: u32) -> Option<Res> {
+        if let Some(r) = self.pat_consts.get(&id) {
+            return Some(r.clone());
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.pat_consts.get(&id).map(|r| r.clone());
+        }
+        None
+    }
+
+    pub fn get_self_local(&self, id: u32) -> Option<Mut<Local>> {
+        if let Some(l) = self.self_locals.get(&id) {
+            return Some(*l);
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.self_locals.get(&id).map(|l| *l);
+        }
+        None
+    }
+
+    pub fn get_label(&self, id: u32) -> Option<Node> {
+        if let Some(n) = self.labels.get(&id) {
+            return Some(*n);
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.labels.get(&id).map(|n| *n);
+        }
+        None
+    }
+
+    pub fn get_block_module(&self, id: u32) -> Option<Mut<Module>> {
+        if let Some(m) = self.block_modules.get(&id) {
+            return Some(*m);
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.block_modules.get(&id).map(|m| *m);
+        }
+        None
+    }
+}
+
+/// The #[cfg] settings.
+#[derive(Clone)]
+pub struct Config {
+    pub target_os: String,
+    pub target_arch: String,
+    pub test: bool,
+}
+
+pub struct Resolver {
+    pub cfg: Config,
+    pub info: Mut<Info>,
+    pub errs: Mut<Sink>,
+    pub crates: HashMap<String, Mut<Crate>>,
+    pub imports: Vec<Mut<Import>>,
+    /// Set in a worker's copy (see resolve_all): definitions are kept in
+    /// unit_defs, numbered later in order; bail is set for what only the
+    /// resolver itself may do.
+    pub par: bool,
+    pub bail: bool,
+    pub unit_defs: Vec<Mut<Def>>,
+    /// The crate cfg(test) holds in (the last, the one tested: as Rust's,
+    /// its dependencies are compiled as always); "" if none. cfg.test says
+    /// whether it holds in the crate being loaded.
+    pub test_crate: String,
+    /// The crates being resolved (derive macros' programs are built from
+    /// them).
+    pub specs: Vec<Ref<CrateSpec>>,
+    /// The derives of the crate being loaded (expanded when it is).
+    pub derives: Vec<Mut<expand::Pending>>,
+    /// Derives that may be macros: expanded once imports are resolved.
+    pub pending: Vec<Mut<expand::Pending>>,
+    /// Items with attributes that may be attribute macros (docs/macros.md),
+    /// looked up once imports are resolved.
+    pub attr_items: Vec<Mut<expand::AttrItem>>,
+    /// The functions extern "js" blocks declare (expand::check_js_decls).
+    pub js_decls: Vec<Mut<expand::JsDecl>>,
+    /// Preloaded crates waiting for Phase 2/3 hydration (crate::feroh_res).
+    pub hydrated: Vec<Mut<crate::feroh_res::Hydrated>>,
+}
+
+impl Resolver {
+    pub fn errorf(&mut self, f: Option<Ref<File>>, pos: Pos, msg: String) {
+        self.errs.errorf(f, pos, msg);
+    }
+
+    pub fn new_def(
+        &mut self,
+        kind: DefKind,
+        name: &str,
+        file: Option<Ref<File>>,
+        node: Node,
+        pos: Pos,
+        parent: Option<Mut<Def>>,
+        c: Mut<Crate>,
+    ) -> Mut<Def> {
+        let d = alloc_mut(Def {
+            id: 0,
+            kind,
+            name: name.to_string(),
+            krate: c,
+            file,
+            pos,
+            node,
+            parent,
+            vis: public(),
+            module: None,
+            ctor: false,
+            nonblocking: false,
+            link: String::new(),
+            link_name: String::new(),
+            flags: 0,
+            lazy_file: -1,
+        });
+        if self.par {
+            self.unit_defs.push(d);
+            return d;
+        }
+        self.add_def(d);
+        d
+    }
+
+    /// Numbers a definition and records it.
+    pub fn add_def(&mut self, mut d: Mut<Def>) {
+        d.id = self.info.defs.len() as u32;
+        self.info.defs.push(d);
+        if !d.node.is_none() {
+            self.info.def_of.insert(d.node.id(), d);
+        }
+    }
+
+    /// A local variable, numbered by the node that binds it.
+    pub fn new_local(
+        &mut self,
+        id: u32,
+        name: &str,
+        pos: Pos,
+        is_mut: bool,
+        fn_node: Node,
+    ) -> Mut<Local> {
+        alloc_mut(Local {
+            id,
+            name: name.to_string(),
+            pos,
+            is_mut,
+            fn_node,
+        })
+    }
+}
+
+/// Loads the given crates and resolves all names. The std crate must be
+/// among the specs (named "std"); every other crate depends on it.
+pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Error>) {
+    let info = alloc_mut(Info {
+        crates: Vec::new(),
+        defs: Vec::new(),
+        def_of: HashMap::new(),
+        paths: HashMap::new(),
+        path_files: HashMap::new(),
+        bindings: HashMap::new(),
+        pat_consts: HashMap::new(),
+        self_locals: HashMap::new(),
+        labels: HashMap::new(),
+        macro_uses: Vec::new(),
+        block_modules: HashMap::new(),
+        lazy_crates: HashMap::new(),
+        shared: false,
+        overlay: new_lazy_overlay(),
+    });
+    let test_crate = if cfg.test && specs.len() > 0 {
+        specs[specs.len() - 1].name.clone()
+    } else {
+        String::new()
+    };
+    let mut r = Resolver {
+        cfg,
+        info,
+        errs: Sink::new(),
+        crates: HashMap::new(),
+        imports: Vec::new(),
+        par: false,
+        bail: false,
+        test_crate,
+        unit_defs: Vec::new(),
+        specs: specs.clone(),
+        derives: Vec::new(),
+        pending: Vec::new(),
+        attr_items: Vec::new(),
+        js_decls: Vec::new(),
+        hydrated: Vec::new(),
+    };
+    for spec in specs.iter() {
+        let dir = if spec.dir.len() == 0 {
+            spec.name.clone()
+        } else {
+            spec.dir.clone()
+        };
+        let c = alloc_mut(Crate {
+            name: spec.name.clone(),
+            display: spec.display.clone(),
+            dir,
+            fs_root: spec.fs_root.clone(),
+            root: None,
+            files: Vec::new(),
+            deps: HashMap::new(),
+            is_std: spec.name == "std",
+            prelude: None,
+            sources: HashMap::new(),
+            preloaded: false,
+            preloaded_resolve: false,
+            preloaded_types: false,
+        });
+        r.crates.insert(spec.name.clone(), c);
+        r.info.crates.push(c);
+        r.cfg.test = r.test_crate == spec.name;
+        r.load(c, spec.root.as_str());
+    }
+    crate::driver::phase("resolve: load");
+    let std = r.crates.get(&"std".to_string()).map(|c| *c);
+    for spec in specs.iter() {
+        let mut c = r.crates[&spec.name];
+        // A dependency is "alias=crate" (the name the crate uses for it), or
+        // a crate's name.
+        for d in spec.deps.iter() {
+            let (alias, name) = match d.split_once('=') {
+                Some((a, n)) => (a.to_string(), n.to_string()),
+                None => (d.clone(), d.clone()),
+            };
+            match r.crates.get(&name).map(|dc| *dc) {
+                Some(dc) => {
+                    c.deps.insert(alias, dc);
+                }
+                None => {
+                    r.errorf(None, 0, format!("crate {}: unknown dependency {}", spec.name, crate::util::quote(name.as_str())));
+                }
+            }
+        }
+        if let Some(s) = std {
+            if s.name != c.name {
+                c.deps.insert("std".to_string(), s);
+            }
+        }
+    }
+    if r.hydrated.len() > 0 {
+        let mut crate_defs: HashMap<String, Vec<Mut<Def>>> = HashMap::new();
+        for h in r.hydrated.iter() {
+            crate_defs.insert(h.krate.name.clone(), h.defs.clone());
+        }
+        let mut crate_mods: HashMap<String, Vec<Mut<Module>>> = HashMap::new();
+        for h in r.hydrated.iter() {
+            crate_mods.insert(h.krate.name.clone(), h.mods.clone());
+        }
+        for h in r.hydrated.iter() {
+            if !crate::feroh_res::hydrate_bindings(*h, &crate_defs, &crate_mods) {
+                panic!("feroh_res: failed to hydrate bindings for {}", h.krate.name);
+            }
+        }
+        let hydrated = std::mem::take(&mut r.hydrated);
+        for h in hydrated.iter() {
+            if !crate::feroh_res::hydrate_tables(&mut r, *h, &crate_defs) {
+                panic!("feroh_res: failed to hydrate tables for {}", h.krate.name);
+            }
+        }
+    }
+    // Fixed-point: resolve imports + expand item-level macro_rules! calls
+    // (which may generate items, imports, or more macros).
+    for _ in 0..64 {
+        let imp_changed = r.resolve_imports_step();
+        // Set std prelude as soon as std's root has prelude bound so prelude
+        // macros are visible during item-level expansion.
+        if let Some(s) = std {
+            if let Some(root) = s.root {
+                if let Some(b) = root.bindings[TYPE_NS].get(&"prelude".to_string()) {
+                    if let Some(d) = b.res.def {
+                        if let Some(pm) = d.module {
+                            for c in r.info.crates.iter_mut() {
+                                c.prelude = Some(pm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mac_changed = crate::macro_rules::expand_item_macros(&mut r);
+        if !imp_changed && !mac_changed {
+            break;
+        }
+    }
+    r.resolve_imports();
+    crate::driver::phase("resolve: imports");
+    r.decide_derives();
+    r.expand_macros();
+    crate::driver::phase("resolve: macros");
+    r.check_js_decls();
+    if let Some(s) = std {
+        if let Some(root) = s.root {
+            if let Some(b) = root.bindings[TYPE_NS].get(&"prelude".to_string()) {
+                if let Some(d) = b.res.def {
+                    if let Some(pm) = d.module {
+                        for c in r.info.crates.iter_mut() {
+                            c.prelude = Some(pm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Expand remaining item-level macro calls (e.g. from derives) and all
+    // body/signature macro calls before name resolution.
+    crate::macro_rules::expand_all_macros(&mut r);
+    let crates = r.info.crates.clone();
+    r.resolve_all(&crates);
+    (r.info, r.errs.sorted())
+}
+
+// --- Paths outside function bodies (fero lsp, fero doc, std's items) -------
+
+/// Where a path leads from module m, looked up as the resolver looks up a
+/// path outside a function body: `::name` (a crate's root), `crate`,
+/// `self` and `super`; the first name in m (or the block modules around
+/// it), else a crate's root, else the prelude; then through modules (each
+/// name a type's or else a value's). It stops at the first name that is
+/// not in a module (a member of a type: a variant, a method), at rest.
+#[derive(Copy, Clone)]
+pub struct PathEnd {
+    /// The definition reached (none: a module only).
+    pub def: Option<Mut<Def>>,
+    pub module: Option<Mut<Module>>,
+    /// The index of the first segment not looked up (segs.len(): all).
+    pub rest: usize,
+}
+
+/// See PathEnd; none if a name is not found.
+pub fn lookup_path(crates: &Vec<Mut<Crate>>, m: Mut<Module>, segs: &Vec<&str>) -> Option<PathEnd> {
+    if segs.len() == 0 {
+        return None;
+    }
+    let mut cur: Option<Mut<Def>> = None;
+    let mut cur_mod: Option<Mut<Module>> = None;
+    let mut i = 1;
+    let first = segs[0];
+    if first == "" {
+        if segs.len() < 2 {
+            return None;
+        }
+        cur_mod = Some(crate_root(crates, m, segs[1])?);
+        i = 2;
+    } else if first == "crate" {
+        cur_mod = m.krate.root;
+    } else if first == "self" {
+        cur_mod = Some(m);
+    } else if first == "super" {
+        cur_mod = m.parent;
+    } else {
+        match lookup_scoped(m, first) {
+            Some(d) => {
+                if d.kind == DEF_MOD {
+                    cur_mod = d.module;
+                } else {
+                    cur = Some(d);
+                }
+            }
+            None => {
+                cur_mod = Some(crate_root(crates, m, first)?);
+            }
+        }
+    }
+    while i < segs.len() {
+        let mm = match cur_mod {
+            Some(mm) => mm,
+            None => break,
+        };
+        let s = segs[i];
+        if s == "super" {
+            cur_mod = mm.parent;
+            i += 1;
+            continue;
+        }
+        let b = match mm.lookup(s, TYPE_NS) {
+            Some(b) => b,
+            None => mm.lookup(s, VALUE_NS)?,
+        };
+        let d = b.res.def?;
+        if d.kind == DEF_MOD {
+            cur_mod = d.module;
+            cur = None;
+        } else {
+            cur_mod = None;
+            cur = Some(d);
+        }
+        i += 1;
+    }
+    if cur.is_none() && cur_mod.is_none() {
+        return None;
+    }
+    Some(PathEnd {
+        def: cur,
+        module: cur_mod,
+        rest: i,
+    })
+}
+
+/// A crate's root by name, as seen from module m: its own, a dependency's,
+/// std's.
+pub fn crate_root(crates: &Vec<Mut<Crate>>, m: Mut<Module>, name: &str) -> Option<Mut<Module>> {
+    if m.krate.name == name {
+        return m.krate.root;
+    }
+    if let Some(c) = m.krate.deps.get(&name.to_string()) {
+        return c.root;
+    }
+    for c in crates.iter() {
+        if c.is_std && name == "std" {
+            return c.root;
+        }
+    }
+    None
+}
+
+// Name in module m or the block modules around it, then the prelude (a
+// type's name first).
+fn lookup_scoped(m: Mut<Module>, name: &str) -> Option<Mut<Def>> {
+    let mut x: Option<Mut<Module>> = Some(m);
+    while let Some(mm) = x {
+        for ns in [TYPE_NS, VALUE_NS].iter() {
+            if let Some(b) = mm.lookup(name, *ns) {
+                if let Some(d) = b.res.def {
+                    return Some(d);
+                }
+            }
+        }
+        if !mm.anonymous {
+            break;
+        }
+        x = mm.parent;
+    }
+    if let Some(p) = m.krate.prelude {
+        for ns in [TYPE_NS, VALUE_NS].iter() {
+            if let Some(b) = p.lookup(name, *ns) {
+                if let Some(d) = b.res.def {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// std's item at path ("rt::native::copy"): modules on the way, the last
+/// name in namespace ns.
+pub fn std_item(crates: &Vec<Mut<Crate>>, path: &str, ns: Namespace) -> Option<Mut<Def>> {
+    for c in crates.iter() {
+        if !c.is_std {
+            continue;
+        }
+        let mut m = c.root?;
+        let segs: Vec<&str> = path.split("::").collect();
+        for i in 0..segs.len() {
+            let last = i == segs.len() - 1;
+            let d = m
+                .lookup(segs[i], if last { ns } else { TYPE_NS })?
+                .res
+                .def?;
+            if last {
+                return Some(d);
+            }
+            m = d.module?;
+        }
+    }
+    None
+}

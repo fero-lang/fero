@@ -1,4 +1,4 @@
-// crypto/sha2.navi's #[asm] functions for amd64 (the SHA extensions).
+// crypto/sha2.fr's #[asm] functions for amd64 (the SHA extensions).
 
 // sha256_blocks(h, data, n, k): the n 64-byte blocks of data into the
 // state h[0..8] (k: the 64 round constants), on sha256rnds2 and

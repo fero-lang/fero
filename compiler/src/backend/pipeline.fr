@@ -1,0 +1,208 @@
+//! The SSA backend's pipeline for a function (docs/ssa.md): its SSA form
+//! built (ssagen) and checked, optimized, its registers allocated, then
+//! its frame (frame), entries and prologue, and its blocks' code in their
+//! layout's order (blocklayout, emit_ssa).
+
+use crate::{
+    arena::Mut,
+    backend::{fngen::*, lower::*, machine::*},
+    types,
+};
+
+impl FnGen {
+    /// Generates the function with the SSA backend if it can.
+    pub(crate) fn try_ssa(&mut self) -> bool {
+        let t0 = self.ssa_clock();
+        let built = crate::backend::ssagen::build(self);
+        add_phase_time(0, t0);
+        let sf = match built {
+            Ok(sf) => sf,
+            Err(why) => {
+                self.g
+                    .errorf(format!("{}: SSA form not built: {}", self.f.name, why));
+                return false;
+            }
+        };
+        // -d ssacheck: check the form as built; -d ssadump: print it.
+        let dump = self.g.ssa_dump.len() > 0 && self.f.name.contains(self.g.ssa_dump.as_str());
+        if (self.g.ssa_check > 0 && self.g.ssa_check != 3) || dump {
+            let errs = crate::ssa::check::check(sf);
+            if errs.len() > 0 {
+                eprintln!("ssa {}: invalid:\n{}{}", self.f.name, errs, sf.to_string());
+            } else if dump {
+                eprintln!("{}", sf.to_string());
+            }
+        }
+        if let Err(why) = self.ssa_supported(sf) {
+            if self.g.ssa_check == 2 {
+                eprintln!("ssa {}: not generated: {}", self.f.name, why);
+            }
+            crate::backend::ssagen::count(false);
+            crate::ssa::recycle(sf);
+            return false;
+        }
+        crate::backend::ssagen::count(true);
+        self.ssa_var0 = sf.is_var[0];
+        self.gen_ssa(sf);
+        crate::ssa::recycle(sf);
+        true
+    }
+
+    /// Whether the SSA backend handles every value of sf.
+    fn ssa_supported(&mut self, sf: Mut<crate::ssa::Func>) -> Result<(), String> {
+        for b in sf.blocks.iter() {
+            for v in b.values.iter() {
+                let op = v.op;
+                if op == crate::ssa::OP_INVALID {
+                    return Err("invalid value".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Generates f from its SSA form: optimized, its registers allocated,
+    /// then its frame, entries, prologue and blocks.
+    pub(crate) fn gen_ssa(&mut self, sf: Mut<crate::ssa::Func>) {
+        let t1 = self.ssa_clock();
+        if !self.g.ssa_noopt {
+            self.ssa_optimize(sf);
+        }
+        add_phase_time(1, t1);
+        let t2 = self.ssa_clock();
+        let fused = self.ssa_allocate(sf);
+        add_phase_time(2, t2);
+        let t3 = self.ssa_clock();
+        self.ssa_frame(sf);
+        self.ssa_stack_entry();
+        self.ssa_prologue();
+        self.ssa_carry_plan(sf, &fused);
+        self.ssa_blocks(sf, &fused);
+        self.emit_stubs();
+        self.emit_pads();
+        add_phase_time(3, t3);
+    }
+
+    /// The time now if -d ssatime measures the phases.
+    fn ssa_clock(&self) -> Option<std::time::Instant> {
+        if self.g.ssa_time {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        }
+    }
+
+    /// The SSA optimizations (-d nossaopt: none).
+    fn ssa_optimize(&mut self, sf: Mut<crate::ssa::Func>) {
+        let f = self.f;
+        if !crate::dflags::on("noshortcircuit") {
+            crate::ssa::opt::shortcircuit(sf);
+        }
+        if !crate::dflags::on("nofold") {
+            crate::ssa::opt::fold(sf, !self.g.ti.wasm);
+        }
+        // CSE keeps the blocks: one dominator tree for both.
+        let d = crate::ssa::dom::dominators(sf);
+        crate::ssa::opt::cse(sf, d);
+        crate::ssa::opt::prove(sf, d);
+        crate::ssa::opt::licm(sf);
+        if !crate::dflags::on("nofold") {
+            crate::ssa::opt::fold(sf, !self.g.ti.wasm);
+        }
+        let d2 = crate::ssa::dom::dominators(sf);
+        crate::ssa::opt::cse(sf, d2);
+        if !crate::dflags::on("nofuse") {
+            crate::ssa::opt::fuse(sf);
+        }
+        // Locals whose stores may go: not the result or an argument, no
+        // pointers in the stack map.
+        let mut quiet: Vec<bool> = Vec::new();
+        for i in 0..f.locals.len() {
+            let t = self.ltypes[i];
+            quiet.push(i > f.nargs && t.kind != types::K_NEVER && self.g.lay_of(t).ptrs.len() == 0);
+        }
+        // (Ownership semantics: what landing pads read, out of the SSA
+        // form's sight, keeps its stores.)
+        for u in f.unwinds.iter() {
+            for d in u.drops.iter() {
+                quiet[d.place.local] = false;
+                if let Some(fl) = d.flag {
+                    quiet[fl] = false;
+                }
+            }
+        }
+        crate::ssa::opt::dead_stores(sf, &quiet);
+    }
+
+    /// Prepares sf for the register allocator and allocates its
+    /// registers (self.ssa_alloc); the compares fused into their branches.
+    fn ssa_allocate(&mut self, sf: Mut<crate::ssa::Func>) -> Vec<bool> {
+        crate::ssa::prep::split_critical(sf);
+        crate::ssa::prep::fold_offsets(sf);
+        crate::ssa::deadcode(sf);
+        let mut fused = crate::ssa::prep::fuse_compares(sf);
+        let cfg = self.ssa_regalloc_config();
+        // Go's allocator (docs/ssa.md 11).
+        crate::ssa::greedy::allocate(sf, &cfg, &fused, self.g.ssa_ra);
+        // Spill slots shared by live range (Go's stackalloc).
+        if !crate::dflags::on("noslotshare") {
+            crate::ssa::stacklive::share_slots(sf, self.g.ssa_ra);
+        }
+        if let Some(w) = crate::dflags::value("radump") {
+            if sf.name == w {
+                eprintln!("{}", crate::ssa::greedy::dump(sf, self.g.ssa_ra));
+            }
+        }
+        if crate::dflags::on("racheck") {
+            for e in crate::ssa::greedy::check(sf, &cfg, self.g.ssa_ra).iter() {
+                eprintln!("racheck: {}", e);
+            }
+        }
+        // (Values the allocation made are not fused compares.)
+        while fused.len() < sf.values.len() {
+            fused.push(false);
+        }
+        self.ssa_alloc = self.g.ssa_ra;
+        fused
+    }
+
+    /// The register allocator's configuration for the target (its
+    /// TargetInfo's registers).
+    fn ssa_regalloc_config(&self) -> crate::ssa::regalloc::Config {
+        let ti = &self.g.ti;
+        let mut callee = reg_range(S0, ti.num_saved);
+        // (Ownership semantics: no G register; callee-saved in C as the
+        // others.)
+        if !ti.wasm {
+            callee.push(GREG);
+        }
+        crate::ssa::regalloc::Config {
+            caller: ti.alloc_caller.clone(),
+            callee,
+            fregs: reg_range(FA1, ti.num_fregs),
+            reuse_first: ti.reuse_first,
+        }
+    }
+}
+
+/// Adds the time since t (if measured) to phase i (ssagen::time).
+fn add_phase_time(i: usize, t: Option<std::time::Instant>) {
+    if let Some(t) = t {
+        crate::backend::ssagen::add_time(i, t.elapsed().as_nanos() as u64);
+    }
+}
+
+impl Gen {
+    /// -d ssacheck: how many functions were made from SSA; -d ssatime: the
+    /// time of the SSA backend's phases.
+    pub(crate) fn report_ssa(&mut self) {
+        if self.ssa_check > 0 {
+            let (ok, not) = crate::backend::ssagen::counts();
+            eprintln!("ssa: {} functions built, {} not", ok, not);
+        }
+        if self.ssa_time {
+            let ms = |i: usize| crate::backend::ssagen::time(i) / 1000000;
+            eprintln!("ssa: build {} ms, optimize {} ms, allocate {} ms, emit {} ms (cpu, all threads)", ms(0), ms(1), ms(2), ms(3));
+        }
+    }
+}

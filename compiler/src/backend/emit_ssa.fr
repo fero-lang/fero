@@ -1,0 +1,1000 @@
+//! Machine code from a function's SSA form: where values are (registers,
+//! spill slots, remade), each value's code and the moves of phis.
+
+use crate::{
+    arena::Mut,
+    backend::{fngen::*, frame::*, machine::*},
+    mir,
+};
+
+/// Where a value is for the moves of phis.
+#[derive(Clone)]
+pub(crate) struct Loc {
+    /// 0: register, 1: stack slot (FP offset), 2: made where used.
+    pub(crate) kind: u8,
+    /// A floating point value (f64: a double).
+    pub(crate) fp: bool,
+    pub(crate) f64: bool,
+    pub(crate) reg: Reg,
+    pub(crate) off: i64,
+    pub(crate) val: Option<Mut<crate::ssa::Value>>,
+}
+
+impl FnGen {
+    /// The register holding v as an operand: its own, else scratch (made or
+    /// loaded there).
+    pub(crate) fn ssa_in(&mut self, v: Mut<crate::ssa::Value>, scratch0: Reg) -> Reg {
+        let id = v.id as usize;
+        let r = self.ssa_alloc.reg[id];
+        if r >= 0 {
+            return r as Reg;
+        }
+        // Floats: scratch V2 or F1 means F1, others F0.
+        let fp = crate::ssa::is_float(v.ty);
+        let scratch = if !fp {
+            scratch0
+        } else if scratch0 == V2 || scratch0 == F1 {
+            F1
+        } else {
+            F0
+        };
+        let s = self.ssa_alloc.slot[id];
+        if s >= 0 {
+            let off = self.ssa_slot_off(s);
+            if fp {
+                self.m.fload(8, scratch, FP, off);
+            } else {
+                self.m.load(8, scratch, FP, off);
+            }
+            return scratch;
+        }
+        self.ssa_remat(v, scratch);
+        scratch
+    }
+
+    /// v in register r.
+    pub(crate) fn ssa_into(&mut self, v: Mut<crate::ssa::Value>, r: Reg) {
+        let x = self.ssa_in(v, r);
+        if x != r {
+            self.m.mov(r, x);
+        }
+    }
+
+    pub(crate) fn ssa_slot_off(&self, s: i32) -> i64 {
+        self.ssa_slots - 8 * s as i64
+    }
+
+    /// The register v's result is made in: its own, else scratch (stored
+    /// to its slot by ssa_out).
+    pub(crate) fn ssa_dst(&self, v: Mut<crate::ssa::Value>, scratch: Reg) -> Reg {
+        let r = self.ssa_alloc.reg[v.id as usize];
+        if r >= 0 {
+            r as Reg
+        } else if crate::ssa::is_float(v.ty) {
+            F0
+        } else {
+            scratch
+        }
+    }
+
+    pub(crate) fn ssa_out(&mut self, v: Mut<crate::ssa::Value>, r: Reg) {
+        let s = self.ssa_alloc.slot[v.id as usize];
+        if s >= 0 {
+            let off = self.ssa_slot_off(s);
+            if crate::ssa::is_float(v.ty) {
+                self.m.fstore(8, r, FP, off);
+            } else {
+                self.m.store(8, r, FP, off);
+            }
+        }
+    }
+
+    /// Stores a value's register (of its class) at base + off.
+    pub(crate) fn ssa_store_word(
+        &mut self,
+        v: Mut<crate::ssa::Value>,
+        r: Reg,
+        size: i64,
+        base: Reg,
+        off: i64,
+    ) {
+        if crate::ssa::is_float(v.ty) {
+            self.m.fstore(size, r, base, off);
+        } else {
+            self.m.store(size, r, base, off);
+        }
+    }
+
+    /// Makes a value that has no register in r.
+    fn ssa_remat(&mut self, v: Mut<crate::ssa::Value>, r: Reg) {
+        let mut m = self.m;
+        match v.op {
+            crate::ssa::OP_CONST => {
+                if crate::ssa::is_float(v.ty) {
+                    m.mov_imm(T1, v.aux_int);
+                    m.fmov_to(r, T1, v.ty == crate::ssa::T_F64);
+                } else {
+                    m.mov_imm(r, v.aux_int);
+                }
+            }
+            crate::ssa::OP_LOCALADDR => m.addr_of(r, FP, self.loff[v.aux_int as usize]),
+            crate::ssa::OP_RESADDR => m.addr_of(r, FP, self.res_off),
+            crate::ssa::OP_CONSTPARAM => {
+                if let crate::ssa::Aux::Cnst(c) = &v.aux {
+                    let t = self.conc(c.param.unwrap());
+                    m.mov_imm(r, t.len);
+                }
+            }
+            crate::ssa::OP_CONSTSYM => {
+                let c = match &v.aux {
+                    crate::ssa::Aux::Cnst(c) => *c,
+                    _ => return,
+                };
+                match c.kind {
+                    mir::C_STATIC => {
+                        let k = self.g.p.static_key(self.inst, c);
+                        let s = self.g.statics[&k].clone();
+                        m.adr_sym(r, &s);
+                    }
+                    mir::C_STR | mir::C_BYTES => {
+                        let s = self.g.str_bytes(&c.bytes);
+                        m.adr_sym(r, &s);
+                    }
+                    _ => {
+                        if v.aux_int == 0 {
+                            self.fn_value(c, r, T1);
+                        } else {
+                            self.fn_value(c, T1, r);
+                        }
+                    }
+                }
+            }
+            // (The symbol: a vtable's, a closure's code, a location.)
+            crate::ssa::OP_VTABLE | crate::ssa::OP_CLOSURECODE | crate::ssa::OP_SYMADDR => {
+                if let crate::ssa::Aux::Str(s) = &v.aux {
+                    m.adr_sym(r, s);
+                }
+            }
+            crate::ssa::OP_CALLERLOC => m.load(8, r, FP, SLOT_LOC),
+            crate::ssa::OP_FRAMEADDR => m.mov(r, FP),
+            crate::ssa::OP_STACKPTR => m.mov(r, SP),
+            _ => self.g.errorf(
+                format!("{}: no register for v{} ({})", self.f.name, v.id, crate::ssa::op_name(v.op)),
+            ),
+        }
+    }
+
+    /// The base register and offset of a load or store's address.
+    pub(crate) fn ssa_addr(
+        &mut self,
+        a: Mut<crate::ssa::Value>,
+        off: i64,
+        scratch: Reg,
+    ) -> (Reg, i64) {
+        if self.ssa_alloc.reg[a.id as usize] < 0 && self.ssa_alloc.slot[a.id as usize] < 0 {
+            if a.op == crate::ssa::OP_LOCALADDR {
+                return (FP, self.loff[a.aux_int as usize] + off);
+            }
+            if a.op == crate::ssa::OP_RESADDR {
+                return (FP, self.res_off + off);
+            }
+        }
+        (self.ssa_in(a, scratch), off)
+    }
+
+    /// The blocks' code, in the layout's order (blocklayout).
+    pub(crate) fn ssa_blocks(&mut self, sf: Mut<crate::ssa::Func>, fused: &Vec<bool>) {
+        let mut m = self.m;
+        let al = self.ssa_alloc;
+        let mut labels: Vec<Label> = Vec::new();
+        for _ in sf.blocks.iter() {
+            labels.push(m.new_label());
+        }
+        let lay = crate::backend::blocklayout::layout(sf, al);
+        let to = lay.to;
+        let order = lay.order;
+        let mut oi = 0;
+        while oi < order.len() {
+            let bi = order[oi];
+            let b = sf.blocks[bi];
+            m.bind(labels[bi]);
+            if bi == 0 {
+                self.ssa_entry_args(sf, b);
+            }
+            for vv in b.values.iter() {
+                let v = *vv;
+                if self.g.dwarf && v.pos > 0 {
+                    self.note_line(v.pos);
+                }
+                // A call's or panic's tag is its landing pad's index + 1 (D4).
+                self.cur_val_unw = match self.unw_of.get(&v.id) {
+                    Some(u) => *u,
+                    None => -1,
+                };
+                if self.cur_val_unw >= 0 {
+                    m.set_tag(self.cur_val_unw + 1);
+                } else {
+                    m.set_tag(-1);
+                }
+                if fused[v.id as usize] {
+                    continue;
+                }
+                self.ssa_value(v);
+            }
+            let next = if oi + 1 < order.len() {
+                order[oi + 1] as i64
+            } else {
+                -1
+            };
+            self.ssa_block_end(sf, b, &to, &labels, next, fused);
+            oi += 1;
+        }
+    }
+
+    /// The jump or branch that ends block b (none to the block placed
+    /// next, next: -1 if none).
+    fn ssa_block_end(
+        &mut self,
+        sf: Mut<crate::ssa::Func>,
+        b: Mut<crate::ssa::Block>,
+        to: &Vec<usize>,
+        labels: &Vec<Label>,
+        next: i64,
+        fused: &Vec<bool>,
+    ) {
+        let mut m = self.m;
+        match b.kind {
+            crate::ssa::B_PLAIN => {
+                let s = b.succs[0];
+                self.ssa_edge_moves(sf, b);
+                let t = to[s.id as usize];
+                if t as i64 != next {
+                    m.jump(labels[t]);
+                }
+            }
+            crate::ssa::B_IF => {
+                let c = b.control.unwrap();
+                let yes = to[b.succs[0].id as usize];
+                let no = to[b.succs[1].id as usize];
+                if fused[c.id as usize] {
+                    let cond = self.ssa_compare(c);
+                    if yes as i64 == next {
+                        m.branch_if(invert(cond), labels[no]);
+                    } else {
+                        m.branch_if(cond, labels[yes]);
+                        if no as i64 != next {
+                            m.jump(labels[no]);
+                        }
+                    }
+                } else {
+                    let r = self.ssa_in(c, V1);
+                    if yes as i64 == next {
+                        m.branch_zero(r, labels[no]);
+                    } else {
+                        m.branch_non_zero(r, labels[yes]);
+                        if no as i64 != next {
+                            m.jump(labels[no]);
+                        }
+                    }
+                }
+            }
+            crate::ssa::B_RET => {}
+            _ => {
+                let c = b.control.unwrap();
+                if c.op != crate::ssa::OP_PANIC {
+                    m.trap();
+                }
+            }
+        }
+    }
+
+    /// The location of v for moves.
+    pub(crate) fn ssa_loc(&self, v: Mut<crate::ssa::Value>) -> Loc {
+        let id = v.id as usize;
+        let fp = crate::ssa::is_float(v.ty);
+        let f64 = v.ty == crate::ssa::T_F64;
+        let r = self.ssa_alloc.reg[id];
+        if r >= 0 {
+            return Loc {
+                kind: 0,
+                fp,
+                f64,
+                reg: r as Reg,
+                off: 0,
+                val: None,
+            };
+        }
+        let s = self.ssa_alloc.slot[id];
+        if s >= 0 {
+            return Loc {
+                kind: 1,
+                fp,
+                f64,
+                reg: 0,
+                off: self.ssa_slot_off(s),
+                val: None,
+            };
+        }
+        Loc {
+            kind: 2,
+            fp,
+            f64,
+            reg: 0,
+            off: 0,
+            val: Some(v),
+        }
+    }
+
+    fn ssa_move(&mut self, dst: &Loc, src: &Loc) {
+        let mut m = self.m;
+        // Argument registers carry floats as bits.
+        if dst.fp && src.kind == 0 && !src.fp {
+            if dst.kind == 0 {
+                m.fmov_to(dst.reg, src.reg, dst.f64);
+            } else {
+                m.store(8, src.reg, FP, dst.off);
+            }
+            return;
+        }
+        if !dst.fp && dst.kind == 0 && src.fp {
+            match src.kind {
+                0 => m.fmov_from(dst.reg, src.reg, src.f64),
+                1 => m.load(8, dst.reg, FP, src.off),
+                _ => m.mov_imm(dst.reg, src.val.unwrap().aux_int),
+            }
+            return;
+        }
+        if dst.fp {
+            // Slots hold 8 bytes; slot to slot copies the bits.
+            if dst.kind == 0 {
+                match src.kind {
+                    0 => m.fmov(dst.reg, src.reg),
+                    1 => m.fload(8, dst.reg, FP, src.off),
+                    _ => self.ssa_remat(src.val.unwrap(), dst.reg),
+                }
+                return;
+            }
+            match src.kind {
+                0 => m.fstore(8, src.reg, FP, dst.off),
+                1 => {
+                    m.load(8, T1, FP, src.off);
+                    m.store(8, T1, FP, dst.off);
+                }
+                _ => {
+                    let c = src.val.unwrap();
+                    m.mov_imm(T1, c.aux_int);
+                    m.store(8, T1, FP, dst.off);
+                }
+            }
+            return;
+        }
+        if dst.kind == 0 {
+            match src.kind {
+                0 => m.mov(dst.reg, src.reg),
+                1 => m.load(8, dst.reg, FP, src.off),
+                _ => self.ssa_remat(src.val.unwrap(), dst.reg),
+            }
+            return;
+        }
+        let r = match src.kind {
+            0 => src.reg,
+            1 => {
+                m.load(8, T1, FP, src.off);
+                T1
+            }
+            _ => {
+                self.ssa_remat(src.val.unwrap(), T1);
+                T1
+            }
+        };
+        m.store(8, r, FP, dst.off);
+    }
+
+    /// The moves at the end of plain block b into the places its successor
+    /// expects (the allocation's edge moves: a parallel copy).
+    fn ssa_edge_moves(&mut self, sf: Mut<crate::ssa::Func>, b: Mut<crate::ssa::Block>) {
+        let al = self.ssa_alloc;
+        let ms = &al.edge_moves[b.id as usize];
+        if ms.len() == 0 {
+            return;
+        }
+        let mut dsts: Vec<Loc> = Vec::new();
+        let mut srcs: Vec<Loc> = Vec::new();
+        for mv in ms.iter() {
+            let v = sf.values[mv.val as usize];
+            let fp = crate::ssa::is_float(v.ty);
+            let f64 = v.ty == crate::ssa::T_F64;
+            let src = if mv.src_reg >= 0 {
+                Loc {
+                    kind: 0,
+                    fp,
+                    f64,
+                    reg: mv.src_reg as Reg,
+                    off: 0,
+                    val: None,
+                }
+            } else if mv.src_slot >= 0 {
+                Loc {
+                    kind: 1,
+                    fp,
+                    f64,
+                    reg: 0,
+                    off: self.ssa_slot_off(mv.src_slot),
+                    val: None,
+                }
+            } else {
+                Loc {
+                    kind: 2,
+                    fp,
+                    f64,
+                    reg: 0,
+                    off: 0,
+                    val: Some(v),
+                }
+            };
+            let dst = if mv.dst_reg >= 0 {
+                Loc {
+                    kind: 0,
+                    fp,
+                    f64,
+                    reg: mv.dst_reg as Reg,
+                    off: 0,
+                    val: None,
+                }
+            } else {
+                Loc {
+                    kind: 1,
+                    fp,
+                    f64,
+                    reg: 0,
+                    off: self.ssa_slot_off(mv.dst_slot),
+                    val: None,
+                }
+            };
+            dsts.push(dst);
+            srcs.push(src);
+        }
+        self.ssa_parallel(&mut dsts, &mut srcs);
+    }
+
+    /// Emits moves dsts[i] <- srcs[i] as if at once: a move whose
+    /// destination no other pending move reads first; cycles broken through
+    /// I1 (floats: F0).
+    pub(crate) fn ssa_parallel(&mut self, dsts: &mut Vec<Loc>, srcs: &mut Vec<Loc>) {
+        while dsts.len() > 0 {
+            let mut done = false;
+            let mut i = 0;
+            while i < dsts.len() {
+                let mut read = false;
+                for j in 0..srcs.len() {
+                    if j != i && same_loc(&srcs[j], &dsts[i]) {
+                        read = true;
+                    }
+                }
+                if !read {
+                    let d = dsts.remove(i);
+                    let sv = srcs.remove(i);
+                    self.ssa_move(&d, &sv);
+                    done = true;
+                    break;
+                }
+                i += 1;
+            }
+            if done {
+                continue;
+            }
+            // A cycle: park the first source in I1 (floats: F0).
+            let t = if srcs[0].fp {
+                Loc {
+                    kind: 0,
+                    fp: true,
+                    f64: true,
+                    reg: F0,
+                    off: 0,
+                    val: None,
+                }
+            } else {
+                Loc {
+                    kind: 0,
+                    fp: false,
+                    f64: false,
+                    reg: I1,
+                    off: 0,
+                    val: None,
+                }
+            };
+            let first = srcs[0].clone();
+            self.ssa_move(&t, &first);
+            for j in 0..srcs.len() {
+                if same_loc(&srcs[j], &first) {
+                    srcs[j] = t.clone();
+                }
+            }
+        }
+    }
+
+    /// Generates one value.
+    fn ssa_value(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
+        let op = v.op;
+        match op {
+            crate::ssa::OP_INITMEM | crate::ssa::OP_PHI => {}
+            crate::ssa::OP_ARG => self.ssa_arg(v),
+            crate::ssa::OP_COPY | crate::ssa::OP_RETYPE | crate::ssa::OP_ZEXT => self.ssa_copy(v),
+            crate::ssa::OP_CONST
+            | crate::ssa::OP_LOCALADDR
+            | crate::ssa::OP_RESADDR
+            | crate::ssa::OP_CONSTSYM
+            | crate::ssa::OP_CONSTPARAM
+            | crate::ssa::OP_VTABLE
+            | crate::ssa::OP_CLOSURECODE
+            | crate::ssa::OP_SYMADDR
+            | crate::ssa::OP_CALLERLOC
+            | crate::ssa::OP_FRAMEADDR
+            | crate::ssa::OP_STACKPTR => {
+                if self.ssa_alloc.reg[v.id as usize] >= 0 || self.ssa_alloc.slot[v.id as usize] >= 0
+                {
+                    let d = self.ssa_dst(v, V1);
+                    self.ssa_remat(v, d);
+                    self.ssa_out(v, d);
+                }
+            }
+            crate::ssa::OP_RETPTR => {
+                let d = self.ssa_dst(v, V1);
+                m.load(8, d, FP, SLOT_RET);
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_OFFPTR => {
+                let a = self.ssa_in(v.args[0], V1);
+                let d = self.ssa_dst(v, V1);
+                if a == d {
+                    m.add_imm(d, v.aux_int);
+                } else {
+                    m.addr_of(d, a, v.aux_int);
+                }
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_INDEXPTR => self.ssa_index_ptr(v),
+            crate::ssa::OP_ADD
+            | crate::ssa::OP_SUB
+            | crate::ssa::OP_MUL
+            | crate::ssa::OP_DIV
+            | crate::ssa::OP_REM
+            | crate::ssa::OP_AND
+            | crate::ssa::OP_OR
+            | crate::ssa::OP_XOR
+            | crate::ssa::OP_SHL
+            | crate::ssa::OP_SHR => self.ssa_arith(v),
+            crate::ssa::OP_ADDC | crate::ssa::OP_SUBB => self.ssa_add_carry(v),
+            crate::ssa::OP_STOREREG | crate::ssa::OP_LOADREG => self.ssa_spill(v),
+            crate::ssa::OP_MULHI => {
+                let a = self.ssa_in(v.args[0], V1);
+                let b = self.ssa_in(v.args[1], V2);
+                let d = self.ssa_dst(v, V1);
+                m.arith(MULHI_U, d, a, b);
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_NEG | crate::ssa::OP_NOT => self.ssa_neg_not(v),
+            crate::ssa::OP_EQ | crate::ssa::OP_NE | crate::ssa::OP_LT | crate::ssa::OP_LE => {
+                let c = self.ssa_compare(v);
+                let d = self.ssa_dst(v, V1);
+                m.set_cond(d, c);
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_FADD
+            | crate::ssa::OP_FSUB
+            | crate::ssa::OP_FMUL
+            | crate::ssa::OP_FDIV
+            | crate::ssa::OP_FNEG
+            | crate::ssa::OP_FEQ
+            | crate::ssa::OP_FNE
+            | crate::ssa::OP_FLT
+            | crate::ssa::OP_FLE
+            | crate::ssa::OP_FREM => self.ssa_float(v),
+            crate::ssa::OP_SEXT
+            | crate::ssa::OP_TRUNC
+            | crate::ssa::OP_FCONV
+            | crate::ssa::OP_ITOF
+            | crate::ssa::OP_FTOI => self.ssa_convert(v),
+            crate::ssa::OP_LOAD
+            | crate::ssa::OP_STORE
+            | crate::ssa::OP_MOVE
+            | crate::ssa::OP_ZERO => self.ssa_memory(v),
+            crate::ssa::OP_DISCR | crate::ssa::OP_SETDISCR => self.ssa_discr(v),
+            crate::ssa::OP_SELECT => self.ssa_select(v),
+            crate::ssa::OP_CALL => self.ssa_call(v),
+            crate::ssa::OP_SPILLREGS
+            | crate::ssa::OP_MEMCOPY
+            | crate::ssa::OP_MEMFILL
+            | crate::ssa::OP_ATOMICLOAD
+            | crate::ssa::OP_ATOMICSTORE
+            | crate::ssa::OP_ATOMICADD
+            | crate::ssa::OP_ATOMICCAS => self.ssa_system(v),
+            crate::ssa::OP_CCALL => self.ssa_ccall(v),
+            crate::ssa::OP_PANIC => self.ssa_panic(v),
+            crate::ssa::OP_RETURN => self.ssa_return(v),
+            _ => self.g.errorf(
+                format!("{}: SSA op {} not generated", self.f.name, crate::ssa::op_name(op)),
+            ),
+        }
+    }
+
+    /// A copy (of the same bits, between registers of either class).
+    pub(crate) fn ssa_copy(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
+        let a = self.ssa_in(v.args[0], V1);
+        let d = self.ssa_dst(v, V1);
+        let fa = crate::ssa::is_float(v.args[0].ty);
+        let fd = crate::ssa::is_float(v.ty);
+        if fa && fd {
+            m.fmov(d, a);
+        } else if fa {
+            m.fmov_from(d, a, v.args[0].ty == crate::ssa::T_F64);
+        } else if fd {
+            m.fmov_to(d, a, v.ty == crate::ssa::T_F64);
+        } else if a != d {
+            m.mov(d, a);
+        }
+        self.ssa_out(v, d);
+    }
+
+    /// A spill (StoreReg) or a restore (LoadReg).
+    pub(crate) fn ssa_spill(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
+        let op = v.op;
+        match op {
+            crate::ssa::OP_STOREREG => {
+                // A spill: the value's register to the StoreReg's slot.
+                let x = v.args[0];
+                let r = self.ssa_in(x, V1);
+                let off = self.ssa_slot_off(self.ssa_alloc.slot[v.id as usize]);
+                if crate::ssa::is_float(x.ty) {
+                    m.fstore(8, r, FP, off);
+                } else {
+                    m.store(8, r, FP, off);
+                }
+            }
+            crate::ssa::OP_LOADREG => {
+                // A restore from the slot of its argument (a StoreReg, or a
+                // phi or an argument kept in a slot).
+                let off = self.ssa_slot_off(self.ssa_alloc.slot[v.args[0].id as usize]);
+                let d = self.ssa_alloc.reg[v.id as usize] as Reg;
+                if crate::ssa::is_float(v.ty) {
+                    m.fload(8, d, FP, off);
+                } else {
+                    m.load(8, d, FP, off);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Loads, stores, copies and zeroing of memory, and the write barrier.
+    pub(crate) fn ssa_memory(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
+        let op = v.op;
+        match op {
+            crate::ssa::OP_LOAD => {
+                let (b, o) = self.ssa_addr(v.args[0], v.aux_int, V2);
+                let d = self.ssa_dst(v, V1);
+                if crate::ssa::is_float(v.ty) {
+                    m.fload(crate::ssa::ty_size(v.ty), d, b, o);
+                } else {
+                    m.load(crate::ssa::ty_size(v.ty), d, b, o);
+                }
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_STORE => {
+                let (b, o) = self.ssa_addr(v.args[0], v.aux_int, V2);
+                let x = self.ssa_in(v.args[1], V1);
+                self.ssa_store_word(v.args[1], x, crate::ssa::ty_size(v.args[1].ty), b, o);
+            }
+            crate::ssa::OP_MOVE => {
+                let d = self.ssa_in(v.args[0], BASE);
+                if d != BASE {
+                    m.mov(BASE, d);
+                }
+                self.ssa_into(v.args[1], I1);
+                self.copy_mem(BASE, 0, I1, 0, v.aux_int);
+            }
+            crate::ssa::OP_ZERO => {
+                let d = self.ssa_in(v.args[0], BASE);
+                if d != BASE {
+                    m.mov(BASE, d);
+                }
+                self.zero_mem(BASE, 0, v.aux_int);
+            }
+            _ => {}
+        }
+    }
+
+    /// An enum's variant index read, or its tag written.
+    pub(crate) fn ssa_discr(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
+        let op = v.op;
+        match op {
+            crate::ssa::OP_DISCR => {
+                let a = self.ssa_in(v.args[0], I1);
+                let t = match &v.aux {
+                    crate::ssa::Aux::Ty(t) => *t,
+                    _ => return,
+                };
+                self.read_variant(a, t);
+                let d = self.ssa_dst(v, V1);
+                if d != V1 {
+                    m.mov(d, V1);
+                }
+                self.ssa_out(v, d);
+            }
+            crate::ssa::OP_SETDISCR => {
+                let a = self.ssa_in(v.args[0], BASE);
+                if a != BASE {
+                    m.mov(BASE, a);
+                }
+                let t = match &v.aux {
+                    crate::ssa::Aux::Ty(t) => *t,
+                    _ => return,
+                };
+                self.write_tag(BASE, t, v.aux_int as usize);
+            }
+            _ => {}
+        }
+    }
+
+    /// A panic: an index out of bounds (aux_int 1) or with a message.
+    pub(crate) fn ssa_panic(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
+        if v.aux_int == 1 {
+            let l = self.ssa_in(v.args[0], V1);
+            m.store(8, l, SP, 0);
+            let ix = self.ssa_in(v.args[1], V1);
+            m.store(8, ix, SP, 8);
+            if self.keeps_loc() {
+                self.store_caller_loc(16);
+            } else {
+                match self.f.file_pos(v.pos) {
+                    (Some(file), p) => self.store_file_pos(16, file, p),
+                    (None, _) => self.store_file_line(16, "<unknown>", 0, 0),
+                }
+            }
+            self.call_runtime("panic_bounds");
+            m.trap();
+            return;
+        }
+        let msg = match &v.aux {
+            crate::ssa::Aux::Str(s) => s.clone(),
+            _ => String::new(),
+        };
+        self.call_panic(msg.as_str(), v.pos);
+    }
+
+    pub(crate) fn f_values(&self, id: i64) -> Mut<crate::ssa::Value> {
+        self.ssa_func.unwrap().values[id as usize]
+    }
+
+    /// Whether an Arg value is a word of a two-word variable.
+    pub(crate) fn ssa_two(&mut self, v: Mut<crate::ssa::Value>) -> bool {
+        let l = (v.aux_int >> 1) as usize;
+        let t = self.ltypes[l];
+        self.size(t) == 16
+    }
+
+    /// The out-of-line panic stubs.
+    pub(crate) fn emit_stubs(&mut self) {
+        let mut m = self.m;
+        let mut k = 0;
+        while k < self.stub_list.len() {
+            match &self.stub_list[k] {
+                Stub::Panic {
+                    label,
+                    msg,
+                    pos,
+                    unw,
+                } => {
+                    let (label, ms, pos, unw) = (*label, msg.clone(), *pos, *unw);
+                    m.bind(label);
+                    m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
+                    if self.g.dwarf && pos > 0 {
+                        self.note_line(pos);
+                    }
+                    self.call_panic(ms.as_str(), pos);
+                }
+            }
+            k += 1;
+        }
+    }
+}
+
+impl FnGen {
+    /// Ownership semantics (D4, docs/codegen-own.md): the landing pads of
+    /// the calls made, out of line: each drops what its unwind says (a
+    /// flag in the frame tested first), with the frame's FP and SP as at
+    /// the call (the unwinder's), then calls std's unwind_resume, which
+    /// unwinds on from this frame's caller.
+    pub(crate) fn emit_pads(&mut self) {
+        let mut m = self.m;
+        let mf = self.f;
+        self.unw_pads = Vec::new();
+        let resume = match self.g.p.runtime.get(&"unwind_resume".to_string()) {
+            Some(i) => i.grp().sym.clone(),
+            None => return,
+        };
+        let mut used: Vec<bool> = Vec::with_capacity(mf.unwinds.len());
+        let mut ui = 0;
+        while ui < mf.unwinds.len() {
+            used.push(false);
+            ui += 1;
+        }
+        let mut any_used = false;
+        for (_, u) in self.unw_of.iter() {
+            if *u >= 0 && (*u as usize) < used.len() {
+                used[*u as usize] = true;
+                any_used = true;
+            }
+        }
+        if !any_used {
+            ui = 0;
+            while ui < mf.unwinds.len() {
+                self.unw_pads.push(-1);
+                ui += 1;
+            }
+            return;
+        }
+        // Suffix-sharing trie for landing pads: every pad ends with the same
+        // resume tail (node 0), and pads sharing a drop suffix jump to the
+        // already-emitted suffix node instead of duplicating every drop call.
+        let resume_lbl = m.new_label();
+        m.bind(resume_lbl);
+        let resume_ep = m.entry_point() as i64;
+        m.set_tag(-1);
+        m.mov_imm(LOC, 0);
+        m.mov_imm(RET, 0);
+        m.mov_imm(CTX, 0);
+        m.call(&resume);
+        m.trap();
+        let mut node_lbl: Vec<Label> = Vec::new();
+        let mut node_ep: Vec<i64> = Vec::new();
+        node_lbl.push(resume_lbl);
+        node_ep.push(resume_ep);
+        let mut edges: std::collections::HashMap<(u32, i64, bool, i64, i64, u32), u32> =
+            std::collections::HashMap::new();
+        let mut glue_cache: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut glue_syms: Vec<String> = Vec::new();
+        let mut deref_field_cache: std::collections::HashMap<(usize, usize), (i64, i64)> =
+            std::collections::HashMap::new();
+        ui = 0;
+        while ui < mf.unwinds.len() {
+            let u = mf.unwinds[ui];
+            if !used[ui] {
+                self.unw_pads.push(-1);
+                ui += 1;
+                continue;
+            }
+            let mut cur: u32 = 0;
+            let mut k = u.drops.len();
+            while k > 0 {
+                k -= 1;
+                let d = &u.drops[k];
+                let flag_local: i64 = match d.flag {
+                    Some(fl) => fl as i64,
+                    None => -1,
+                };
+                let (has_deref, poff, off) = if d.place.proj.len() == 0 {
+                    (false, 0, self.loff[d.place.local])
+                } else if d.place.proj.len() == 2
+                    && d.place.proj[0].kind == mir::P_DEREF
+                    && d.place.proj[1].kind == mir::P_FIELD
+                {
+                    let pk = (d.place.local, d.place.proj[1].field);
+                    match deref_field_cache.get(&pk) {
+                        Some((p0, o0)) => (true, *p0, *o0),
+                        None => {
+                            let (hd, p0, o0) = self.place_off_split(&d.place);
+                            deref_field_cache.insert(pk, (p0, o0));
+                            (hd, p0, o0)
+                        }
+                    }
+                } else {
+                    self.place_off_split(&d.place)
+                };
+                let c = d.glue.as_ref().unwrap().constant();
+                let sym_ix = match glue_cache.get(&c.id) {
+                    Some(ix) => *ix,
+                    None => {
+                        let tg = self.g.p.site_target(self.inst, c);
+                        let ix = glue_syms.len() as u32;
+                        glue_syms.push(tg.inst.unwrap().grp().sym.clone());
+                        glue_cache.insert(c.id, ix);
+                        ix
+                    }
+                };
+                let key = (cur, flag_local, has_deref, poff, off, sym_ix);
+                match edges.get(&key) {
+                    Some(nid) => {
+                        cur = *nid;
+                    }
+                    None => {
+                        let nid = node_lbl.len() as u32;
+                        let l = m.new_label();
+                        m.bind(l);
+                        let ep = m.entry_point() as i64;
+                        m.set_tag(-1);
+                        let skip = m.new_label();
+                        if flag_local >= 0 {
+                            m.load(1, V1, FP, self.loff[flag_local as usize]);
+                            m.branch_zero(V1, skip);
+                        }
+                        if has_deref {
+                            m.load(8, V1, FP, poff);
+                            m.add_imm(V1, off);
+                        } else {
+                            m.addr_of(V1, FP, off);
+                        }
+                        m.store(8, V1, SP, 0);
+                        m.mov_imm(LOC, 0);
+                        m.mov_imm(RET, 0);
+                        m.mov_imm(CTX, 0);
+                        m.call(&glue_syms[sym_ix as usize]);
+                        m.bind(skip);
+                        m.jump(node_lbl[cur as usize]);
+                        node_lbl.push(l);
+                        node_ep.push(ep);
+                        edges.insert(key, nid);
+                        cur = nid;
+                    }
+                }
+            }
+            self.unw_pads.push(node_ep[cur as usize]);
+            ui += 1;
+        }
+    }
+
+    // Computes (has_deref, poff, off) for place p in a single pass: poff is the
+    // offset before the first P_DEREF (when has_deref is true), and off is the
+    // offset past the last P_DEREF (or from FP when there is no P_DEREF).
+    fn place_off_split(&mut self, p: &mir::Place) -> (bool, i64, i64) {
+        let mut off = self.loff[p.local];
+        let mut t = self.ltypes[p.local];
+        let mut variant: i64 = -1;
+        let mut has_deref = false;
+        let mut poff: i64 = 0;
+        for pr in p.proj.iter() {
+            if pr.kind == mir::P_DEREF {
+                if !has_deref {
+                    has_deref = true;
+                    poff = off;
+                }
+                off = 0;
+                t = self.conc(t.el());
+                continue;
+            }
+            if pr.kind == mir::P_DOWNCAST {
+                variant = pr.variant as i64;
+                continue;
+            }
+            if pr.kind != mir::P_FIELD {
+                continue;
+            }
+            let l = self.g.lay_of(t);
+            off += if variant >= 0 {
+                l.variants[variant as usize][pr.field]
+            } else {
+                l.fields[pr.field]
+            };
+            t = if t.kind == crate::types::K_TUPLE {
+                t.elems[pr.field]
+            } else {
+                self.g.field_types(t, variant)[pr.field]
+            };
+            t = self.conc(t);
+            variant = -1;
+        }
+        (has_deref, poff, off)
+    }
+}
+
+pub(crate) fn same_loc(a: &Loc, b: &Loc) -> bool {
+    a.kind == b.kind
+        && a.fp == b.fp
+        && ((a.kind == 0 && a.reg == b.reg) || (a.kind == 1 && a.off == b.off))
+}

@@ -1,0 +1,193 @@
+//! Reference forwarding: a local p assigned once `p = &r` (r a local and
+//! fields or variants of it: a fixed place) and otherwise only dereferenced
+//! has its places `(*p).x` read as `r.x`. Inlined methods take `self` this way
+//! (Range::next's &mut self), so the local they work on is then used only
+//! through its fields and can be split into variables (backend/ssagen).
+
+use crate::{
+    arena::{Mut, alloc_mut},
+    mir::{
+        visit::{Rewriter, Visitor},
+        *,
+    },
+};
+
+/// Forwards f's single-assignment references to fixed places, until none
+/// is left (forwarding one can make another's place fixed: &(*p).f).
+pub fn forward_refs(f: Mut<Func>) -> bool {
+    let mut k = 0;
+    while k < 4 && forward_once(f) {
+        k += 1;
+    }
+    k > 0
+}
+
+fn forward_once(mut f: Mut<Func>) -> bool {
+    let n = f.locals.len();
+    let mut defs: Vec<u32> = Vec::new();
+    defs.resize(n, 0);
+    let mut target: Vec<i64> = Vec::new();
+    target.resize(n, -1);
+    let mut tplace: Vec<Option<Place>> = Vec::new();
+    tplace.resize(n, None);
+    let mut bad: Vec<bool> = Vec::new();
+    bad.resize(n, false);
+    // Arguments and the result are defined outside.
+    let mut i = 0;
+    while i <= f.nargs && i < n {
+        bad[i] = true;
+        i += 1;
+    }
+    let mut bv = Bad { bad };
+    for b in f.blocks.iter() {
+        for st in b.stmts.iter() {
+            if let Stmt::Assign { place, rv } = st {
+                if place.proj.len() == 0 {
+                    defs[place.local] += 1;
+                    if let Rvalue::Ref { place: src, .. } = rv {
+                        if fixed(src) && src.local != place.local {
+                            target[place.local] = src.local as i64;
+                            tplace[place.local] = Some(src.clone());
+                        }
+                    }
+                } else {
+                    use_place(&mut bv.bad, place);
+                }
+                visit::walk_rvalue(&mut bv, rv);
+            } else {
+                visit::walk_stmt(&mut bv, st);
+            }
+        }
+        visit::walk_term(&mut bv, &b.term);
+    }
+    let bad = bv.bad;
+    // The forwarded locals: one definition, a reference to a whole local
+    // that is not itself forwarded.
+    let mut fwd: Vec<i64> = Vec::new();
+    fwd.resize(n, -1);
+    let mut any = false;
+    i = 0;
+    while i < n {
+        if !bad[i] && defs[i] == 1 && target[i] >= 0 {
+            fwd[i] = target[i];
+            any = true;
+        }
+        i += 1;
+    }
+    if !any {
+        return false;
+    }
+    i = 0;
+    while i < n {
+        if fwd[i] >= 0 && fwd[fwd[i] as usize] >= 0 {
+            fwd[i] = -1;
+        }
+        i += 1;
+    }
+    let mut fw = Fwd { fwd, tp: tplace };
+    let mut bi = 0;
+    while bi < f.blocks.len() {
+        let b = f.blocks[bi];
+        if mentions(b, &fw.fwd) {
+            let mut stmts: Vec<Stmt> = Vec::new();
+            for st in b.stmts.iter() {
+                // The reference itself is no longer read.
+                if let Stmt::Assign { place, .. } = st {
+                    if place.proj.len() == 0 && fw.fwd[place.local] >= 0 {
+                        continue;
+                    }
+                }
+                stmts.push(visit::rewrite_stmt(&mut fw, st));
+            }
+            f.blocks[bi] = alloc_mut(Block {
+                stmts,
+                term: visit::rewrite_term(&mut fw, &b.term),
+                depth: b.depth,
+            });
+        }
+        bi += 1;
+    }
+    true
+}
+
+// A place read or written in part: fine if it dereferences first.
+fn use_place(bad: &mut Vec<bool>, p: &Place) {
+    if p.proj.len() == 0 || p.proj[0].kind != P_DEREF {
+        bad[p.local] = true;
+    }
+}
+
+// What makes a local unfit to forward: a use other than through *p.
+struct Bad {
+    bad: Vec<bool>,
+}
+
+impl visit::Visitor for Bad {
+    fn place(&mut self, p: &Place, how: visit::Access) {
+        use_place(&mut self.bad, p);
+    }
+}
+
+fn place_hit(p: &Place, fwd: &Vec<i64>) -> bool {
+    p.proj.len() > 0 && fwd[p.local] >= 0
+}
+
+// Whether a block uses a forwarded local.
+struct Hit<'a> {
+    fwd: &'a Vec<i64>,
+    hit: bool,
+}
+
+impl<'a> visit::Visitor for Hit<'a> {
+    fn place(&mut self, p: &Place, how: visit::Access) {
+        if place_hit(p, self.fwd)
+            || (how == visit::WRITE && p.proj.len() == 0 && self.fwd[p.local] >= 0)
+        {
+            self.hit = true;
+        }
+    }
+}
+
+fn mentions(b: Mut<Block>, fwd: &Vec<i64>) -> bool {
+    let mut h = Hit { fwd, hit: false };
+    for st in b.stmts.iter() {
+        visit::walk_stmt(&mut h, st);
+    }
+    visit::walk_term(&mut h, &b.term);
+    h.hit
+}
+
+// A place at a fixed address: a local and fields or variants of it.
+fn fixed(p: &Place) -> bool {
+    for pr in p.proj.iter() {
+        if pr.kind != P_FIELD && pr.kind != P_DOWNCAST {
+            return false;
+        }
+    }
+    true
+}
+
+// The forwarding: (*p).rest as r.path.rest.
+struct Fwd {
+    fwd: Vec<i64>,
+    tp: Vec<Option<Place>>,
+}
+
+impl visit::Rewriter for Fwd {
+    fn place(&mut self, p: &Place) -> Place {
+        if !place_hit(p, &self.fwd) {
+            return p.clone();
+        }
+        let mut ps: Vec<Proj> = Vec::new();
+        for pr in self.tp[p.local].as_ref().unwrap().proj.iter() {
+            ps.push(pr.clone());
+        }
+        for i in 1..p.proj.len() {
+            ps.push(p.proj[i].clone());
+        }
+        Place {
+            local: self.fwd[p.local] as usize,
+            proj: ps,
+        }
+    }
+}

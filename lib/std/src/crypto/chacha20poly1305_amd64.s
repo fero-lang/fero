@@ -1,4 +1,4 @@
-// crypto/chacha20poly1305.navi's #[asm] functions for amd64: ChaCha20 a
+// crypto/chacha20poly1305.fr's #[asm] functions for amd64: ChaCha20 a
 // block at a time in SSE2 (the rows in xmm0-xmm3, the diagonals by
 // pshufd), Poly1305's blocks with mul and the carry instructions.
 

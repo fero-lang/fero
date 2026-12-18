@@ -1,19 +1,19 @@
 #!/bin/sh
-# Installs navi, or upgrades it to the latest release (macOS and Linux):
+# Installs fero, or upgrades it to the latest release (macOS and Linux):
 #
-#   curl -fsSL https://raw.githubusercontent.com/sunli829/navi-lang/main/install.sh | sh
-#   curl -fsSL .../install.sh | sh -s -- v0.0.5        (a given release)
+#   curl -fsSL https://raw.githubusercontent.com/fero-lang/fero/main/install.sh | sh
+#   curl -fsSL .../install.sh | sh -s -- v0.3.0        (a given release)
 #
-# The release's package (bin/navi and lib/std) goes to $NAVI_HOME
-# (~/.navi by default), replacing what is there; its SHA-256 is checked
-# against the release's SHA256SUMS. Add $NAVI_HOME/bin to PATH once.
+# The release's package (bin/fero and lib/std) goes to $FERO_HOME
+# (~/.fero by default), replacing what is there; its SHA-256 is checked
+# against the release's SHA256SUMS. Add $FERO_HOME/bin to PATH once.
 set -eu
 
-repo=https://github.com/sunli829/navi-lang
-home=${NAVI_HOME:-$HOME/.navi}
+repo=https://github.com/fero-lang/fero
+home=${FERO_HOME:-$HOME/.fero}
 version=${1:-}
 
-fail() { echo "navi install: $*" >&2; exit 1; }
+fail() { echo "fero install: $*" >&2; exit 1; }
 command -v curl > /dev/null || fail "needs curl"
 command -v tar > /dev/null || fail "needs tar"
 
@@ -35,7 +35,7 @@ if [ -z "$version" ]; then
 	case "$version" in v*) ;; *) fail "no release found at $repo" ;; esac
 fi
 
-pkg=navi-$version-$os-$arch
+pkg=fero-$version-$os-$arch
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 echo "Downloading $pkg"
@@ -54,7 +54,7 @@ tar xzf "$tmp/$pkg.tar.gz" -C "$tmp"
 mkdir -p "$home"
 rm -rf "$home/bin" "$home/lib"
 mv "$tmp/$pkg/bin" "$tmp/$pkg/lib" "$home/"
-echo "navi $version installed in $home"
+echo "fero $version installed in $home"
 
 case ":$PATH:" in
 	*":$home/bin:"*) ;;

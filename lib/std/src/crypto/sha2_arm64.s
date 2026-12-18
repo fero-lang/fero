@@ -1,4 +1,4 @@
-// crypto/sha2.navi's #[asm] functions for arm64 (the SHA2 instructions).
+// crypto/sha2.fr's #[asm] functions for arm64 (the SHA2 instructions).
 
 // sha256_blocks(h, data, n, k): the n 64-byte blocks of data into the
 // state h[0..8] (k: the 64 round constants). Each group of 4 rounds adds

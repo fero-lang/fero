@@ -1,0 +1,475 @@
+//! Item checks that need the trait solver: impl method signatures,
+//! overlap between impls, and dyn-compatibility of trait methods.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc},
+    resolve::{self, Def},
+    syntax::source::{File, Pos},
+    types::{body::*, collect::*, infer::*, lower::*, solve::*, *},
+};
+
+impl Collector {
+    /// A function context for solving outside any body.
+    pub fn scratch_ctx(&mut self, d: Mut<Def>) -> Mut<FnCtx> {
+        bare_ctx(Mut::from_mut(self), d, d.file)
+    }
+
+    /// Compares each method of a trait impl with the trait's declaration
+    /// (after substituting the impl's types and normalizing associated
+    /// types through the solver).
+    pub fn check_impl_sigs(&mut self, d: Mut<Def>) {
+        let ii = self.impl_info(d);
+        let itr = match ii.trait_ref {
+            Some(t) => t,
+            None => return,
+        };
+        let ti = match self.trait_info(itr.trait_def()) {
+            Some(t) => t,
+            None => return,
+        };
+        self.check_lang_impl(d, ii, itr);
+        let tm = param_map(Some(ti.generics), &itr.args);
+        // The self type implements the trait's supertraits (trait A: Display
+        // promises Display of every type implementing A), under the impl's
+        // where clauses.
+        if ti.supers.len() > 0 {
+            let mut fc = self.new_fn_ctx(d);
+            for sup in ti.supers.iter() {
+                let tr = subst_trait_ref(self.ctx(), *sup, &tm, Some(ii.self_ty));
+                fc.require(tr, d.pos);
+            }
+            fc.solve_pending(true);
+        }
+        for (name, item) in ii.r().items.iter() {
+            let decl = match ti.items.get(name) {
+                Some(x) => *x,
+                None => continue,
+            };
+            if item.kind == resolve::DEF_ASSOC_TYPE && decl.kind == resolve::DEF_ASSOC_TYPE {
+                self.check_assoc_type_impl(*item, decl, ii, itr, &tm);
+                continue;
+            }
+            if item.kind != resolve::DEF_ASSOC_FN || decl.kind != resolve::DEF_ASSOC_FN {
+                continue;
+            }
+            let is = self.fn_sig(*item);
+            let ds = self.fn_sig(decl);
+            if is.generics.params.len() != ds.generics.params.len() {
+                let n = is.generics.params.len();
+                self.errorf(item.file, item.pos, format!("method {} has {} type parameter{} but its declaration in trait {} has {}", name, n, plural(n), ti.def.name, ds.generics.params.len()));
+                continue;
+            }
+            if is.self_ty.is_none() != ds.self_ty.is_none() || is.params.len() != ds.params.len() {
+                continue;
+            }
+            if let Some(iself) = is.self_ty {
+                let dself = ds.self_ty.unwrap();
+                if iself.kind != dself.kind || iself.is_mut != dself.is_mut {
+                    continue;
+                } // reported by check_method_shape
+            }
+            let mut m: ParamMap = HashMap::new();
+            for (k, v) in tm.iter() {
+                m.insert(*k, *v);
+            }
+            for i in 0..ds.generics.params.len() {
+                m.insert(ds.generics.params[i].def.id, is.generics.params[i].ty);
+            }
+            let mut fc = self.new_fn_ctx(*item);
+            let mut wp = Vec::new();
+            if let Some(s) = ds.self_ty {
+                wp.push(fc.conv_sig(s, &m, Some(ii.self_ty)));
+            }
+            for p in ds.params.iter() {
+                wp.push(fc.conv_sig(*p, &m, Some(ii.self_ty)));
+            }
+            // A trait method returning impl Trait leaves the type to the impl.
+            let trait_opaque = ds.ret.kind == K_OPAQUE && ds.ret.args.len() > 0;
+            let wr = if trait_opaque {
+                fc.norm_sig(is.ret)
+            } else {
+                fc.conv_sig(ds.ret, &m, Some(ii.self_ty))
+            };
+            let want = self.ctx().func(wp, wr, "");
+            let mut gp = Vec::new();
+            if let Some(s) = is.self_ty {
+                gp.push(fc.norm_sig(s));
+            }
+            for p in is.params.iter() {
+                gp.push(fc.norm_sig(*p));
+            }
+            let gr = fc.norm_sig(is.ret);
+            let got = self.ctx().func(gp, gr, "");
+            if !same(want, got) && !has_infer(want) && !has_infer(got) {
+                self.errorf(item.file, item.pos, format!("method {} has an incompatible signature for trait {}: expected {}, found {}", name, ti.def.name, want, got));
+            }
+        }
+    }
+
+    // Checks an impl's associated type (possibly a GAT) against the trait's
+    // declaration: matching generic parameters, and satisfying the trait's
+    // bounds on the associated type.
+    fn check_assoc_type_impl(
+        &mut self,
+        item: Mut<Def>,
+        decl: Mut<Def>,
+        ii: Mut<ImplInfo>,
+        itr: Ref<TraitRef>,
+        tm: &ParamMap,
+    ) {
+        let ia = self.assoc_type(item);
+        let da = self.assoc_type(decl);
+        let tname = itr.trait_def().name.clone();
+        if ia.generics.lifetimes.len() != da.generics.lifetimes.len() {
+            let n = ia.generics.lifetimes.len();
+            self.errorf(
+                item.file,
+                item.pos,
+                format!("associated type {} has {} lifetime parameter{} but its declaration in trait {} has {}", item.name, n, plural(n), tname, da.generics.lifetimes.len()),
+            );
+            return;
+        }
+        if ia.generics.params.len() != da.generics.params.len() {
+            let n = ia.generics.params.len();
+            self.errorf(
+                item.file,
+                item.pos,
+                format!("associated type {} has {} generic parameter{} but its declaration in trait {} has {}", item.name, n, plural(n), tname, da.generics.params.len()),
+            );
+            return;
+        }
+        let val = match ia.value {
+            Some(v) => v,
+            None => return,
+        };
+        if da.bounds.len() == 0 {
+            return;
+        }
+        let mut m: ParamMap = HashMap::new();
+        for (k, v) in tm.iter() {
+            m.insert(*k, *v);
+        }
+        for i in 0..da.generics.params.len() {
+            m.insert(da.generics.params[i].def.id, ia.generics.params[i].ty);
+        }
+        let mut fc = self.new_fn_ctx(item);
+        let nv = fc.norm_sig(val);
+        for b in da.bounds.iter() {
+            let nb = subst_trait_ref(self.ctx(), *b, &m, Some(ii.self_ty));
+            let tr = alloc(TraitRef {
+                tdef: Some(nb.trait_def()),
+                self_ty: Some(nv),
+                args: nb.args.clone(),
+                bindings: nb.bindings.clone(),
+            });
+            fc.require(tr, item.pos);
+        }
+        fc.solve_pending(true);
+    }
+
+    // The rules of impls of the language's traits (ownership semantics,
+    // docs/ownership.md B4): negative impls only of auto traits, none of
+    // Sized, Copy only for a struct or enum whose fields are Copy and that
+    // has no Drop, Drop only for a struct or enum as declared.
+    fn check_lang_impl(&mut self, d: Mut<Def>, ii: Mut<ImplInfo>, itr: Ref<TraitRef>) {
+        let name = self.lang_name(itr.trait_def());
+        let n = name.as_str();
+        let decl = impl_decl(d);
+        if ii.negative {
+            if n != "Send" && n != "Sync" && n != "Unpin" {
+                self.errorf(
+                    d.file,
+                    d.pos,
+                    "negative impls are only allowed for auto traits (Send, Sync, Unpin)"
+                        .to_string(),
+                );
+            }
+            if decl.is_unsafe {
+                self.errorf(d.file, d.pos, "negative impls cannot be unsafe".to_string());
+            }
+            if ii.items.len() > 0 {
+                self.errorf(
+                    d.file,
+                    d.pos,
+                    "negative impls cannot have items".to_string(),
+                );
+            }
+            return;
+        }
+        let st = ii.self_ty;
+        match n {
+            "Sized" => {
+                self.errorf(
+                    d.file,
+                    d.pos,
+                    "explicit impls of the Sized trait are not permitted".to_string(),
+                );
+            }
+            "Copy" => {
+                if st.kind != K_ADT {
+                    self.errorf(
+                        d.file,
+                        d.pos,
+                        format!("the trait Copy cannot be implemented for {}", st),
+                    );
+                    return;
+                }
+                if self.has_drop(st.d()) {
+                    self.errorf(d.file, d.pos, format!("the trait Copy cannot be implemented for {}: it has a destructor (impl Drop)", st));
+                    return;
+                }
+                let ai = self.adt(st.d());
+                let m = param_map(Some(ai.generics), &st.args);
+                let mut fields: Vec<Mut<Field>> = Vec::new();
+                for f in ai.fields.iter() {
+                    fields.push(*f);
+                }
+                for v in ai.variants.iter() {
+                    for f in v.fields.iter() {
+                        fields.push(*f);
+                    }
+                }
+                let mut fc = self.new_fn_ctx(d);
+                for f in fields.iter() {
+                    let ft = subst(self.ctx(), f.ty, &m, None);
+                    let tr = trait_ref(itr.trait_def(), Some(ft), Vec::new());
+                    if fc.holds(tr) == SEL_NO {
+                        self.errorf(d.file, d.pos, format!("the trait Copy cannot be implemented for {}: field {} of type {} is not Copy", st, f.name, ft));
+                    } else {
+                        fc.require(tr, d.pos);
+                    }
+                }
+                fc.solve_pending(true);
+            }
+            "Drop" => {
+                if st.kind != K_ADT {
+                    self.errorf(
+                        d.file,
+                        d.pos,
+                        "the trait Drop can only be implemented for structs and enums".to_string(),
+                    );
+                    return;
+                }
+                // impl<T> Drop for S<T>: the arguments are the impl's own
+                // parameters, each once (no Drop of S<i32> alone).
+                let mut seen: HashMap<u32, bool> = HashMap::new();
+                let mut ok = st.args.len() == ii.generics.params.len();
+                for a in st.args.iter() {
+                    if a.kind != K_PARAM || seen.contains_key(&a.id) {
+                        ok = false;
+                    }
+                    seen.insert(a.id, true);
+                }
+                if !ok {
+                    self.errorf(d.file, d.pos, format!("Drop impls cannot be specialized: implement Drop for {} over all its parameters, as declared", st.d().name));
+                    return;
+                }
+                // Its bounds are the type's (none added).
+                let ai = self.adt(st.d());
+                let mut to_adt: ParamMap = HashMap::new();
+                let mut i = 0;
+                while i < st.args.len() && i < ai.generics.params.len() {
+                    to_adt.insert(st.args[i].d().id, ai.generics.params[i].ty);
+                    i += 1;
+                }
+                let sized = self.lang_name_def("Sized");
+                for p in ii.generics.preds.iter() {
+                    let mine = subst_trait_ref(self.ctx(), p.trait_ref, &to_adt, None);
+                    if sized.is_some() && mine.trait_def().id == sized.unwrap().id {
+                        continue;
+                    }
+                    let mut found = false;
+                    for q in ai.generics.preds.iter() {
+                        if trait_key(Some(q.trait_ref)) == trait_key(Some(mine)) {
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        self.errorf(d.file, d.pos, format!("Drop impls cannot add bounds: {}: {} is not a bound of {}", mine.self_ty.unwrap(), trait_ref_string(mine), st.d().name));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Whether struct or enum adt has a Drop impl.
+    fn has_drop(&mut self, adt: Mut<Def>) -> bool {
+        self.info.has_drop_impl(adt)
+    }
+
+    fn lang_name_def(&self, name: &str) -> Option<Mut<Def>> {
+        self.info.lang_def(name)
+    }
+
+    /// Reports pairs of impls of the same trait that could apply to the
+    /// same type.
+    pub fn check_overlap(&mut self) {
+        let keys: Vec<u32> = self.info.impls_of.keys().map(|k| *k).collect();
+        for key in keys.iter() {
+            if *key == INHERENT {
+                continue;
+            }
+            if self.info.lazy_std {
+                if let Some(eager) = self.info.impls_of.get(key) {
+                    if !eager.iter().any(|ii| !ii.def.krate.lazy()) {
+                        continue;
+                    }
+                }
+            }
+            let impls = self.info.impls_of_trait(*key);
+            let mut i = 0;
+            while i < impls.len() {
+                let mut j = i + 1;
+                while j < impls.len() {
+                    let a = impls[i];
+                    let b = impls[j];
+                    // (Two of std's are as std is whatever the program: as
+                    // its bodies, checked with -d checkstd.)
+                    if self.info.lazy_std && a.def.krate.lazy() && b.def.krate.lazy() {
+                        j += 1;
+                        continue;
+                    }
+                    if a.trait_ref.is_some() && b.trait_ref.is_some() && self.impls_overlap(a, b) {
+                        let tname = a.trait_ref.unwrap().trait_def().name.clone();
+                        self.errorf(b.def.file, b.def.pos, format!("conflicting implementations of trait {}: this impl for {} overlaps with the impl for {}", tname, b.self_ty, a.self_ty));
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    fn impls_overlap(&mut self, a: Mut<ImplInfo>, b: Mut<ImplInfo>) -> bool {
+        let mut fc = self.scratch_ctx(b.def);
+        let (ma, _) = fc.instantiate(a.generics);
+        let (mb, _) = fc.instantiate(b.generics);
+        let ta = subst_trait_ref(self.ctx(), a.trait_ref.unwrap(), &ma, None);
+        let tb = subst_trait_ref(self.ctx(), b.trait_ref.unwrap(), &mb, None);
+        if !fc.match_trait_ref(ta, tb) {
+            return false;
+        }
+        // Both impls' where clauses must be satisfiable for a real overlap.
+        let mut nested: Vec<Ref<TraitRef>> = Vec::new();
+        for p in a.generics.all_preds().iter() {
+            nested.push(subst_trait_ref(self.ctx(), p.trait_ref, &ma, None));
+        }
+        for p in b.generics.all_preds().iter() {
+            nested.push(subst_trait_ref(self.ctx(), p.trait_ref, &mb, None));
+        }
+        for n in nested.iter() {
+            if fc.holds(*n) == SEL_NO {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether a trait method can be called through dyn: it takes &self or
+    /// &mut self, has no type parameters of its own and does not mention
+    /// Self elsewhere. Other methods are left out of the vtable (as if they
+    /// had Rust's `where Self: Sized`).
+    pub fn dyn_callable(&mut self, m: Mut<Def>) -> bool {
+        let fs = self.fn_sig(m);
+        let st = match fs.self_ty {
+            Some(s) => s,
+            None => return false,
+        };
+        if !self.dyn_receiver(st) || fs.generics.params.len() > 0 {
+            return false;
+        }
+        // (Returning impl Trait, an async fn: each impl's own type, as
+        // Rust's.)
+        if fs.opaques.len() > 0 {
+            return false;
+        }
+        // Self's associated types are fine (a dyn type gives them all:
+        // Fn::call's Self::Output).
+        for p in fs.params.iter() {
+            if mentions_self(*p) && !only_self_assoc(*p) {
+                return false;
+            }
+        }
+        !mentions_self(fs.ret) || only_self_assoc(fs.ret)
+    }
+
+    // Whether a method with receiver type st may be called through dyn:
+    // &Self, &mut Self, Pin<P> of one and Box<Self>; a dyn value's is a
+    // pointer and its vtable, the method gets the pointer.
+    fn dyn_receiver(&mut self, st: Ref<Type>) -> bool {
+        if st.kind == K_REF {
+            return true;
+        }
+        if st.kind != K_ADT || st.args.len() == 0 {
+            return false;
+        }
+        let n = self.lang_name(st.d());
+        if n == "Pin" {
+            return self.dyn_receiver(st.args[0]);
+        }
+        n == "Box" && st.args[0].kind == K_PARAM && st.args[0].is_self
+    }
+
+    /// Verifies a dyn type: every associated type must be given.
+    pub fn check_dyn(&mut self, file: Option<Ref<File>>, pos: Pos, bounds: &Vec<Ref<TraitRef>>) {
+        for b in bounds.iter() {
+            let mut given: HashMap<String, bool> = HashMap::new();
+            for bd in b.bindings.iter() {
+                given.insert(bd.name.clone(), true);
+            }
+            let s = self.ctx().self_param(b.trait_def());
+            let tr = alloc(TraitRef {
+                tdef: Some(b.trait_def()),
+                self_ty: Some(s),
+                args: b.args.clone(),
+                bindings: Vec::new(),
+            });
+            for t in self.supertraits(tr).iter() {
+                for ch in self.children_of(t.trait_def()).iter() {
+                    if ch.kind == resolve::DEF_ASSOC_TYPE {
+                        let ai = self.assoc_type(*ch);
+                        if ai.generics.lifetimes.len() > 0 || ai.generics.params.len() > 0 {
+                            let bn = b.trait_def().name.clone();
+                            self.errorf(
+                                file,
+                                pos,
+                                format!("trait {} cannot be made into an object: associated type {} has generic parameters", bn, ch.name),
+                            );
+                        } else if !given.contains_key(&ch.name) {
+                            let bn = b.trait_def().name.clone();
+                            self.errorf(file, pos, format!("the associated type {} of trait {} must be specified in dyn {} (write dyn {}<{} = ...>)", ch.name, t.trait_def().name, bn, bn, ch.name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl FnCtx {
+    fn norm_sig(&mut self, t: Ref<Type>) -> Ref<Type> {
+        let n = self.normalize(t);
+        self.inf.resolve(n)
+    }
+
+    fn conv_sig(&mut self, t: Ref<Type>, m: &ParamMap, self_ty: Option<Ref<Type>>) -> Ref<Type> {
+        let s = subst(self.ctx(), t, m, self_ty);
+        self.norm_sig(s)
+    }
+}
+
+// Whether Self appears in t only as the self type of associated type
+// projections (<Self as Trait>::Assoc), which a dyn type gives.
+fn only_self_assoc(t: Ref<Type>) -> bool {
+    match t.kind {
+        K_PARAM => !t.is_self,
+        K_PROJ => true,
+        K_REF | K_PTR | K_SLICE | K_ARRAY => only_self_assoc(t.el()),
+        K_TUPLE => t.elems.iter().all(|e| only_self_assoc(*e)),
+        K_ADT => t.args.iter().all(|e| only_self_assoc(*e)),
+        _ => !mentions_self(t),
+    }
+}

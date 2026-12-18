@@ -1,4 +1,4 @@
-// crypto/aes.navi's #[asm] functions for arm64 (the crypto extension).
+// crypto/aes.fr's #[asm] functions for arm64 (the crypto extension).
 
 // aes_encrypt_blocks(xk, rounds, src, dst, n): n blocks from src to dst
 // with the round keys xk (16 bytes each, rounds + 1).

@@ -1,0 +1,207 @@
+//! The async runtime's timers (docs/async.md): a hierarchical timing wheel
+//! as tokio's, of millisecond ticks since the runtime started: six levels
+//! of 64 slots, a slot of level l a span of 64^l ticks; an entry goes to
+//! the lowest level whose span holds both now and its deadline, and moves
+//! down a level as its slot's time comes (the next one found from each
+//! level's bitmap of occupied slots), firing at level 0.
+
+use crate::{
+    option::Option::{self, None, Some},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
+    task::Waker,
+    vec::Vec,
+};
+
+const LEVELS: usize = 6;
+const SLOTS: usize = 64;
+// The farthest a deadline may be from now (64^6 ticks: about 2.2 years).
+const MAX_TICKS: u64 = (1u64 << 36) - 1;
+
+// An entry's states.
+const WAITING: u8 = 0;
+const FIRED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+/// A timer: its deadline (a tick) and the waker to wake then. Its owner
+/// (a Sleep) cancels it when dropped; the wheel skips it then.
+pub(crate) struct Entry {
+    pub(crate) when: AtomicU64,
+    state: AtomicU8,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Entry {
+    pub(crate) fn new(when: u64) -> Entry {
+        Entry {
+            when: AtomicU64::new(when),
+            state: AtomicU8::new(WAITING),
+            waker: Mutex::new(None),
+        }
+    }
+
+    /// Whether it fired.
+    pub(crate) fn fired(&self) -> bool {
+        self.state.load(Ordering::Acquire) == FIRED
+    }
+
+    /// The waker to wake when it fires (the latest one given).
+    pub(crate) fn set_waker(&self, w: &Waker) {
+        let mut g = self.waker.lock().unwrap();
+        let same = match &*g {
+            Some(o) => o.will_wake(w),
+            None => false,
+        };
+        if !same {
+            *g = Some(w.clone());
+        }
+    }
+
+    /// No longer wanted (it is not fired).
+    pub(crate) fn cancel(&self) {
+        let _ =
+            self.state
+                .compare_exchange(WAITING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Fires it: its waker, to wake (outside the wheel's lock).
+    pub(crate) fn fire(&self) -> Option<Waker> {
+        if self
+            .state
+            .compare_exchange(WAITING, FIRED, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        self.waker.lock().unwrap().take()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CANCELLED
+    }
+}
+
+// A level: its slots and which hold entries.
+struct Level {
+    occupied: u64,
+    slots: Vec<Vec<Arc<Entry>>>,
+}
+
+// The ticks a slot of level l spans.
+fn slot_range(l: usize) -> u64 {
+    1u64 << (6 * l) as u64
+}
+
+// The ticks level l spans.
+fn level_range(l: usize) -> u64 {
+    1u64 << (6 * (l + 1)) as u64
+}
+
+// The level for a deadline when, from elapsed.
+fn level_for(elapsed: u64, when: u64) -> usize {
+    let mut masked = (elapsed ^ when) | (SLOTS as u64 - 1);
+    if masked >= MAX_TICKS {
+        masked = MAX_TICKS - 1;
+    }
+    let significant = 63 - masked.leading_zeros() as usize;
+    significant / 6
+}
+
+/// The wheel.
+pub(crate) struct Wheel {
+    elapsed: u64,
+    levels: Vec<Level>,
+}
+
+impl Wheel {
+    pub(crate) fn new() -> Wheel {
+        let mut levels = Vec::new();
+        for _ in 0..LEVELS {
+            let mut slots = Vec::with_capacity(SLOTS);
+            for _ in 0..SLOTS {
+                slots.push(Vec::new());
+            }
+            levels.push(Level { occupied: 0, slots });
+        }
+        Wheel { elapsed: 0, levels }
+    }
+
+    /// Adds e: false if its deadline has passed (it is due now).
+    pub(crate) fn insert(&mut self, e: Arc<Entry>) -> bool {
+        let mut when = e.when.load(Ordering::Relaxed);
+        if when <= self.elapsed {
+            return false;
+        }
+        if when - self.elapsed > MAX_TICKS {
+            when = self.elapsed + MAX_TICKS;
+            e.when.store(when, Ordering::Relaxed);
+        }
+        let l = level_for(self.elapsed, when);
+        let s = ((when >> (6 * l) as u64) & (SLOTS as u64 - 1)) as usize;
+        let lv = &mut self.levels[l];
+        lv.slots[s].push(e);
+        lv.occupied |= 1u64 << s as u64;
+        true
+    }
+
+    /// The next slot whose time comes: its level, slot and tick.
+    fn next_expiration(&self) -> Option<(usize, usize, u64)> {
+        let now = self.elapsed;
+        for l in 0..LEVELS {
+            let lv = &self.levels[l];
+            if lv.occupied != 0 {
+                let now_slot = (now / slot_range(l)) as u32;
+                let occ = lv.occupied.rotate_right(now_slot % 64);
+                let slot = ((occ.trailing_zeros() + now_slot) % 64) as usize;
+                let start = now & !(level_range(l) - 1);
+                let mut deadline = start + slot as u64 * slot_range(l);
+                if deadline <= now {
+                    deadline += level_range(l);
+                }
+                return Some((l, slot, deadline));
+            }
+        }
+        None
+    }
+
+    /// The tick the next entry may be due at (None: there are none).
+    pub(crate) fn next_deadline(&self) -> Option<u64> {
+        match self.next_expiration() {
+            Some((_, _, d)) => Some(d),
+            None => None,
+        }
+    }
+
+    /// Advances to tick now: the entries due by then, fired (their wakers
+    /// into wake).
+    pub(crate) fn advance(&mut self, now: u64, wake: &mut Vec<Waker>) {
+        loop {
+            let (l, s, deadline) = match self.next_expiration() {
+                Some(x) => x,
+                None => break,
+            };
+            if deadline > now {
+                break;
+            }
+            self.elapsed = deadline;
+            let lv = &mut self.levels[l];
+            let es = crate::mem::take(&mut lv.slots[s]);
+            lv.occupied &= !(1u64 << s as u64);
+            for e in es {
+                if e.cancelled() {
+                    continue;
+                }
+                if !self.insert(e.clone()) {
+                    if let Some(w) = e.fire() {
+                        wake.push(w);
+                    }
+                }
+            }
+        }
+        if now > self.elapsed {
+            self.elapsed = now;
+        }
+    }
+}

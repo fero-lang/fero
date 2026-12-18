@@ -1,4 +1,4 @@
-// tests/run/asm.navi's #[asm] functions for arm64.
+// tests/run/asm.fr's #[asm] functions for arm64.
 
 add3:
     ldr x0, [sp]

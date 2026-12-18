@@ -1,184 +1,183 @@
-# Navi 语言规范（草案）
+# Fero Language Specification (Draft)
 
-> 状态：按 [docs/ownership.md](../docs/ownership.md) 改写的目标语言（2026-12-07，阶段 A）。所有权、借用、生命周期、没有 GC、没有运行时、`async`/`await`。在阶段 I 完成之前，编译器实现的仍是旧语义（带 GC，见 git 历史里的本文件）。
-> 和 Rust std 的差异单独记录在 [std-diff.md](std-diff.md)。
+> Differences from Rust `std` are recorded separately in [std-diff.md](std-diff.md).
 
-总原则：**语义和 Rust 一致**。所有权和借用、生命周期、`Drop`、`Send`/`Sync`、`async`/`await` 的规则都同 Rust；Rust 程序员不用查文档就能读懂 navi，也能把 Rust 代码改动不多地搬过来。和 Rust 不同的地方只有这几类：
-- 用模板字符串和普通函数代替宏（`format!`、`println!`、`assert!` 等）；没有 `macro_rules!`，元编程用派生宏和属性宏
-- 为了编译速度和工具链的简单做的取舍：只有一种构建模式、只链接动态库、自己的后端和链接器
-- 标准库带一个最小的异步执行器，以及 Go 标准库那样的网络、HTTP、TLS、编码等模块
+Guiding principle: **semantics match Rust.** Ownership, borrowing, lifetimes, `Drop`, `Send`/`Sync`, and `async`/`await` all follow Rust's rules; Rust programmers can read Fero without consulting documentation and port Rust code with minimal changes. The differences from Rust fall into three areas:
 
-## 1.1 词法
+- Module-scoped declarative macros (`macro_rules!`, following regular visibility and `use` imports rather than `#[macro_export]` hoisting), plus derive macros and attribute macros; compiler built-ins such as `std::pin::pin`, `include_str`, and `include_bytes` are direct functions rather than wrapper macros.
+- Trade-offs for compile speed and toolchain simplicity: a single build mode, dynamic-library linking only, and a custom backend and linker.
+- The standard library includes a minimal async executor along with batteries-included modules for networking, HTTP, TLS, encoding, CLI parsing, and more.
 
-- **源文件**：UTF-8，扩展名 `.navi`
-- **注释**：`//`、`/* */`（可嵌套）；文档注释 `///`（写在条目前面）、`//!`（写在 crate 或模块开头）
-  - 行号指令（同 Go）：行首的 `//line 路径:行:列` 表示下一行是该文件的第几行、从第几列开始（`//line 路径:行` 不改列号）；之后的报错、panic 和 `#[track_caller]` 的位置都按它换算。供生成代码用（如 doctest）
-- **标识符**：`[A-Za-z_][A-Za-z0-9_]*`，暂不支持 Unicode 标识符；原始标识符 `r#match`
-- **关键字**（同 Rust 2021，加上 `async`、`await`、`dyn`）：
+## 1.1 Lexical Structure
+
+- **Source files**: UTF-8, `.fr` extension.
+- **Comments**: `//`, `/* */` (nestable); doc comments `///` (preceding an item) and `//!` (at the top of a crate or module).
+  - Line directives (as in Go): `//line path:line:col` at the start of a line sets the file, line, and column for the next line (`//line path:line` leaves the column unchanged). Subsequent diagnostics, panics, and `#[track_caller]` locations use the remapped position. Intended for generated code (such as doctests).
+- **Identifiers**: `[A-Za-z_][A-Za-z0-9_]*` (Unicode identifiers are not yet supported); raw identifiers like `r#match`.
+- **Keywords** (matching Rust 2021, including `async`, `await`, `dyn`):
   `as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while`
-- **保留字**（现在不用，留给以后）：
-  `abstract become box do final macro override priv try typeof unsized virtual yield`（`union` 同 Rust，只在 `union` 条目开头是关键字，别处可以作名字，如 `HashSet::union`）
-- **整数字面量**：`42`、`1_000_000`、`0xff`、`0o17`、`0b1010`；带后缀的写法如 `10u8`、`3i64`、`7usize`
-- **浮点字面量**：`1.5`、`2e10`、`1.0e-3f32`
-- **字符**：`'a'`、`'\n'`、`'\u{1F600}'`，类型是 `char`（Unicode 标量值）
-- **字节**：`b'a'`，类型是 `u8`
-- **普通字符串**：`"hello\n"`，**不做插值**，类型是 `&'static str`
-  - 原始字符串：`r"C:\path"`、`r#"含 "引号""#`
-  - 字节串：`b"abc"`，类型是 `&'static [u8; 3]`（同 Rust）
-- **模板字符串**：`` `hello ${name}` ``，详见 1.13
-- **转义**：`\n \r \t \\ \0 \' \" \x7f \u{...}`；模板字符串里另外有 `` \` `` 和 `\${`
-- **生命周期和标签**：`'a`、`'static`、`'_`（生命周期，见 1.3）；`'outer:`（循环标签）。两者写法相同，按位置区分（同 Rust）
+- **Reserved words** (unused for now, reserved for future use):
+  `abstract become box do final macro override priv try typeof unsized virtual yield` (`union`, as in Rust, is only contextual at the start of a `union` item and may be used as an identifier elsewhere, e.g. `HashSet::union`).
+- **Integer literals**: `42`, `1_000_000`, `0xff`, `0o17`, `0b1010`; optional type suffix such as `10u8`, `3i64`, `7usize`.
+- **Float literals**: `1.5`, `2e10`, `1.0e-3f32`.
+- **Characters**: `'a'`, `'\n'`, `'\u{1F600}'`, of type `char` (Unicode scalar value).
+- **Bytes**: `b'a'`, of type `u8`.
+- **Strings**: `"hello\n"`, with **no interpolation**, of type `&'static str`.
+  - Raw strings: `r"C:\path"`, `r#"contains "quotes""#`.
+  - Byte strings: `b"abc"`, of type `&'static [u8; 3]` (same as Rust).
+- **Escape sequences**: `\n \r \t \\ \0 \' \" \x7f \u{...}`.
+- **Lifetimes and labels**: `'a`, `'static`, `'_` (lifetimes, see 1.3); `'outer:` (loop labels). Both share the same syntax and are distinguished by position (same as Rust).
 
-## 1.2 基本类型
+## 1.2 Primitive Types
 
-| 类型 | 说明 |
+| Type | Description |
 |---|---|
-| `i8 i16 i32 i64 isize i128` / `u8 u16 u32 u64 usize u128` | 整数；它们的字面量最大到 `u64::MAX`，更大的值用运算得到（如 `u128::MAX`、`1 << 100`） |
-| `f32 f64` | 浮点 |
+| `i8 i16 i32 i64 isize i128` / `u8 u16 u32 u64 usize u128` | Integers; literals are supported up to `u64::MAX`, with larger values constructed via expressions (e.g. `u128::MAX`, `1 << 100`) |
+| `f32 f64` | IEEE 754 floating-point |
 | `bool` | `true` / `false` |
-| `char` | 4 字节的 Unicode 标量值 |
-| `()` | 单元类型 |
-| `!` | never 类型（`panic(..)`、`loop {}`、`return` 的类型） |
+| `char` | 4-byte Unicode scalar value |
+| `()` | Unit type |
+| `!` | Never type (the type of `panic!(..)`, `loop {}`, `return`) |
 
-- 以上都是 `Copy`（见 1.3）
-- 无后缀的整数字面量默认推断为 `i32`，浮点默认为 `f64`，与 Rust 相同
-- **整数溢出**：默认按补码回绕（同 Go 与 Rust release），`checked_*`、`saturating_*`、`overflowing_*`、`wrapping_*` 方法提供显式语义；调试时可用 `-d overflow` 开启溢出 panic 检查；除零和 `MIN / -1` 始终 panic
-- **只有一种构建模式**（同 Go）：没有 debug / release 之分，也没有 `cfg(debug_assertions)`，`debug_assert` 和 `assert` 一样一直生效；可执行文件总是带调试信息（DWARF），`navi build -s` 去掉它（同 Go 的 `-ldflags=-s`）
-- **类型转换**只能用 `as`，没有隐式的数值转换
+- All of the above implement `Copy` (see 1.3).
+- Unsuffixed integer literals default to `i32`, and unsuffixed float literals default to `f64`, as in Rust.
+- **Integer overflow**: Wraps using two's complement by default (like Go and Rust release builds). `checked_*`, `saturating_*`, `overflowing_*`, and `wrapping_*` methods provide explicit semantics. Pass `-d overflow` when debugging to enable overflow panic checks. Division by zero and `MIN / -1` always panic.
+- **Single build mode** (like Go): There is no debug/release split and no `cfg(debug_assertions)`; `debug_assert!` is always active, just like `assert!`. Binaries always include DWARF debug info; `fero build -s` strips it (like Go's `-ldflags=-s`).
+- **Type conversions**: Only explicit `as` casts are allowed; there are no implicit numeric conversions.
 
-## 1.3 所有权、借用与生命周期（同 Rust）
+## 1.3 Ownership, Borrowing, and Lifetimes (Same as Rust)
 
-```rust
-let t: (i32, &str) = (1, "a");          // 元组
-let a: [u8; 4] = [0; 4];                // 定长数组
-let s: &[u8] = &a[1..3];                // 切片：借用 a 的一段
-let b: Box<Point> = Box::new(Point { x: 1.0, y: 2.0 });   // 堆上的值，b 拥有它
-let p: &Point = &b;                     // 共享借用
-let q: &mut Point = &mut pt;            // 独占借用
-let r: *const u8 = s.as_ptr();          // 原始指针，只能在 unsafe 中解引用
-let f: fn(i32) -> i32 = double;         // 函数指针（不带捕获）
-let cb: extern "C" fn(i32) -> i32 = callback;   // C 函数指针
-let d: &dyn Display = &pt;              // trait 对象：(数据指针, vtable)
+```fero
+let t: (i32, &str) = (1, "a");          // tuple
+let a: [u8; 4] = [0; 4];                // fixed-size array
+let s: &[u8] = &a[1..3];                // slice: borrows a range of a
+let b: Box<Point> = Box::new(Point { x: 1.0, y: 2.0 });   // heap-allocated value owned by b
+let p: &Point = &b;                     // shared borrow
+let q: &mut Point = &mut pt;            // exclusive borrow
+let r: *const u8 = s.as_ptr();          // raw pointer, dereferenceable only inside unsafe
+let f: fn(i32) -> i32 = double;         // function pointer (non-capturing)
+let cb: extern "C" fn(i32) -> i32 = callback;   // C function pointer
+let d: &dyn Display = &pt;              // trait object: (data pointer, vtable)
 ```
 
-**所有权**
-- 每个值有唯一的所有者（一个变量、一个字段、容器里的一个元素）。赋值、传参、返回把值 **move** 给新的所有者，原来的变量之后不能再用（编译错误：使用了已移动的值）
-- 实现了 `Copy` 的类型按位拷贝，原变量仍可用：基本类型、`&T`、原始指针、函数指针，以及元素都是 `Copy` 的元组和数组；自己的类型用 `#[derive(Clone, Copy)]`（所有字段都是 `Copy`，且没有实现 `Drop`）
-- 需要深拷贝时显式 `.clone()`（`Clone` trait）
-- 部分移动：可以 move 走结构体的某个字段，之后不能再整体使用这个结构体，其余字段仍可用；实现了 `Drop` 的类型不能部分移动
-- 控制流各分支的移动状态取并集（某个分支 move 了，之后就算"可能已移动"，不能用）
+**Ownership**
+- Every value has a unique owner (a variable, a struct field, or an element in a container). Assignment, argument passing, and returning **move** the value to its new owner; the previous variable cannot be used afterward (compile-time error: use of moved value).
+- Types implementing `Copy` are copied bitwise, leaving the source variable usable: primitives, `&T`, raw pointers, function pointers, and tuples/arrays whose elements are all `Copy`. User-defined types opt in with `#[derive(Clone, Copy)]` (all fields must be `Copy`, and the type must not implement `Drop`).
+- Deep copies require an explicit `.clone()` (the `Clone` trait).
+- Partial moves: moving a single field out of a struct makes the whole struct unusable afterward while leaving its remaining fields usable. Types implementing `Drop` cannot be partially moved.
+- Across control-flow branches, move states are unioned: if a value is moved in any branch, it is treated as possibly moved afterward and cannot be used.
 
 **`Drop`**
-- 所有者离开作用域时，值被 drop：先调用它的 `Drop::drop`（如果实现了），再依次 drop 各个字段（按声明顺序）
-- 一个作用域里的变量按声明的**逆序** drop；临时值在所在语句结束时 drop（`let` 的初始化表达式里，被借用后绑定的临时值延长到变量的作用域，同 Rust 2024）
-- 被 move 走的值不再在原处 drop；只在部分分支里 move 的，由编译器生成的 drop 标志决定是否 drop
-- 提前释放用 `std::mem::drop(x)`；不想 drop 用 `std::mem::forget` 或 `ManuallyDrop`
-- 资源（文件、套接字、锁）在 `Drop` 里释放，没有 `defer` 和 `close()`
+- When an owner leaves scope, its value is dropped: first `Drop::drop` is called (if implemented), then each field is dropped in declaration order.
+- Variables within a scope are dropped in **reverse** declaration order. Temporaries are dropped at the end of their enclosing statement (temporaries borrowed inside a `let` initializer have their lifetime extended to the binding's scope, matching Rust 2024).
+- Moved values are not dropped at their original location; if a value is moved only on some paths, compiler-generated drop flags track whether to run its destructor.
+- Drop early with `std::mem::drop(x)`; suppress dropping with `std::mem::forget` or `ManuallyDrop`.
+- Resources (files, sockets, locks) are released in `Drop`; there is no `defer` or `close()`.
 
-**借用**
-- `&T`：共享借用，同时可以有多个；`&mut T`：独占借用，存在期间不能有别的借用，也不能通过所有者访问
-- 借用不能比被借用的值活得长；借用存在期间不能 move 或 drop 被借用的值
-- 借用的范围按实际使用推断（NLL：借用在最后一次使用之后结束，不是在作用域结束时）
-- 方法调用自动借用（`v.len()` 是 `Vec::len(&v)`）；`&mut` 的再借用（把 `&mut T` 传给收 `&mut T` 的函数后，原引用还能继续用）；两阶段借用（`v.push(v.len())` 合法）
-- **内部可变性**：通过 `&T` 修改，只能经过 `Cell`、`RefCell`、`Mutex`、`RwLock`、原子类型、`OnceCell`/`OnceLock`（它们都建在 `UnsafeCell` 上）
+**Borrowing**
+- `&T`: shared borrow; arbitrarily many may coexist. `&mut T`: exclusive borrow; while active, no other borrow may exist and the owner may not be accessed directly.
+- A borrow may not outlive the borrowed value; while borrowed, the value cannot be moved or dropped.
+- Borrow scopes are inferred from actual usage (NLL: a borrow ends after its last use, not at the end of the lexical block).
+- Method calls auto-borrow (`v.len()` desugars to `Vec::len(&v)`); `&mut` reborrowing allows passing `&mut T` to a function taking `&mut T` while keeping the original reference usable afterward; two-phase borrows are supported (`v.push(v.len())` is valid).
+- **Interior mutability**: mutating through `&T` is only permitted through `Cell`, `RefCell`, `Mutex`, `RwLock`, atomics, and `OnceCell`/`OnceLock` (all built on `UnsafeCell`).
 
-**生命周期**
-- 引用类型带生命周期：`&'a T`、`&'a mut T`；函数和类型可以有生命周期参数：`fn longest<'a>(x: &'a str, y: &'a str) -> &'a str`、`struct Parser<'a> { src: &'a str }`
-- **省略规则**（同 Rust）：参数里每个省略的生命周期各是一个新参数；只有一个输入生命周期时，输出的省略生命周期就是它；有 `&self` / `&mut self` 时，输出用 `self` 的
-- `'static`：活到程序结束（字符串字面量、`static`、`Box::leak` 的结果）；`'_` 是让编译器推断的匿名生命周期
-- 约束：`T: 'a`（`T` 里的引用都至少活到 `'a`）、`'a: 'b`；隐含约束（`&'a T` 蕴含 `T: 'a`）
-- 方差（协变、逆变、不变）按类型的结构推导，同 Rust（`&'a T` 对 `'a` 和 `T` 协变，`&'a mut T` 对 `T` 不变，`Cell<T>` 对 `T` 不变，函数参数逆变）
-- 高阶约束：`for<'a> Fn(&'a T) -> &'a U`（闭包参数里的引用省略时就是这个意思）
-- `dyn Trait` 和 `impl Trait` 的生命周期：`Box<dyn Trait>` 默认 `+ 'static`，`&'a dyn Trait` 默认 `+ 'a`；返回位置的 `impl Trait` 捕获作用域里的所有生命周期参数（同 Rust 2024）
+**Lifetimes**
+- Reference types carry lifetimes: `&'a T`, `&'a mut T`. Functions and types may declare lifetime parameters: `fn longest<'a>(x: &'a str, y: &'a str) -> &'a str`, `struct Parser<'a> { src: &'a str }`.
+- **Elision rules** (same as Rust): each elided input lifetime gets a distinct parameter; if there is exactly one input lifetime, it is assigned to all elided output lifetimes; if there is `&self` or `&mut self`, its lifetime is assigned to all elided output lifetimes.
+- `'static`: lives for the entire duration of the program (string literals, `static` items, `Box::leak`). `'_` is an anonymous inferred lifetime.
+- Bounds: `T: 'a` (all references inside `T` live at least as long as `'a`), `'a: 'b`; implied bounds (`&'a T` implies `T: 'a`).
+- Variance (covariant, contravariant, invariant) is derived from type structure, as in Rust (`&'a T` is covariant over `'a` and `T`, `&'a mut T` is invariant over `T`, `Cell<T>` is invariant over `T`, function parameters are contravariant).
+- Higher-ranked trait bounds: `for<'a> Fn(&'a T) -> &'a U` (the default meaning of elided reference lifetimes in closure signatures).
+- Trait object and `impl Trait` lifetimes: `Box<dyn Trait>` defaults to `+ 'static`, `&'a dyn Trait` defaults to `+ 'a`; return-position `impl Trait` captures all in-scope lifetime parameters (matching Rust 2024).
 
-**堆和共享**
-- `Box<T>`：独占地拥有堆上的值；`Box<dyn Trait>`、`Box<[T]>`、`Box<str>`
-- `Rc<T>`（单线程引用计数）、`Arc<T>`（原子引用计数，可跨线程），`Weak<T>` 打破环；`Rc<RefCell<T>>`、`Arc<Mutex<T>>` 是共享可变状态的常用写法
-- **没有 GC**：环形的 `Rc` 引用会泄漏（同 Rust）
+**Heap Allocation and Sharing**
+- `Box<T>`: sole ownership of a heap-allocated value; supports `Box<dyn Trait>`, `Box<[T]>`, `Box<str>`.
+- `Rc<T>` (single-threaded reference counting), `Arc<T>` (atomic reference counting across threads), and `Weak<T>` to break cycles; `Rc<RefCell<T>>` and `Arc<Mutex<T>>` are the standard patterns for shared mutable state.
+- **No garbage collector**: reference cycles in `Rc`/`Arc` leak memory (same as Rust); break cycles with `Weak<T>`.
 
-**大小未知的类型**
-- `str`、`[T]`、`dyn Trait` 是动态大小类型，只能放在指针后面（`&str`、`Box<[T]>`、`Arc<dyn Trait>`）
-- 泛型参数默认 `T: Sized`，要接受它们时写 `T: ?Sized`
+**Dynamically Sized Types (DSTs)**
+- `str`, `[T]`, and `dyn Trait` are unsized and can only appear behind a pointer (`&str`, `Box<[T]>`, `Arc<dyn Trait>`).
+- Generic type parameters carry an implicit `T: Sized` bound; opt out with `T: ?Sized`.
 
-**字符串和集合**
-- `&str` 借用一段 UTF-8；`String` 拥有自己的缓冲区
-- `Vec<T>`、`String`、`HashMap` 等拥有自己的元素，赋值是 move，`.clone()` 得到独立的副本；`drop` 时释放元素和缓冲区
-- **可空**：没有 null。`Option<&T>`、`Option<Box<T>>` 的 `None` 在内存里就是空指针，不额外占空间
-- `union`（同 Rust）：给 FFI 用，读字段要 `unsafe`
+**Strings and Collections**
+- `&str` borrows a UTF-8 slice; `String` owns its heap buffer.
+- `Vec<T>`, `String`, `HashMap`, etc. own their elements. Assignment moves ownership; `.clone()` produces an independent copy; dropping frees both elements and buffers.
+- **Nullability**: there is no `null`. `Option<&T>` and `Option<Box<T>>` represent `None` as a null pointer with no extra size overhead (niche optimization).
+- `union` (same as Rust): for FFI; reading a field requires `unsafe`.
 
-## 1.4 条目（item）
+## 1.4 Items
 
-```rust
-// 函数
+```fero
+// Functions
 pub fn add(a: i32, b: i32) -> i32 { a + b }
 fn main() { ... }
-fn main() -> Result<(), Error> { ... }      // main 也可以返回 Result
+fn main() -> Result<(), Error> { ... }      // main may also return Result
 
-// 常量与全局变量
+// Constants and statics
 const MAX: usize = 1024;
-const TABLE: [u32; 4] = make_table();       // 调用 const fn，在编译期求值
-static GREETING: &str = "hello";            // 只读的全局变量：类型必须是 Sync
-static COUNTER: AtomicUsize = AtomicUsize::new(0);   // 可变的全局状态用内部可变性
-static CONFIG: LazyLock<Config> = LazyLock::new(load_config);   // 第一次使用时初始化
-static mut RAW: i64 = 0;                    // 读写要 unsafe（同 Rust）
+const TABLE: [u32; 4] = make_table();       // const fn evaluated at compile time
+static GREETING: &str = "hello";            // read-only global: type must be Sync
+static COUNTER: AtomicUsize = AtomicUsize::new(0);   // mutable globals use interior mutability
+static CONFIG: LazyLock<Config> = LazyLock::new(load_config);   // initialized on first use
+static mut RAW: i64 = 0;                    // reading/writing requires unsafe (same as Rust)
 
-// 结构体
+// Structs
 struct Point { x: f64, y: f64 }
-struct Meters(f64);                         // 元组结构体
-struct Unit;                                // 单元结构体
-struct Parser<'a> { src: &'a str, pos: usize }   // 带生命周期参数
+struct Meters(f64);                         // tuple struct
+struct Unit;                                // unit struct
+struct Parser<'a> { src: &'a str, pos: usize }   // with lifetime parameter
 
-// 枚举（代数数据类型）
+// Enums (algebraic data types)
 enum Shape {
     Circle { r: f64 },
     Rect(f64, f64),
     Empty,
 }
-enum Color { Red = 1, Green = 2 }           // 显式判别值
+enum Color { Red = 1, Green = 2 }           // explicit discriminants
 
-// 联合（FFI 用）
+// Unions (for FFI)
 #[repr(C)]
 union IntOrFloat { i: u32, f: f32 }
 
-// 类型别名
+// Type aliases
 type Result<T> = std::result::Result<T, Error>;
 
-// 模块（见 1.10）
-mod parser;                                 // 加载 parser.navi 或 parser/mod.navi
-mod util { pub fn clamp(x: i32) -> i32 { ... } }   // 内联模块
+// Modules (see 1.10)
+mod parser;                                 // loads parser.fr or parser/mod.fr
+mod util { pub fn clamp(x: i32) -> i32 { ... } }   // inline module
 
-// 外部函数（FFI）
-extern "C" {                                // 不写 #[link]：系统的 C 库
+// Foreign functions (FFI)
+extern "C" {                                // no #[link]: system C library
     fn write(fd: i32, buf: *const u8, n: usize) -> isize;
 }
-#[link(name = "z")]                         // 别的动态库（见 1.16）
+#[link(name = "z")]                         // external dynamic library (see 1.16)
 extern "C" {
     fn crc32(crc: u64, buf: *const u8, len: u32) -> u64;
 }
-#[export_name = "navi_cb"]
+#[export_name = "fero_cb"]
 extern "C" fn callback(x: i32) -> i32 { x }
 ```
 
-- **可见性**：同 Rust，`pub`、`pub(crate)`、`pub(super)`；不写就是对当前模块及其子模块可见
-- `const` 和 `static` 的初始值必须能在编译期求出（同 Rust）：字面量、`const fn` 调用、引用别的常量和 static。`const fn` 只允许纯计算：不能分配堆内存、不能做 IO、不能调用非 `const fn`；求值有步数上限。运行时才能算出的全局值用 `LazyLock`（第一次使用时）或 `OnceLock`（运行中设一次）
-- `static` 的类型必须实现 `Sync`；`static mut` 的读写和取引用都要 `unsafe`，由程序员保证没有数据竞争（同 Rust；通常应该用原子类型或 `Mutex` 代替）
-- 常量每次使用都是一份新的值（同 Rust）；`static` 是唯一的一个地址
+- **Visibility**: Same as Rust — `pub`, `pub(crate)`, `pub(super)`; private (visible to the current module and its descendants) by default.
+- Initializers of `const` and `static` must be evaluable at compile time (same as Rust): literals, `const fn` calls, and references to other constants or statics. `const fn` permits only pure computation (no heap allocation, no I/O, no calls to non-`const fn`, bounded step count). Runtime-initialized globals use `LazyLock` (initialized on first access) or `OnceLock` (set once at runtime).
+- `static` types must implement `Sync`. Reading, writing, or taking a reference to `static mut` requires `unsafe`, and the programmer is responsible for preventing data races (same as Rust; prefer atomics or `Mutex`).
+- Each use of a `const` evaluates to a fresh value; a `static` has a single fixed memory address.
 
-## 1.5 impl 与 trait
+## 1.5 `impl` and `trait`
 
-```rust
+```fero
 impl Point {
-    pub fn new(x: f64, y: f64) -> Self { Point { x, y } }   // 关联函数
+    pub fn new(x: f64, y: f64) -> Self { Point { x, y } }   // associated function
     pub fn len(&self) -> f64 { (self.x * self.x + self.y * self.y).sqrt() }
     pub fn scale(&mut self, k: f64) { self.x *= k; self.y *= k; }
-    pub fn into_tuple(self) -> (f64, f64) { (self.x, self.y) }  // 拿走 self
+    pub fn into_tuple(self) -> (f64, f64) { (self.x, self.y) }  // takes self by value
 }
 
-pub trait Figure: Debug {                   // 超 trait
-    type Unit;                              // 关联类型
-    const SIDES: u32;                       // 关联常量
+pub trait Figure: Debug {                   // supertrait
+    type Unit;                              // associated type
+    const SIDES: u32;                       // associated constant
     fn area(&self) -> f64;
-    fn describe(&self) -> String { `area ${self.area()}`.to_string() }   // 默认方法
+    fn describe(&self) -> String { format!("area {}", self.area()) }   // default method
 }
 
 impl Figure for Circle {
@@ -188,27 +187,27 @@ impl Figure for Circle {
 }
 
 impl<T: Display + ?Sized> ToString for T {  // blanket impl
-    fn to_string(&self) -> String { `${self}`.to_string() }
+    fn to_string(&self) -> String { format!("{self}") }
 }
 
-impl Drop for TempFile {                    // 析构
+impl Drop for TempFile {                    // destructor
     fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
 }
 ```
 
-- 方法的接收者：`self`、`&self`、`&mut self`、`self: Box<Self>`、`self: Rc<Self>`、`self: Arc<Self>`、`self: Pin<&mut Self>`（同 Rust）；方法调用自动取引用和自动解引用
-- 固有 impl（`impl Point`）只能写在定义这个类型的 crate 里
-- trait impl 遵守孤儿规则（同 Rust 的 RFC 2451）：trait 是本 crate 定义的；或者按 self 类型、trait 的类型参数的顺序，至少有一个本地类型（本 crate 的 struct、enum，`&` / `&mut` / `Box` 包住的本地类型，`dyn` 本地 trait），并且在第一个本地类型之前不出现没被别的类型包住的类型参数
-- **impl 不允许重叠**；不支持特化
-- **`Drop`**：不能直接调用 `x.drop()`（用 `std::mem::drop(x)`）；实现了 `Drop` 的类型不能是 `Copy`；泛型类型的 `Drop` 不能比类型本身多出约束（同 Rust）
-- **auto trait**（同 Rust）：`Send`（可以把所有权交给别的线程）、`Sync`（`&T` 可以给别的线程）、`Unpin`（可以从 `Pin` 里移出）按类型的字段自动推导；原始指针、`Rc`、`Cell` 等让包含它们的类型不实现相应的 trait。手动声明：`unsafe impl Send for T {}`；负 impl `impl !Send for T {}` 只有 std 能写
-- **`Copy` 和 `Clone`**：`Copy` 是标记 trait（要求同时实现 `Clone`），只能给所有字段都是 `Copy` 的类型实现
-- **trait 对象**：`dyn Trait`，只有"可做成 dyn"的 trait 才能用（同 Rust 的 dyn compatibility）：方法没有自己的类型参数、接收者是 `&self`/`&mut self`/`Box<Self>` 等、不按值使用 `Self`，或者标了 `where Self: Sized`（这样的方法不能经 dyn 调用）
-- trait 里可以写 `async fn` 和返回 `impl Trait` 的方法（同 Rust 1.75）
+- Method receivers: `self`, `&self`, `&mut self`, `self: Box<Self>`, `self: Rc<Self>`, `self: Arc<Self>`, `self: Pin<&mut Self>` (same as Rust). Method calls perform automatic referencing and dereferencing.
+- Inherent impls (`impl Point`) may only be defined in the crate that defines the type.
+- Trait impls follow Rust's orphan rules (RFC 2451): either the trait is local to the current crate, or in the ordered list of the self type followed by the trait's type arguments, at least one local type appears (a local struct/enum, a local type wrapped in `&`/`&mut`/`Box`, or `dyn LocalTrait`) with no uncovered type parameter preceding the first local type.
+- **No overlapping impls**; specialization is not supported.
+- **`Drop`**: Cannot be called directly as `x.drop()` (use `std::mem::drop(x)`). A type implementing `Drop` cannot implement `Copy`. A `Drop` impl on a generic type cannot add bounds beyond those on the type definition itself (same as Rust).
+- **Auto traits** (same as Rust): `Send` (ownership can transfer across threads), `Sync` (`&T` can be shared across threads), and `Unpin` (can be moved out of `Pin`) are automatically derived from a type's fields. Raw pointers, `Rc`, `Cell`, etc. opt out of the corresponding auto traits. Manual opt-in uses `unsafe impl Send for T {}`; negative impls (`impl !Send for T {}`) are restricted to `std`.
+- **`Copy` and `Clone`**: `Copy` is a marker trait (requiring `Clone`) that may only be implemented for types whose fields are all `Copy`.
+- **Trait objects**: `dyn Trait` requires the trait to be dyn-compatible (same as Rust): methods must not have their own type parameters, must take a valid receiver (`&self`, `&mut self`, `Box<Self>`, etc.), and must not use `Self` by value — unless bounded by `where Self: Sized` (in which case the method is not callable through `dyn Trait`).
+- Traits may declare `async fn` and return-position `impl Trait` methods (matching Rust 1.75).
 
-## 1.6 泛型
+## 1.6 Generics
 
-```rust
+```fero
 fn largest<T: PartialOrd>(xs: &[T]) -> &T { ... }
 fn print_all<I>(it: I) where I: Iterator, I::Item: Display { ... }
 struct Stack<T> { items: Vec<T> }
@@ -217,165 +216,165 @@ enum Tree<K: Ord, V> { Leaf, Node(Box<Tree<K, V>>, K, V, Box<Tree<K, V>>) }
 fn first_word<'a>(s: &'a str) -> &'a str { ... }
 fn apply<F>(f: F) where F: for<'a> Fn(&'a str) -> &'a str { ... }
 
-fn evens(v: &[i32]) -> impl Iterator<Item = i32> + '_ { ... }   // 返回位置的 impl Trait
-fn sum(it: impl Iterator<Item = i32>) -> i32 { ... }             // 参数位置的 impl Trait
+fn evens(v: &[i32]) -> impl Iterator<Item = i32> + '_ { ... }   // return-position impl Trait
+fn sum(it: impl Iterator<Item = i32>) -> i32 { ... }           // argument-position impl Trait
 
 let v = parse::<i64>("42");                 // turbofish
-let n = <T as Figure>::SIDES;               // 完全限定路径
+let n = <T as Figure>::SIDES;               // fully qualified path
 ```
 
-- 泛型函数体**在定义处只检查一次**，只能使用约束里 trait 提供的方法和运算符；报错位置就在写错的地方
-- 支持：trait 约束、生命周期参数和约束、`where`、`+` 组合约束、`?Sized`、默认方法、关联类型和关联常量、blanket impl、`impl Trait`（参数、返回、trait 方法的返回）、带自己类型参数的方法、默认类型参数、const 泛型（`struct Matrix<const R: usize, const C: usize>`，参数类型是整数、`bool` 或 `char`；还不支持含参数的常量表达式，如 `[T; N + 1]`）、高阶约束 `for<'a>`
-- 以后再做：泛型关联类型（GAT）、特化
-- **闭包和 `Fn` trait**（同 Rust）：`Fn`、`FnMut`、`FnOnce`。只读捕获变量的闭包实现 `Fn`，修改捕获变量的实现 `FnMut`，把捕获的值 move 走（比如返回它、传给收所有权的函数）的只实现 `FnOnce`；要擦除具体闭包时用 `&dyn Fn(A) -> B`、`Box<dyn FnMut(A) -> B>`；`fn(A) -> B` 是函数指针，只能装不带捕获的函数和闭包
-- 泛型全量单态化：每组具体类型实参各生成一份代码（同 Rust；docs/mono.md）。生命周期不参与单态化
+- Generic function bodies are **type-checked once at their definition site** and may only use methods and operators provided by their trait bounds; errors are reported where the generic is defined.
+- Supported: trait bounds, lifetime parameters and bounds, `where` clauses, `+` combined bounds, `?Sized`, default methods, associated types and associated constants, blanket impls, `impl Trait` (argument position, return position, and trait method returns), generic methods, default type parameters, const generics (`struct Matrix<const R: usize, const C: usize>` with integer, `bool`, or `char` parameters; generic const expressions such as `[T; N + 1]` are not yet supported), and higher-ranked bounds `for<'a>`.
+- Planned for later: generic associated types (GATs). Specialization is not planned.
+- **Closures and `Fn` traits** (same as Rust): `Fn`, `FnMut`, and `FnOnce`. Closures that only read captured bindings implement `Fn`; closures that mutate captured bindings implement `FnMut`; closures that move out of captured bindings only implement `FnOnce`. Erase concrete closure types with `&dyn Fn(A) -> B` or `Box<dyn FnMut(A) -> B>`. Function pointers `fn(A) -> B` hold non-capturing functions and closures.
+- Full monomorphization: separate code is generated for each distinct set of concrete type arguments (same as Rust; see [mono.md](../mono.md)). Lifetimes are erased before monomorphization.
 
-## 1.7 表达式
+## 1.7 Expressions
 
-所有块都是表达式，最后一个不带分号的表达式就是块的值。
+Every block is an expression whose value is its trailing expression without a semicolon.
 
-```rust
-// 字面量与构造
-Point { x: 1.0, y }                         // 字段简写
-Point { x: 0.0, ..origin }                  // 结构体更新语法（origin 中没写出的字段被 move 或拷贝过来）
+```fero
+// Literals and constructors
+Point { x: 1.0, y }                         // field shorthand
+Point { x: 0.0, ..origin }                  // struct update syntax (unmentioned fields are moved or copied)
 Shape::Rect(1.0, 2.0)
 [1, 2, 3]   [0u8; 256]   (a, b)   ()
-`(${p.x}, ${p.y})`                          // 模板字符串，类型是 fmt::Arguments（见 1.13）
+format_args!("({}, {})", p.x, p.y)          // lazy fmt::Arguments (see 1.13)
 
-// 运算符（优先级和结合性同 Rust）
+// Operators (precedence and associativity match Rust)
 -x  !b  *p  &x  &mut x
 a * b / c % d    a + b - c    a << 2 >> 1    a & b ^ c | d
 a == b  a != b  a < b  a <= b  a > b  a >= b
 a && b  a || b
 x as u64
-a..b  a..=b  ..b  a..  ..                   // 区间
+a..b  a..=b  ..b  a..  ..                   // ranges
 x = y   x += 1   x -= 1   x *= 2   x /= 2   x %= 3   x &= m   x |= m   x ^= m   x <<= 1   x >>= 1
-f()?                                        // 错误传播
-fut.await                                   // 等待 Future（只能在 async 里，见 1.11）
+f()?                                        // error propagation
+fut.await                                   // await a Future (async contexts only, see 1.11)
 
-// 访问
+// Access
 p.x   t.0   v[i]   s[1..3]   obj.method(a)   Type::assoc(a)   crate::path::func()
 
-// 控制流（都是表达式）
+// Control flow (all are expressions)
 let y = if x > 0 { 1 } else { -1 };
 let z = match shape { Shape::Circle { r } => r, _ => 0.0 };
 let w = loop { if done() { break 42; } };
 'outer: for i in 0..10 { for j in 0..10 { if j == i { continue 'outer; } } }
 while n > 0 { n -= 1; }
 for (i, x) in v.iter().enumerate() { ... }
-for x in &mut v { *x += 1; }                // 独占借用每个元素
-for s in names { ... }                      // 拿走 names 的每个元素（names 被 move）
+for x in &mut v { *x += 1; }                // exclusive borrow of each element
+for s in names { ... }                      // moves each element out of names
 if let Some(x) = opt { ... } else { ... }
 while let Some(x) = stack.pop() { ... }
 let Some(x) = opt else { return; };         // let-else
-if let Some(x) = a && let Ok(y) = f(x) && y > 0 { ... }   // let 链（同 Rust 2024），while 里也可以用
+if let Some(x) = a && let Ok(y) = f(x) && y > 0 { ... }   // let chains (Rust 2024), also valid in while
 
-// 闭包
+// Closures
 let add = |a: i32, b: i32| -> i32 { a + b };
 let inc = |x| x + 1;
-let print_it = || println(`${s}`);          // 借用 s
-let push_it = || v.push(1);                 // 独占借用 v（闭包是 FnMut）
-let owned = move || consume(s);             // move 进闭包（FnOnce）
+let print_it = || println!("{s}");          // borrows s
+let push_it = || v.push(1);                 // exclusively borrows v (FnMut)
+let owned = move || consume(s);             // moves s into closure (FnOnce)
 
-// 异步
-let f = async { fetch(url).await };         // async 块，类型实现 Future
-let g = async move { use_it(s).await };     // move 捕获
+// Async
+let f = async { fetch(url).await };         // async block implementing Future
+let g = async move { use_it(s).await };     // move capture
 
 // unsafe
 let b = unsafe { *raw_ptr };
 ```
 
-- **闭包的捕获**（同 Rust 2021）：按使用方式捕获每个用到的路径（`a.b.c` 而不是整个 `a`）：只读的共享借用、修改的独占借用、被 move 走的按值捕获；写了 `move` 时一律按值捕获（`Copy` 的拷贝）。传给别的线程的闭包通常要 `move`（`thread::spawn` 要求 `F: 'static + Send`）
-- `?` 用于 `Result<T, E>` 和 `Option<T>`，错误值通过 `From` trait 自动转换（同 Rust）
-- 运算符重载通过 `std::ops` 里的 trait：`Add Sub Mul Div Rem Neg Not BitAnd BitOr BitXor Shl Shr` 和对应的 `*Assign`、`Index IndexMut`；比较用 `std::cmp` 的 `PartialEq PartialOrd`。二元运算符的 trait 按值收参数（同 Rust），非 `Copy` 的操作数会被 move
-- `==` 比较的是值（通过 `PartialEq`）；比较地址用 `std::ptr::eq(a, b)`
-- **`Deref` / `DerefMut`**（同 Rust）：方法调用时沿 `Deref` 链自动解引用；解引用强制转换（期望 `&str` 的地方可以传 `&String`，期望 `&[T]` 的地方可以传 `&Vec<T>`、`&Box<[T]>`）
-- 没有 `++` / `--`，没有三元运算符
+- **Closure capture** (matching Rust 2021): captures individual disjoint paths (`a.b.c` rather than all of `a`) according to usage — shared borrow for reads, exclusive borrow for mutations, by value for moves. A `move` closure captures everything by value (copying `Copy` types). Closures sent across threads generally use `move` (`thread::spawn` requires `F: 'static + Send`).
+- `?` works on `Result<T, E>` and `Option<T>`, converting errors via the `From` trait (same as Rust).
+- Operator overloading uses traits in `std::ops` (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, their `*Assign` counterparts, `Index`, and `IndexMut`) and `std::cmp` (`PartialEq`, `PartialOrd`). Binary operator traits take operands by value (same as Rust), so non-`Copy` operands are moved.
+- `==` compares by value (via `PartialEq`); compare addresses with `std::ptr::eq(a, b)`.
+- **`Deref` / `DerefMut`** (same as Rust): method resolution follows the `Deref` chain automatically, and deref coercions apply (`&String` coerces to `&str`; `&Vec<T>` and `&Box<[T]>` coerce to `&[T]`).
+- There are no `++`/`--` operators and no ternary operator.
 
-## 1.8 语句与绑定
+## 1.8 Statements and Bindings
 
-```rust
-let x = 5;                  // 不可变绑定
-let mut y: i64 = 0;         // 可变绑定
-let (a, b) = pair;          // 解构（pair 的非 Copy 部分被 move 进 a、b）
-let x = x * 2;              // 允许遮蔽（shadowing）
-(a, b) = (b, a);            // 解构赋值（同 Rust）：元组、数组/切片、结构体、元组结构体，可以嵌套，可以用 _ 和 ..
-P { x, y: v[i], .. } = p;   // 目标可以是变量、字段、下标、*p；先求右边，再从左到右赋值
-let _guard = lock.lock().unwrap();   // 在作用域结束时 drop（这里是解锁）
-let _ = f();                // _ 不绑定：f() 的结果在这条语句结束时就 drop
+```fero
+let x = 5;                  // immutable binding
+let mut y: i64 = 0;         // mutable binding
+let (a, b) = pair;          // destructuring (non-Copy parts of pair move into a, b)
+let x = x * 2;              // shadowing is allowed
+(a, b) = (b, a);            // destructuring assignment (same as Rust): tuples, arrays/slices, structs, tuple structs, nested, with _ and ..
+P { x, y: v[i], .. } = p;   // targets may be variables, fields, indices, or *p; RHS is evaluated first, then assigned left to right
+let _guard = lock.lock().unwrap();   // dropped at end of scope (unlocks here)
+let _ = f();                // _ does not bind: the result of f() is dropped at the end of this statement
 ```
 
-- 语句以 `;` 结束；`if`、`match`、`loop`、`for`、`while` 和块作为语句时可以不写分号
-- 给变量重新赋值时，旧值先被 drop
-- 变量在声明它的块结束时 drop（逆序，见 1.3）；`let _x = ...` 绑定，`let _ = ...` 不绑定（立即 drop）
-- 使用前必须初始化（`let x; if c { x = 1 } else { x = 2 }` 合法）
+- Statements end with `;`; `if`, `match`, `loop`, `for`, `while`, and block statements may omit the trailing semicolon.
+- Reassigning a variable drops its previous value first.
+- Variables are dropped at the end of their enclosing block in reverse declaration order (see 1.3). `let _x = ...` binds and holds the value until scope exit; `let _ = ...` does not bind and drops immediately.
+- Variables must be initialized before use (`let x; if c { x = 1 } else { x = 2 }` is valid).
 
-## 1.9 模式匹配
+## 1.9 Pattern Matching
 
-```rust
+```fero
 match v {
-    0 => ...,                               // 字面量
-    1 | 2 | 3 => ...,                       // 多选
-    4..=9 => ...,                           // 区间
-    n @ 10..=99 => ...,                     // 绑定 + 子模式
-    n if n < 0 => ...,                      // 守卫
-    _ => ...,                               // 通配
+    0 => ...,                               // literal
+    1 | 2 | 3 => ...,                       // or-pattern
+    4..=9 => ...,                           // inclusive range
+    n @ 10..=99 => ...,                     // binding + subpattern
+    n if n < 0 => ...,                      // guard
+    _ => ...,                               // wildcard
 }
 match p {
-    Point { x: 0.0, y } => ...,             // 结构体模式，字段简写
-    Point { x, .. } => ...,                 // 忽略其余字段
+    Point { x: 0.0, y } => ...,             // struct pattern with field shorthand
+    Point { x, .. } => ...,                 // ignore remaining fields
 }
-match &shape {                              // 匹配引用：绑定是引用（match ergonomics）
+match &shape {                              // matching a reference: bindings become references (match ergonomics)
     Shape::Circle { r } => ...,             // r: &f64
     Shape::Rect(w, h) => ...,
     Shape::Empty => ...,
 }
 match t { (0, _) => ..., (x, y) => ... }
-match s { [] => ..., [first, .., last] => ..., [x] => ... }   // 切片模式
-match opt { Some(ref name) => ..., None => ... }   // ref：借用而不 move
-match name { "admin" => ..., _ => ... }     // 字符串字面量模式
+match s { [] => ..., [first, .., last] => ..., [x] => ... }   // slice patterns
+match opt { Some(ref name) => ..., None => ... }   // ref: borrow instead of moving
+match name { "admin" => ..., _ => ... }     // string literal pattern
 ```
 
-- `match` 必须穷尽，编译器做穷尽性检查；前面的分支已经覆盖的分支给出警告 `unreachable pattern`（不影响编译，同 Rust）。有守卫的分支不算覆盖；或模式只要有一个分支可达就不警告。std 里的警告不显示；命中构建缓存时照样再打印一遍
-- **绑定方式**（同 Rust 2021）：按值匹配时，绑定 move 或拷贝被匹配的部分（被 move 的部分在原值里不能再用）；匹配引用时，绑定自动变成引用（`&` 或 `&mut`，match ergonomics）；`ref`、`ref mut` 显式借用
-- 模式可以用在 `let`、函数参数、`if let`、`while let`、`let-else`、`for` 里
-- 支持 `matches!(expr, pat)` 和 `matches!(expr, pat if guard)`（在 prelude 中）
+- `match` must be exhaustive; the compiler performs exhaustiveness checking and emits an `unreachable pattern` warning for arms already covered by earlier arms (non-fatal, same as Rust). Guarded arms do not count toward coverage; an or-pattern only warns if all of its alternatives are unreachable. Warnings inside `std` are suppressed; cached builds still replay warnings.
+- **Binding modes** (matching Rust 2021): matching by value moves or copies matched parts (making moved parts unavailable in the original value); matching a reference automatically turns bindings into `&` or `&mut` references (match ergonomics); `ref` and `ref mut` borrow explicitly.
+- Patterns may be used in `let`, function parameters, `if let`, `while let`, `let-else`, and `for`.
+- `matches!(expr, pat)` and `matches!(expr, pat if guard)` are available in the prelude.
 
-## 1.10 crate、模块与导入（同 Rust）
+## 1.10 Crates, Modules, and Imports (Same as Rust)
 
-```
+```text
 myapp/
-  navi.toml              # [package] name = "myapp"；[dependencies] ...（必须有）
-  navi.lock              # git 依赖的 commit（navi 写）
-  target/                # 构建输出（navi build 写到 target/myapp）
+  fero.toml              # [package] name = "myapp"; [dependencies] ... (required)
+  fero.lock              # resolved commits for git dependencies (written by fero)
+  target/                # build output (fero build writes to target/myapp)
   src/
-    main.navi            # 程序 myapp 的根
-    lib.navi             # 库的根（可以和程序同在一个包里）
+    main.fr              # binary crate root for myapp
+    lib.fr               # library crate root (may coexist with binaries in the same package)
     bin/
-      tool.navi          # 另一个程序 tool（或 bin/tool/main.navi）
-    parser.navi          # mod parser;
+      tool.fr            # additional binary tool (or bin/tool/main.fr)
+    parser.fr            # mod parser;
     parser/
-      lexer.navi         # 在 parser.navi 里写 mod lexer;
-      ast.navi
+      lexer.fr           # mod lexer; inside parser.fr
+      ast.fr
   tests/
-    cli.navi             # 集成测试：每个文件单独编译，可以 use 本 crate（库）
+    cli.fr               # integration test: compiled as its own crate, can `use` the package library
 ```
 
-```rust
-mod parser;                                 // 声明子模块
-mod tests { use super::*; #[test] fn t() { ... } }   // 内联模块
+```fero
+mod parser;                                 // declare submodule
+mod tests { use super::*; #[test] fn t() { ... } }   // inline module
 
 use std::fmt::{self, Display};
 use crate::parser::{Parser, Token as Tok};
-use super::util::*;                         // glob 导入
-pub use crate::parser::Ast;                 // 重新导出
+use super::util::*;                         // glob import
+pub use crate::parser::Ast;                 // re-export
 ```
 
-- **crate 是编译单位**，也是孤儿规则和 `pub(crate)` 的边界；crate 之间不能循环依赖，crate 内的模块可以互相引用
-- 文件查找规则同 Rust：`mod foo;` 加载 `foo.navi` 或 `foo/mod.navi`
-- 路径以 `crate::`、`self::`、`super::`、外部 crate 名或 `std::` 开头；`::名字::...`（同 Rust 2018）从 crate `名字`（依赖、std，或本 crate 自己）的根找起，不受同名的局部模块和导入影响，派生宏生成的代码必须这样引用外部 crate（docs/derive.md）
-- **条件编译**：`#[cfg(target_os = "windows")]` 可以加在条目和 `mod` 声明上，`#![cfg(...)]` 写在文件开头作用于整个模块。可用的条件有 `target_os`、`target_arch`、`test`（`feature = "..."` 目前恒为假；只有一种构建模式，所以没有 `debug_assertions`，见 1.2）
-- **依赖**写在 `navi.toml` 的 `[dependencies]` 里（写法同 Cargo），可以是本地路径，也可以是 git 仓库的某个 tag（或 `rev = "完整 commit"`，都不写就是默认分支）：
+- **A crate is the compilation unit**, as well as the boundary for orphan rules and `pub(crate)`. Crates cannot have cyclic dependencies, while modules within a crate may reference one another freely.
+- File lookup matches Rust: `mod foo;` loads `foo.fr` or `foo/mod.fr`.
+- Paths start with `crate::`, `self::`, `super::`, an external crate name, or `std::`. Leading `::name::...` (matching Rust 2018) resolves from the root of crate `name` (a dependency, `std`, or the current crate) without being shadowed by local modules or imports; derive macro output must reference external crates this way (see [derive.md](../derive.md)).
+- **Conditional compilation**: `#[cfg(target_os = "windows")]` applies to items and `mod` declarations; `#![cfg(...)]` at the top of a file applies to the entire module. Supported predicates: `target_os`, `target_arch`, `test` (`feature = "..."` currently always evaluates to false; because there is only one build mode, `debug_assertions` does not exist — see 1.2).
+- **Dependencies** are declared under `[dependencies]` in `fero.toml` (Cargo syntax) as either a local path or a git repository tag/revision (omitting both `tag` and `rev` tracks the default branch):
 
   ```toml
   [dependencies]
@@ -383,86 +382,87 @@ pub use crate::parser::Ast;                 // 重新导出
   bar = { git = "https://github.com/x/bar", tag = "v1.2.0" }
   ```
 
-  - 键名就是代码里用的名字（`use bar::...`），可以和依赖自己的包名不同；依赖必须是库 crate（`src/lib.navi`），依赖的依赖按它自己的 `navi.toml` 递归加载，路径相对于写它的 crate
-  - 依赖以源码形式和程序一起编译（同 Go），没有二进制库
-  - 同一个仓库的不同版本可以同时存在（同 Cargo）：它们是不同的 crate，类型互不相同；报错时第二个版本显示为 `bar@v1.3.0`
-  - git 依赖解析到的 commit 记在项目根目录（workspace 的根目录）的 `navi.lock` 里，应提交进仓库：tag 被挪动也不改变构建；`navi update` 重新解析所有 tag
-  - 也可以写 `{ workspace = true }`，从 workspace 的 `[workspace.dependencies]` 继承（见下）；不支持 Cargo 那样从 registry 取版本（`foo = "1.0"`）
-  - `[dev-dependencies]`（写法同上，同 Cargo）只给测试用：单元测试（`#[test]`、`#[cfg(test)]` 里的代码）、`tests/` 下的文件、文档测试、基准测试能用，`navi build` / `navi run` 不读也不拉取它们，程序和库的普通代码里用不了。开发依赖可以反过来依赖本包（测试辅助包）：这时单元测试里的本包是另编的一份，开发依赖用的是普通的那份
-  - `navi build` 和 `navi test` 会自动拉取缺少的依赖（需要装有 git），检出放在缓存目录的 `pkg/` 下（或 `NAVI_PKG`），所有项目共用；语言服务器只用已经拉取的
-- **项目**（同 Cargo）：
-  - 一个包就是一个带 `navi.toml` 的目录，`[package]` 的 `name` 必填（字母、数字、`_`、`-`，不以数字开头；代码里 `-` 写成 `_`）。navi 从当前目录（或命令给的目录）往上找最近的 `navi.toml`
-  - `[package]` 还可以写 `version`、`description`、`authors`（字符串数组）、`license`、`repository`、`homepage`（同 Cargo），代码里用 `std::build::package_version()`、`package_description()`、`package_authors()`（以 `, ` 连接）、`package_license()`、`package_repository()`、`package_homepage()`（和 `package_name()`）取到，是调用所在 crate 的包的（同 Cargo 的 `CARGO_PKG_*`）；构建时从外面传值用 `navi build --var 名字=值`（`run`、`test` 也可以），代码里 `std::build::var("名字")` 得到 `Option<&str>`（名字要写字面量；同 Go 的 `-ldflags -X`）。这些在编译时就是常量，改了版本或 `--var` 的值会重新编译用到它们的 crate
-  - 单个 `.navi` 文件不需要 `navi.toml`，可以直接 `navi build x.navi` / `navi run x.navi` / `navi test x.navi`（同 `go run x.go`），但不能有依赖
-  - 一个包可以有一个库（`src/lib.navi`）和多个程序（同 Cargo 的自动发现）：`src/main.navi` 是以包名命名的程序，`src/bin/名字.navi`、`src/bin/名字/main.navi` 是程序 `名字`。每个库、每个程序是一个 crate；有库时每个程序都依赖它，用包名引用（`-` 写成 `_`）。别的包依赖这个包时用的是它的库，只有程序的包不能被依赖
-  - `navi new 名字` / `navi init`（`--lib` 建库，`--vcs none` 不建 git 仓库）创建包：`navi.toml`、`src/main.navi`（或 `src/lib.navi`）、`.gitignore`，不在 git 仓库里时 `git init`
-  - `navi build` 把每个程序写到项目根目录的 `target/程序名`（`-o` 另指一个；`--bin 名字` 只编那一个），库只做检查；要编的目标有多个时（工作区的成员、一个包的程序），先把它们共用的 crate 各编一次，再同时编各个目标（`-j N`，默认 CPU 数），报错按目标顺序打印；`navi run [-- 参数]` 构建并运行，包里有多个程序时要用 `--bin 名字` 选一个；`navi test` 运行库和每个程序的单元测试（`#[test]`；`--bin 名字` 只跑那个程序的）、`tests/*.navi` 集成测试和库的文档测试：集成测试每个文件是一个单独的 crate，能用包的依赖，包有库时还能 `use` 它，每个程序的路径在环境变量 `NAVI_BIN_EXE_程序名` 里（同 Cargo 的 `CARGO_BIN_EXE_`）。`navi test a.navi b.navi dir ...` 可以给多个路径（最后一个参数不是文件或目录时是过滤串），照 `go test` 每个路径一个进程并行（`-j N`，默认 CPU 数），按路径顺序打印结果；`-timeout 时长`（默认 10m，`0` 不限）超时的测试程序被杀掉；测试程序和 `navi build` 一样走构建缓存。一个测试程序里的 `#[test]` 照 Rust 并行运行（`navi test -- --test-threads=N`，默认 CPU 数），每个测试的输出和 panic 消息被捕获，只在失败时打印（`-- --nocapture` 照常输出）
-- **workspace**（同 Cargo）：根目录的 `navi.toml` 写 `[workspace]`：
+  - The table key is the crate name used in code (`use bar::...`) and may differ from the dependency's own package name. Dependencies must be library crates (`src/lib.fr`). Transitive dependencies are loaded recursively from each dependency's `fero.toml`, with paths resolved relative to the declaring crate.
+  - Dependencies are compiled from source alongside the program (as in Go); there are no precompiled binary libraries.
+  - Multiple versions of the same repository may coexist in one build (as in Cargo): each is a distinct crate with distinct types; diagnostics disambiguate additional versions as `bar@v1.3.0`.
+  - Resolved git commits are recorded in `fero.lock` at the project (or workspace) root and should be committed to version control so moving tags do not alter builds; `fero update` re-resolves all tags.
+  - Dependencies may specify `{ workspace = true }` to inherit from `[workspace.dependencies]` (see below). Registry version strings (`foo = "1.0"`) are not supported.
+  - `[dev-dependencies]` (same syntax as Cargo) are available only to tests — unit tests (`#[test]`, `#[cfg(test)]`), integration tests under `tests/`, doctests, and benchmarks. `fero build` and `fero run` neither read nor fetch them, and non-test code cannot import them. A dev-dependency may depend back on the current package (for test-helper crates), in which case unit tests compile a separate copy of the package while the dev-dependency uses the regular build.
+  - `fero build` and `fero test` automatically fetch missing git dependencies (requiring `git` on `PATH`), caching checkouts under `<cache>/pkg/` (or `FERO_PKG`) shared across all projects. The language server uses only already-fetched checkouts.
+- **Packages** (Cargo layout):
+  - A package is a directory containing `fero.toml` with a required `[package] name` (letters, digits, `_`, `-`, not starting with a digit; `-` becomes `_` in code). `fero` searches upward from the current (or specified) directory for the nearest `fero.toml`.
+  - `[package]` also supports `version`, `description`, `authors` (array of strings), `license`, `repository`, and `homepage`. Code reads them via `std::build::package_name()`, `package_version()`, `package_description()`, `package_authors()` (joined with `", "`), `package_license()`, `package_repository()`, and `package_homepage()`, reflecting the calling crate's package (like Cargo's `CARGO_PKG_*`). External build variables are passed via `fero build --var name=value` (also supported by `run` and `test`) and read with `std::build::var("name") -> Option<&str>` (literal key, like Go's `-ldflags -X`). These are compile-time constants; changing metadata or `--var` values recompiles the crates that reference them.
+  - Standalone `.fr` files do not require `fero.toml` and can be built, run, or tested directly with `fero build x.fr`, `fero run x.fr`, or `fero test x.fr`, though they cannot declare dependencies.
+  - A package may contain one library (`src/lib.fr`) and any number of binaries (Cargo auto-discovery): `src/main.fr` produces a binary named after the package, and `src/bin/<name>.fr` or `src/bin/<name>/main.fr` produces binary `<name>`. Each library and binary is a separate crate; when a library exists, every binary in the package depends on it under the package name (`-` replaced by `_`). Other packages depending on this package link against its library; binary-only packages cannot be dependencies.
+  - `fero new <name>` / `fero init` (`--lib` for a library, `--vcs none` to skip git) scaffolds `fero.toml`, `src/main.fr` (or `src/lib.fr`), and `.gitignore`, running `git init` when not already inside a git repository.
+  - `fero build` writes binaries to `target/<name>` at the project root (`-o` overrides the output path; `--bin <name>` builds a single binary) and type-checks library crates. When building multiple targets (workspace members or multiple binaries), shared crates are compiled once first, then targets build in parallel (`-j N`, defaulting to CPU count) with diagnostics printed in target order.
+  - `fero run [-- args]` builds and runs a binary (requiring `--bin <name>` when a package has multiple binaries).
+  - `fero test` runs unit tests (`#[test]`) for the library and each binary (`--bin <name>` filters to one binary), integration tests in `tests/*.fr`, and library doctests. Each integration test file is its own crate with access to package dependencies and the package library, and receives each binary's path via `FERO_BIN_EXE_<name>` (like Cargo's `CARGO_BIN_EXE_`). Passing explicit paths (`fero test a.fr b.fr dir ...`, with an optional trailing filter string) runs each path in parallel (`-j N`) and prints results in argument order; `-timeout <dur>` (default `10m`, `0` disables) kills timed-out test binaries. Test binaries share the build cache. Within a test binary, `#[test]` functions run in parallel (`fero test -- --test-threads=N`, defaulting to CPU count), capturing output and panic messages unless a test fails or `-- --nocapture` is passed.
+- **Workspaces** (Cargo-style): root `fero.toml` declares `[workspace]`:
 
   ```toml
   [workspace]
-  members = ["app", "crates/*"]      # * 匹配一段路径里的任意字符
+  members = ["app", "crates/*"]      # * matches any characters within a single path segment
   exclude = ["crates/old"]
-  default-members = ["app"]          # 根目录下不带 -p 时只处理它们（不写是全部）
+  default-members = ["app"]          # processed at root when -p is omitted (defaults to all members)
 
   [workspace.dependencies]
   regex2 = { git = "https://github.com/x/regex2", tag = "v1.2.0" }
-  util = { path = "crates/util" }    # 路径相对于 workspace 根目录
+  util = { path = "crates/util" }    # relative to workspace root
 
-  [workspace.package]                # 成员可以继承的包信息
+  [workspace.package]                # package metadata inheritable by members
   version = "2.1.0"
-  authors = ["Navi"]
+  authors = ["Fero"]
   ```
 
-  - 成员的 `navi.toml` 写 `regex2 = { workspace = true }`，版本只在根目录写一次
-  - 成员的 `[package]` 里写 `version.workspace = true`（或 `version = { workspace = true }`）就取 `[workspace.package]` 的值，`description`、`authors`、`license`、`repository`、`homepage` 同样；`name` 不能继承。`std::build::package_version()` 等给出继承后的值
-  - 整个 workspace 共用根目录的一个 `navi.lock` 和 `target/`
-  - 在根目录运行 `navi build` / `navi test` 处理 `default-members`（没写时是全部成员），`-p 名字` 选任何一个成员；在成员目录（或它下面）运行只处理这个成员
-  - 根目录可以只有 `[workspace]`，也可以同时有 `[package]`，自己也是一个成员
-  - 在 workspace 下面、但既不在 `members` 也不在 `exclude` 里的 crate 是错误；`navi new` 在 workspace 里创建 crate 时把它加进 `members`
-  - git 依赖的仓库本身是 workspace 时，用其中和键名同名的成员（同 Cargo）
-- **为了编译速度**（crate 粒度比 Go 的包粗，所以 crate 内部也要并行）：
-  - crate 内所有文件并行解析
-  - 先收集所有条目的签名，再并行检查各个函数体
-  - 后端按函数并行
-  - M9 加上 crate 内以函数为粒度的增量缓存
+  - Member `fero.toml` files write `regex2 = { workspace = true }` so versions are defined once at the root.
+  - Member `[package]` fields may inherit from `[workspace.package]` via `version.workspace = true` (or `version = { workspace = true }`), and similarly for `description`, `authors`, `license`, `repository`, and `homepage` (`name` cannot be inherited). `std::build::package_version()` etc. return the inherited values.
+  - The workspace shares a single `fero.lock` and `target/` directory at the workspace root.
+  - Running `fero build` or `fero test` at the workspace root processes `default-members` (or all members if unset), and `-p <name>` selects any member; running inside a member directory operates on that member.
+  - The root `fero.toml` may contain only `[workspace]` (virtual workspace) or both `[workspace]` and `[package]`.
+  - A crate located under a workspace that is neither in `members` nor in `exclude` is an error; `fero new` inside a workspace automatically adds the new crate to `members`.
+  - When a git dependency's repository is itself a workspace, Fero selects the member matching the dependency key name (as in Cargo).
+- **Compile-speed parallelism** (crates are coarser than Go packages, so compilation is also parallelized within each crate):
+  - All files in a crate are parsed in parallel.
+  - Item signatures are collected first, then function bodies are type-checked in parallel.
+  - Backend code generation runs in parallel per function.
+  - Per-function incremental caching within a crate is planned.
 
+## 1.11 Concurrency and Async
 
-## 1.11 并发与异步
+**OS Threads** (same as Rust):
 
-**线程**（同 Rust，OS 线程）：
-
-```rust
+```fero
 use std::{sync::{mpsc, Arc, Mutex}, thread};
 
-let h = thread::spawn(move || heavy(42));   // 一个 OS 线程，h: JoinHandle<i32>
-let r = h.join().unwrap();                  // 等它结束并拿到返回值（它 panic 时是 Err）
+let h = thread::spawn(move || heavy(42));   // OS thread; h: JoinHandle<i32>
+let r = h.join().unwrap();                  // wait and get return value (Err if panicked)
 
 let counter = Arc::new(Mutex::new(0));
 let c = Arc::clone(&counter);
-thread::spawn(move || { *c.lock().unwrap() += 1; });   // guard drop 时解锁
+thread::spawn(move || { *c.lock().unwrap() += 1; });   // unlocked when guard drops
 
-let (tx, rx) = mpsc::channel::<String>();   // 无界；mpsc::sync_channel(n) 有界
+let (tx, rx) = mpsc::channel::<String>();   // unbounded; mpsc::sync_channel(n) is bounded
 let tx2 = tx.clone();
 thread::spawn(move || tx2.send("hi".to_string()).unwrap());
-drop(tx);                                   // 所有 Sender 都 drop 后，接收端收完就结束
-for msg in rx { println(msg); }
+drop(tx);                                   // channel closes once all Senders drop
+for msg in rx { println!("{msg}"); }
 
-thread::scope(|s| {                         // 作用域线程：可以借用外面的局部变量
+thread::scope(|s| {                         // scoped threads may borrow local variables
     s.spawn(|| sum(&data[..half]));
     s.spawn(|| sum(&data[half..]));
 });
 ```
 
-- `thread::spawn` 要求闭包 `F: FnOnce() -> T + Send + 'static`、`T: Send + 'static`；`thread::scope` 的线程可以借用作用域外的变量，作用域结束前全部 join
-- **数据竞争在编译期排除**：跨线程共享要 `Sync`（`&T` 给别的线程），转移所有权要 `Send`。`Rc`、`Cell`、`RefCell`、原始指针不是 `Send`/`Sync`，跨线程用 `Arc`、`Mutex`、`RwLock`、原子类型
-- 同步原语（同 Rust）：`Mutex<T>`、`RwLock<T>`（`lock()` 返回 guard，guard drop 时解锁；持有锁的线程 panic 后锁被"毒化"，`lock()` 返回 `Err`）、`Condvar`、`Barrier`、`Once`、`OnceLock`、`LazyLock`、`atomic`、`mpsc`（`Sender` 可以 `clone`，`Receiver` 只有一个；所有 `Sender` drop 后 channel 关闭）
-- **线程里的 panic 只结束这个线程**：`join()` 返回 `Err`；主线程 panic 时进程以退出码 101 结束（同 Rust）
-- 没有绿色线程、没有运行时调度器；异步多路等待用上下文关键字 `select { ... }`（仅表达式位置的 `select {` 是语法，别处可作普通名字）
+- `thread::spawn` requires `F: FnOnce() -> T + Send + 'static` and `T: Send + 'static`; `thread::scope` allows threads to borrow local stack data and joins them all before the scope exits.
+- **Data races are prevented at compile time**: cross-thread sharing requires `Sync` (`&T`), and transferring ownership requires `Send`. `Rc`, `Cell`, `RefCell`, and raw pointers are neither `Send` nor `Sync`; use `Arc`, `Mutex`, `RwLock`, and atomics across threads.
+- Synchronization primitives (same as Rust): `Mutex<T>`, `RwLock<T>` (`lock()` returns an RAII guard; poisoning returns `Err` if a holder panics), `Condvar`, `Barrier`, `Once`, `OnceLock`, `LazyLock`, `atomic`, and `mpsc` (cloneable `Sender`, single `Receiver`; closes when all senders drop).
+- **Thread panics are isolated**: a panic terminates only that thread (`join()` returns `Err`); a panic on the main thread terminates the process with exit code 101 (same as Rust).
+- OS threads only, with no runtime scheduler; async multiplexing uses the contextual `select { ... }` expression (`select {` is special only in expression position and remains a regular identifier elsewhere).
 
-**异步**（同 Rust 的 `async`/`.await`）：
+**Async** (matching Rust's `async`/`.await`):
 
-```rust
+```fero
 use std::{future::Future, task, time::Duration, net::TcpListener};
 
 async fn handle(mut s: TcpStream) -> std::io::Result<()> {
@@ -472,73 +472,74 @@ async fn handle(mut s: TcpStream) -> std::io::Result<()> {
 }
 
 fn main() -> std::io::Result<()> {
-    task::block_on(async {                  // 在 std 的执行器上运行一个 Future
+    task::block_on(async {                  // run a Future on std's executor
         let l = TcpListener::bind("127.0.0.1:8080").await?;
         loop {
             let (s, _) = l.accept().await?;
-            task::spawn(handle(s));         // 并发运行，不等它结束
+            task::spawn(handle(s));         // run concurrently without awaiting
         }
     })
 }
 ```
 
-- `async fn f() -> T` 的类型是 `fn f() -> impl Future<Output = T>`；`async { .. }`、`async move { .. }` 块是 Future；`.await` 只能写在 `async` 函数和块里，等待一个 `IntoFuture`
-- Future 是惰性的：不被 poll 就不运行；编译器把 `async` 的函数体变换成状态机，跨 `.await` 存活的局部变量放在状态机里，状态机的地址在被 poll 之后不能变（`Pin`）
-- `std::future`：`Future`、`IntoFuture`、`ready`、`pending`、`poll_fn`；`std::task`：`Context`、`Poll`、`Waker`、`RawWaker`、`Wake`；`std::pin`：`Pin`、`pin!` 的函数版本 `pin::pin`
-- **std 带一个最小的执行器**（和 Rust 不同：Rust 的 std 不带，靠 tokio 这样的库）：
-  - `task::block_on(fut)`：在当前线程上运行 fut 直到完成，返回它的结果；第一次调用时启动执行器
-  - `task::spawn(fut)`：在执行器的工作线程上并发运行（`fut: Future + Send + 'static`），返回 `JoinHandle`（它本身也是 Future）；`task::spawn_blocking(f)` 把阻塞的调用放到单独的线程池
-  - 多线程的工作窃取调度，工作线程数默认是 CPU 数（`NAVI_WORKERS` 可改）；反应器用 epoll（Linux）、kqueue（macOS）、IOCP（Windows）
-  - 异步 IO（docs/async.md）：`std::net`（`TcpListener`、`TcpStream`、`UdpSocket`，同 tokio::net）、`std::process`（`Command`，同 tokio::process）、`io::stdin()` 只有异步的；`std::time` 的 `sleep`、`timeout`、`interval` 是异步的；`std::fs` 和标准输出、错误是同步的（同 Rust）；`AsyncRead`/`AsyncWrite` 同 tokio
-  - 组合：
-    - 原生 `select { ... }` 表达式（仅限 `async` 内）：支持 `pat = fut => body`、`fut => body`（等价于 `_ = fut => body`）、`, if cond` 前置守卫（所有守卫先于 future 求值，假时不构造该路 future）、可反驳模式（不匹配时禁用该路）以及可选 `else => body`（全禁用时执行，无 `else` 则 panic）；默认随机起始分支防饥饿，栈上固定零堆分配且不要求 `Unpin`，所有输家在获胜臂运行前 drop；跨循环复用 future 可对 `Unpin` 值直接传 `&mut fut`，非 `Unpin` 值配合 `std::pin::pin(fut)` 再传 `&mut fut`
-    - 函数组合子（`std::future`）：`future::join(a, b)`、`join3`、`join_all(iter)`；`future::select(a, b)`（`a`、`b` 要 `Unpin`）返回 `Either`：先完成的那个的值和另一个 future
-- `async` 的 trait 方法：trait 里可以写 `async fn`（同 Rust 1.75）
+- `async fn f() -> T` has signature `fn f() -> impl Future<Output = T>`; `async { .. }` and `async move { .. }` produce futures. `.await` is valid only inside `async` functions and blocks and awaits any `IntoFuture`.
+- Futures are lazy: they do nothing until polled. The compiler lowers `async` bodies into state machines storing locals live across `.await` points; once polled, a state machine cannot move in memory (`Pin`).
+- `std::future`: `Future`, `IntoFuture`, `ready`, `pending`, `poll_fn`; `std::task`: `Context`, `Poll`, `Waker`, `RawWaker`, `Wake`; `std::pin`: `Pin` and the function form `pin::pin`.
+- **`std` includes a minimal async executor** (unlike Rust, which relies on external runtimes such as tokio):
+  - `task::block_on(fut)`: drives `fut` to completion on the current thread and returns its output, starting the executor lazily on first use.
+  - `task::spawn(fut)`: spawns a `Future + Send + 'static` onto the executor's worker pool, returning a `JoinHandle` (which itself implements `Future`). `task::spawn_blocking(f)` offloads blocking work to a dedicated thread pool.
+  - Multi-threaded work-stealing scheduler defaulting to CPU count workers (overridable via `FERO_WORKERS`), backed by epoll (Linux), kqueue (macOS), and IOCP (Windows).
+  - Async I/O (see [async.md](../async.md)): `std::net` (`TcpListener`, `TcpStream`, `UdpSocket`, modeled on `tokio::net`), `std::process` (`Command`, modeled on `tokio::process`), and `io::stdin()` are async-only; `std::time::{sleep, timeout, interval}` are async; `std::fs`, stdout, and stderr are synchronous (same as Rust); `AsyncRead`/`AsyncWrite` match tokio.
+  - Combinators:
+    - Native `select { ... }` expression (inside `async` only): supports `pat = fut => body`, `fut => body` (shorthand for `_ = fut => body`), `, if cond` preconditions (all guards are evaluated before any future; a false guard disables the branch without constructing its future), refutable patterns (a non-matching output disables the branch), and an optional `else => body` (runs if all branches are disabled; panics if omitted). Defaults to a random starting branch to prevent starvation, pins futures on the stack with zero heap allocation and no `Unpin` requirement, and drops all losing futures before running the winning arm. To reuse a future across loop iterations, pass `&mut fut` directly for `Unpin` futures, or pin non-`Unpin` futures with `std::pin::pin(fut)` first.
+    - Function combinators (`std::future`): `future::join(a, b)`, `join3`, `join_all(iter)`, and `future::select(a, b)` (requires `Unpin`, returning `Either` with the winner's output and the remaining future).
+- Traits support `async fn` methods (matching Rust 1.75).
 
-## 1.12 错误处理与 panic
+## 1.12 Error Handling and Panics
 
-- 可恢复的错误用 `Result<T, E>` 和 `?`；`Option<T>` 也可以用 `?`
-- `panic!("bad value {}", x)`：类型是 `!`。默认**展开**当前线程的栈（同 Rust）：逐帧 drop 各帧里活着的值；没有被捕获就打印消息和栈回溯，结束这个线程（主线程时结束进程，退出码 101）
-- 捕获 panic 用 `std::panic::catch_unwind(f)`（`f: FnOnce() -> R + UnwindSafe`）：返回 `Result<R, PanicPayload>`；`resume_unwind(payload)` 重新抛出
-- **`panic = "abort"`**：在 navi.toml 的 `[profile]` 里写 `panic = "abort"`，panic 时打印消息后直接结束进程，不展开、不 drop（同 Rust）；代码更小
-- drop 过程中再次 panic 时进程中止（同 Rust）；panic 不能穿过 `extern "C"` 函数的边界，到那里进程中止
-- 数组越界、除以零、整数溢出、`unwrap()` 失败、`RefCell` 的重复可变借用，都会 panic
+- Recoverable errors use `Result<T, E>` and `?`; `Option<T>` also supports `?`.
+- `panic!("bad value {}", x)` has type `!`. By default it **unwinds** the current thread's stack (same as Rust), dropping live values frame by frame; if uncaught, it prints the message and backtrace and exits the thread (or exits the process with code 101 on the main thread).
+- Catch panics with `std::panic::catch_unwind(f)` (`f: FnOnce() -> R + UnwindSafe`), returning `Result<R, PanicPayload>`; rethrow with `resume_unwind(payload)`.
+- **`panic = "abort"`**: set `panic = "abort"` under `[profile]` in `fero.toml` to print the message and abort immediately without unwinding or running destructors (same as Rust), reducing binary size.
+- A panic during `Drop` while already unwinding aborts the process (same as Rust). Panics cannot unwind across an `extern "C"` boundary and abort there.
+- Out-of-bounds indexing, division by zero, integer overflow (when `-d overflow` is enabled), failed `unwrap()`, and conflicting `RefCell` mutable borrows all panic.
 
-## 1.13 格式化宏（与 Rust `std::fmt` 一致）
+## 1.13 Formatting Macros (Matching Rust `std::fmt`)
 
-```rust
-let name = "navi";
+```fero
+let name = "fero";
 let s: String = format!("hello {name}!");
 let t = format!("sum = {}, first = {}", a + b, v[0]);
 let d = format!("{point:?}");                        // Debug
-let p = format!("{point:#?}");                       // 多行美化 Debug
-let h = format!("{point:x?} {point:#X?}");           // 十六进制 Debug
-let f = format!("{pi:.3} {n:>8} {n:08} {n:x} {n:#b} {:p}", &n); // 精度、对齐、补零、进制、指针
-let dyn_w = format!("{:>w$.p$}", "hello");           // 动态宽度与精度（N$ / name$ / .*）
-let esc = format!("literal {{}} = {}", 1);           // 花括号转义
+let p = format!("{point:#?}");                       // pretty multi-line Debug
+let h = format!("{point:x?} {point:#X?}");           // hexadecimal Debug
+let f = format!("{pi:.3} {n:>8} {n:08} {n:x} {n:#b} {:p}", &n); // precision, alignment, zero-pad, radix, pointer
+let dyn_w = format!("{:>w$.p$}", "hello");           // dynamic width and precision (N$ / name$ / .*)
+let esc = format!("literal {{}} = {}", 1);           // escaped braces
 ```
 
-- 编译器内置 `format_args!` 宏（`#[builtin_macro]`），在编译期按 Rust `std::fmt` 完整规格解析与校验格式字符串并展开为惰性 `fmt::Arguments<'a>`；没有反引号模板字符串。
-- 派生宏使用编译器内置宏 `std::macros::quote! { ... #ident ... }` 生成 `Code`（同样不含反引号）。
-- `format_args!` 返回惰性 `fmt::Arguments<'a>`：每个参数表达式在创建时按源顺序**仅求值一次**并被借用（不 move），写入时才格式化。
-- `format!`、`write!`、`writeln!`、`print!`、`println!`、`eprint!`、`eprintln!`、`panic!`、`assert*!`、`todo!`、`unreachable!`、`unimplemented!`、`log*!` 均为基于 `format_args!` 的普通 `macro_rules!`。
+- The compiler built-in macro `format_args!` (`#[builtin_macro]`) parses and validates format strings at compile time according to the full Rust `std::fmt` specification and expands to a lazy `fmt::Arguments<'a>`.
+- Derive macros construct `Code` using the compiler built-in macro `std::macros::quote! { ... #ident ... }`.
+- `format_args!` returns a lazy `fmt::Arguments<'a>`: each argument expression is evaluated **once** in source order when constructed and borrowed (not moved), with actual formatting deferred until written.
+- `format!`, `write!`, `writeln!`, `print!`, `println!`, `eprint!`, `eprintln!`, `panic!`, `assert*!`, `todo!`, `unreachable!`, `unimplemented!`, and `log*!` are ordinary `macro_rules!` built on `format_args!`.
 
-**每种格式说明对应一个 trait**（与 Rust 一致）：
+**Format specifier traits** (same as Rust):
 
-| 写法 | trait | 内置 derive |
+| Specifier | Trait | Built-in derive |
 |---|---|---|
-| `{}` | `fmt::Display` | 无（必须手写） |
+| `{}` | `fmt::Display` | None (manual impl) |
 | `{:?}` / `{:#?}` / `{:x?}` / `{:X?}` | `fmt::Debug` | `#[derive(Debug)]` |
-| `{:x}` / `{:X}` | `fmt::LowerHex` / `fmt::UpperHex` | 无 |
-| `{:o}` / `{:b}` | `fmt::Octal` / `fmt::Binary` | 无 |
-| `{:p}` / `{:#p}` | `fmt::Pointer` | 无（指针/引用/智能指针内置） |
-| `{:e}` / `{:E}` | `fmt::LowerExp` / `fmt::UpperExp` | 无 |
+| `{:x}` / `{:X}` | `fmt::LowerHex` / `fmt::UpperHex` | None |
+| `{:o}` / `{:b}` | `fmt::Octal` / `fmt::Binary` | None |
+| `{:p}` / `{:#p}` | `fmt::Pointer` | None (built in for pointers/references/smart pointers) |
+| `{:e}` / `{:E}` | `fmt::LowerExp` / `fmt::UpperExp` | None |
 
-- 格式说明在编译期校验（未知 trait、多余/缺失参数、未闭合花括号、命名参数后跟位置参数等均在编译期报错）。
-- 实现了 `Display` 的类型自动获得 `to_string()`（blanket impl）。
+- Format strings are validated at compile time (unknown specifiers, extra/missing arguments, unclosed braces, positional arguments after named arguments, etc. are compile errors).
+- Any type implementing `Display` automatically implements `ToString` via a blanket impl.
 
-**为自己的类型实现格式化**：
-```rust
+**Implementing formatting for custom types**:
+
+```fero
 use std::fmt::{self, Display, Debug, Formatter};
 
 struct Point { x: f64, y: f64 }
@@ -558,7 +559,7 @@ impl Debug for Point {
 struct Name(String);
 impl Display for Name {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.pad(&self.0)                     // 按 {:>10}、{:*^10} 的要求补齐
+        f.pad(&self.0)                     // respects {:>10}, {:*^10}, etc.
     }
 }
 
@@ -567,90 +568,89 @@ println!("p = {p}, debug = {p:?}");
 let s: String = p.to_string();
 ```
 
-`Formatter` 的 API（名字和签名同 Rust）：
-- 写入：`write_fmt(Arguments)`、`write_str(&str)`；`fmt::Write` trait 另有 `write_char(char)`
-- 读格式说明：`width()`、`precision()`、`align()`、`fill()`、`alternate()`（`#`）、`sign_plus()`、`sign_minus()`、`sign_aware_zero_pad()`、`debug_lower_hex()`、`debug_upper_hex()`
-- 套用格式说明：`pad(&str)`、`pad_integral(..)`
-- Debug 辅助：`debug_struct`、`debug_tuple`、`debug_list`、`debug_set`、`debug_map`
-- `fmt::Result` 就是 `Result<(), fmt::Error>`，可以用 `?`
+`Formatter` API (matching Rust names and signatures):
+- Writing: `write_fmt(Arguments)`, `write_str(&str)`; the `fmt::Write` trait additionally provides `write_char(char)`.
+- Inspecting flags: `width()`, `precision()`, `align()`, `fill()`, `alternate()` (`#`), `sign_plus()`, `sign_minus()`, `sign_aware_zero_pad()`, `debug_lower_hex()`, `debug_upper_hex()`.
+- Applying padding: `pad(&str)`, `pad_integral(..)`.
+- Debug helpers: `debug_struct`, `debug_tuple`, `debug_list`, `debug_set`, `debug_map`.
+- `fmt::Result` is `Result<(), fmt::Error>` and works with `?`.
 
-## 1.14 标准库：照搬 Rust std
+## 1.14 Standard Library: Mirroring Rust `std`
 
-没有单独的 `core` 和 `alloc`，只有一个 `std` crate（`core`、`alloc` 里的东西都在 `std` 的同名路径下）。没有运行时：程序从系统的入口启动，`main` 之前只设置命令行参数和 panic 的处理。
+There are no separate `core` and `alloc` crates — only a single `std` crate containing everything from `core`, `alloc`, and `std` under the same module paths. There is no runtime: programs start directly from the OS entry point, setting up only command-line arguments and panic handling before calling `main`.
 
-**设计规则**：
+**Design rules**:
 
-1. **照搬 Rust std**：模块路径、类型名、trait 名、方法名、参数顺序、返回类型、生命周期都和 Rust 一样，比如 `Option::ok_or`、`Vec::extend_from_slice`、`str::split_whitespace`、`HashMap::entry`、`Mutex::lock`。Rust 文档里查得到的东西，在 navi 里写法相同
-2. **模块作用域的声明宏 `macro_rules!`（对齐 Rust std）**：
-   - navi 支持声明宏 `macro_rules!`，与函数一样遵循模块作用域和常规可见性（`macro_rules!`、`pub macro_rules!`、`pub(crate) macro_rules!`、`pub(super) macro_rules!`），通过子模块和普通 `use` / `pub use` 导入导出（不采用 Rust 的 `#[macro_export]` 提升到 crate 根的机制）
-   - 标准库对外宏与 Rust 一致（内部辅助函数如 `io::_print` / `io::_eprint` / `panic::_panic_fmt` / `macros::_quote` 均以 `#[doc(hidden)]` 隐藏）：
-     - `std::fmt::{format_args!, format!, write!, writeln!}`（以及 `fmt::format(Arguments) -> String`）
+1. **Mirror Rust `std`**: Module paths, type names, trait names, method names, parameter orders, return types, and lifetimes match Rust (e.g. `Option::ok_or`, `Vec::extend_from_slice`, `str::split_whitespace`, `HashMap::entry`, `Mutex::lock`). APIs documented in Rust `std` work the same way in Fero.
+2. **Module-scoped declarative macros (`macro_rules!`)**:
+   - Fero supports `macro_rules!` with the same module scoping and visibility modifiers as functions (`macro_rules!`, `pub macro_rules!`, `pub(crate) macro_rules!`, `pub(super) macro_rules!`), imported and re-exported with ordinary `use` / `pub use` (without Rust's `#[macro_export]` crate-root hoisting).
+   - Standard library macros match Rust (internal helpers like `io::_print`, `io::_eprint`, `panic::_panic_fmt`, and `macros::_quote` are marked `#[doc(hidden)]`):
+     - `std::fmt::{format_args!, format!, write!, writeln!}` (plus `fmt::format(Arguments) -> String`)
      - `std::io::{print!, println!, eprint!, eprintln!}`
-     - `std::panic::{panic!, assert!, assert_eq!, assert_ne!, debug_assert!, debug_assert_eq!, debug_assert_ne!, todo!, unimplemented!, unreachable!}`（支持格式字符串并惰性求值，带 `#[track_caller]`）
-     - `std::vec::vec!`、`std::matches!`、`std::json::json!`、`std::macros::quote!`、`std::log::{log!, error!, warn!, info!, debug!, trace!, log_enabled!}`
-   - 纯编译器内建函数不额外做 1-to-1 套壳宏：`std::pin::pin(v)`、`include_str(path)`、`include_bytes(path)` 直接以函数调用
-   - 常用宏（`format!`、`format_args!`、`write!`、`writeln!`、`vec!`、`matches!`、`assert*!`、`panic!`、`todo!`、`unimplemented!`、`unreachable!`、`print*!`）在 prelude 里；子模块宏（如 `std::json::json!`、`std::macros::quote!`、`std::log::info!`）按模块路径按需导入
-3. **比 Rust std 多的**：最小的异步执行器（见 1.11）；Go 标准库那样的模块：`std::http`、`std::tls`、`std::json`、`std::regex`、`std::log`、`std::cli`、`std::csv`、`std::compress`、`std::crypto`、`std::base64`/`hex`、`std::chrono`、`std::rand`、`std::url`、`std::serde`（照常用的 Rust crate 的 API，见 std-diff.md 第 10 节）
-4. **元编程**用派生（`#[derive(...)]`，见 docs/derive.md）和属性宏（docs/macros.md），没有运行时反射；序列化照搬 serde（`std::serde`），`std::json`、`std::csv` 建在它上面
-5. **每一处和 Rust 不同的地方**，都在 `spec/std-diff.md` 里列出来
-6. **约束的写法同 Rust std 的习惯**：一个类型参数只有一个约束时写在参数上（`fn max<T: Ord>`、`I: IntoIterator<Item = T>`）；有参数带多个约束（`T: Hash + Eq`），或约束里用到同一条目的另一个类型参数（`A: PartialEq<B>`）时，这个函数或 impl 的约束全部写到 `where` 里
-- 分配：`std::alloc`（`GlobalAlloc`、`Layout`），默认用系统的 `malloc`/`free`（Windows 是 `HeapAlloc`），`#[global_allocator]` 可以换（同 Rust）；分配失败时调用 `handle_alloc_error`（中止）
-- 编译器内建函数在 `std::intrinsics`，只有 std 能用
+     - `std::panic::{panic!, assert!, assert_eq!, assert_ne!, debug_assert!, debug_assert_eq!, debug_assert_ne!, todo!, unimplemented!, unreachable!}` (supporting format strings, lazy evaluation, and `#[track_caller]`)
+     - `std::vec::vec!`, `std::matches!`, `std::json::json!`, `std::macros::quote!`, `std::log::{log!, error!, warn!, info!, debug!, trace!, log_enabled!}`
+   - Pure compiler built-ins are exposed directly as functions without 1-to-1 wrapper macros: `std::pin::pin(v)`, `include_str(path)`, `include_bytes(path)`.
+   - Common macros (`format!`, `format_args!`, `write!`, `writeln!`, `vec!`, `matches!`, `assert*!`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, `print*!`) are in the prelude; submodule macros (`std::json::json!`, `std::macros::quote!`, `std::log::info!`, etc.) are imported by module path.
+3. **Additions beyond Rust `std`**: A minimal async executor (see 1.11) and batteries-included modules modeled after popular Rust crates: `std::http`, `std::tls`, `std::json`, `std::regex`, `std::log`, `std::cli`, `std::csv`, `std::compress`, `std::crypto`, `std::base64`/`hex`, `std::chrono`, `std::rand`, `std::url`, `std::serde` (see [std-diff.md](std-diff.md) Section 6).
+4. **Metaprogramming** uses derive macros (`#[derive(...)]`, see [derive.md](../derive.md)) and attribute macros (see [macros.md](../macros.md)), with no runtime reflection. Serialization mirrors serde (`std::serde`), on which `std::json` and `std::csv` are built.
+5. **Every deviation from Rust** is documented in [std-diff.md](std-diff.md).
+6. **Bound style follows Rust `std` conventions**: a single bound on a type parameter is written inline (`fn max<T: Ord>`, `I: IntoIterator<Item = T>`); when any parameter has multiple bounds (`T: Hash + Eq`) or references another parameter of the same item (`A: PartialEq<B>`), all bounds on that function or impl are placed in a `where` clause.
+- **Allocation**: `std::alloc` (`GlobalAlloc`, `Layout`), defaulting to system `malloc`/`free` (`HeapAlloc` on Windows), replaceable with `#[global_allocator]` (same as Rust). Allocation failure calls `handle_alloc_error` and aborts.
+- Compiler intrinsics live in `std::intrinsics` and are internal to `std`.
 
-## 1.15 属性
+## 1.15 Attributes
 
-| 属性 | 作用 |
+| Attribute | Purpose |
 |---|---|
-| `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]` | 编译器内置的派生（同 Rust）；`Serialize`、`Deserialize`（`std::serde`）、`FromAttrs`（`std::macros`）和用户的派生宏要先 `use` |
-| `#[derive_macro(Name, attrs = [ns, ...])]` | 把库 crate 里的一个 `pub fn(&std::macros::TypeInfo) -> Result<Code, Error>` 定义成派生宏 `Name`（docs/derive.md） |
-| `#[test]`、`#[bench]` | 只有 `navi test` / `navi bench` 才会编译；`navi test` 运行测试时设置环境变量 `NAVI` 为 navi 自身的路径（同 Cargo 的 `CARGO`） |
-| `#[should_panic]`、`#[should_panic(expected = "...")]` | 测试必须 panic（同 Rust） |
-| `#[ignore]`、`#[ignore = "原因"]` | 测试默认不运行（同 Rust）；`navi test -- --ignored` 只运行被忽略的，`-- --include-ignored` 全部运行 |
-| `#[cfg(...)]`、`#![cfg(...)]` | 条件编译 |
-| `#[inline]`、`#[inline(never)]`、`#[cold]` | 内联提示 |
-| `#[track_caller]` | 隐式传入调用位置 |
-| `#[caller_args]` | 和 `#[track_caller]` 一起用：调用位置还带着调用处参数的原文（`Location::args()`）；`assert` 用它打印 `assertion failed: 条件` |
-| `#[path = "文件"]`（写在 `mod 名字;` 上） | 模块的文件（同 Rust）；`$OUT_DIR/` 开头是包的构建脚本输出目录里的文件 |
-| `#[repr(C)]`、`#[repr(u8)]`、`#[repr(transparent)]` | 内存布局 |
-| `#[global_allocator]` | 写在实现了 `GlobalAlloc` 的 static 上，替换全局分配器（同 Rust） |
-| `#[link(name = "...", kind = "...")]` | `extern` 块的函数来自哪个动态库（见 1.16） |
-| `#[export_name = "..."]`、`#[no_mangle]` | 导出的符号名 |
-| `#[link_name = "..."]` | `extern "C"` 函数在链接时使用的符号名（同 Rust） |
-| `#[intrinsic]` | 声明由编译器实现的函数（没有函数体），只有 std 能用 |
-| `#[deprecated]`、`#[allow(...)]`、`#[warn(...)]`、`#[deny(...)]`、`#[must_use]` | 诊断 |
+| `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]` | Built-in compiler derives (same as Rust); `Serialize`, `Deserialize` (`std::serde`), `FromAttrs` (`std::macros`), and user derive macros must be imported with `use` |
+| `#[derive_macro(Name, attrs = [ns, ...])]` | Defines a derive macro `Name` from a `pub fn(&std::macros::TypeInfo) -> Result<Code, Error>` in a library crate (see [derive.md](../derive.md)) |
+| `#[test]`, `#[bench]` | Compiled only under `fero test` / `fero bench`; `fero test` sets `FERO` to the path of the `fero` executable (like Cargo's `CARGO`) |
+| `#[should_panic]`, `#[should_panic(expected = "...")]` | Asserts that a test panics (same as Rust) |
+| `#[ignore]`, `#[ignore = "reason"]` | Skips a test by default (same as Rust); `fero test -- --ignored` runs only ignored tests, `-- --include-ignored` runs all |
+| `#[cfg(...)]`, `#![cfg(...)]` | Conditional compilation |
+| `#[inline]`, `#[inline(never)]`, `#[cold]` | Inlining hints |
+| `#[track_caller]` | Implicitly passes the caller's source location |
+| `#[caller_args]` | Used with `#[track_caller]`: attaches the source text of call-site arguments (`Location::args()`); used by `assert!` to print `assertion failed: <cond>` |
+| `#[path = "file"]` (on `mod name;`) | Overrides the module file path (same as Rust); a `$OUT_DIR/` prefix resolves inside the package's build-script output directory |
+| `#[repr(C)]`, `#[repr(u8)]`, `#[repr(transparent)]` | Memory layout control |
+| `#[global_allocator]` | Placed on a `static` implementing `GlobalAlloc` to replace the global allocator (same as Rust) |
+| `#[link(name = "...", kind = "...")]` | Specifies which dynamic library provides an `extern` block's symbols (see 1.16) |
+| `#[export_name = "..."]`, `#[no_mangle]` | Controls exported symbol names |
+| `#[link_name = "..."]` | Symbol name used at link time for an `extern "C"` function (same as Rust) |
+| `#[intrinsic]` | Declares a compiler-implemented function (bodyless); internal to `std` |
+| `#[deprecated]`, `#[allow(...)]`, `#[warn(...)]`, `#[deny(...)]`, `#[must_use]` | Diagnostics and lints |
 
-## 1.16 unsafe 与 FFI
+## 1.16 `unsafe` and FFI
 
-- `unsafe fn`、`unsafe { }`、`unsafe impl`、`unsafe trait`（同 Rust）；`unsafe fn` 的函数体里调用别的 unsafe 操作也要写 `unsafe { }`（同 Rust 2024）
-- unsafe 操作：解引用原始指针、调用 unsafe 函数、读写 `static mut`、读 `union` 的字段、实现 unsafe trait
-- 原始指针 `*const T` / `*mut T`：方法同 Rust（`add`、`offset`、`read`、`write`、`copy_to`、`as_ref`……）；`std::ptr`、`std::mem`（`MaybeUninit`、`ManuallyDrop`、`transmute`、`size_of`、`align_of`）
-- `extern "C"` 的函数按各平台的 C ABI 调用；传给 C 的参数只能是基本类型、原始指针、`#[repr(C)]` 结构体和联合、`Option<&T>`、`Option<extern "C" fn>`
-- **只链接动态库，不链接外来的目标代码**（静态库、C 编译器产出的目标文件都不支持，`kind = "static"` 报错）。所以 navi 不需要 C 编译器和系统链接器，自研链接器从任何平台生成任何平台的可执行文件（同 Go 不用 cgo 时）：
-  - `extern` 块不写 `#[link]` 时，函数来自系统的 C 库：macOS 的 libSystem，Linux 的 libc、libm、libpthread，Windows 首字母大写的来自 kernel32.dll、其余来自 ucrtbase.dll
-  - `#[link(name = "z")]`（`kind` 默认 `"dylib"`）：链接器只记下"这个块的函数来自这个库"，生成导入，不需要库文件本身（同 Rust 的 `kind = "raw-dylib"`）。名字到文件：macOS 是 `/usr/lib/libz.dylib`，Linux 是 `libz.so`，Windows 是 `z.dll`；`name` 里写了路径、`.so` 或 `.dll` 时原样使用
-  - `#[link(name = "CoreFoundation", kind = "framework")]`：macOS 的 framework
-  - `--linker cc` 改用系统链接器时，这些库作为 `-l`、`-framework` 传给它
-- C 函数在当前线程上直接调用（没有运行时，不切换栈）；C 可以回调 navi 写的 `extern "C" fn`，回调里能做任何事；panic 不能穿过 C 的栈帧，到那里进程中止
-- 调用 C 函数时，传给它的指针所指的值由程序员保证在 C 使用期间有效（同 Rust）
+- `unsafe fn`, `unsafe { }`, `unsafe impl`, and `unsafe trait` match Rust; calling unsafe operations inside an `unsafe fn` still requires an explicit `unsafe { }` block (matching Rust 2024).
+- Unsafe operations: dereferencing raw pointers, calling `unsafe fn`, reading/writing `static mut`, reading `union` fields, and implementing `unsafe trait`.
+- Raw pointers `*const T` / `*mut T` expose Rust's methods (`add`, `offset`, `read`, `write`, `copy_to`, `as_ref`, etc.), along with `std::ptr` and `std::mem` (`MaybeUninit`, `ManuallyDrop`, `transmute`, `size_of`, `align_of`).
+- `extern "C"` functions follow the platform C ABI. Valid FFI parameter types are primitives, raw pointers, `#[repr(C)]` structs and unions, `Option<&T>`, and `Option<extern "C" fn>`.
+- **Dynamic libraries only — no foreign object code**: static libraries and C object files are not supported (`kind = "static"` is an error). As a result, Fero needs neither a C compiler nor a system linker; its built-in linker cross-links executables for any target from any host:
+  - An `extern` block without `#[link]` resolves against the system C library: `libSystem` on macOS, `libc`/`libm`/`libpthread` on Linux, and `kernel32.dll` (capitalized names) or `ucrtbase.dll` (others) on Windows.
+  - `#[link(name = "z")]` (`kind` defaults to `"dylib"`): the linker records the library name and emits dynamic imports without needing the library binary at link time (like Rust's `kind = "raw-dylib"`). Library names map to `/usr/lib/libz.dylib` (macOS), `libz.so` (Linux), and `z.dll` (Windows); paths or names already containing `.so` or `.dll` are used verbatim.
+  - `#[link(name = "CoreFoundation", kind = "framework")]`: links a macOS framework.
+  - When `--linker cc` selects the system linker, these attributes are forwarded as `-l` and `-framework` flags.
+- C functions execute directly on the current OS thread (no runtime, no stack switching). C code may call back into Fero `extern "C" fn` functions freely; panics cannot unwind across a C stack frame and abort at the boundary.
+- The caller is responsible for ensuring that any pointer passed to C remains valid for as long as C uses it (same as Rust).
 
-## 1.17 和 Rust 的差异汇总
+## 1.17 Summary of Differences from Rust
 
-语义（所有权、借用、生命周期、trait、泛型、async、unsafe）同 Rust。不同的只有：
+Core semantics (ownership, borrowing, lifetimes, traits, generics, `async`, `unsafe`, and `std::fmt`) match Rust. The differences are:
 
-| 方面 | Rust | navi |
+| Area | Rust | Fero |
 |---|---|---|
-| 宏 | `macro_rules!`（`#[macro_export]` 提升到 crate 根）、过程宏 | 模块作用域 `macro_rules!`（函数式 `pub`/`pub(crate)`/`pub(super)` 可见性与普通 `use` 导出，无 `#[macro_export]`）；派生宏和属性宏；打印、断言、panic 同时提供函数和宏（1.14） |
-| 格式化 | `format!("{x}")` | 模板字符串 `` `${x}` ``（1.13） |
-| 构建模式 | debug / release | 只有一种；整数溢出总是检查（1.2） |
-| 链接 | 静态库、目标文件、动态库 | 只链接动态库，自己的链接器（1.16） |
-| std | 不带执行器；没有 http 等 | 带最小的异步执行器和异步 IO（1.11）；Go 标准库那样的模块（1.14） |
-| crate | `core`、`alloc`、`std` | 只有 `std` |
-| 编译器特性 | GAT、特化（不稳定） | GAT 以后再做；不做特化 |
+| Macros | `macro_rules!` (`#[macro_export]` hoisted to crate root), proc macros | Module-scoped `macro_rules!` (regular `pub`/`pub(crate)`/`pub(super)` visibility and `use` imports, no `#[macro_export]`), built-in `format_args!` and `quote!`, derive macros, and attribute macros; compiler built-ins like `std::pin::pin`, `include_str`, `include_bytes` are direct functions (1.14) |
+| Build mode | `debug` / `release` | Single build mode; integer overflow wraps by default (`-d overflow` enables checks) (1.2) |
+| Linking | Static libraries, object files, dynamic libraries | Dynamic libraries only, built-in linker (1.16) |
+| `std` | No executor; no HTTP/TLS/JSON/etc. | Built-in minimal async executor and async I/O (1.11); batteries-included modules (1.14) |
+| Crates | `core`, `alloc`, `std` | Single `std` crate |
+| Language features | GATs, specialization (unstable) | GATs planned; no specialization |
 
-## 1.18 完整示例
+## 1.18 Complete Example
 
-```rust
-// src/main.navi
+```fero
+// src/main.fr
 mod lexer;
 
 use std::{sync::mpsc, thread};
@@ -671,12 +671,12 @@ fn main() {
             _ => None,
         })
         .collect();
-    println(`${tokens.len()} tokens, identifiers: ${idents:?}`);
+    println!("{} tokens, identifiers: {idents:?}", tokens.len());
 }
 ```
 
-```rust
-// src/lexer.navi
+```fero
+// src/lexer.fr
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token { Ident(String), Num(i64), Sym(char) }
 
@@ -713,6 +713,6 @@ pub fn lex(src: &str) -> Vec<Token> {
 mod tests {
     use super::*;
     #[test]
-    fn lex_num() { assert_eq(lex("42"), Vec::from([Token::Num(42)])); }
+    fn lex_num() { assert_eq!(lex("42"), Vec::from([Token::Num(42)])); }
 }
 ```

@@ -1,0 +1,170 @@
+// The async runtime under load: a chain of 2000 tasks each woken by the one
+// before, 200 timers none ending early, nested spawns, a detached task,
+// cancelled timers, CPU-bound tasks over the workers.
+
+use std::{
+    future::{self, Future},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{self, Context, Poll, Waker, block_on},
+    time::{self, Duration, Instant},
+};
+
+// A one-shot channel made of a Mutex and a waker.
+struct Shared {
+    v: Option<u64>,
+    w: Option<Waker>,
+}
+
+struct Rx(Arc<Mutex<Shared>>);
+
+impl Future for Rx {
+    type Output = u64;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u64> {
+        let mut s = self.0.lock().unwrap();
+        match s.v.take() {
+            Some(v) => Poll::Ready(v),
+            None => {
+                s.w = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+fn send(sh: &Arc<Mutex<Shared>>, v: u64) {
+    let w = {
+        let mut s = sh.lock().unwrap();
+        s.v = Some(v);
+        s.w.take()
+    };
+    if let Some(w) = w {
+        w.wake();
+    }
+}
+
+fn main() {
+    // A chain of tasks each waiting for the one before (cross-task wakes).
+    let n = 2000;
+    let r = block_on(async move {
+        let first = Arc::new(Mutex::new(Shared { v: None, w: None }));
+        let mut prev = first.clone();
+        let mut hs = Vec::new();
+        for _ in 0..n {
+            let next = Arc::new(Mutex::new(Shared { v: None, w: None }));
+            let rx = Rx(prev.clone());
+            let tx = next.clone();
+            hs.push(task::spawn(async move {
+                let v = rx.await;
+                send(&tx, v + 1);
+            }));
+            prev = next;
+        }
+        send(&first, 0);
+        let v = Rx(prev).await;
+        for h in hs {
+            h.await.unwrap();
+        }
+        v
+    });
+    println!("chain: {}", r);
+    // Many timers: none ends before its deadline. (Not their order: timers
+    // a wait's granularity puts together, Windows' 15 ms, wake their tasks
+    // at once, which run in any order, as tokio's.)
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let start = Instant::now();
+    block_on(async {
+        let mut hs = Vec::new();
+        for i in 0..200u64 {
+            let ends = ends.clone();
+            let ms = (i * 37) % 100;
+            hs.push(task::spawn(async move {
+                let t0 = Instant::now();
+                time::sleep(Duration::from_millis(ms)).await;
+                let early = t0.elapsed() < Duration::from_millis(ms);
+                ends.lock().unwrap().push(early);
+            }));
+        }
+        future::join_all(hs).await;
+    });
+    let o = ends.lock().unwrap().clone();
+    let ok = !o.iter().any(|e| *e);
+    println!("timers: {} none early {}, {}", o.len(), ok, start.elapsed() < Duration::from_secs(10));
+    // Spawns from tasks, nested.
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = count.clone();
+    block_on(async move {
+        let mut hs = Vec::new();
+        for _ in 0..50 {
+            let c = c.clone();
+            hs.push(task::spawn(async move {
+                let mut inner = Vec::new();
+                for _ in 0..50 {
+                    let c = c.clone();
+                    inner.push(task::spawn(async move {
+                        task::yield_now().await;
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }));
+                }
+                for h in inner {
+                    h.await.unwrap();
+                }
+            }));
+        }
+        for h in hs {
+            h.await.unwrap();
+        }
+    });
+    println!("nested: {}", count.load(Ordering::Relaxed));
+    // A dropped JoinHandle: the task runs on.
+    let done = Arc::new(AtomicUsize::new(0));
+    let d = done.clone();
+    drop(task::spawn(async move {
+        time::sleep(Duration::from_millis(5)).await;
+        d.store(1, Ordering::Relaxed);
+    }));
+    block_on(time::sleep(Duration::from_millis(50)));
+    println!("detached: {}", done.load(Ordering::Relaxed));
+    // Cancelled sleeps leave nothing behind; a timeout's future dropped.
+    let r = block_on(async {
+        let mut n = 0;
+        for _ in 0..1000 {
+            if time::timeout(
+                Duration::from_millis(1),
+                time::sleep(Duration::from_secs(10)),
+            )
+            .await
+            .is_err()
+            {
+                n += 1;
+            }
+            if n == 3 {
+                break;
+            }
+        }
+        n
+    });
+    println!("timeouts: {}", r);
+    // CPU-heavy tasks spread over the workers.
+    let r = block_on(async {
+        let mut hs = Vec::new();
+        for i in 0..8u64 {
+            hs.push(task::spawn(async move {
+                let mut x = i;
+                for _ in 0..2_000_000 {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                }
+                x % 7
+            }));
+        }
+        let mut s = 0;
+        for h in hs {
+            s += h.await.unwrap();
+        }
+        s
+    });
+    println!("cpu: {}", r < 56);
+}

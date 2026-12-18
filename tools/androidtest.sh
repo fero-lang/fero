@@ -1,35 +1,35 @@
 #!/bin/sh
 # Runs the golden tests in tests/run as linux-arm64 programs on an Android
-# arm64 device or emulator (a Linux kernel with bionic), with adb: navi
+# arm64 device or emulator (a Linux kernel with bionic), with adb: fero
 # links them itself (--target android-arm64: for bionic), or with
 # ANDROID_LINK=ndk writes objects the NDK's clang links.
 #
-#   tools/androidtest.sh path/to/navi [VAR=value ...]
+#   tools/androidtest.sh path/to/fero [VAR=value ...]
 #
 # $ANDROID_NDK (default: the newest under ~/Library/Android/sdk/ndk) and
 # $ADB (default: adb from the SDK's platform-tools) locate the tools.
 set -e
 cd "$(dirname "$0")/.."
-navi=${1:?usage: tools/androidtest.sh path/to/navi [VAR=value ...]}
+fero=${1:?usage: tools/androidtest.sh path/to/fero [VAR=value ...]}
 shift
 sdk=$HOME/Library/Android/sdk
 ndk=${ANDROID_NDK:-$(ls -d "$sdk"/ndk/* | sort | tail -1)}
 adb=${ADB:-$sdk/platform-tools/adb}
 cc=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/bin | head -1)/clang
-dir=/data/local/tmp/navi-test-$$
+dir=/data/local/tmp/fero-test-$$
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"; "$adb" shell rm -rf $dir' EXIT
 mkdir -p "$tmp/bin"
 fail=0
-for f in tests/run/*.navi; do
-	n=$(basename "$f" .navi)
+for f in tests/run/*.fr; do
+	n=$(basename "$f" .fr)
 	grep -q '^// error:' "$f" && continue
 	if [ "$ANDROID_LINK" = ndk ]; then
-		if ! "$navi" build --target linux-arm64 -c -o "$tmp/$n.o" "$f" > "$tmp/$n.build" 2>&1; then
+		if ! "$fero" build --target linux-arm64 -c -o "$tmp/$n.o" "$f" > "$tmp/$n.build" 2>&1; then
 			echo "FAIL $f (build)"; cat "$tmp/$n.build"; fail=1; continue
 		fi
 		"$cc" --target=aarch64-linux-android35 -o "$tmp/bin/$n" "$tmp/$n.o" -lm || { echo "FAIL $f (link)"; fail=1; }
-	elif ! "$navi" build --target android-arm64 -o "$tmp/bin/$n" "$f" > "$tmp/$n.build" 2>&1; then
+	elif ! "$fero" build --target android-arm64 -o "$tmp/bin/$n" "$f" > "$tmp/$n.build" 2>&1; then
 		echo "FAIL $f (build)"; cat "$tmp/$n.build"; fail=1
 	fi
 done
@@ -38,7 +38,7 @@ done
 "$adb" push "$tmp/bin/." $dir/ > /dev/null
 for b in "$tmp"/bin/*; do
 	n=$(basename "$b")
-	f=tests/run/$n.navi
+	f=tests/run/$n.fr
 	want_out=$(grep -E '^// out:' "$f" | sed -E 's#^// out: ?##')
 	want_code=$(grep -E '^// exit:' "$f" | sed -E 's#^// exit: *##')
 	[ -z "$want_code" ] && want_code=0

@@ -1,0 +1,1665 @@
+//! Resolving items and bodies: lexical scopes, paths, types, expressions
+//! and patterns.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    resolve::{imports::*, *},
+    syntax::{
+        ast::*,
+        source::{File, Pos},
+    },
+};
+
+pub struct Rib {
+    pub types: HashMap<String, Res>,
+    pub values: HashMap<String, Mut<Local>>,
+    /// The lifetimes declared here (generics' or for<'a>'s), without the
+    /// quote.
+    pub lifetimes: Vec<String>,
+}
+
+fn new_rib() -> Mut<Rib> {
+    alloc_mut(Rib {
+        types: HashMap::new(),
+        values: HashMap::new(),
+        lifetimes: Vec::new(),
+    })
+}
+
+struct Label {
+    name: String,
+    node: Node,
+}
+
+pub struct Scope {
+    pub module: Mut<Module>,
+    pub file: Option<Ref<File>>,
+    ribs: Vec<Mut<Rib>>,
+    self_res: Option<Res>,
+    fn_node: Node,
+    labels: Vec<Label>,
+    loops: i32,
+}
+
+impl Scope {
+    fn push(&mut self) -> Mut<Rib> {
+        let rb = new_rib();
+        self.ribs.push(rb);
+        rb
+    }
+    fn pop(&mut self) {
+        self.ribs.pop();
+    }
+    fn top(&self) -> Mut<Rib> {
+        self.ribs[self.ribs.len() - 1]
+    }
+}
+
+fn fresh_scope(m: Mut<Module>) -> Scope {
+    Scope {
+        module: m,
+        file: m.file,
+        ribs: Vec::new(),
+        self_res: None,
+        fn_node: Node::None,
+        labels: Vec::new(),
+        loops: 0,
+    }
+}
+
+fn is_type_like(res: &Res) -> bool {
+    if res.kind == RES_PRIM || res.kind == RES_SELF_TY || res.kind == RES_QUALIFIED {
+        return true;
+    }
+    if res.kind == RES_DEF {
+        let k = res.def.unwrap().kind;
+        return k == DEF_STRUCT
+            || k == DEF_ENUM
+            || k == DEF_TRAIT
+            || k == DEF_TYPE_ALIAS
+            || k == DEF_TYPE_PARAM
+            || k == DEF_ASSOC_TYPE;
+    }
+    false
+}
+
+pub fn describe(res: &Res) -> String {
+    match res.kind {
+        RES_LOCAL => format!("local variable {}", res.local.unwrap().name),
+        RES_PRIM => format!("primitive type {}", res.prim),
+        RES_SELF_TY => "Self".to_string(),
+        RES_QUALIFIED => "qualified path".to_string(),
+        RES_CRATE => format!("crate {}", res.def.unwrap().name),
+        RES_DEF => {
+            let d = res.def.unwrap();
+            format!("{} {}", def_kind_name(d.kind), d.name)
+        }
+        _ => "unresolved name".to_string(),
+    }
+}
+
+fn ns_word(ns: Namespace) -> &'static str {
+    if ns == TYPE_NS { "type" } else { "value" }
+}
+
+// The names in a that are missing from b, sorted and comma separated.
+fn diff_keys(a: &HashMap<String, Mut<Local>>, b: &HashMap<String, Mut<Local>>) -> String {
+    let mut missing: Vec<String> = Vec::new();
+    for (n, _) in a.iter() {
+        if !b.contains_key(n) {
+            missing.push(n.clone());
+        }
+    }
+    missing.sort();
+    missing.join(", ")
+}
+
+// What a worker found resolving one item.
+struct UnitOut {
+    defs: Vec<Mut<Def>>,
+    errs: Mut<Sink>,
+    bail: bool,
+}
+
+impl Resolver {
+    /// Resolves every item of the crates: the items of all modules on
+    /// several threads, each with tables of its own (merged afterwards) and
+    /// keeping the definitions it makes (numbered afterwards in the order of
+    /// the items, so the result is the same on any number of threads). An
+    /// item whose body declares items (which makes modules and imports) is
+    /// resolved again afterwards by the resolver itself.
+    pub fn resolve_all(&mut self, crates: &Vec<Mut<Crate>>) {
+        let mut mods: Vec<Mut<Module>> = Vec::new();
+        let mut items: Vec<Item> = Vec::new();
+        for c in crates.iter() {
+            if c.preloaded_resolve {
+                continue;
+            }
+            if let Some(root) = c.root {
+                self.units_of(root, &mut mods, &mut items);
+            }
+        }
+        let mut outs_vec: Vec<Option<Mut<UnitOut>>> = Vec::new();
+        for _ in items.iter() {
+            outs_vec.push(None);
+        }
+        let outs = alloc_mut(outs_vec);
+        let mut workers: Vec<Mut<Resolver>> = Vec::new();
+        let mut k = 0;
+        while k < crate::util::max_workers() {
+            let info = alloc_mut(Info {
+                crates: self.info.crates.clone(),
+                defs: Vec::new(),
+                def_of: self.info.def_of.clone(),
+                paths: HashMap::new(),
+                path_files: HashMap::new(),
+                bindings: HashMap::new(),
+                pat_consts: HashMap::new(),
+                self_locals: HashMap::new(),
+                labels: HashMap::new(),
+                macro_uses: Vec::new(),
+                block_modules: HashMap::new(),
+                lazy_crates: HashMap::new(),
+                shared: false,
+                overlay: crate::resolve::new_lazy_overlay(),
+            });
+            workers.push(alloc_mut(Resolver {
+                cfg: self.cfg.clone(),
+                info,
+                errs: Sink::new(),
+                crates: self.crates.clone(),
+                imports: Vec::new(),
+                par: true,
+                bail: false,
+                unit_defs: Vec::new(),
+                test_crate: self.test_crate.clone(),
+                specs: Vec::new(),
+                derives: Vec::new(),
+                pending: Vec::new(),
+                attr_items: Vec::new(),
+                js_decls: Vec::new(),
+                hydrated: Vec::new(),
+            }));
+            k += 1;
+        }
+        crate::util::par_for_w(items.len(), 16, |w, i| {
+            let mut r = workers[w];
+            r.errs = Sink::new();
+            r.unit_defs = Vec::new();
+            r.bail = false;
+            let mut s = fresh_scope(mods[i]);
+            r.resolve_item(&mut s, &items[i]);
+            let defs = std::mem::take(&mut r.unit_defs);
+            outs.m()[i] = Some(alloc_mut(UnitOut {
+                defs,
+                errs: r.errs,
+                bail: r.bail,
+            }));
+        });
+        for o in outs.iter() {
+            let u = o.unwrap();
+            if u.bail {
+                continue;
+            }
+            for d in u.defs.iter() {
+                self.add_def(*d);
+            }
+            self.errs.append(u.errs.r());
+        }
+        // Room first: a map filled in another's slot order while it grows
+        // piles keys up.
+        let mut n = [0usize; 6];
+        for r in workers.iter() {
+            let wi = r.info;
+            n[0] += wi.paths.len();
+            n[1] += wi.path_files.len();
+            n[2] += wi.bindings.len();
+            n[3] += wi.pat_consts.len();
+            n[4] += wi.self_locals.len();
+            n[5] += wi.labels.len();
+        }
+        self.info.paths.reserve(n[0]);
+        self.info.path_files.reserve(n[1]);
+        self.info.bindings.reserve(n[2]);
+        self.info.pat_consts.reserve(n[3]);
+        self.info.self_locals.reserve(n[4]);
+        self.info.labels.reserve(n[5]);
+        for r in workers.iter() {
+            let wi = r.info;
+            for (id, x) in wi.paths.iter() {
+                self.info.paths.insert(*id, x.clone());
+            }
+            for (id, f) in wi.path_files.iter() {
+                self.info.path_files.insert(*id, *f);
+            }
+            for (id, l) in wi.bindings.iter() {
+                self.info.bindings.insert(*id, *l);
+            }
+            for (id, x) in wi.pat_consts.iter() {
+                self.info.pat_consts.insert(*id, x.clone());
+            }
+            for (id, l) in wi.self_locals.iter() {
+                self.info.self_locals.insert(*id, *l);
+            }
+            for (id, n) in wi.labels.iter() {
+                self.info.labels.insert(*id, *n);
+            }
+        }
+        for i in 0..items.len() {
+            if outs[i].unwrap().bail {
+                let mut s = fresh_scope(mods[i]);
+                self.resolve_item(&mut s, &items[i]);
+            }
+        }
+    }
+
+    // The items of m and of its child modules, in the order resolve_module
+    // takes them.
+    fn units_of(&mut self, m: Mut<Module>, mods: &mut Vec<Mut<Module>>, items: &mut Vec<Item>) {
+        for it in m.items.iter() {
+            if let Item::Mod(_) = it {
+                let cm = match self.info.def_of.get(&it.id()) {
+                    Some(d) => d.module,
+                    None => None,
+                };
+                if let Some(cm) = cm {
+                    self.units_of(cm, mods, items);
+                }
+                continue;
+            }
+            mods.push(m);
+            items.push(*it);
+        }
+    }
+
+    /// Resolves every item of m and of its child modules.
+    pub fn resolve_module(&mut self, m: Mut<Module>) {
+        let mut s = fresh_scope(m);
+        let items = m.items.clone();
+        for it in items.iter() {
+            self.resolve_item(&mut s, it);
+        }
+    }
+
+    fn resolve_item(&mut self, s: &mut Scope, it: &Item) {
+        // (In the item's own file: a module's items may come from code a
+        // macro generated, a file of its own.)
+        let old = s.file;
+        if let Some(d) = self.info.def_of.get(&it.id()) {
+            if let Some(f) = d.file {
+                s.file = Some(f);
+            }
+        }
+        self.resolve_item_in(s, it);
+        s.file = old;
+    }
+
+    fn resolve_item_in(&mut self, s: &mut Scope, it: &Item) {
+        match it {
+            Item::Fn(f) => self.resolve_fn(s, *f),
+            Item::Struct(st) => {
+                s.push();
+                self.generic_params(s, st.generics);
+                for f in st.fields.iter() {
+                    self.resolve_type(s, f.ty);
+                }
+                s.pop();
+            }
+            Item::Enum(e) => {
+                s.push();
+                self.generic_params(s, e.generics);
+                for v in e.variants.iter() {
+                    for f in v.fields.iter() {
+                        self.resolve_type(s, f.ty);
+                    }
+                    if let Some(d) = v.discriminant {
+                        self.const_expr(s, d, Node::Variant(*v));
+                    }
+                }
+                s.pop();
+            }
+            Item::TypeAlias(t) => {
+                s.push();
+                self.generic_params(s, t.generics);
+                for b in t.bounds.iter() {
+                    self.resolve_bound(s, *b);
+                }
+                if let Some(x) = t.ty {
+                    self.resolve_type(s, x);
+                }
+                s.pop();
+            }
+            Item::Const(c) => {
+                self.resolve_type(s, c.ty);
+                if let Some(v) = c.value {
+                    self.const_expr(s, v, Node::Item(it.clone()));
+                }
+            }
+            Item::Static(st) => {
+                self.resolve_type(s, st.ty);
+                if let Some(v) = st.value {
+                    self.const_expr(s, v, Node::Item(it.clone()));
+                }
+            }
+            Item::Impl(im) => {
+                let d = self.info.def_of[&it.id()];
+                s.push();
+                self.generic_params(s, im.generics);
+                if let Some(tp) = im.trait_path {
+                    self.resolve_trait(s, tp);
+                }
+                self.resolve_type(s, im.ty);
+                let old = s.self_res.clone();
+                s.self_res = Some(res_kind_def(RES_SELF_TY, d));
+                for ai in im.items.iter() {
+                    if self.cfg_in(s, &ai.base().attrs) {
+                        self.resolve_item(s, ai);
+                    }
+                }
+                s.self_res = old;
+                s.pop();
+            }
+            Item::Trait(t) => {
+                let d = self.info.def_of[&it.id()];
+                s.push();
+                let old = s.self_res.clone();
+                s.self_res = Some(res_kind_def(RES_SELF_TY, d));
+                self.generic_params(s, t.generics);
+                for b in t.supers.iter() {
+                    self.resolve_bound(s, *b);
+                }
+                for ai in t.items.iter() {
+                    if self.cfg_in(s, &ai.base().attrs) {
+                        self.resolve_item(s, ai);
+                    }
+                }
+                s.self_res = old;
+                s.pop();
+            }
+            Item::Mod(_) => {
+                let cm = match self.info.def_of.get(&it.id()) {
+                    Some(d) => d.module,
+                    None => None,
+                };
+                if let Some(m) = cm {
+                    self.resolve_module(m);
+                }
+            }
+            Item::Extern(eb) => {
+                for ei in eb.items.iter() {
+                    if self.cfg_in(s, &ei.base().attrs) {
+                        self.resolve_item(s, ei);
+                    }
+                }
+            }
+            Item::Use(_) | Item::MacroDef(_) | Item::MacroCall(_) => {}
+        }
+    }
+
+    // const_expr resolves an expression evaluated at compile time.
+    fn const_expr(&mut self, s: &mut Scope, x: Ref<Expr>, owner: Node) {
+        let old_fn = s.fn_node;
+        let old_labels = std::mem::take(&mut s.labels);
+        let old_loops = s.loops;
+        s.fn_node = owner;
+        s.loops = 0;
+        s.push();
+        self.expr(s, x);
+        s.pop();
+        s.fn_node = old_fn;
+        s.labels = old_labels;
+        s.loops = old_loops;
+    }
+
+    fn generic_params(&mut self, s: &mut Scope, g: Mut<Generics>) {
+        let mut names = Vec::new();
+        for lp in g.lifetimes.iter() {
+            names.push(lp.name);
+        }
+        self.declare_lifetimes(s, &names);
+        for lp in g.lifetimes.iter() {
+            for b in lp.bounds.iter() {
+                self.use_lifetime(s, *b);
+            }
+        }
+        let mut top = s.top();
+        for gp in g.params.iter() {
+            if top.types.contains_key(&gp.name.value) {
+                self.errorf(
+                    s.file,
+                    gp.name.pos,
+                    format!("the name {} is already used for a generic parameter", gp.name.value),
+                );
+                continue;
+            }
+            let d = self.new_def(
+                DEF_TYPE_PARAM,
+                gp.name.value.as_str(),
+                s.file,
+                Node::Param(*gp),
+                gp.name.pos,
+                None,
+                s.module.krate,
+            );
+            top.types.insert(gp.name.value.clone(), res_def(d));
+        }
+        let mut saw_default = false;
+        for gp in g.params.iter() {
+            if let Some(t) = gp.ty {
+                self.resolve_type(s, t);
+            }
+            for b in gp.bounds.iter() {
+                self.resolve_bound(s, *b);
+            }
+            match gp.default {
+                Some(d) => {
+                    saw_default = true;
+                    self.resolve_type(s, d);
+                }
+                None => {
+                    if saw_default {
+                        self.errorf(
+                            s.file,
+                            gp.name.pos,
+                            "generic parameters with a default must come after those without one"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        for wp in g.wheres.iter() {
+            match wp.r() {
+                WherePredicate::Type { binder, ty, bounds } => {
+                    s.push();
+                    self.declare_lifetimes(s, binder);
+                    self.resolve_type(s, *ty);
+                    for b in bounds.iter() {
+                        self.resolve_bound(s, *b);
+                    }
+                    s.pop();
+                }
+                WherePredicate::Lifetime { name, bounds } => {
+                    self.use_lifetime(s, *name);
+                    for b in bounds.iter() {
+                        self.use_lifetime(s, *b);
+                    }
+                }
+            }
+        }
+    }
+
+    // Lifetimes a list of generic parameters or for<...> declares, in the
+    // scope's innermost rib.
+    fn declare_lifetimes(&mut self, s: &mut Scope, names: &Vec<Ref<Name>>) {
+        for n in names.iter() {
+            let v = n.value.as_str();
+            if v == "static" || v == "_" {
+                self.errorf(
+                    s.file,
+                    n.pos,
+                    format!("invalid lifetime parameter name: '{}", v),
+                );
+                continue;
+            }
+            let mut top = s.top();
+            if top.lifetimes.contains(&n.value) {
+                self.errorf(
+                    s.file,
+                    n.pos,
+                    format!("the name '{} is already used for a generic parameter", v),
+                );
+                continue;
+            }
+            if self.lifetime_in_scope(s, v) {
+                self.errorf(
+                    s.file,
+                    n.pos,
+                    format!("lifetime name '{} shadows a lifetime name that is already in scope", v),
+                );
+            }
+            top.lifetimes.push(n.value.clone());
+        }
+    }
+
+    fn lifetime_in_scope(&self, s: &Scope, name: &str) -> bool {
+        for rb in s.ribs.iter() {
+            for l in rb.lifetimes.iter() {
+                if l.as_str() == name {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // A lifetime used: 'static, '_ or one in scope.
+    fn use_lifetime(&mut self, s: &mut Scope, n: Ref<Name>) {
+        let v = n.value.as_str();
+        if v == "static" || v == "_" || self.lifetime_in_scope(s, v) {
+            return;
+        }
+        self.errorf(
+            s.file,
+            n.pos,
+            format!("use of undeclared lifetime name '{}", v),
+        );
+    }
+
+    fn resolve_fn(&mut self, s: &mut Scope, f: Mut<FnDecl>) {
+        s.push();
+        self.generic_params(s, f.generics);
+        for p in f.params.iter() {
+            self.resolve_type(s, p.ty.unwrap());
+        }
+        if let Some(r) = f.result {
+            self.resolve_type(s, r);
+        }
+        if let Some(sp) = f.self_param {
+            if let Some(l) = sp.lifetime {
+                self.use_lifetime(s, l);
+            }
+            if let Some(t) = sp.ty {
+                self.resolve_type(s, t);
+            }
+            if s.self_res.is_none() {
+                self.errorf(
+                    s.file,
+                    sp.pos,
+                    "self parameter is only allowed in impl and trait methods".to_string(),
+                );
+            }
+        }
+        if let Some(body) = f.body {
+            let old_fn = s.fn_node;
+            let old_labels = std::mem::take(&mut s.labels);
+            let old_loops = s.loops;
+            s.fn_node = Node::Item(Item::Fn(f));
+            s.loops = 0;
+            let mut params = s.push();
+            if let Some(sp) = f.self_param {
+                let l = self.new_local(
+                    f.base.id,
+                    "self",
+                    sp.pos,
+                    sp.is_mut && !sp.is_ref,
+                    Node::Item(Item::Fn(f)),
+                );
+                params.values.insert("self".to_string(), l);
+                self.info.self_locals.insert(f.base.id, l);
+            }
+            let mut names: HashMap<String, Mut<Local>> = HashMap::new();
+            let empty: HashMap<String, Mut<Local>> = HashMap::new();
+            for p in f.params.iter() {
+                self.pat(s, p.pat, &mut names, &empty);
+            }
+            for (n, l) in names.iter() {
+                params.values.insert(n.clone(), *l);
+            }
+            self.block(s, body);
+            s.pop();
+            s.fn_node = old_fn;
+            s.labels = old_labels;
+            s.loops = old_loops;
+        }
+        s.pop();
+    }
+
+    // --- Paths ---------------------------------------------------------------
+
+    // lexical looks up a single name: locals and generic parameters, then
+    // the module and its enclosing block scopes, the prelude, extern crates
+    // and primitive types.
+    fn lexical(&self, s: &mut Scope, name: &str, ns: Namespace, locals: bool) -> Option<Res> {
+        let key = name.to_string();
+        let mut i = s.ribs.len();
+        while i > 0 {
+            i -= 1;
+            if ns == VALUE_NS {
+                if locals {
+                    if let Some(l) = s.ribs[i].values.get(&key) {
+                        return Some(Res {
+                            kind: RES_LOCAL,
+                            def: None,
+                            local: Some(*l),
+                            prim: String::new(),
+                            rest: Vec::new(),
+                        });
+                    }
+                }
+                // Const generic parameters are values too.
+                if let Some(r) = s.ribs[i].types.get(&key) {
+                    if is_const_param(r.def) {
+                        return Some(r.clone());
+                    }
+                }
+            } else if locals {
+                if let Some(r) = s.ribs[i].types.get(&key) {
+                    return Some(r.clone());
+                }
+            }
+        }
+        let mut x: Option<Mut<Module>> = Some(s.module);
+        while let Some(m) = x {
+            let (b, st) = self.lookup_in(m, name, ns, s.module);
+            if st == FOUND {
+                return Some(b.unwrap().res.clone());
+            }
+            if st == AMBIGUOUS {
+                return None;
+            }
+            if !m.anonymous {
+                break;
+            }
+            x = m.parent;
+        }
+        if let Some(p) = s.module.krate.prelude {
+            let (b, st) = self.lookup_in(p, name, ns, s.module);
+            if st == FOUND {
+                return Some(b.unwrap().res.clone());
+            }
+        }
+        if ns == TYPE_NS {
+            if let Some(c) = s.module.krate.deps.get(&name.to_string()) {
+                if let Some(root) = c.root {
+                    return Some(res_kind_def(RES_CRATE, root.def.unwrap()));
+                }
+            }
+            if s.module.krate.is_std && name == "std" {
+                return Some(res_kind_def(
+                    RES_CRATE,
+                    s.module.krate.root.unwrap().def.unwrap(),
+                ));
+            }
+            if is_primitive(name) {
+                return Some(Res {
+                    kind: RES_PRIM,
+                    def: None,
+                    local: None,
+                    prim: name.to_string(),
+                    rest: Vec::new(),
+                });
+            }
+        }
+        None
+    }
+
+    /// Resolves a path in namespace ns and records the result.
+    fn resolve_path(&mut self, s: &mut Scope, p: Ref<Path>, ns: Namespace) -> Res {
+        let res = self.resolve_path_inner(s, p, ns);
+        self.info.paths.insert(p.id, res.clone());
+        if let Some(f) = s.file {
+            self.info.path_files.insert(p.id, f);
+        }
+        res
+    }
+
+    fn resolve_generic_args(&mut self, s: &mut Scope, a: Ref<GenericArgs>) {
+        for l in a.lifetimes.iter() {
+            self.use_lifetime(s, *l);
+        }
+        for t in a.args.iter() {
+            self.resolve_type(s, *t);
+        }
+        for b in a.bindings.iter() {
+            if let Some(ga) = b.args {
+                self.resolve_generic_args(s, ga);
+            }
+            self.resolve_type(s, b.ty);
+        }
+    }
+
+    fn resolve_path_inner(&mut self, s: &mut Scope, p: Ref<Path>, ns: Namespace) -> Res {
+        for seg in p.segments.iter() {
+            if let Some(a) = seg.args {
+                self.resolve_generic_args(s, a);
+            }
+        }
+        if let Some(q) = p.qself {
+            self.resolve_type(s, q.ty);
+            if let Some(tp) = q.trait_path {
+                self.resolve_trait(s, tp);
+            }
+            return Res {
+                kind: RES_QUALIFIED,
+                def: None,
+                local: None,
+                prim: String::new(),
+                rest: p.segments.clone(),
+            };
+        }
+        let segs = &p.segments;
+        let single = segs.len() == 1;
+        let first = segs[0].name;
+        let first_ns = if single { ns } else { TYPE_NS };
+        let mut res: Res;
+        let mut i = 1;
+        let fv = first.value.as_str();
+        match fv {
+            "Self" => match s.self_res.clone() {
+                None => {
+                    self.errorf(
+                        s.file,
+                        first.pos,
+                        "Self is only available in impls and traits".to_string(),
+                    );
+                    return res_err();
+                }
+                Some(r) => {
+                    res = r;
+                }
+            },
+            "self" if single && ns == VALUE_NS => {
+                if let Some(rs) = self.lexical(s, "self", VALUE_NS, true) {
+                    if rs.kind == RES_LOCAL {
+                        return rs;
+                    }
+                }
+                self.errorf(
+                    s.file,
+                    first.pos,
+                    "self value is only available in methods with a self parameter".to_string(),
+                );
+                return res_err();
+            }
+            "" => {
+                // ::name::...: from the crate name's root, past local names.
+                if segs.len() < 2 {
+                    self.errorf(
+                        s.file,
+                        first.pos,
+                        "a path starting with :: names a crate".to_string(),
+                    );
+                    return res_err();
+                }
+                let cn = segs[1].name;
+                match self.extern_crate(s.module, cn.value.as_str()) {
+                    Some(m) => {
+                        res = res_def(m.def.unwrap());
+                    }
+                    None => {
+                        self.errorf(s.file, cn.pos, format!("cannot find crate {}", cn.value));
+                        return res_err();
+                    }
+                }
+                i = 2;
+            }
+            "self" | "crate" | "super" => {
+                let mut j = 0;
+                while j < segs.len() && is_module_keyword(segs[j].name.value.as_str()) {
+                    j += 1;
+                }
+                let mut names: Vec<Ref<Name>> = Vec::new();
+                for k in 0..j {
+                    names.push(segs[k].name);
+                }
+                match self.module_path(s.module, &names) {
+                    Err(e) => {
+                        self.errorf(s.file, e.pos, e.msg);
+                        return res_err();
+                    }
+                    Ok(m) => {
+                        res = res_def(m.def.unwrap());
+                    }
+                }
+                i = j;
+            }
+            _ => match self.lexical(s, fv, first_ns, true) {
+                None => {
+                    self.not_found(s, first, first_ns, single);
+                    return res_err();
+                }
+                Some(rs) => {
+                    res = rs;
+                }
+            },
+        }
+        while i < segs.len() {
+            let seg = segs[i].name;
+            if let Some(m) = module_of_res(&res) {
+                let ns_here = if i == segs.len() - 1 { ns } else { TYPE_NS };
+                let (b, st) = self.lookup_in(m, seg.value.as_str(), ns_here, s.module);
+                if st == FOUND {
+                    res = b.unwrap().res.clone();
+                    i += 1;
+                    continue;
+                }
+                // An enum's own items (E::new): no variant of that name,
+                // so the type checker looks for an associated item.
+                if st != PRIVATE && st != AMBIGUOUS && is_type_like(&res) {
+                    let mut rest = Vec::new();
+                    for k in i..segs.len() {
+                        rest.push(segs[k]);
+                    }
+                    res.rest = rest;
+                    return res;
+                }
+                match st {
+                    PRIVATE => {
+                        self.errorf(
+                            s.file,
+                            seg.pos,
+                            format!("{} is private in {}", seg.value, m.path()),
+                        );
+                    }
+                    AMBIGUOUS => {
+                        self.errorf(
+                            s.file,
+                            seg.pos,
+                            format!("{} is ambiguous (imported by more than one glob)", seg.value),
+                        );
+                    }
+                    _ => {
+                        let other = if ns_here == TYPE_NS {
+                            VALUE_NS
+                        } else {
+                            TYPE_NS
+                        };
+                        let (ob, ost) = self.lookup_in(m, seg.value.as_str(), other, s.module);
+                        if ost == FOUND {
+                            self.errorf(
+                                s.file,
+                                seg.pos,
+                                format!("expected {}, found {}", ns_word(ns_here), describe(&ob.unwrap().res)),
+                            );
+                        } else {
+                            self.errorf(
+                                s.file,
+                                seg.pos,
+                                format!("cannot find {} in {}", seg.value, m.path()),
+                            );
+                        }
+                    }
+                }
+                return res_err();
+            }
+            if is_type_like(&res) {
+                let mut rest = Vec::new();
+                for k in i..segs.len() {
+                    rest.push(segs[k]);
+                }
+                res.rest = rest;
+                return res;
+            }
+            self.errorf(
+                s.file,
+                seg.pos,
+                format!("{} is not a module or type, so it has no item {}", describe(&res), seg.value),
+            );
+            return res_err();
+        }
+        res
+    }
+
+    fn not_found(&mut self, s: &mut Scope, name: Ref<Name>, ns: Namespace, single: bool) {
+        if !single {
+            self.errorf(
+                s.file,
+                name.pos,
+                format!("cannot find module or type {} in this scope", name.value),
+            );
+            return;
+        }
+        let other = if ns == TYPE_NS { VALUE_NS } else { TYPE_NS };
+        if let Some(res) = self.lexical(s, name.value.as_str(), other, true) {
+            self.errorf(
+                s.file,
+                name.pos,
+                format!("expected {}, found {}", ns_word(ns), describe(&res)),
+            );
+            return;
+        }
+        if name.value == "_" {
+            self.errorf(
+                s.file,
+                name.pos,
+                "in expressions, _ can only be used on the left-hand side of an assignment"
+                    .to_string(),
+            );
+            return;
+        }
+        if self.ambiguous(s, name.value.as_str(), ns) {
+            self.errorf(
+                s.file,
+                name.pos,
+                format!("{} is ambiguous: glob imports bring in different items of that name (import the one meant by name)", name.value),
+            );
+            return;
+        }
+        self.errorf(
+            s.file,
+            name.pos,
+            format!("cannot find {} {} in this scope", ns_word(ns), name.value),
+        );
+    }
+
+    // Whether the modules in scope (as lexical looks) find name ambiguous.
+    fn ambiguous(&self, s: &mut Scope, name: &str, ns: Namespace) -> bool {
+        let mut x: Option<Mut<Module>> = Some(s.module);
+        while let Some(m) = x {
+            let (_, st) = self.lookup_in(m, name, ns, s.module);
+            if st == AMBIGUOUS {
+                return true;
+            }
+            if st == FOUND || !m.anonymous {
+                return false;
+            }
+            x = m.parent;
+        }
+        false
+    }
+
+    /// Resolves the names in a type expression.
+    fn resolve_type(&mut self, s: &mut Scope, t: Ref<Type>) {
+        match &t.r().kind {
+            TypeKind::Path(p) => {
+                let res = self.resolve_path(s, *p, TYPE_NS);
+                if res.kind == RES_ERR || res.rest.len() > 0 {
+                    return;
+                }
+                if p.segments.len() == 1
+                    && module_of_res(&res).is_some()
+                    && is_primitive(p.segments[0].name.value.as_str())
+                {
+                    self.info.paths.insert(
+                        p.id,
+                        Res {
+                            kind: RES_PRIM,
+                            def: None,
+                            local: None,
+                            prim: p.segments[0].name.value.clone(),
+                            rest: Vec::new(),
+                        },
+                    );
+                    return;
+                }
+                if !is_type_like(&res) {
+                    self.errorf(
+                        s.file,
+                        t.pos(),
+                        format!("expected type, found {}", describe(&res)),
+                    );
+                } else if res.kind == RES_DEF && res.def.unwrap().kind == DEF_TRAIT {
+                    let n = res.def.unwrap().name.clone();
+                    self.errorf(
+                        s.file,
+                        t.pos(),
+                        format!("trait {} used as a type; write dyn {} or impl {}", n, n, n),
+                    );
+                }
+            }
+            TypeKind::Ref { lifetime, elem, .. } => {
+                if let Some(l) = lifetime {
+                    self.use_lifetime(s, *l);
+                }
+                self.resolve_type(s, *elem);
+            }
+            TypeKind::Ptr { elem, .. } => self.resolve_type(s, *elem),
+            TypeKind::Slice { elem, .. } => self.resolve_type(s, *elem),
+            TypeKind::Array { elem, len, .. } => {
+                self.resolve_type(s, *elem);
+                self.const_expr(s, *len, Node::Type(t));
+            }
+            TypeKind::Const(x) => self.const_expr(s, *x, Node::Type(t)),
+            TypeKind::Tuple { elems, .. } => {
+                for e in elems.iter() {
+                    self.resolve_type(s, *e);
+                }
+            }
+            TypeKind::Fn {
+                binder,
+                params,
+                result,
+                ..
+            } => {
+                s.push();
+                self.declare_lifetimes(s, binder);
+                for p in params.iter() {
+                    self.resolve_type(s, *p);
+                }
+                if let Some(r) = result {
+                    self.resolve_type(s, *r);
+                }
+                s.pop();
+            }
+            TypeKind::Dyn { bounds, .. } => {
+                for b in bounds.iter() {
+                    self.resolve_bound(s, *b);
+                }
+            }
+            TypeKind::Impl { bounds, .. } => {
+                for b in bounds.iter() {
+                    self.resolve_bound(s, *b);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_bound(&mut self, s: &mut Scope, b: Ref<Bound>) {
+        match b.r() {
+            Bound::Trait { binder, path, .. } => {
+                s.push();
+                self.declare_lifetimes(s, binder);
+                self.resolve_trait(s, *path);
+                s.pop();
+            }
+            Bound::Lifetime(l) => self.use_lifetime(s, *l),
+        }
+    }
+
+    fn resolve_trait(&mut self, s: &mut Scope, p: Ref<Path>) {
+        let res = self.resolve_path(s, p, TYPE_NS);
+        if res.kind == RES_ERR {
+            return;
+        }
+        if res.kind != RES_DEF || res.def.unwrap().kind != DEF_TRAIT || res.rest.len() > 0 {
+            self.errorf(
+                s.file,
+                p.pos(),
+                format!("expected trait, found {}", describe(&res)),
+            );
+        }
+    }
+
+    // --- Blocks and statements -----------------------------------------------
+
+    fn block(&mut self, s: &mut Scope, bx: Ref<Expr>) {
+        let b = bx.block();
+        let old_module = s.module;
+        if let Some(m) = self.block_module(s, b) {
+            s.module = m;
+            self.info.block_modules.insert(bx.id, m);
+        }
+        s.push();
+        for st in b.stmts.iter() {
+            match st.r() {
+                Stmt::Let(l) => {
+                    if let Some(t) = l.ty {
+                        self.resolve_type(s, t);
+                    }
+                    if let Some(i) = l.init {
+                        self.expr(s, i);
+                    }
+                    if let Some(e) = l.els {
+                        self.block(s, e);
+                    }
+                    self.bind_pattern(s, l.pat);
+                }
+                Stmt::Expr { x, .. } => self.expr(s, *x),
+                _ => {}
+            }
+        }
+        if let Some(t) = b.tail {
+            self.expr(s, t);
+        }
+        s.pop();
+        s.module = old_module;
+    }
+
+    // block_module creates the anonymous module of a block that declares
+    // items (None if it has none).
+    fn block_module(&mut self, s: &mut Scope, b: Mut<Block>) -> Option<Mut<Module>> {
+        let mut has_items = false;
+        for st in b.stmts.iter() {
+            if let Stmt::Item(_) = st.r() {
+                has_items = true;
+            }
+        }
+        if !has_items {
+            return None;
+        }
+        if self.par {
+            self.bail = true;
+            return None;
+        }
+        let mut m = new_module(s.module.krate, Some(s.module), "");
+        m.anonymous = true;
+        m.dir = s.module.dir.clone();
+        m.path_dir = s.module.path_dir.clone();
+        m.def = s.module.nearest_named().def;
+        let first_import = self.imports.len();
+        let mut no_files: HashMap<String, Ref<SourceFile>> = HashMap::new();
+        for st in b.stmts.iter() {
+            if let Stmt::Item(it) = st.r() {
+                if let Item::Mod(md) = it {
+                    if !md.inline {
+                        self.errorf(
+                            s.file,
+                            it.pos(),
+                            "mod declarations with a file are not allowed inside functions"
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                }
+                self.collect_item(m, s.file.unwrap(), it, &mut no_files);
+            }
+        }
+        m.file = s.file;
+        let mut local: Vec<Mut<Import>> = Vec::new();
+        for i in first_import..self.imports.len() {
+            local.push(self.imports[i]);
+        }
+        self.resolve_import_list(local, false);
+        self.resolve_module(m);
+        Some(m)
+    }
+
+    // --- Expressions ---------------------------------------------------------
+
+    fn opt_expr(&mut self, s: &mut Scope, x: Option<Ref<Expr>>) {
+        if let Some(e) = x {
+            self.expr(s, e);
+        }
+    }
+
+    fn expr(&mut self, s: &mut Scope, x: Ref<Expr>) {
+        match &x.r().kind {
+            ExprKind::Lit { .. } | ExprKind::Bad(_) => {}
+            ExprKind::FormatArgs { args, .. } => {
+                for a in args.iter() {
+                    self.expr(s, *a);
+                }
+            }
+            ExprKind::Path(p) => {
+                let res = self.resolve_path(s, *p, VALUE_NS);
+                self.check_value(s, *p, &res);
+            }
+            ExprKind::Unary { x, .. } => self.expr(s, *x),
+            ExprKind::Ref { x, .. } => self.expr(s, *x),
+            ExprKind::Binary { x, y, .. } => {
+                self.expr(s, *x);
+                self.expr(s, *y);
+            }
+            ExprKind::Assign { x, y, .. } => {
+                self.expr(s, *x);
+                self.expr(s, *y);
+            }
+            ExprKind::Cast { x, ty } => {
+                self.expr(s, *x);
+                self.resolve_type(s, *ty);
+            }
+            ExprKind::Range { lo, hi, .. } => {
+                self.opt_expr(s, *lo);
+                self.opt_expr(s, *hi);
+            }
+            ExprKind::Call { fun, args, .. } => {
+                self.expr(s, *fun);
+                for a in args.iter() {
+                    self.expr(s, *a);
+                }
+            }
+            ExprKind::MethodCall {
+                recv,
+                type_args,
+                args,
+                ..
+            } => {
+                self.expr(s, *recv);
+                if let Some(ta) = type_args {
+                    for t in ta.args.iter() {
+                        self.resolve_type(s, *t);
+                    }
+                }
+                for a in args.iter() {
+                    self.expr(s, *a);
+                }
+            }
+            ExprKind::Field { x, .. } => self.expr(s, *x),
+            ExprKind::Index { x, index, .. } => {
+                self.expr(s, *x);
+                self.expr(s, *index);
+            }
+            ExprKind::Try { x, .. } => self.expr(s, *x),
+            ExprKind::Await { x, .. } => self.expr(s, *x),
+            // (Its own body, as a closure's: captures, return and labels.)
+            ExprKind::Async { body, .. } => {
+                let old_fn = s.fn_node.clone();
+                let old_labels = std::mem::take(&mut s.labels);
+                let old_loops = s.loops;
+                s.fn_node = Node::Expr(x);
+                s.loops = 0;
+                self.expr(s, *body);
+                s.fn_node = old_fn;
+                s.labels = old_labels;
+                s.loops = old_loops;
+            }
+            ExprKind::StructLit { path, fields, base } => {
+                let res = self.resolve_path(s, *path, TYPE_NS);
+                self.check_struct_path(s, *path, &res);
+                for f in fields.iter() {
+                    self.expr(s, f.value);
+                }
+                self.opt_expr(s, *base);
+            }
+            ExprKind::Tuple { elems, .. } => {
+                for e in elems.iter() {
+                    self.expr(s, *e);
+                }
+            }
+            ExprKind::Paren { x, .. } => self.expr(s, *x),
+            ExprKind::Array { elems, .. } => {
+                for e in elems.iter() {
+                    self.expr(s, *e);
+                }
+            }
+            ExprKind::ArrayRepeat { value, count, .. } => {
+                self.expr(s, *value);
+                self.expr(s, *count);
+            }
+            ExprKind::Block(_) => self.block(s, x),
+            ExprKind::If {
+                cond, then, els, ..
+            } => {
+                s.push();
+                self.cond(s, *cond);
+                self.block(s, *then);
+                s.pop();
+                self.opt_expr(s, *els);
+            }
+            ExprKind::Let { pos, x, .. } => {
+                self.errorf(
+                    s.file,
+                    *pos,
+                    "let expressions are only allowed as the condition of if and while".to_string(),
+                );
+                self.expr(s, *x);
+            }
+            ExprKind::Match { x, arms, .. } => {
+                self.expr(s, *x);
+                for a in arms.iter() {
+                    s.push();
+                    self.bind_pattern(s, a.pat);
+                    self.opt_expr(s, a.guard);
+                    self.expr(s, a.body);
+                    s.pop();
+                }
+            }
+            ExprKind::Select {
+                arms, else_body, ..
+            } => {
+                for a in arms.iter() {
+                    self.opt_expr(s, a.guard);
+                    self.expr(s, a.fut);
+                    s.push();
+                    if let Some(p) = a.pat {
+                        self.bind_pattern(s, p);
+                    }
+                    self.expr(s, a.body);
+                    s.pop();
+                }
+                self.opt_expr(s, *else_body);
+            }
+            ExprKind::Loop { label, body, .. } => {
+                self.enter_loop(s, *label, x);
+                self.block(s, *body);
+                self.exit_loop(s, *label);
+            }
+            ExprKind::While {
+                label, cond, body, ..
+            } => {
+                self.enter_loop(s, *label, x);
+                s.push();
+                self.cond(s, *cond);
+                self.block(s, *body);
+                s.pop();
+                self.exit_loop(s, *label);
+            }
+            ExprKind::For {
+                label,
+                pat,
+                iter,
+                body,
+                ..
+            } => {
+                self.expr(s, *iter);
+                self.enter_loop(s, *label, x);
+                s.push();
+                self.bind_pattern(s, *pat);
+                self.block(s, *body);
+                s.pop();
+                self.exit_loop(s, *label);
+            }
+            ExprKind::Break { pos, label, value } => {
+                self.jump(s, "break", *pos, *label, x);
+                self.opt_expr(s, *value);
+            }
+            ExprKind::Continue { pos, label } => self.jump(s, "continue", *pos, *label, x),
+            ExprKind::Return { value, .. } => self.opt_expr(s, *value),
+            ExprKind::Closure {
+                params,
+                result,
+                body,
+                ..
+            } => {
+                let old_fn = s.fn_node;
+                let old_labels = std::mem::take(&mut s.labels);
+                let old_loops = s.loops;
+                s.fn_node = Node::Expr(x);
+                s.loops = 0;
+                let mut prib = s.push();
+                let mut names: HashMap<String, Mut<Local>> = HashMap::new();
+                let empty: HashMap<String, Mut<Local>> = HashMap::new();
+                for p in params.iter() {
+                    if let Some(t) = p.ty {
+                        self.resolve_type(s, t);
+                    }
+                    self.pat(s, p.pat, &mut names, &empty);
+                }
+                for (n, l) in names.iter() {
+                    prib.values.insert(n.clone(), *l);
+                }
+                if let Some(r) = result {
+                    self.resolve_type(s, *r);
+                }
+                self.expr(s, *body);
+                s.pop();
+                s.fn_node = old_fn;
+                s.labels = old_labels;
+                s.loops = old_loops;
+            }
+            ExprKind::MacroCall(_) => {}
+        }
+    }
+
+    // cond resolves an if/while condition; `let pat = x` binds into the top
+    // rib so that the body sees the bindings.
+    // A let chain's lets bind for what follows them (the same scope).
+    fn cond(&mut self, s: &mut Scope, c: Ref<Expr>) {
+        if let ExprKind::Let { pat, x, .. } = &c.r().kind {
+            self.expr(s, *x);
+            self.bind_pattern(s, *pat);
+            return;
+        }
+        if crate::syntax::ast::has_let(c) {
+            if let ExprKind::Binary { x, y, .. } = &c.r().kind {
+                self.cond(s, *x);
+                self.cond(s, *y);
+                return;
+            }
+        }
+        self.expr(s, c);
+    }
+
+    fn enter_loop(&mut self, s: &mut Scope, lbl: Option<Ref<Name>>, node: Ref<Expr>) {
+        if let Some(l) = lbl {
+            for o in s.labels.iter() {
+                if o.name == l.value {
+                    self.errorf(
+                        s.file,
+                        l.pos,
+                        format!("label '{} shadows a label with the same name", l.value),
+                    );
+                }
+            }
+            s.labels.push(Label {
+                name: l.value.clone(),
+                node: Node::Expr(node),
+            });
+            self.info.labels.insert(node.id, Node::Expr(node));
+        }
+        s.loops += 1;
+    }
+
+    fn exit_loop(&mut self, s: &mut Scope, lbl: Option<Ref<Name>>) {
+        s.loops -= 1;
+        if lbl.is_some() {
+            s.labels.pop();
+        }
+    }
+
+    // jump records the loop a labeled break/continue refers to (keyed by the
+    // break/continue expression).
+    fn jump(&mut self, s: &mut Scope, kw: &str, pos: Pos, lbl: Option<Ref<Name>>, x: Ref<Expr>) {
+        if let Some(l) = lbl {
+            let mut i = s.labels.len();
+            while i > 0 {
+                i -= 1;
+                if s.labels[i].name == l.value {
+                    self.info.labels.insert(x.id, s.labels[i].node);
+                    return;
+                }
+            }
+            self.errorf(
+                s.file,
+                l.pos,
+                format!("use of undeclared label '{}", l.value),
+            );
+            return;
+        }
+        if s.loops == 0 {
+            self.errorf(s.file, pos, format!("{} outside of a loop", kw));
+        }
+    }
+
+    fn check_value(&mut self, s: &Scope, p: Ref<Path>, res: &Res) {
+        if res.kind == RES_ERR
+            || res.rest.len() > 0
+            || res.kind == RES_LOCAL
+            || res.kind == RES_SELF_TY
+            || res.kind == RES_QUALIFIED
+        {
+            return;
+        }
+        if res.kind == RES_DEF {
+            let d = res.def.unwrap();
+            let k = d.kind;
+            if k == DEF_FN
+                || k == DEF_CONST
+                || k == DEF_STATIC
+                || k == DEF_EXTERN_FN
+                || k == DEF_EXTERN_STATIC
+                || k == DEF_ASSOC_FN
+                || k == DEF_ASSOC_CONST
+            {
+                return;
+            }
+            if (k == DEF_STRUCT || k == DEF_VARIANT) && d.ctor {
+                return;
+            }
+            if is_const_param(Some(d)) {
+                return;
+            }
+        }
+        self.errorf(
+            s.file,
+            p.pos(),
+            format!("expected value, found {}", describe(res)),
+        );
+    }
+
+    fn check_struct_path(&mut self, s: &Scope, p: Ref<Path>, res: &Res) {
+        if res.kind == RES_ERR || res.kind == RES_SELF_TY || res.rest.len() > 0 {
+            return;
+        }
+        if res.kind == RES_DEF {
+            let k = res.def.unwrap().kind;
+            if k == DEF_STRUCT || k == DEF_VARIANT || k == DEF_TYPE_ALIAS {
+                return;
+            }
+        }
+        self.errorf(
+            s.file,
+            p.pos(),
+            format!("expected struct or variant, found {}", describe(res)),
+        );
+    }
+
+    // --- Patterns ------------------------------------------------------------
+
+    fn bind_pattern(&mut self, s: &mut Scope, p: Ref<Pat>) {
+        let mut names: HashMap<String, Mut<Local>> = HashMap::new();
+        let empty: HashMap<String, Mut<Local>> = HashMap::new();
+        self.pat(s, p, &mut names, &empty);
+        let mut top = s.top();
+        for (n, l) in names.iter() {
+            top.values.insert(n.clone(), *l);
+        }
+    }
+
+    // pat resolves p, adding new bindings to names; shared holds the
+    // bindings of the first alternative of an enclosing or-pattern.
+    fn pat(
+        &mut self,
+        s: &mut Scope,
+        p: Ref<Pat>,
+        names: &mut HashMap<String, Mut<Local>>,
+        shared: &HashMap<String, Mut<Local>>,
+    ) {
+        match &p.r().kind {
+            PatKind::Wild(_) | PatKind::Rest(_) => {}
+            PatKind::Ident {
+                by_ref,
+                is_mut,
+                name,
+                sub,
+            } => {
+                if sub.is_none() && !*is_mut && !*by_ref {
+                    if let Some(res) = self.pat_const(s, name.value.as_str()) {
+                        self.info.pat_consts.insert(p.id, res);
+                        return;
+                    }
+                }
+                if names.contains_key(&name.value) {
+                    self.errorf(
+                        s.file,
+                        name.pos,
+                        format!("identifier {} is bound more than once in the same pattern", name.value),
+                    );
+                } else {
+                    let l = match shared.get(&name.value) {
+                        Some(l) => *l,
+                        // (ref mut x: x itself is not mut.)
+                        None => self.new_local(
+                            p.id,
+                            name.value.as_str(),
+                            name.pos,
+                            *is_mut && !*by_ref,
+                            s.fn_node.clone(),
+                        ),
+                    };
+                    names.insert(name.value.clone(), l);
+                    self.info.bindings.insert(p.id, l);
+                }
+                if let Some(sp) = sub {
+                    self.pat(s, *sp, names, shared);
+                }
+            }
+            PatKind::Lit(x) => self.expr(s, *x),
+            PatKind::Range { lo, hi, .. } => {
+                self.opt_expr(s, *lo);
+                self.opt_expr(s, *hi);
+            }
+            PatKind::Path(path) => {
+                let res = self.resolve_path(s, *path, VALUE_NS);
+                self.check_value(s, *path, &res);
+            }
+            PatKind::TupleStruct { path, elems } => {
+                let res = self.resolve_path(s, *path, VALUE_NS);
+                if res.kind == RES_DEF {
+                    let k = res.def.unwrap().kind;
+                    if !(k == DEF_STRUCT || k == DEF_VARIANT) {
+                        self.errorf(
+                            s.file,
+                            path.pos(),
+                            format!("expected tuple struct or variant, found {}", describe(&res)),
+                        );
+                    }
+                }
+                for e in elems.iter() {
+                    self.pat(s, *e, names, shared);
+                }
+            }
+            PatKind::Struct { path, fields, .. } => {
+                let res = self.resolve_path(s, *path, TYPE_NS);
+                self.check_struct_path(s, *path, &res);
+                for f in fields.iter() {
+                    self.pat(s, f.pat, names, shared);
+                }
+            }
+            PatKind::Tuple { elems, .. } => {
+                for e in elems.iter() {
+                    self.pat(s, *e, names, shared);
+                }
+            }
+            PatKind::Slice { elems, .. } => {
+                for e in elems.iter() {
+                    self.pat(s, *e, names, shared);
+                }
+            }
+            PatKind::Ref { pat, .. } => self.pat(s, *pat, names, shared),
+            PatKind::Or(alts) => {
+                let mut first: HashMap<String, Mut<Local>> = HashMap::new();
+                self.pat(s, alts[0], &mut first, shared);
+                for i in 1..alts.len() {
+                    let alt = alts[i];
+                    let mut other: HashMap<String, Mut<Local>> = HashMap::new();
+                    self.pat(s, alt, &mut other, &first);
+                    let missing = diff_keys(&first, &other);
+                    if missing.len() > 0 {
+                        self.errorf(
+                            s.file,
+                            alt.pos(),
+                            format!("variable {} is not bound in all alternatives of this pattern", missing),
+                        );
+                    }
+                    let extra = diff_keys(&other, &first);
+                    if extra.len() > 0 {
+                        self.errorf(
+                            s.file,
+                            alt.pos(),
+                            format!("variable {} is not bound in all alternatives of this pattern", extra),
+                        );
+                    }
+                }
+                let mut keys: Vec<String> = first.keys().map(|k| k.clone()).collect();
+                keys.sort();
+                for n in keys.iter() {
+                    let l = first[n];
+                    if names.contains_key(n) {
+                        self.errorf(
+                            s.file,
+                            l.pos,
+                            format!("identifier {} is bound more than once in the same pattern", n),
+                        );
+                        continue;
+                    }
+                    names.insert(n.clone(), l);
+                }
+            }
+            PatKind::MacroCall(_) => {}
+        }
+    }
+
+    // pat_const: whether a lone identifier in a pattern names a constant,
+    // static, or unit struct/variant.
+    fn pat_const(&self, s: &mut Scope, name: &str) -> Option<Res> {
+        let res = self.lexical(s, name, VALUE_NS, false)?;
+        if res.kind != RES_DEF {
+            return None;
+        }
+        let d = res.def.unwrap();
+        let k = d.kind;
+        match k {
+            DEF_CONST | DEF_STATIC | DEF_ASSOC_CONST => return Some(res),
+            DEF_STRUCT | DEF_VARIANT => {
+                if d.is_unit_ctor() {
+                    return Some(res);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Whether d is a const generic parameter.
+pub fn is_const_param(d: Option<Mut<Def>>) -> bool {
+    match d {
+        Some(x) => x.kind == DEF_TYPE_PARAM && x.is_const_param(),
+        None => false,
+    }
+}

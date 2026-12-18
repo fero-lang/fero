@@ -1,0 +1,370 @@
+//! What a panic does (docs/codegen-own.md): its message on the standard
+//! error, then the stack unwound (each frame's landing pad drops what it
+//! holds, as the code generator's unwind records say) up to the innermost
+//! catch_unwind; with [profile] panic = "abort", or with no catch_unwind
+//! left (exit code 101), or when a drop panics while unwinding, the
+//! process ends.
+
+use crate::{
+    any::Any,
+    boxed::Box,
+    fmt::{Display, Formatter},
+    intrinsics,
+    marker::Send,
+    option::Option,
+    panic::Location,
+};
+
+fn put(s: &str) {
+    crate::sys::write_raw(2, s.as_ptr(), s.len());
+}
+
+// Where a panic's report goes: the thread's output capture (the test
+// harness's), else the standard error, unbuffered.
+fn report_with<F: FnOnce(&mut dyn crate::fmt::Write)>(f: F) {
+    match crate::io::output_capture() {
+        Option::Some(c) => {
+            let mut v = match c.lock() {
+                crate::result::Result::Ok(g) => g,
+                crate::result::Result::Err(p) => p.into_inner(),
+            };
+            let mut w = VecWriter(&mut *v);
+            f(&mut w);
+        }
+        Option::None => {
+            let mut o = crate::io::Fd(2);
+            f(&mut o);
+        }
+    }
+}
+
+struct VecWriter<'a>(&'a mut crate::vec::Vec<u8>);
+
+impl<'a> crate::fmt::Write for VecWriter<'a> {
+    fn write_str(&mut self, s: &str) -> crate::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        crate::result::Result::Ok(())
+    }
+}
+
+// "thread 'name' panicked at file:line:col:\n".
+fn report_head(w: &mut dyn crate::fmt::Write, loc: Location) {
+    let _ = w.write_str("thread '");
+    put_thread_name(w);
+    let _ = w.write_str("' panicked at ");
+    let _ = w.write_str(loc.file());
+    let _ = w.write_str(":");
+    let _ = Display::fmt(&loc.line(), &mut Formatter::plain(w));
+    let _ = w.write_str(":");
+    let _ = Display::fmt(&loc.column(), &mut Formatter::plain(w));
+    let _ = w.write_str(":\n");
+}
+
+/// A payload's message: the &str or String it holds, else
+/// "Box<dyn Any>" (Rust's default hook's).
+pub(crate) fn payload_str(p: &(dyn Any + Send)) -> &str {
+    if let Option::Some(s) = p.downcast_ref::<&'static str>() {
+        return s;
+    }
+    if let Option::Some(s) = p.downcast_ref::<crate::string::String>() {
+        return s.as_str();
+    }
+    "Box<dyn Any>"
+}
+
+/// The default panic hook: "thread 'name' panicked at file:line:col:" and
+/// the message, to the standard error (or the thread's output capture).
+pub(crate) fn default_hook(info: &crate::panic::PanicHookInfo) {
+    let loc = *info.location().unwrap();
+    let msg = payload_str(info.payload());
+    report_with(|w: &mut dyn crate::fmt::Write| {
+        report_head(w, loc);
+        let _ = w.write_str(msg);
+        let _ = w.write_str("\n");
+    });
+}
+
+// Reports a panic with payload at loc: the hook set_hook gave, else the
+// default one. (A panic in a hook aborts, as Rust's.)
+fn report(payload: &(dyn Any + Send), loc: Location) {
+    let l = local();
+    if l.in_hook {
+        put("thread panicked while processing panic. aborting.\n");
+        crate::sys::abort();
+    }
+    l.in_hook = true;
+    let info = crate::panic::PanicHookInfo::new(payload, &loc);
+    crate::panic::run_hook(&info);
+    local().in_hook = false;
+}
+
+/// Panics with msg at loc; the payload is msg as a String (Rust's for a
+/// message with arguments).
+pub fn panic_at<M: Display + ?Sized>(msg: &M, loc: Location) -> ! {
+    let p: Box<dyn Any + Send> = Box::new(crate::string::ToString::to_string(msg));
+    report(&*p, loc);
+    begin_unwind(p)
+}
+
+/// Panics with msg at loc; the payload is msg (Rust's for a message
+/// without arguments).
+pub fn panic_str(msg: &'static str, loc: Location) -> ! {
+    let p: Box<dyn Any + Send> = Box::new(msg);
+    report(&*p, loc);
+    begin_unwind(p)
+}
+
+/// panic's: the payload is what msg makes.
+pub fn panic_message<M: crate::panic::PanicMessage>(msg: M, loc: Location) -> ! {
+    let p = msg.into_payload();
+    report(&*p, loc);
+    begin_unwind(p)
+}
+
+/// Panics with payload at loc (panic_any: `Box<dyn Any>` as the message).
+pub fn panic_payload(payload: Box<dyn Any + Send>, loc: Location) -> ! {
+    report(&*payload, loc);
+    begin_unwind(payload)
+}
+
+// A catch_unwind's: where it resumes (setjmp's buffer), its frame, the one
+// outside it.
+struct Catch {
+    buf: [usize; 13],
+    fp: usize,
+    prev: *mut Catch,
+    payload: Option<Box<dyn Any + Send>>,
+}
+
+// A thread's panic state: the innermost catch_unwind (null: none), the
+// payload unwinding now, whether a panic is unwinding, the frame unwinding
+// stops at (its entry's), and its Thread (made on first use).
+pub(crate) struct Local {
+    catch: *mut Catch,
+    payload: Option<Box<dyn Any + Send>>,
+    unwinding: bool,
+    // In a panic hook (a panic there aborts).
+    in_hook: bool,
+    pub(crate) top: usize,
+    pub(crate) thread: Option<crate::thread::Thread>,
+}
+
+static LOCAL: crate::sys::TlsKey = crate::sys::TlsKey::new(0);
+
+// The thread's Local (made on first use; given back at its end by the
+// thread's own code: thread::run).
+pub(crate) fn local() -> &'static mut Local {
+    let p = LOCAL.get() as *mut Local;
+    if !p.is_null() {
+        return unsafe { &mut *p };
+    }
+    let l = Box::new(Local {
+        catch: 0usize as *mut Catch,
+        payload: Option::None,
+        unwinding: false,
+        in_hook: false,
+        // (The main thread's: the entry's frame; a spawned one sets its.)
+        top: unsafe { *(intrinsics::data_stack_top() as *const usize) },
+        thread: Option::None,
+    });
+    let q = Box::into_raw(l);
+    LOCAL.set(q as *mut u8);
+    unsafe { &mut *q }
+}
+
+// Gives back the thread's Local (at its end).
+pub(crate) fn free_local() {
+    let p = LOCAL.get() as *mut Local;
+    if !p.is_null() {
+        LOCAL.set(0usize as *mut u8);
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+/// Whether the thread is unwinding from a panic.
+pub fn panicking() -> bool {
+    local().unwinding
+}
+
+/// Unwinds the stack with payload (after the message): to the innermost
+/// catch_unwind, running the landing pads of the frames on the way.
+pub fn begin_unwind(payload: Box<dyn Any + Send>) -> ! {
+    if intrinsics::panic_abort() {
+        crate::sys::abort();
+    }
+    let l = local();
+    if l.unwinding {
+        put("thread panicked while processing panic. aborting.\n");
+        crate::sys::abort();
+    }
+    l.unwinding = true;
+    l.payload = Option::Some(payload);
+    unwind(intrinsics::frame_address())
+}
+
+/// Goes on unwinding from the caller of the frame fp: a landing pad calls
+/// this when it is done (through rt::native::unwind_resume).
+pub fn unwind(fp: usize) -> ! {
+    let mut fp = fp;
+    let l = local();
+    let top = l.top;
+    loop {
+        let ret = unsafe { *((fp + 8) as *const usize) };
+        let up = unsafe { *(fp as *const usize) };
+        // Past the innermost catch_unwind's frame: it returns Err.
+        unsafe {
+            if !l.catch.is_null() && up > (*l.catch).fp {
+                let c = l.catch;
+                (*c).payload = l.payload.take();
+                l.unwinding = false;
+                intrinsics::resume_context(&mut (*c).buf as *mut [usize; 13] as *mut usize, 1);
+            }
+        }
+        if up == 0 || up > top {
+            // No catch_unwind: the main thread is done (Rust's 101).
+            crate::io::flush_stdout();
+            crate::sys::exit(101);
+        }
+        if let Some((pad, frame)) = landing_pad(ret) {
+            intrinsics::unwind_jump(pad, up, up - frame);
+        }
+        fp = up;
+    }
+}
+
+// The landing pad of the call returning to ret, and its function's frame
+// size, from _fero_ftab: [n (u32), names offset (u32), text start (u64),
+// maps offset, gcdata offset (u32)], then n entries (function offset,
+// size, record offset: u32 each).
+fn landing_pad(ret: usize) -> Option<(usize, usize)> {
+    unsafe {
+        let t = intrinsics::func_table();
+        let n = *(t as *const u32) as usize;
+        let text = *(t.add(8) as *const u64) as usize;
+        let maps = *(t.add(16) as *const u32) as usize;
+        if ret < text {
+            return Option::None;
+        }
+        let rel = ret - text;
+        for i in 0..n {
+            let e = t.add(24 + 12 * i) as *const u32;
+            let fo = *e as usize;
+            let size = *e.add(1) as usize;
+            if rel >= fo && rel < fo + size {
+                let rec = t.add(maps + *e.add(2) as usize) as *const u64;
+                let frame = *rec as usize;
+                let k = *rec.add(1) as usize;
+                let off = (rel - fo) as u64;
+                for j in 0..k {
+                    let w = *rec.add(2 + j);
+                    if w >> 32 == off {
+                        return Option::Some((text + fo + (w & 0xffffffff) as usize, frame));
+                    }
+                }
+                return Option::None;
+            }
+        }
+        Option::None
+    }
+}
+
+/// Calls f; a panic in it unwinds to here and is its Err.
+pub fn catch_unwind<R, F: crate::ops::FnOnce() -> R>(
+    f: F,
+) -> crate::result::Result<R, Box<dyn Any + Send>> {
+    // (f is the call's from here: when it unwinds, its frames drop what
+    // it holds; nothing drops it again on the way back from save_context.)
+    let mut f = crate::mem::ManuallyDrop::new(f);
+    let l = local();
+    let mut c = Catch {
+        buf: [0; 13],
+        fp: intrinsics::frame_address(),
+        prev: l.catch,
+        payload: Option::None,
+    };
+    unsafe {
+        l.catch = &mut c as *mut Catch;
+        if intrinsics::save_context(&mut c.buf as *mut [usize; 13] as *mut usize) == 0 {
+            let r = crate::mem::ManuallyDrop::take(&mut f)();
+            local().catch = c.prev;
+            return crate::result::Result::Ok(r);
+        }
+        // Unwound to here: c is as save_context left it.
+        local().catch = c.prev;
+        match c.payload.take() {
+            Option::Some(p) => crate::result::Result::Err(p),
+            Option::None => crate::sys::abort(),
+        }
+    }
+}
+
+// The message of a failed assert_eq.
+pub struct AssertFailed<'a, A: ?Sized, B: ?Sized> {
+    pub op: &'static str,
+    pub left: &'a A,
+    pub right: &'a B,
+    // assert_eq_msg's message (Rust's assert_eq!(a, b, "...")), if any.
+    pub msg: Option<crate::fmt::Arguments<'a>>,
+}
+
+impl<'a, A: crate::fmt::Debug + ?Sized, B: crate::fmt::Debug + ?Sized> Display
+    for AssertFailed<'a, A, B>
+{
+    fn fmt(&self, f: &mut Formatter) -> crate::fmt::Result {
+        let _ = f.write_str("assertion `left ");
+        let _ = f.write_str(self.op);
+        let _ = f.write_str(" right` failed");
+        if let Option::Some(m) = &self.msg {
+            let _ = f.write_str(": ");
+            let _ = Display::fmt(m, f);
+        }
+        let _ = f.write_str("\n  left: ");
+        let _ = self.left.fmt(f);
+        let _ = f.write_str("\n right: ");
+        self.right.fmt(f)
+    }
+}
+
+// The message of an index out of bounds.
+pub struct Bounds {
+    pub len: usize,
+    pub index: usize,
+}
+
+impl Display for Bounds {
+    fn fmt(&self, f: &mut Formatter) -> crate::fmt::Result {
+        let _ = f.write_str("index out of bounds: the len is ");
+        let _ = self.len.fmt(f);
+        let _ = f.write_str(" but the index is ");
+        self.index.fmt(f)
+    }
+}
+
+// The message of a failed Result::unwrap or expect.
+pub struct Unwrap<'a, E> {
+    pub what: &'a str,
+    pub err: &'a E,
+}
+
+impl<'a, E: crate::fmt::Debug> Display for Unwrap<'a, E> {
+    fn fmt(&self, f: &mut Formatter) -> crate::fmt::Result {
+        let _ = f.write_str(self.what);
+        let _ = f.write_str(": ");
+        self.err.fmt(f)
+    }
+}
+
+// The current thread's name (<unnamed> if it has none).
+fn put_thread_name(w: &mut dyn crate::fmt::Write) {
+    let l = local();
+    if l.thread.is_none() {
+        l.thread = Option::Some(crate::thread::current());
+    }
+    let _ = match &l.thread {
+        Option::Some(t) => match t.name() {
+            Option::Some(n) => w.write_str(n),
+            Option::None => w.write_str("<unnamed>"),
+        },
+        Option::None => w.write_str("<unnamed>"),
+    };
+}

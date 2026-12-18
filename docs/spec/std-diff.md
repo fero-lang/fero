@@ -1,211 +1,210 @@
-# navi std 与 Rust std 的差异
+# Differences Between Fero `std` and Rust `std`
 
-navi 的标准库（`lib/std`）照搬 Rust std：模块路径、类型名、trait 名、方法名、签名（包括生命周期）、`Drop` 的行为都相同。本文件列出**所有**偏离 Rust 的地方。规则见 [language.md](language.md) 1.14；每增加一处偏离，都要先在这里登记。
+Fero's standard library (`lib/std`) mirrors Rust's `std`: module paths, type names, trait names, method names, signatures (including lifetimes), and `Drop` behavior all match Rust. This document records **every** intentional deviation from Rust. See [language.md](language.md) Section 1.14 for the design rules; any new deviation must be documented here first.
 
-## 1. 统一的改写规则
+## 1. Uniform Adaptation Rules
 
-| 规则 | Rust | navi | 原因 |
+| Rule | Rust | Fero | Rationale |
 |---|---|---|---|
-| 宏 | `println!`、`panic!`、`assert_eq!`、`format!`、`format_args!`、`write!`、`vec!`、`matches!`、`include_str!`、`pin!`、`thread_local!` | 格式化、打印、断言、panic、`vec!`、`matches!`、`json!`、`quote!` 均以宏提供（模块作用域 `macro_rules!`，`format_args!` 与 `quote!` 为 `#[builtin_macro]`）；`include_str(path)`、`include_bytes(path)`、`std::pin::pin(v)` 直接做成编译器内建函数不套壳；`thread_local!` 是属性 `#[thread_local] static X: T = init;` | 模块作用域宏，减少无意义套壳 |
-| crate | `core`、`alloc`、`std` | 只有 `std`，`core`、`alloc` 的东西在 `std` 的同名路径下 | 简化 |
+| Macros | `println!`, `panic!`, `assert_eq!`, `format!`, `format_args!`, `write!`, `vec!`, `matches!`, `include_str!`, `pin!`, `thread_local!` | Formatting, printing, assertions, panicking, `vec!`, `matches!`, `json!`, `quote!`, and `log*!` are provided as module-scoped `macro_rules!` (`format_args!` and `quote!` are `#[builtin_macro]`); `include_str(path)`, `include_bytes(path)`, and `std::pin::pin(v)` are direct compiler built-in functions with no wrapper macros; `thread_local!` is the attribute `#[thread_local] static X: T = init;` | Module-scoped macros; avoid trivial 1-to-1 wrapper macros |
+| Crates | `core`, `alloc`, `std` | Single `std` crate; items from `core` and `alloc` live at the same paths under `std` | Simplicity |
 
-## 2. 新增的 API
+## 2. Added APIs
 
-| API | 说明 |
+| API | Description |
 |---|---|
-| `include_str(path)`、`include_bytes(path)` | Rust 的 `include_str!`、`include_bytes!`，做成编译器内建函数（prelude 里）：参数是字符串字面量，路径相对于调用所在的文件；`include_bytes` 返回 `&'static [u8]`（Rust 是 `&'static [u8; N]`） |
-| `std::pin::pin(v)` | Rust 的 `pin!`（编译器内建函数） |
-| 异步执行器（`std::task::{block_on, spawn, spawn_blocking, JoinHandle}`）和异步 IO（`std::net`、`std::process`、`io::stdin`、`std::time` 的计时器；docs/async.md）、`std::future::{join, select}` | Rust 的 std 不带执行器（language.md 1.11）；API 照 tokio 的常用部分（`spawn`、`spawn_blocking`、`JoinHandle`、`net::TcpListener`/`TcpStream`/`UdpSocket`、`time::sleep`/`timeout`/`interval`） |
-| `Location::args()` | 调用处参数的原文：调用的是带 `#[caller_args]` 的函数时才有，否则是 `""` |
-| `thread::cpu_count() -> usize` | CPU 数（同 Go 的 `runtime.NumCPU`） |
-| `std::bench::Bencher` | `navi bench` 用（Rust 里是不稳定的 `test::Bencher`）：`iter(f)` |
-| `std::any::type_name` | 和 Rust 一样，但名字不带模块路径（`Vec<i32>`，Rust 是 `alloc::vec::Vec<i32>`） |
-| `std::js`（只在 js-wasm32 上） | 同 Go 的 syscall/js：`global()`、`Value`、`Func::new` 让 navi 的闭包能被 JS 调用 |
-| 第 6 节的模块 | http、tls、json、serde、regex、log、cli、csv、compress、crypto、base64/hex、chrono、rand、url、build |
+| `include_str(path)`, `include_bytes(path)` | Equivalents of Rust's `include_str!` and `include_bytes!`, provided as compiler built-in functions in the prelude: take a string literal path relative to the calling file; `include_bytes` returns `&'static [u8]` (Rust returns `&'static [u8; N]`) |
+| `std::pin::pin(v)` | Equivalent of Rust's `pin!` (compiler built-in function) |
+| Async executor (`std::task::{block_on, spawn, spawn_blocking, JoinHandle}`), async I/O (`std::net`, `std::process`, `io::stdin`, `std::time` timers; see [async.md](../async.md)), `std::future::{join, select}` | Rust `std` does not bundle an executor ([language.md](language.md) Section 1.11); APIs mirror common tokio primitives (`spawn`, `spawn_blocking`, `JoinHandle`, `net::TcpListener`/`TcpStream`/`UdpSocket`, `time::sleep`/`timeout`/`interval`) |
+| `Location::args()` | Source text of call-site arguments when the callee has `#[caller_args]`; otherwise `""` |
+| `thread::cpu_count() -> usize` | Number of logical CPUs (equivalent to Go's `runtime.NumCPU`) |
+| `std::bench::Bencher` | Used by `fero bench` (analogous to Rust's unstable `test::Bencher`): `iter(f)` |
+| `std::any::type_name` | Same as Rust, except names omit module paths (`Vec<i32>` vs Rust's `alloc::vec::Vec<i32>`) |
+| `std::js` (`js-wasm32` only) | Analogous to Go's `syscall/js`: `global()`, `Value`, and `Func::new` to expose Fero closures to JavaScript |
+| Section 6 modules | `http`, `tls`, `json`, `serde`, `regex`, `log`, `cli`, `csv`, `compress`, `crypto`, `base64`/`hex`, `chrono`, `rand`, `url`, `build` |
 
-## 3. 行为差异和简化
+## 3. Behavioral Differences and Simplifications
 
-| 项目 | Rust | navi | 原因 |
+| Item | Rust | Fero | Rationale |
 |---|---|---|---|
-| `f32` 解析 | 精确舍入 | 先精确解析成 `f64` 再转换（极少数情况下有两次舍入） | 简化 |
-| `f32` 的数学函数 | 调用 `f32` 版本的 libm 函数 | 转成 `f64` 计算再舍入回 `f32` | 简化 |
-| `char` 的分类和大小写映射 | 随 Rust 版本更新的 Unicode 版本 | 规则相同，表固定为 Unicode 15.0 | 表来自 Go 的 unicode 包 |
-| `env::home_dir` | 没有 `HOME` 时查 `getpwuid_r` | 只看 `HOME`（Windows：`USERPROFILE`） | 简化 |
-| `thread::Builder::spawn` | 创建 OS 线程失败时返回 `Err` | 同 Rust | — |
-| 阻塞 I/O | `std::process::Command`、`io::stdin`、`std::net` 是阻塞的 | 只有异步的；`std::process` 同步部分只有 `exit`、`abort`、`id`、`ExitCode`（`Command`/`Child` 为异步）；`std::fs` 和标准输出、错误照旧是同步的，同 Rust | 网络和进程的 I/O 只做异步 |
-| `sync::atomic` 的内存序 | 按参数的 `Ordering` | 所有操作都按 `SeqCst` 做（比要求的强，结果相同） | 先求正确 |
-| 线程局部变量的个数 | 不限 | 每个 `LocalKey` 一个 OS 键：macOS 至多约 512 个，Windows（FLS）128 个 | crate 分开编译，统一布局要链接时做 |
-| `panic = "abort"` | `Cargo.toml` 的 `[profile.*]` | `navi.toml` 的 `[profile]`（只有一种构建模式） | 只有一种构建模式 |
+| `f32` parsing | Correctly rounded directly | Parsed accurately to `f64` then cast to `f32` (rare double-rounding edge cases) | Simplicity |
+| `f32` math functions | Calls `f32` libm routines | Converts to `f64`, computes, and rounds back to `f32` | Simplicity |
+| `char` classification and case mapping | Tracks Unicode version per Rust release | Same rules, with tables pinned to Unicode 15.0 | Compact Unicode tables |
+| `env::home_dir` | Falls back to `getpwuid_r` when `HOME` is unset | Checks `HOME` only (`USERPROFILE` on Windows) | Simplicity |
+| `thread::Builder::spawn` | Returns `Err` if OS thread creation fails | Same as Rust | — |
+| Blocking I/O | `std::process::Command`, `io::stdin`, and `std::net` are blocking | Async-only; synchronous `std::process` items are limited to `exit`, `abort`, `id`, and `ExitCode` (`Command`/`Child` are async); `std::fs`, stdout, and stderr remain synchronous, as in Rust | Network and process I/O are async-only |
+| `sync::atomic` memory ordering | Uses the passed `Ordering` | All operations execute with `SeqCst` (stronger than requested, observationally valid) | Correctness first |
+| Number of thread-local variables | Unlimited | One OS TLS key per `LocalKey`: up to ~512 on macOS, 128 on Windows (FLS) | Separate crate compilation without link-time TLS layout merging |
+| `panic = "abort"` | `[profile.*]` in `Cargo.toml` | `[profile]` in `fero.toml` | Single build mode |
 
-## 4. 网络（std::net）
+## 4. Networking (`std::net`)
 
-网络只有异步的，API 照 tokio 的常用部分（`TcpListener`、`TcpStream`、`UdpSocket`、`lookup_host` 等），建在 std 的异步执行器与反应器之上。
+Networking is async-only, with APIs modeled after common `tokio::net` types (`TcpListener`, `TcpStream`, `UdpSocket`, `lookup_host`, etc.) built on `std`'s async executor and reactor.
 
-## 5. 暂时的差异
+## 5. Temporary Differences
 
-| Rust | navi 现在 | 原因 |
+| Rust | Fero (current) | Rationale |
 |---|---|---|
-| `Iterator::try_fold`、`try_for_each`（`Try` trait） | 不提供 | 没有 `Try` trait（以后加） |
-| 平台扩展 `std::os`（`os::fd`、`os::unix::ffi::OsStrExt` 等） | 已有 `os::{unix,windows}::{fs,process}`；`os::fd` 与 `OsStrExt` 暂未提供 | 暂不需要 |
-| `navi bench`（`std::bench::Bencher`） | 暂不支持 | 以后加 |
+| `Iterator::try_fold`, `try_for_each` (`Try` trait) | Not provided | No `Try` trait yet (planned) |
+| Platform extensions `std::os` (`os::fd`, `os::unix::ffi::OsStrExt`, etc.) | `os::{unix,windows}::{fs,process}` are implemented; `os::fd` and `OsStrExt` are not yet provided | Not needed yet |
+| `fero bench` (`std::bench::Bencher`) | Not yet supported | Planned |
 
-## 6. 照着常用 crate 做的模块
+## 6. Modules Modeled After Common Crates
 
-Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std，API 照最常用的 crate（签名、生命周期、`Drop` 的行为都同 crate），规则同第 1 节（没有宏）。下面列出和 crate 不同的地方；`tls` 与 `http` 建在 std 的异步执行器之上，只有异步 API（同 `std::net` 与 `std::process`）。
+Features that live in Go's standard library but require third-party crates in Rust are included in Fero's `std`, with APIs modeled after the most widely used Rust crates (matching their signatures, lifetimes, and `Drop` semantics, following the rules in Section 1). Differences from the reference crates are listed below. `std::tls` and `std::http` sit on `std`'s async executor and provide async APIs only (matching `std::net` and `std::process`).
 
-### std::url（url crate）
+### `std::url` (`url` crate)
 
-| 项目 | url crate | navi | 原因 |
+| Item | `url` crate | Fero | Rationale |
 |---|---|---|---|
-| 国际化域名 | 用 IDNA 转成 punycode | 非 ASCII 的主机名返回 `ParseError::IdnaError` | 没有 IDNA 表 |
-| `url[Position::A..Position::B]` | 用 `Position` 区间切片 | `url.slice(Position::A, Position::B)` | 不能用自定义类型的区间做 `Index` |
-| `socket_addrs` | 同步 `fn` | `async fn`（走异步 `net::lookup_host`），参数为泛型 `F: Fn() -> Option<u16>` | 网络解析只有异步 |
-| `percent_encoding::AsciiSet` | `&'static AsciiSet` 常量 | 常量和参数是值（`NON_ALPHANUMERIC`、`CONTROLS`）；`add`/`remove`/`union`/`complement` 同样是 `const fn` | 集合只有 16 字节 |
-| `make_relative`、`from_file_path`、`to_file_path` | 有 | 没有 | 暂不需要 |
+| Internationalized domain names | Converts to punycode via IDNA | Non-ASCII hostnames return `ParseError::IdnaError` | No IDNA tables |
+| `url[Position::A..Position::B]` | Slices by `Position` range | `url.slice(Position::A, Position::B)` | Custom range types are not supported for `Index` |
+| `socket_addrs` | Synchronous `fn` | `async fn` (uses async `net::lookup_host`), generic over `F: Fn() -> Option<u16>` | Network resolution is async-only |
+| `percent_encoding::AsciiSet` | `&'static AsciiSet` constants | Passed and stored by value (`NON_ALPHANUMERIC`, `CONTROLS`); `add`/`remove`/`union`/`complement` are `const fn` | Set is only 16 bytes |
+| `make_relative`, `from_file_path`, `to_file_path` | Present | Omitted | Not needed yet |
 
-### std::http（类型照 http crate，客户端照 reqwest 异步 API，路由照 Go 的 ServeMux）
+### `std::http` (types from `http`, client from `reqwest` async API, router from Go's `ServeMux`)
 
-| 项目 | 参考 | navi | 原因 |
+| Item | Reference | Fero | Rationale |
 |---|---|---|---|
-| 异步模型 | reqwest 提供异步与 `blocking` | 只有异步 API（`http::get`/`post`、`RequestBuilder::send`、`Response::bytes`/`text`/`json`、`Request::bytes`/`text`/`json`、`Server::bind`/`serve`、`Router::handle` 都是 `async fn`）；处理函数按值接收 `Request` 并返回 `Future<Output = Response>`（支持 `async \|req\| {}` 与 `\|req\| async move {}`） | 网络只有异步 |
-| TLS | reqwest 用 native-tls 或 rustls，支持 TLS 1.2 和 1.3 | https 走 `std::tls`（TLS 1.3 和 1.2）；`ClientBuilder::add_root_certificate`、`tls_built_in_root_certs`、`danger_accept_invalid_certs`、`danger_accept_invalid_hostnames` 同 reqwest；证书类型是 `crypto::x509::Certificate`（`http::Certificate`） | — |
-| `HeaderMap` | 键是 `HeaderName`，值是 `HeaderValue` | 键和值都是字符串：`get` 返回 `Option<&str>`，`get_all` 返回 `Vec<&str>`；名字不区分大小写，存成小写，按插入顺序保留多个值 | 简化 |
-| `Request<T>` / `Response<T>` | 泛型 body | 不带类型参数，body 是 `Body`（`Vec<u8>` 或 `Pin<Box<dyn AsyncRead + Send>>`）；收到的消息的 body 异步从连接上读 | 简化 |
-| `Method` | `Method::GET` 等常量 | 相同（内部 `Cow<'static, str>`，标准方法零分配；`Clone` 而非 `Copy`） | — |
-| 读取响应 | reqwest `text()` / `bytes()` / `json()` | 相同（异步、按值接收）；`json::<T>()` 用 `std::json`（`T: DeserializeOwned`） | — |
-| 构造响应（服务端） | tiny_http `Response::from_string` 等 | `Response::from_string`、`from_html`、`from_json(&x)`、`from_body`、`error(status, msg)`（同 Go 的 `http.Error`）、`redirect`；链式修改用 `with_status`、`with_header`、`with_body` | `text`/`json` 已经是读取方法 |
-| `http::get` / `http::post` | reqwest 每次新建 `Client` | 共用一个默认 `Client`（同 Go 的 `DefaultClient`），连接复用 | 每次新建会留下打开的连接 |
-| 复用的连接上请求失败 | 重发（hyper：请求未写出时） | 只重发可重放的请求：幂等方法（GET、HEAD、OPTIONS、TRACE、PUT、DELETE）或带 `Idempotency-Key`，且 body 可以再发（同 Go 的 `shouldRetryRequest`）；超时不重发 | POST 可能已被服务端处理 |
-| 客户端超时 | reqwest `timeout` 是整个请求的时限（从开始连接到响应体读完） | 相同（同 Go 的 `Client.Timeout`）：连接、TLS 握手、发请求、等响应头、读响应体共用一个时间点，跟随的重定向也算在内，HTTP/1.1 和 HTTP/2 一样；超时后 HTTP/1.1 关掉连接，HTTP/2 只重置这个流。`RequestBuilder::timeout` 同 reqwest，替换客户端的。`connect_timeout` 同 reqwest，管 TCP 连接和 TLS 握手 | — |
-| 服务端超时 | Go `ReadTimeout`、`WriteTimeout`、`IdleTimeout` | `Server::read_timeout` 同 Go 的 `ReadTimeout`：从请求开始（连接上后面的请求从它的第一行起）读完头和 body 的时限，是 deadline，慢慢发不会延长；`write_timeout` 同 `WriteTimeout`：从读完请求头到写完响应（处理函数的时间也算）；两者也管 TLS 握手；`idle_timeout` 同 Go；读请求超时直接断开，不回应答（同 Go）；不管 HTTP/2 的流 | — |
-| 处理函数 panic | Go 的服务器恢复 panic，只断开这个连接 | 相同（同步阶段与 `.await` 恢复后的 panic 都捕获；HTTP/1.1 断开连接，HTTP/2 重置流为 `INTERNAL_ERROR`） | — |
-| `Content-Type` | Go 用 `DetectContentType` 嗅探 | 有 body 又没设时一律 `text/plain; charset=utf-8` | 简化 |
-| 未读完的请求体 | Go 读掉最多 256 KiB 后复用连接 | 相同 | — |
-| 路由 | Go 1.22 `ServeMux` 模式 | 支持 `[METHOD ][HOST]/path`、`{name}`、`{name...}`、`{$}`、末尾 `/` 的子树、404/405（带 `Allow`）、子树根补斜杠的 301；不做路径清理（`//`、`..`）的重定向；冲突检查只查完全相同的模式 | 简化 |
-| HTTP/2 | reqwest 和 Go 都自动协商 | 同 Go：TLS 上 ALPN 选 h2；明文要服务端 `Protocols::set_unencrypted_http2(true)`（Go 1.24 的 `http.Protocols`）、客户端 `http2_prior_knowledge()`（reqwest 的名字）；`http1_only()` 关掉；不做服务端推送、优先级、trailers（收到的丢掉）、`Upgrade: h2c`（RFC 9113 已删） | — |
-| 代理、Cookie jar、压缩 | reqwest 有 | 没有 | 暂不需要 |
+| Async model | `reqwest` provides both async and `blocking` | Async-only (`http::get`/`post`, `RequestBuilder::send`, `Response::bytes`/`text`/`json`, `Request::bytes`/`text`/`json`, `Server::bind`/`serve`, `Router::handle` are all `async fn`); handlers take `Request` by value and return `Future<Output = Response>` (supporting `async \|req\| {}` and `\|req\| async move {}`) | Networking is async-only |
+| TLS | `reqwest` uses `native-tls` or `rustls` (TLS 1.2 and 1.3) | HTTPS uses `std::tls` (TLS 1.3 and 1.2); `ClientBuilder::add_root_certificate`, `tls_built_in_root_certs`, `danger_accept_invalid_certs`, and `danger_accept_invalid_hostnames` match `reqwest`; certificate type is `crypto::x509::Certificate` (re-exported as `http::Certificate`) | — |
+| `HeaderMap` | Typed `HeaderName` keys and `HeaderValue` values | String keys and values: `get` returns `Option<&str>`, `get_all` returns `Vec<&str>`; names are case-insensitive, stored lowercase, preserving multiple values in insertion order | Simplicity |
+| `Request<T>` / `Response<T>` | Generic over body type | Non-generic; body is `Body` (`Vec<u8>` or `Pin<Box<dyn AsyncRead + Send>>`); incoming bodies stream asynchronously from the connection | Simplicity |
+| `Method` | `Method::GET` constants, etc. | Same (internally `Cow<'static, str>`, zero-allocation for standard methods; `Clone` rather than `Copy`) | — |
+| Reading responses | `reqwest` `text()` / `bytes()` / `json()` | Same (async, takes `self` by value); `json::<T>()` uses `std::json` (`T: DeserializeOwned`) | — |
+| Building server responses | `tiny_http` `Response::from_string`, etc. | `Response::from_string`, `from_html`, `from_json(&x)`, `from_body`, `error(status, msg)` (like Go's `http.Error`), `redirect`; builder-style modifiers `with_status`, `with_header`, `with_body` | `text`/`json` are already reader methods |
+| `http::get` / `http::post` | `reqwest` constructs a new `Client` each call | Shares a default `Client` (like Go's `DefaultClient`) for connection reuse | Avoids leaking open connections per call |
+| Retrying on reused connections | Retries if request not yet written (`hyper`) | Retries only replayable requests: idempotent methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) or requests with `Idempotency-Key`, when the body can be resent (like Go's `shouldRetryRequest`); never retries on timeout | `POST` may already have been processed by the server |
+| Client timeouts | `reqwest` `timeout` covers the full request (connect through reading body) | Same (like Go's `Client.Timeout`): single deadline covering connect, TLS handshake, request write, response headers, body read, and redirects for both HTTP/1.1 and HTTP/2; closes the connection on HTTP/1.1 or resets the stream on HTTP/2. `RequestBuilder::timeout` overrides the client timeout; `connect_timeout` covers TCP connect and TLS handshake | — |
+| Server timeouts | Go `ReadTimeout`, `WriteTimeout`, `IdleTimeout` | `Server::read_timeout` (deadline from request start — first line for subsequent requests on a keep-alive connection — through reading headers and body; slow writes do not extend it), `write_timeout` (from end of request headers through writing response, including handler time; both also cover TLS handshake), and `idle_timeout` match Go; read timeouts close the connection without a response; does not apply to HTTP/2 streams | — |
+| Handler panics | Go server recovers panics and closes only that connection | Same (catches panics both synchronously and after `.await` resumption; closes the connection on HTTP/1.1, resets the stream with `INTERNAL_ERROR` on HTTP/2) | — |
+| `Content-Type` | Go sniffs with `DetectContentType` | Defaults to `text/plain; charset=utf-8` when a body is present without a `Content-Type` header | Simplicity |
+| Unread request bodies | Go drains up to 256 KiB before reusing the connection | Same | — |
+| Routing | Go 1.22 `ServeMux` patterns | Supports `[METHOD ][HOST]/path`, `{name}`, `{name...}`, `{$}`, trailing `/` subtrees, 404/405 (with `Allow`), and 301 trailing-slash redirects for subtree roots; no path-cleaning (`//`, `..`) redirects; conflict detection checks exact pattern duplicates only | Simplicity |
+| HTTP/2 | Auto-negotiated in both `reqwest` and Go | Same as Go: ALPN negotiates `h2` over TLS; cleartext requires `Protocols::set_unencrypted_http2(true)` on the server (Go 1.24 `http.Protocols`) and `http2_prior_knowledge()` on the client (`reqwest` naming); `http1_only()` disables it; no server push, priority, trailers (dropped on receipt), or `Upgrade: h2c` (removed in RFC 9113) | — |
+| Proxies, cookie jar, compression | Present in `reqwest` | Omitted | Not needed yet |
 
-### std::tls（API 照 native-tls / tokio-native-tls，实现照 Go 的 crypto/tls）
+### `std::tls` (API from `native-tls` / `tokio-native-tls`, implementation modeled on Go's `crypto/tls`)
 
-| 项目 | native-tls | navi | 原因 |
+| Item | `native-tls` | Fero | Rationale |
 |---|---|---|---|
-| 实现 | 调系统的 TLS 库（OpenSSL、Secure Transport、SChannel） | 纯 navi 实现（同 Go），证书验证用 `crypto::x509`（macOS、Windows 上是系统的验证器） | 用户选择照 Go 自己实现 |
-| 版本 | 系统支持的都行 | TLS 1.3 和 1.2 的客户端和服务端（同 Go 的默认）：1.2 是 ECDHE 加 AES-GCM、ChaCha20-Poly1305 或 AES-CBC-SHA；不支持重协商，不支持 1.1 及更早 | 同 Go |
-| `connect` / `accept` | 同步返回 `Result<TlsStream<S>, HandshakeError<S>>` | 只有异步：`async fn connect/accept` over `S: AsyncRead + AsyncWrite + Unpin`，返回 `Result<TlsStream<S>, Error>`；`TlsStream<S>` 实现 `AsyncRead` + `AsyncWrite` | 网络只有异步 |
-| `Certificate` | `native_tls::Certificate` | 就是 `crypto::x509::Certificate` | 不需要两个类型 |
-| `Identity`、`TlsAcceptor` | `Identity::from_pkcs8`、`from_pkcs12` | `Identity::from_pkcs8`（私钥也可以是 PKCS#1、SEC 1 的 PEM）、`from_parts`；没有 PKCS#12；`TlsAcceptorBuilder::alpn_protocols` 是新增的（同 Go 的 NextProtos） | 不需要 PKCS#12 |
-| 客户端证书 | `TlsConnectorBuilder::identity`；服务端没有 | 客户端同 native-tls；服务端照 Go：`TlsAcceptorBuilder::client_auth(ClientAuth::…)`（Go 的五种 ClientAuthType）和 `add_client_ca`，`TlsStream::peer_certificate` 取客户端证书 | native-tls 服务端不支持 |
-| 会话恢复、0-RTT | 有（由平台决定） | 同 Go：服务端默认发 ticket（会话状态用每个 `TlsAcceptor` 随机的密钥 AES-GCM 加密，7 天有效，带客户端证书）；客户端默认不缓存，`TlsConnectorBuilder::session_cache(n)` 开启（Go 的 ClientSessionCache，按服务器名的 LRU，同一个 connector 的克隆共享）；`TlsStream::did_resume()`（Go 的 DidResume）。TLS 1.3 用 PSK 加 (EC)DHE，TLS 1.2 用 RFC 5077 的 session ticket（客户端只在开了缓存时发这个扩展）；没有 0-RTT，也没有 TLS 1.2 的会话 ID 缓存（同 Go） | 0-RTT 不做（同 Go 的默认） |
-| 没有 close_notify 就断开 | 视实现而定 | 记录边界上的断开当作数据结束（同 Go） | 很多服务器这样关连接 |
+| Implementation | Calls platform TLS libraries (OpenSSL, Secure Transport, SChannel) | Pure Fero implementation (like Go), using `crypto::x509` for certificate verification (delegating to system verifiers on macOS and Windows) | Self-contained, portable TLS stack |
+| Protocol versions | Whatever the OS library supports | TLS 1.3 and 1.2 client and server (matching Go defaults): TLS 1.2 supports ECDHE with AES-GCM, ChaCha20-Poly1305, or AES-CBC-SHA; no renegotiation; no TLS 1.1 or earlier | Matches Go |
+| `connect` / `accept` | Synchronous, returns `Result<TlsStream<S>, HandshakeError<S>>` | Async-only: `async fn connect/accept` over `S: AsyncRead + AsyncWrite + Unpin`, returning `Result<TlsStream<S>, Error>`; `TlsStream<S>` implements `AsyncRead + AsyncWrite` | Networking is async-only |
+| `Certificate` | `native_tls::Certificate` | Type alias for `crypto::x509::Certificate` | Avoids duplicate certificate types |
+| `Identity`, `TlsAcceptor` | `Identity::from_pkcs8`, `from_pkcs12` | `Identity::from_pkcs8` (also accepts PKCS#1 and SEC 1 PEM private keys), `from_parts`; no PKCS#12; adds `TlsAcceptorBuilder::alpn_protocols` (like Go's `NextProtos`) | PKCS#12 not needed |
+| Client certificates | `TlsConnectorBuilder::identity`; unsupported on server | Client matches `native-tls`; server follows Go with `TlsAcceptorBuilder::client_auth(ClientAuth::...)` (Go's five `ClientAuthType` modes), `add_client_ca`, and `TlsStream::peer_certificate` | `native-tls` lacks server-side client auth |
+| Session resumption, 0-RTT | Platform-dependent | Matches Go: server issues tickets by default (encrypted with a per-`TlsAcceptor` random AES-GCM key, 7-day lifetime, including client cert); client disables caching by default, enabled via `TlsConnectorBuilder::session_cache(n)` (per-server-name LRU shared across clones of a connector); `TlsStream::did_resume()` (Go's `DidResume`). TLS 1.3 uses PSK with (EC)DHE; TLS 1.2 uses RFC 5077 session tickets (sent only when caching is enabled); no 0-RTT and no TLS 1.2 session ID cache | Matches Go defaults |
+| EOF without `close_notify` | Implementation-defined | EOF on a record boundary is treated as clean end-of-stream (like Go) | Many servers close connections this way |
 
-### std::regex（regex crate）
+### `std::regex` (`regex` crate)
 
-语法和语义同 regex crate（RE2：不支持反向引用和环视，匹配时间与输入长度成线性）。Unicode 表来自 Go 的 unicode 包（Unicode 15.0），由 `tools/genregex` 生成。
+Syntax and semantics match the `regex` crate (RE2-style: no backreferences or lookaround, linear-time matching in input length). Unicode tables (Unicode 15.0) are generated by `tools/genregex`.
 
-| 项目 | regex crate | navi | 原因 |
+| Item | `regex` crate | Fero | Rationale |
 |---|---|---|---|
-| 用闭包计算替换文本 | `replace_all(text, \|caps\| ...)`（`Replacer` 对 `FnMut` 实现） | `replace_all_with(text, \|caps\| ...)`（还有 `replace_with`、`replacen_with`）；`Replacer` 只对 `&str`、`String`、`&String`、`Cow<str>`、`NoExpand` 实现 | 对闭包的通用 impl 会和 `&str` 等的重叠（同 `str` 的模式） |
-| `&caps[i]`、`&caps["name"]` | `Index`，组不存在时 panic | `caps.at(i)`（组没参与匹配时是 `""`）；按名字用 `caps.name("n")` | 不能对返回 `str` 的 `Index` 做重载 |
-| `Match::range` | `Range<usize>` | 相同 | — |
-| `regex::bytes`、`Regex::captures_read`、`CaptureLocations`、`RegexSet` 的 `matches_read_at` | 有 | 没有 | 暂不需要 |
-| `\p{..}` | 全部 Unicode 属性 | 一般类别、文字（script）和 `Alphabetic`、`White_Space`、`Lowercase`、`Uppercase` 等少数属性 | 表的大小 |
-| 大小写折叠 | 简单折叠（simple case folding） | 相同 | — |
-| 性能 | 惰性 DFA、字面量优化 | 字面量前缀和首字节跳跃，之后是 Pike VM（求分组时短匹配用有界回溯）；没有 DFA，Pike VM 路径比 Go 的 regexp 慢一个数量级（navi 还不做内联） | 先保证正确 |
+| Closure-based replacement | `replace_all(text, \|caps\| ...)` (`Replacer` implemented for `FnMut`) | `replace_all_with(text, \|caps\| ...)` (plus `replace_with`, `replacen_with`); `Replacer` is implemented only for `&str`, `String`, `&String`, `Cow<str>`, and `NoExpand` | A blanket closure impl would overlap with `&str`, etc. |
+| `&caps[i]`, `&caps["name"]` | `Index`, panics if group did not match | `caps.at(i)` (returns `""` if unmatched); `caps.name("n")` for named groups | Cannot overload `Index` returning `str` |
+| `Match::range` | `Range<usize>` | Same | — |
+| `regex::bytes`, `Regex::captures_read`, `CaptureLocations`, `RegexSet::matches_read_at` | Present | Omitted | Not needed yet |
+| `\p{..}` | Full Unicode property set | General categories, scripts, and core properties (`Alphabetic`, `White_Space`, `Lowercase`, `Uppercase`, etc.) | Table size |
+| Case folding | Simple case folding | Same | — |
+| Performance | Lazy DFA and literal optimizations | Literal prefix and first-byte skip, followed by Pike VM (bounded backtracking for short capture matches); no DFA yet | Correctness first |
 
-### std::rand（rand crate 0.9）
+### `std::rand` (`rand` crate 0.9)
 
-同一个种子得到的值和 rand 0.9 相同（`StdRng` 是 ChaCha12，`SmallRng` 是 Xoshiro256++；`random_range`、`Uniform`、`shuffle`、`choose`、`WeightedIndex` 等的抽取方式都照 0.9），已经用 crate 核对过。0.8 的名字（`thread_rng`、`gen`、`gen_range`、`gen_bool`）保留为别名。
+Produces identical outputs to `rand` 0.9 for the same seed (`StdRng` uses ChaCha12, `SmallRng` uses Xoshiro256++; `random_range`, `Uniform`, `shuffle`, `choose`, `WeightedIndex`, etc. match 0.9 algorithms), verified against the crate. `rand` 0.8 names (`thread_rng`, `gen`, `gen_range`, `gen_bool`) are kept as aliases.
 
-| 项目 | rand | navi | 原因 |
+| Item | `rand` | Fero | Rationale |
 |---|---|---|---|
-| `OsRng` 的来源 | `getrandom` crate | macOS `getentropy`；Linux/Android `getrandom` 系统调用（不可用时读 `/dev/urandom`）；Windows `rand_s` | — |
-| `StandardUniform` 的元组 | 最多 12 个元素 | 最多 6 个 | 先做常用的 |
-| `IteratorRandom::choose`、`choose_multiple`，`IndexedRandom::choose_multiple` | 有 | 有，分布相同，但抽取顺序和 crate 不同（同一个种子的结果不同） | 简化 |
-| `rand::distr` 的其他分布（`Slice`、`WeightedAliasIndex`、rand_distr 里的正态分布等） | 有 | 没有 | 暂不需要 |
+| `OsRng` entropy source | `getrandom` crate | `getentropy` on macOS; `getrandom` syscall on Linux/Android (falling back to `/dev/urandom`); `rand_s` on Windows | — |
+| `StandardUniform` tuples | Up to 12 elements | Up to 6 elements | Covers common cases |
+| `IteratorRandom::choose`, `choose_multiple`, `IndexedRandom::choose_multiple` | Present | Present with identical distributions, but different draw order (outputs differ for the same seed) | Simplicity |
+| Other `rand::distr` / `rand_distr` distributions (`Slice`, `WeightedAliasIndex`, normal, etc.) | Present | Omitted | Not needed yet |
 
-### std::chrono（chrono crate 0.4）
+### `std::chrono` (`chrono` crate 0.4)
 
-格式化、解析、RFC 3339/2822、日历和 `TimeDelta` 的结果和 chrono 0.4.44 相同（用同一个程序对比过，包括 `TZ` 设为几个不同时区时的 `Local`）。
+Formatting, parsing, RFC 3339/2822, calendar arithmetic, and `TimeDelta` match `chrono` 0.4.44 (cross-checked with identical test programs, including `Local` across multiple `TZ` values).
 
-| 项目 | chrono | navi | 原因 |
+| Item | `chrono` | Fero | Rationale |
 |---|---|---|---|
-| `Local` | 读 tz 数据库（Unix）或 Win32 API | 用 C 库的 `localtime_r`（Windows：`_localtime64_s`），同样遵守 `TZ` | 不自带时区数据库 |
-| `Local` 的 `Ambiguous` | 文档说是 `(earliest, latest)`，0.4.44 在 Unix 上实际按偏移量从小到大排（较晚的在前） | 按文档：较早的在前 | 照文档的语义 |
-| `format` 的返回值 | `DelayedFormat<StrftimeItems>` | `DelayedFormat<'a>`（不带类型参数，借用格式串）；格式串在显示时解析，不合法时 `to_string` panic（同 chrono） | 简化 |
-| `StrftimeItems`、`Parsed` 的逐字段 setter、`format::Locale`、`serde` 支持、`chrono-tz` | 有 | 没有（`Parsed` 只有 `to_*` 方法） | 暂不需要 |
-| `NaiveDate::from_ymd` 等会 panic 的旧接口（0.4 已弃用） | 有 | 只有 `_opt` 版本 | 照新接口 |
+| `Local` | Reads tzdb on Unix or Win32 APIs | Uses libc `localtime_r` (Windows: `_localtime64_s`), respecting `TZ` | No bundled tzdb |
+| `Local` `Ambiguous` ordering | Documented as `(earliest, latest)`, though 0.4.44 sorts by offset ascending on Unix | Follows the documented `(earliest, latest)` order | Matches documented semantics |
+| `format` return type | `DelayedFormat<StrftimeItems>` | `DelayedFormat<'a>` (non-generic, borrows format string); parsed on display and panics on invalid format in `to_string` (same as `chrono`) | Simplicity |
+| `StrftimeItems`, per-field setters on `Parsed`, `format::Locale`, `serde` support, `chrono-tz` | Present | Omitted (`Parsed` exposes `to_*` methods only) | Not needed yet |
+| Deprecated panicking constructors (`NaiveDate::from_ymd`, etc.) | Present (deprecated in 0.4) | Only `_opt` variants are provided | Follows modern API |
 
-### std::base64、std::hex、std::crypto、std::hash::{crc32, adler32}
+### `std::base64`, `std::hex`, `std::crypto`, `std::hash::{crc32, adler32}`
 
-API 照 base64 0.22（`Engine`）、hex、RustCrypto（`Digest`、`Mac`、`Hmac<D>`）、crc32fast 和 adler32 crate。
+APIs follow `base64` 0.22 (`Engine`), `hex`, RustCrypto (`Digest`, `Mac`, `Hmac<D>`), `crc32fast`, and `adler32`.
 
-| 项目 | crate | navi | 原因 |
+| Item | Reference crate | Fero | Rationale |
 |---|---|---|---|
-| `Digest::finalize` | 返回定长的 `GenericArray` | 返回 `Vec<u8>` | 没有 const 泛型数组输出 |
-| `Hmac<D>` | `Hmac<Sha256>` 等 | 相同；`Mac` trait 的 `finalize` 返回 `Vec<u8>`（crate 是 `CtOutput`，比较时恒定时间），比较请用 `verify_slice` 或 `crypto::subtle::constant_time_eq` | 简化 |
-| 哈希器写入 | `Digest::update`、`io::Write` | 相同（都实现 `io::Write`，可以 `io::copy` 进去） | — |
-| base64 的引擎 | `GeneralPurpose`、`GeneralPurposeConfig`、`alphabet`、`read`/`write` 包装器 | 同 base64：`engine::GeneralPurpose::new(&alphabet, config)`、`general_purpose` 里的预设引擎和配置、`alphabet` 的预设字母表和 `Alphabet::new`；没有 `read`/`write` 包装器（`EncoderWriter`、`DecoderReader`） | 暂不需要 |
-| crc32 的 `Hasher::new_with_initial` | 有 | 有；没有 SIMD 加速 | — |
-| AEAD（`aead`、`aes`、`aes-gcm`、`chacha20poly1305`、`hkdf` crate） | 密钥、nonce、标签是定长数组（`GenericArray`），`encrypt_in_place_detached` 返回 `Tag` | `crypto::aead`、`crypto::aes`、`crypto::aes_gcm`、`crypto::chacha20poly1305`、`crypto::hkdf`，用 `&[u8]`，长度不对返回错误；`encrypt_in_place_detached` 返回 `Vec<u8>` 的标签 | 没有定长数组输出 |
-| SHA-256 的实现 | sha2 crate 有 CPU 指令时用指令 | 相同：arm64 的 SHA2 指令、x86 的 SHA 扩展（`.s` 汇编，同 Go）；M4 上约 2.8 GB/s（软件约 0.16 GB/s）；`NAVI_DEBUG=noaes` 也让它走软件 | — |
-| AES、AES-GCM 的实现 | 有 CPU 指令时用指令，否则软件 | 相同：arm64 的 AES/PMULL、x86 的 AES-NI/PCLMULQDQ 用 `.s` 汇编（docs/asm.md），计数器模式和 GHASH 都在汇编里；两种架构上都同 Go 一遍完成（八块一组：计数器模式八块交错过各轮，GHASH 用 H 到 H^8 合并八块、只约简一次，和下一组的 AES 交错在同一个循环里），M4 上 AES-128-GCM 约 9.4 GB/s（同 Go）；软件路径的 GHASH 是恒定时间的（BearSSL ctmul64），AES 查表；`NAVI_DEBUG=noaes` 强制走软件 | — |
-| ChaCha20-Poly1305 | 有 SIMD 汇编 | 同 Go：arm64 上 ChaCha20 用 NEON 一次算四块（照 Go 的 chacha_arm64.s），amd64 上用 SSE2 一次一块；Poly1305 用 64 位分量（照 Go），两个架构上的分块循环是汇编；其他架构是纯软件。M4 上约 1.3 GB/s（Go 1.25 GB/s） | |
-| X25519（`x25519-dalek`） | `StaticSecret`、`PublicKey`、`SharedSecret`、`x25519` | `crypto::x25519`，相同；恒定时间（51 位分肢，蒙哥马利阶梯） | — |
-| Ed25519（`ed25519-dalek`） | `SigningKey`、`VerifyingKey`、`Signature`，`sign`、`verify`（`Signer`/`Verifier` trait） | `crypto::ed25519`：同名类型，`sign`、`verify` 是固有方法（没有 `signature` crate 的 trait）；验签照 Go 的 crypto/ed25519（S 必须小于 L，接受非规范的 A、R 编码），`verify_strict` 同 `verify`；没有 Ed25519ph/ctx。M4 上签名约 38 µs、验签约 59 µs（Go 14 / 28 µs） | 先求正确，再追速度 |
-| P-256、P-384（`p256`、`p384` crate） | `ecdsa::{VerifyingKey, SigningKey, Signature}`、`ecdh` | `crypto::p256`、`crypto::p384`：签名和验签（`SigningKey`、`VerifyingKey`、DER 或定长的 `Signature`，签名的 nonce 用系统随机数）和 ECDH（`ecdh::{EphemeralSecret, PublicKey, SharedSecret}`）；每条曲线由 `tools/gennistec.py` 生成专用代码（同 Go 的 nistec：定长数组的域和标量运算；点用 Go 的 P-256 汇编里的 Jacobian 公式，带符号 5 位窗口常数时间查表，基点用仿射倍数表加混合加法），P-256 的域运算和查表在 arm64、amd64 上是汇编（同 Go，`tools/genp256asm.py` 生成），M4 上 P-256 ECDH 约 44 µs、签名约 21 µs、验签约 61 µs，P-384 验签约 0.3 ms（Go 27 / 16 / 36 µs、0.33 ms）| TLS 客户端只需要验签和密钥交换 |
-| RSA（`rsa` crate） | `RsaPublicKey`、`RsaPrivateKey`，`verify` / `sign`（`Pkcs1v15Sign`、`Pss`），加解密 | `crypto::rsa`：验签和签名（`RsaPrivateKey::from_pkcs1_der` / `from_pkcs8_der`，私钥运算是恒定时间的定长窗口，有 PKCS#1 的 CRT 值时用 CRT；蒙哥马利乘法照 Go 的 bigmod，核心的 z += x·y 在 arm64、amd64 上是汇编，原地计算不分配；M4 上 2048 位签名约 1.0 ms、验签约 31 µs，Go 约 0.73 ms、22 µs），没有加解密；`Pss::new_with_any_salt` 同 Go 的 `PSSSaltLengthAuto` | TLS 只需要签名和验签 |
-| PEM（`pem` crate） | `parse`、`parse_many`、`encode`、`Pem` | `std::pem`，相同；不保留 RFC 1421 的头部（读的时候跳过） | 用不到 |
-| X.509（Go 的 crypto/x509；Rust 没有对应的常用 crate） | `Certificate`、`CertPool`、`VerifyOptions`、`Verify`、`VerifyHostname`、`SystemCertPool` | `crypto::x509`：解析（`Certificate::from_der` / `from_pem`）和验证链，行为和错误信息与 Go 1.26 一致（40 个用例逐字对照）；字段改成方法，时间是 Unix 秒；签名支持 RSA（PKCS#1 v1.5、PSS）、ECDSA P-256/P-384 和 Ed25519（公钥、PKCS#8 私钥照 RFC 8410）；不检查证书策略；名称约束只检查 DNS 名和 IP，带邮箱或 URI 约束且证书有这类名字时验证失败；系统根证书同 Go：macOS 用 Security.framework 的 SecTrustEvaluateWithError，Windows 用 CryptoAPI 的 CertGetCertificateChain（这两个平台的吊销检查和策略由系统做），其他平台读 CA 文件，不做吊销检查。`crypto::der` 是读 DER 的游标（同 Go 的 cryptobyte） | 只做 TLS 客户端需要的部分 |
+| `Digest::finalize` | Returns fixed-size `GenericArray` | Returns `Vec<u8>` | No const-generic array output |
+| `Hmac<D>` | `Hmac<Sha256>`, etc. | Same; `Mac::finalize` returns `Vec<u8>` (crate returns constant-time `CtOutput`); use `verify_slice` or `crypto::subtle::constant_time_eq` to compare | Simplicity |
+| Hasher writing | `Digest::update`, `io::Write` | Same (implements `io::Write`, usable with `io::copy`) | — |
+| `base64` engines | `GeneralPurpose`, `GeneralPurposeConfig`, `alphabet`, `read`/`write` wrappers | Same `engine::GeneralPurpose::new(&alphabet, config)`, presets under `general_purpose`, and `alphabet` presets + `Alphabet::new`; no `EncoderWriter`/`DecoderReader` wrappers | Not needed yet |
+| `crc32::Hasher::new_with_initial` | Present | Present; no SIMD acceleration | — |
+| AEAD (`aead`, `aes`, `aes-gcm`, `chacha20poly1305`, `hkdf`) | Keys, nonces, and tags are `GenericArray`; `encrypt_in_place_detached` returns `Tag` | `crypto::aead`, `crypto::aes`, `crypto::aes_gcm`, `crypto::chacha20poly1305`, `crypto::hkdf` take `&[u8]` and return an error on invalid length; `encrypt_in_place_detached` returns `Vec<u8>` | No fixed-size array outputs |
+| SHA-256 implementation | Uses CPU instructions when available (`sha2`) | Same: arm64 SHA2 and x86 SHA extensions in `.s` assembly; ~2.8 GB/s on Apple M4 (~0.16 GB/s software); `FERO_DEBUG=noaes` forces software | — |
+| AES / AES-GCM implementation | Uses CPU instructions when available, software fallback | Same: arm64 AES/PMULL and x86 AES-NI/PCLMULQDQ in `.s` assembly (see [asm.md](../asm.md)), single-pass stitched 8-block CTR + 8-way GHASH (~9.4 GB/s for AES-128-GCM on Apple M4); software fallback uses constant-time GHASH (BearSSL `ctmul64`) and table-based AES; `FERO_DEBUG=noaes` forces software | — |
+| ChaCha20-Poly1305 | SIMD assembly | arm64 NEON 4-block ChaCha20, amd64 SSE2 1-block ChaCha20; 64-bit-limb Poly1305 block loop in assembly on arm64/amd64; software fallback elsewhere (~1.3 GB/s on Apple M4) | — |
+| X25519 (`x25519-dalek`) | `StaticSecret`, `PublicKey`, `SharedSecret`, `x25519` | `crypto::x25519`, identical API; constant-time 51-bit-limb Montgomery ladder | — |
+| Ed25519 (`ed25519-dalek`) | `SigningKey`, `VerifyingKey`, `Signature`, `Signer`/`Verifier` traits | `crypto::ed25519` with the same types and inherent `sign`/`verify` methods (no `signature` crate traits); verification follows Go's `crypto/ed25519` (`S < L`, accepts non-canonical `A`/`R`), `verify_strict` matches `verify`; no Ed25519ph/ctx | Correctness first |
+| P-256, P-384 (`p256`, `p384`) | `ecdsa::{VerifyingKey, SigningKey, Signature}`, `ecdh` | `crypto::p256` and `crypto::p384`: ECDSA signing/verification (DER or fixed-width `Signature`, OS-random nonces) and ECDH (`ecdh::{EphemeralSecret, PublicKey, SharedSecret}`); specialized code generated by `tools/gennistec.py` with arm64/amd64 P-256 field/table assembly from `tools/genp256asm.py` | Covers TLS signing, verification, and key exchange |
+| RSA (`rsa` crate) | `RsaPublicKey`, `RsaPrivateKey`, `verify`/`sign` (`Pkcs1v15Sign`, `Pss`), encryption/decryption | `crypto::rsa`: signing and verification (`RsaPrivateKey::from_pkcs1_der` / `from_pkcs8_der`, constant-time fixed-window exponentiation with CRT when present, Montgomery multiplication with arm64/amd64 assembly inner loop); no RSA encryption/decryption; `Pss::new_with_any_salt` matches Go's `PSSSaltLengthAuto` | TLS requires signing and verification only |
+| PEM (`pem` crate) | `parse`, `parse_many`, `encode`, `Pem` | `std::pem`, same API; RFC 1421 headers are skipped on parse and not retained | Not needed |
+| X.509 (modeled on Go's `crypto/x509`) | `Certificate`, `CertPool`, `VerifyOptions`, `Verify`, `VerifyHostname`, `SystemCertPool` | `crypto::x509`: parsing (`Certificate::from_der` / `from_pem`) and chain verification matching Go 1.26 behavior and error messages; fields exposed as methods, timestamps in Unix seconds; supports RSA (PKCS#1 v1.5, PSS), ECDSA P-256/P-384, and Ed25519 (RFC 8410); skips certificate policies; checks DNS and IP name constraints (rejecting email/URI constraints when matching SANs exist); system root verification uses `SecTrustEvaluateWithError` on macOS, `CertGetCertificateChain` on Windows, and CA bundle files elsewhere. Includes `crypto::der` DER cursor | Covers TLS verification needs |
 
-### std::compress（flate2 crate）
+### `std::compress` (`flate2` crate)
 
-DEFLATE、zlib、gzip 都是 std 自己实现的（没有用 miniz 或 zlib）：编码是哈希链 LZ77（4 级以上惰性匹配）加动态 Huffman，压缩率和 zlib 相当；解码支持全部块类型。已经和 Python 的 zlib/gzip、系统的 gzip 互相验证过。
+DEFLATE, zlib, and gzip are implemented in pure Fero (no `miniz` or `zlib` dependency): encoding uses hash-chain LZ77 (lazy matching at level 4+) with dynamic Huffman coding achieving compression ratios comparable to `zlib`, and decoding supports all block types. Cross-verified against Python `zlib`/`gzip` and system `gzip`.
 
-| 项目 | flate2 | navi | 原因 |
+| Item | `flate2` | Fero | Rationale |
 |---|---|---|---|
-| `write::*Decoder` | 边写边解压 | 写入的数据先缓存，`try_finish`/`finish` 时一次解压写出 | 解码器是"拉"输入的 |
-| `bufread::*`、`Decompress`/`Compress` 底层接口、`GzHeader` 的 `mtime_as_datetime`、zlib 预设字典 | 有 | 没有 | 暂不需要 |
-| 写入编码器的 `flush` | 同步刷新（sync flush） | 相同 | — |
-| 性能 | miniz/zlib（C） | 约为 C 实现的十分之一到二十分之一（navi 还不内联） | — |
+| `write::*Decoder` | Decompresses incrementally on write | Buffers written bytes and decompresses on `try_finish`/`finish` | Pull-based decoder |
+| `bufread::*`, low-level `Decompress`/`Compress`, `GzHeader::mtime_as_datetime`, zlib preset dictionaries | Present | Omitted | Not needed yet |
+| Encoder `flush` | Sync flush | Same | — |
+| Performance | C (`miniz`/`zlib`) | Roughly 10x–20x slower than C (Fero does not yet inline) | — |
 
-### std::log（log crate 加 env_logger）
+### `std::log` (`log` + `env_logger`)
 
-| 项目 | log / env_logger | navi | 原因 |
+| Item | `log` / `env_logger` | Fero | Rationale |
 |---|---|---|---|
-| `error!`、`info!` 等 | 宏；级别关闭时参数不求值 | 函数 `log::error(msg)` 等，参数是 `impl Display`；模板字符串是惰性的 `fmt::Arguments`，级别关闭时不格式化，但 `${}` 里的表达式照常求值 | 没有宏 |
-| 指定 target | `info!(target: "net", ...)` | `log::log_target("net", Level::Info, msg)` | 没有宏 |
-| 默认 target | 模块路径 `module_path!()` | 相同：调用处的模块路径（日志函数是 `#[track_caller]`，编译器把模块路径记在调用位置里） | 没有宏 |
-| 环境变量 | `RUST_LOG` | `NAVI_LOG`（语法相同：`info`、`net=debug,warn`） | — |
-| 颜色、`WriteStyle` | 有 | 接受但不输出颜色 | 简化 |
-| `kv`（结构化字段） | 有 | 没有 | 暂不需要 |
+| `log!`, `error!`, `warn!`, `info!`, `debug!`, `trace!`, `log_enabled!` | Macros (lazy argument evaluation when disabled) | Both module-scoped `macro_rules!` (matching Rust `log` macros, including `target: "..."` and skipping argument evaluation when disabled) and underlying `#[track_caller]` functions (`log::error`, `log::info`, `log::log_target`, `log::log_enabled`, etc.) taking `impl Display` | Rust-compatible macros plus ergonomic function API |
+| Default target | `module_path!()` | Same: derived from the caller's source location via `#[track_caller]` | — |
+| Environment variable | `RUST_LOG` | `FERO_LOG` (same filter syntax: `info`, `net=debug,warn`) | Fero naming |
+| Colors, `WriteStyle` | Supported | Accepted in API, no ANSI colors emitted | Simplicity |
+| `kv` (structured fields) | Present | Omitted | Not needed yet |
 
-### std::build（navi 新增：构建信息）
+### `std::build` (Fero addition: build metadata)
 
-| 项目 | Rust / Go | navi | 原因 |
+| Item | Rust / Go | Fero | Rationale |
 |---|---|---|---|
-| 包的元数据 | `env!("CARGO_PKG_NAME")`、`env!("CARGO_PKG_VERSION")`、`env!("CARGO_PKG_DESCRIPTION")`、`env!("CARGO_PKG_AUTHORS")`（以 `:` 连接）、`LICENSE`、`REPOSITORY`、`HOMEPAGE` | `std::build::package_name()`、`package_version()`、`package_description()`、`package_authors()`（以 `, ` 连接）、`package_license()`、`package_repository()`、`package_homepage()`，编译时就是常量，来自调用所在 crate 的 `navi.toml` | 没有宏；函数比环境变量名直接 |
-| 构建时从外面传值 | Rust：`option_env!("X")` 读环境变量；Go：`-ldflags "-X main.x=..."` | `navi build --var x=...`，`std::build::var("x") -> Option<&str>`（名字是字面量） | 构建依赖什么写在命令行上，不悄悄依赖环境；源码里出现 `std::build` 的 crate 才把 `--var` 算进缓存的键 |
+| Package metadata | `env!("CARGO_PKG_NAME")`, `CARGO_PKG_VERSION`, `CARGO_PKG_DESCRIPTION`, `CARGO_PKG_AUTHORS` (`:`-joined), `LICENSE`, `REPOSITORY`, `HOMEPAGE` | `std::build::package_name()`, `package_version()`, `package_description()`, `package_authors()` (`, `-joined), `package_license()`, `package_repository()`, `package_homepage()` — compile-time constants from the calling crate's `fero.toml` | Direct typed functions instead of env-var names |
+| External build variables | Rust `option_env!("X")`; Go `-ldflags "-X main.x=..."` | `fero build --var x=...`, read via `std::build::var("x") -> Option<&str>` (literal key) | Build inputs are explicit on the CLI instead of ambient env vars; only crates referencing `std::build` include `--var` in cache keys |
 
-### std::cli（clap 4 的 builder API 和 derive）
+### `std::cli` (`clap` 4 builder API and derive)
 
-帮助、版本和错误的文本（包括相似参数提示、`--` 提示、错误里的用法行）和 clap 4.6 逐字相同，已经用同样的程序对比过。
+Help text, version output, and error diagnostics (including similar-argument suggestions, `--` hints, and usage lines) match `clap` 4.6 verbatim, cross-checked with identical programs.
 
-| 项目 | clap | navi | 原因 |
+| Item | `clap` | Fero | Rationale |
 |---|---|---|---|
-| derive API | `#[derive(Parser, Args, Subcommand, ValueEnum)]` | 相同（`std::cli` 里的派生宏，生成 builder 代码）：字段类型决定行为（`bool` 开关、`Option` 可省、`Vec` 多个、其余必填）、`///` 注释作帮助、`#[command(...)]`、`#[arg(...)]`、`#[value(name)]`；`#[command(version)]`、`#[command(about)]`、`#[command(author)]` 不写值时取包的（`std::build`，同 clap 从 Cargo 取），没写 `name` 时用包名；`ValueEnum` 同时生成 `FromStr` 和 `Display`（`get_one` 用 `FromStr` 取值）；每个取值的字段按其类型生成解析器 `ValueParser::of::<T>()`（同 clap 的 `value_parser!(T)`，不看类型名的文字），解析命令行时就报 `FromStr` 的错误 | — |
-| `value_parser!(T)`、`value_parser!(u16).range(..)`、`["a", "b"]` | 宏和多种 `IntoResettable` | `ValueParser::of::<T>()`（或函数 `value_parser::<T>()`，`T: FromStr`，`T::Err: Display`；解析失败的消息是 `FromStr` 的错误，8/16/32 位整数同 clap 报 `300 is not in 0..=255`）、`i64_range(lo, hi)`、`u64_range`、`possible(&[..])`、`i64()`、`u64()`、`f64()`、`bool()`、`string()` | 没有宏 |
-| `get_one::<T>` | 返回 `Option<&T>`，值在解析时按 value_parser 转换；类型不符时 panic | 返回 `Option<T>`：解析命令行时 value_parser 已检查过值（包括环境变量和默认值），取值时用 `T` 的 `FromStr` 从字符串转换；转换不了即定义与取值不符，panic（`try_get_one` 返回错误） | 没有 `Any`，不能存类型擦除的值 |
-| `get_many::<T>` | `ValuesRef<T>` | `vec::IntoIter<T>` | 同上 |
-| 颜色、自动换行到终端宽度、`long_help` 与 `help` 两种格式 | 有 | 不输出颜色、不按宽度换行；`render_long_help` 同 `render_help` | 简化 |
-| 负数作为值（`allow_negative_numbers`）、`ArgGroup`、`Command::mut_arg`、补全脚本 | 有 | 没有 | 暂不需要 |
+| Derive API | `#[derive(Parser, Args, Subcommand, ValueEnum)]` | Same (derive macros in `std::cli` generating builder code): field types determine behavior (`bool` flag, `Option` optional, `Vec` multi-value, others required), `///` doc comments become help text, `#[command(...)]`, `#[arg(...)]`, `#[value(name)]`; `#[command(version)]`/`about`/`author` without values pull from `std::build`, defaulting `name` to package name; `ValueEnum` also generates `FromStr` and `Display`; each value field generates `ValueParser::of::<T>()` so `FromStr` errors are reported during CLI parsing | — |
+| `value_parser!(T)`, `value_parser!(u16).range(..)`, `["a", "b"]` | Macros and `IntoResettable` impls | `ValueParser::of::<T>()` (or `value_parser::<T>()`, `T: FromStr`, `T::Err: Display`; 8/16/32-bit integers report ranges like `300 is not in 0..=255`), `i64_range(lo, hi)`, `u64_range`, `possible(&[..])`, `i64()`, `u64()`, `f64()`, `bool()`, `string()` | Direct functions instead of macros |
+| `get_one::<T>` | Returns `Option<&T>`, parsed upfront into type-erased storage; panics on type mismatch | Returns `Option<T>`: `value_parser` validates values (including env vars and defaults) during CLI parsing, and `get_one` converts from string via `T::FromStr`, panicking on mismatch (`try_get_one` returns `Result`) | No `Any` type-erased storage |
+| `get_many::<T>` | `ValuesRef<T>` | `vec::IntoIter<T>` | Same as above |
+| Colors, terminal-width wrapping, `long_help` vs `help` | Present | No ANSI colors, no width wrapping; `render_long_help` matches `render_help` | Simplicity |
+| `allow_negative_numbers`, `ArgGroup`, `Command::mut_arg`, shell completions | Present | Omitted | Not needed yet |
 
-### std::csv（csv crate）
+### `std::csv` (`csv` crate)
 
-读写的结果和错误信息与 csv 1.4 相同（用同一个程序对比过），下面几处除外。
+Parsing, writing, and error messages match `csv` 1.4 (cross-checked with identical programs), with the exceptions below.
 
-| 项目 | csv crate | navi | 原因 |
+| Item | `csv` crate | Fero | Rationale |
 |---|---|---|---|
-| `Position` 的 `line`、`byte` | 由 csv-core 的状态机得出：`\r\n` 的 `\n` 算在下一条记录的开头，引号字段里的换行不计行数 | 记录第一个字节的偏移和它所在的行 | 照记录的真实位置 |
-| `deserialize`、`serialize` | serde | 通过 `std::serde`（支持完整 `'de` 零拷贝反序列化与 `DeserializeOwned`），和 csv crate 相同：结构体按表头名对应字段（没有表头时按位置），元组、数组、`Vec` 按位置；`Option` 字段空字符串是 `None` | 相同 |
-| `write_record` 结束只用 `write_field` 写出的记录 | `write_record(None::<&[u8]>)` | 传一个空迭代器（如空 `Vec`） | 写法差异 |
-| `Reader::seek`、`csv::invalid_option` 等 | 有 | 没有 | 暂不需要 |
+| `Position` `line` and `byte` | Derived from `csv-core` state machine (`\n` of `\r\n` counted on next record; newlines inside quoted fields not counted) | Records the offset of the record's first byte and its true starting line | Matches actual record position |
+| `deserialize` / `serialize` | `serde` | Via `std::serde` (full `'de` zero-copy deserialization and `DeserializeOwned`), matching `csv`: structs match by header name (or position without headers), tuples/arrays/`Vec` by position, empty string maps to `None` for `Option` | Same |
+| Ending a record written via `write_field` | `write_record(None::<&[u8]>)` | Pass an empty iterator (e.g. an empty `Vec`) | API ergonomics |
+| `Reader::seek`, `csv::invalid_option`, etc. | Present | Omitted | Not needed yet |

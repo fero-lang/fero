@@ -1,4 +1,4 @@
-// crypto/nat.navi's #[asm] functions for arm64.
+// crypto/nat.fr's #[asm] functions for arm64.
 
 // mont_mul(t, a, b, m, n, m0inv, out): Go's montgomeryMul in one
 // function (t, 2n + 1 words, zeroed here): for each limb b[i], t[i..] +=

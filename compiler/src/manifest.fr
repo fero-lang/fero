@@ -1,0 +1,576 @@
+//! fero.toml, as Cargo.toml:
+//!
+//!     [package]
+//!     name = "app"
+//!     version = "1.2.0"           (std::build::package_version())
+//!     description = "Does things" (std::build::package_description())
+//!     authors = ["A <a@x.org>"]   (and license, repository, homepage)
+//!
+//!     [dependencies]
+//!     foo = { path = "../foo" }
+//!     bar = { git = "https://github.com/x/bar", tag = "v1.2.0" }
+//!     baz = { workspace = true }
+//!
+//!     [dev-dependencies]          (only for its tests: docs/packages.md)
+//!     check = { path = "../check" }
+//!
+//!     [workspace]
+//!     members = ["app", "crates/*"]
+//!     exclude = ["crates/old"]
+//!
+//!     [workspace.dependencies]
+//!     baz = { path = "crates/baz" }
+//!
+//!     [fmt]
+//!     comment_width = 100
+//!
+//! A directory with [package] is a package (its library src/lib.fr, its
+//! programs src/main.fr and src/bin's: project::Member); one with
+//! [workspace] is the root of a workspace (and a package too if it also
+//! has [package]).
+
+use crate::{
+    arena::{Mut, Ref, alloc},
+    toml::{self, Table, Value},
+    util,
+};
+
+/// A dependency as a manifest declares it.
+pub struct Dep {
+    /// The name the crate uses (the key).
+    pub alias: String,
+    pub path: String,
+    pub git: String,
+    pub tag: String,
+    pub rev: String,
+    /// { workspace = true }: as the workspace's [workspace.dependencies].
+    pub workspace: bool,
+}
+
+pub struct Workspace {
+    pub members: Vec<String>,
+    pub exclude: Vec<String>,
+    /// default-members: what a command at the root without -p takes (all
+    /// members if none).
+    pub default_members: Vec<String>,
+    /// [workspace.dependencies] (paths relative to the workspace root).
+    pub deps: Vec<Ref<Dep>>,
+    /// [workspace.package]: what members' [package] keys written
+    /// KEY.workspace = true take; the keys given.
+    pub package: PackageInfo,
+    pub package_keys: Vec<String>,
+}
+
+/// A package's version, description, authors, license, repository and
+/// homepage ("" and none if not given): what std::build gives its crates.
+#[derive(Clone)]
+pub struct PackageInfo {
+    pub version: String,
+    pub description: String,
+    pub authors: Vec<String>,
+    pub license: String,
+    pub repository: String,
+    pub homepage: String,
+}
+
+pub fn empty_info() -> PackageInfo {
+    PackageInfo {
+        version: String::new(),
+        description: String::new(),
+        authors: Vec::new(),
+        license: String::new(),
+        repository: String::new(),
+        homepage: String::new(),
+    }
+}
+
+// The keys of [package] a workspace may give (not name).
+const INFO_KEYS: [&'static str; 6] = [
+    "version",
+    "description",
+    "authors",
+    "license",
+    "repository",
+    "homepage",
+];
+
+impl PackageInfo {
+    // Sets key to v (a string, or the authors' array) from table at at.
+    fn set(&mut self, key: &str, v: &Value, at: &str, table: &str) -> Result<(), String> {
+        if key == "authors" {
+            match v {
+                Value::Array(xs) => {
+                    for x in xs.iter() {
+                        match x {
+                            Value::Str(s) => self.authors.push(s.clone()),
+                            v => {
+                                return Err(
+                                    format!("{}: [{}] authors are strings, not {}", at, table, toml::kind(v)),
+                                );
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                v => {
+                    return Err(
+                        format!("{}: [{}] authors must be an array of strings, not {}", at, table, toml::kind(v)),
+                    );
+                }
+            }
+        }
+        let s = match v {
+            Value::Str(s) => s.clone(),
+            v => {
+                return Err(
+                    format!("{}: [{}] {} must be a string, not {}", at, table, key, toml::kind(v)),
+                );
+            }
+        };
+        match key {
+            "version" => self.version = s,
+            "description" => self.description = s,
+            "license" => self.license = s,
+            "repository" => self.repository = s,
+            _ => self.homepage = s,
+        }
+        Ok(())
+    }
+
+    /// Key taken from w.
+    pub fn take(&mut self, key: &str, w: &PackageInfo) {
+        match key {
+            "version" => self.version = w.version.clone(),
+            "description" => self.description = w.description.clone(),
+            "authors" => self.authors = w.authors.clone(),
+            "license" => self.license = w.license.clone(),
+            "repository" => self.repository = w.repository.clone(),
+            _ => self.homepage = w.homepage.clone(),
+        }
+    }
+}
+
+pub struct Manifest {
+    /// The fero.toml and its directory.
+    pub file: String,
+    pub dir: String,
+    /// [package] name (empty: no [package]).
+    pub name: String,
+    /// [package] version, description, authors, license, repository and
+    /// homepage as written; those written KEY.workspace = true (inherits)
+    /// are the workspace's ([workspace.package]: project::Member::info).
+    pub info: PackageInfo,
+    pub inherits: Vec<String>,
+    pub deps: Vec<Ref<Dep>>,
+    /// [dev-dependencies]: what its tests (unit tests, tests/, doctests,
+    /// benchmarks) use besides deps; nothing else reads or fetches them.
+    pub dev_deps: Vec<Ref<Dep>>,
+    /// [build-dependencies]: what its build script (build.fr) uses
+    /// besides std (crate::buildscript).
+    pub build_deps: Vec<Ref<Dep>>,
+    pub workspace: Option<Ref<Workspace>>,
+    /// [fmt] comment_width (0: not set).
+    pub comment_width: usize,
+    /// [profile] panic = "abort": a panic ends the process where it
+    /// happens instead of unwinding (ownership semantics; Cargo's).
+    pub panic_abort: bool,
+}
+
+/// The manifest of the crate or workspace in dir (None: no fero.toml).
+pub fn load(dir: &str) -> Result<Option<Ref<Manifest>>, String> {
+    let file = util::path_join(dir, "fero.toml");
+    let text = match std::fs::read_to_string(file.as_str()) {
+        Ok(t) => t,
+        Err(_) => return Ok(None),
+    };
+    // A changed manifest is a different build (see cache::lookup).
+    crate::cache::note(file.as_str(), &text);
+    match parse(text.as_str(), file.as_str(), dir) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Parses the text of the fero.toml file in dir.
+pub fn parse(text: &str, file: &str, dir: &str) -> Result<Ref<Manifest>, String> {
+    let t = match toml::parse(text) {
+        Ok(t) => t,
+        Err(e) => return Err(format!("{}: {}", file, e)),
+    };
+    let mut m = Manifest {
+        file: file.to_string(),
+        dir: dir.to_string(),
+        name: String::new(),
+        info: empty_info(),
+        inherits: Vec::new(),
+        deps: Vec::new(),
+        dev_deps: Vec::new(),
+        build_deps: Vec::new(),
+        workspace: None,
+        comment_width: 0,
+        panic_abort: false,
+    };
+    for k in t.keys().iter() {
+        let at = format!("{}:{}", file, t.line(k.as_str()));
+        match k.as_str() {
+            "package" => {
+                let p = table_at(t.r(), "package", at.as_str())?;
+                match p.get("name") {
+                    Some(Value::Str(s)) => m.name = s.clone(),
+                    Some(v) => {
+                        return Err(
+                            format!("{}: [package] name must be a string, not {}", at, toml::kind(v)),
+                        );
+                    }
+                    None => return Err(format!("{}: [package] needs a name", at)),
+                }
+                if !valid_name(m.name.as_str()) {
+                    return Err(
+                        format!("{}: package name {}: letters, digits, _ and - only, not starting with a digit", at, util::quote(m.name.as_str())),
+                    );
+                }
+                for key in INFO_KEYS.iter() {
+                    match p.get(*key) {
+                        // (KEY.workspace = true: the workspace's.)
+                        Some(Value::Table(t)) => match t.get("workspace") {
+                            Some(Value::Bool(true)) if t.keys().len() == 1 => {
+                                m.inherits.push(key.to_string())
+                            }
+                            _ => {
+                                return Err(
+                                    format!("{}: [package] {} is a value or {{ workspace = true }}", at, *key),
+                                );
+                            }
+                        },
+                        Some(v) => m.info.set(*key, v, at.as_str(), "package")?,
+                        None => {}
+                    }
+                }
+                if let Some(Value::Table(_)) = p.get("name") {
+                    return Err(format!("{}: [package] name cannot come from the workspace", at));
+                }
+            }
+            "dependencies" => {
+                m.deps = deps(
+                    table_at(t.r(), "dependencies", at.as_str())?.r(),
+                    file,
+                    true,
+                )?
+            }
+            "dev-dependencies" => {
+                m.dev_deps = deps(
+                    table_at(t.r(), "dev-dependencies", at.as_str())?.r(),
+                    file,
+                    true,
+                )?
+            }
+            "build-dependencies" => {
+                m.build_deps = deps(
+                    table_at(t.r(), "build-dependencies", at.as_str())?.r(),
+                    file,
+                    true,
+                )?
+            }
+            "workspace" => {
+                let w = table_at(t.r(), "workspace", at.as_str())?;
+                let mut ws = Workspace {
+                    members: Vec::new(),
+                    exclude: Vec::new(),
+                    default_members: Vec::new(),
+                    deps: Vec::new(),
+                    package: empty_info(),
+                    package_keys: Vec::new(),
+                };
+                for wk in w.keys().iter() {
+                    let wat = format!("{}:{}", file, w.line(wk.as_str()));
+                    match wk.as_str() {
+                        "members" => {
+                            ws.members =
+                                strings(w.get("members").unwrap(), "members", wat.as_str())?
+                        }
+                        "exclude" => {
+                            ws.exclude =
+                                strings(w.get("exclude").unwrap(), "exclude", wat.as_str())?
+                        }
+                        "default-members" => {
+                            ws.default_members = strings(
+                                w.get("default-members").unwrap(),
+                                "default-members",
+                                wat.as_str(),
+                            )?
+                        }
+                        "dependencies" => {
+                            ws.deps = deps(
+                                table_at(w.r(), "dependencies", wat.as_str())?.r(),
+                                file,
+                                false,
+                            )?
+                        }
+                        "package" => {
+                            let wp = table_at(w.r(), "package", wat.as_str())?;
+                            for pk in wp.keys().iter() {
+                                let pat = format!("{}:{}", file, wp.line(pk.as_str()));
+                                if !INFO_KEYS.contains(&pk.as_str()) {
+                                    return Err(
+                                        format!("{}: unknown key {} in [workspace.package] ({})", pat, pk, INFO_KEYS.join(", ")),
+                                    );
+                                }
+                                ws.package.set(
+                                    pk.as_str(),
+                                    wp.get(pk.as_str()).unwrap(),
+                                    pat.as_str(),
+                                    "workspace.package",
+                                )?;
+                                ws.package_keys.push(pk.clone());
+                            }
+                        }
+                        other => {
+                            return Err(
+                                format!("{}: unknown key {} in [workspace] (members, exclude, default-members, dependencies, package)", wat, other),
+                            );
+                        }
+                    }
+                }
+                m.workspace = Some(alloc(ws));
+            }
+            "fmt" => {
+                let f = table_at(t.r(), "fmt", at.as_str())?;
+                match f.get("comment_width") {
+                    Some(Value::Int(n)) if *n > 0 => m.comment_width = *n as usize,
+                    Some(_) => {
+                        return Err(
+                            format!("{}:{}: [fmt] comment_width must be a positive integer", file, f.line("comment_width")),
+                        );
+                    }
+                    None => {}
+                }
+            }
+            "profile" => {
+                let f = table_at(t.r(), "profile", at.as_str())?;
+                match f.get("panic") {
+                    Some(Value::Str(s)) if s == "abort" => m.panic_abort = true,
+                    Some(Value::Str(s)) if s == "unwind" => m.panic_abort = false,
+                    Some(_) => {
+                        return Err(
+                            format!("{}:{}: [profile] panic is \"unwind\" or \"abort\"", file, f.line("panic")),
+                        );
+                    }
+                    None => {}
+                }
+            }
+            other => {
+                return Err(
+                    format!("{}: unknown table [{}] (package, dependencies, dev-dependencies, build-dependencies, workspace, fmt, profile)", at, other),
+                );
+            }
+        }
+    }
+    Ok(alloc(m))
+}
+
+// A package name as Cargo allows it.
+pub fn valid_name(s: &str) -> bool {
+    if s.len() == 0 || s.as_bytes()[0].is_ascii_digit() {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn table_at(t: &Table, key: &str, at: &str) -> Result<Mut<Table>, String> {
+    match t.get(key) {
+        Some(Value::Table(x)) => Ok(*x),
+        Some(v) => Err(format!("{}: {} must be a table, not {}", at, key, toml::kind(v))),
+        None => Err(format!("{}: no {}", at, key)),
+    }
+}
+
+fn strings(v: &Value, key: &str, at: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    match v {
+        Value::Array(a) => {
+            for x in a.iter() {
+                match x {
+                    Value::Str(s) => out.push(s.clone()),
+                    _ => return Err(format!("{}: {} must be an array of strings", at, key)),
+                }
+            }
+        }
+        _ => return Err(format!("{}: {} must be an array of strings", at, key)),
+    }
+    Ok(out)
+}
+
+// A [dependencies] table (in_package: { workspace = true } is allowed).
+fn deps(t: &Table, file: &str, in_package: bool) -> Result<Vec<Ref<Dep>>, String> {
+    let mut out: Vec<Ref<Dep>> = Vec::new();
+    for alias in t.keys().iter() {
+        let at = format!("{}:{}: dependency {}", file, t.line(alias.as_str()), alias);
+        let spec = match t.get(alias.as_str()).unwrap() {
+            Value::Table(x) => *x,
+            Value::Str(_) => {
+                return Err(
+                    format!("{}: versions from a registry are not supported; use {{ path = \"...\" }} or {{ git = \"...\", tag = \"...\" }}", at),
+                );
+            }
+            _ => {
+                return Err(
+                    format!("{}: expected {{ path = \"...\" }} or {{ git = \"...\", tag = \"...\" }}", at),
+                );
+            }
+        };
+        let mut d = Dep {
+            alias: alias.clone(),
+            path: String::new(),
+            git: String::new(),
+            tag: String::new(),
+            rev: String::new(),
+            workspace: false,
+        };
+        for k in spec.keys().iter() {
+            let v = spec.get(k.as_str()).unwrap();
+            if k == "workspace" {
+                match v {
+                    Value::Bool(true) if in_package => d.workspace = true,
+                    Value::Bool(_) if in_package => {
+                        return Err(format!("{}: workspace must be true", at));
+                    }
+                    _ => {
+                        return Err(
+                            format!("{}: unknown key workspace (path, git, tag or rev)", at),
+                        );
+                    }
+                }
+                continue;
+            }
+            let s = match v {
+                Value::Str(s) => s.clone(),
+                _ => return Err(format!("{}: {} must be a string", at, k)),
+            };
+            match k.as_str() {
+                "path" => d.path = s,
+                "git" => d.git = s,
+                "tag" => d.tag = s,
+                "rev" => d.rev = s,
+                other => {
+                    return Err(
+                        format!("{}: unknown key {} (path, git, tag or rev{})", at, other, if in_package { ", or workspace" } else { "" }),
+                    );
+                }
+            }
+        }
+        if d.workspace {
+            if d.path.len() > 0 || d.git.len() > 0 || d.tag.len() > 0 || d.rev.len() > 0 {
+                return Err(
+                    format!("{}: {{ workspace = true }} takes everything from [workspace.dependencies]", at),
+                );
+            }
+        } else {
+            if (d.path.len() > 0) == (d.git.len() > 0) {
+                return Err(format!("{}: needs path or git (one of them)", at));
+            }
+            if d.path.len() > 0 && (d.tag.len() > 0 || d.rev.len() > 0) {
+                return Err(format!("{}: tag and rev go with git", at));
+            }
+            if d.tag.len() > 0 && d.rev.len() > 0 {
+                return Err(format!("{}: tag or rev, not both", at));
+            }
+        }
+        out.push(alloc(d));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_dependencies_and_workspace() {
+        let m = parse(
+            r#"
+[package]
+name = "my-app"
+
+[dependencies]
+foo = { path = "../foo" }
+bar = { git = "https://x/bar", tag = "v1.0.0" }
+baz = { workspace = true }
+
+[dev-dependencies]
+check = { path = "../check" }
+baz = { workspace = true }
+
+[workspace]
+members = ["crates/*"]
+exclude = ["crates/old"]
+
+[workspace.dependencies]
+baz = { path = "crates/baz" }
+
+[fmt]
+comment_width = 100
+"#,
+            "w/fero.toml",
+            "w",
+        )
+        .unwrap();
+        assert_eq!(m.name.as_str(), "my-app");
+        assert_eq!(m.deps.len(), 3);
+        assert_eq!(m.deps[1].tag.as_str(), "v1.0.0");
+        assert!(m.deps[2].workspace);
+        assert_eq!(m.dev_deps.len(), 2);
+        assert_eq!(m.dev_deps[0].path.as_str(), "../check");
+        assert!(m.dev_deps[1].workspace);
+        let w = m.workspace.unwrap();
+        assert_eq!(w.members.clone(), vec!["crates/*".to_string()]);
+        assert_eq!(w.deps[0].path.as_str(), "crates/baz");
+        assert_eq!(m.comment_width, 100);
+    }
+
+    #[test]
+    fn errors() {
+        let e = |s: &str| parse(s, "fero.toml", ".").err().unwrap();
+        assert_eq!(e("[package]\nversion = \"1\"\n"), "fero.toml:1: [package] needs a name");
+        assert_eq!(e("[package]\nname = \"1x\"\n"), "fero.toml:1: package name \"1x\": letters, digits, _ and - only, not starting with a digit");
+        assert_eq!(e("[dependencies]\nfoo = \"1.0\"\n"), "fero.toml:2: dependency foo: versions from a registry are not supported; use { path = \"...\" } or { git = \"...\", tag = \"...\" }");
+        assert_eq!(e("[dependencies]\nfoo = { path = \"a\", tag = \"v1\" }\n"), "fero.toml:2: dependency foo: tag and rev go with git");
+        assert_eq!(e("[workspace.dependencies]\nfoo = { workspace = true }\n"), "fero.toml:2: dependency foo: unknown key workspace (path, git, tag or rev)");
+        assert_eq!(e("[profiles]\nx = 1\n"), "fero.toml:1: unknown table [profiles] (package, dependencies, dev-dependencies, build-dependencies, workspace, fmt, profile)");
+        assert_eq!(e("[package\n"), "fero.toml: line 1: expected ]");
+        assert_eq!(e("[package]\nname = \"a\"\nversion = { workspace = false }\n"), "fero.toml:1: [package] version is a value or { workspace = true }");
+        assert_eq!(e("[workspace.package]\nname = \"a\"\n"), "fero.toml:2: unknown key name in [workspace.package] (version, description, authors, license, repository, homepage)");
+    }
+
+    #[test]
+    fn workspace_package_and_default_members() {
+        let m = parse(
+            r#"
+[package]
+name = "app"
+version.workspace = true
+authors = { workspace = true }
+license = "MIT"
+
+[workspace]
+members = ["crates/*"]
+default-members = ["crates/a"]
+
+[workspace.package]
+version = "2.1.0"
+authors = ["A", "B"]
+"#,
+            "w/fero.toml",
+            "w",
+        )
+        .unwrap();
+        assert_eq!(m.inherits.clone(), vec!["version".to_string(), "authors".to_string()]);
+        assert_eq!(m.info.license.as_str(), "MIT");
+        assert_eq!(m.info.version.as_str(), "");
+        let w = m.workspace.unwrap();
+        assert_eq!(w.default_members.clone(), vec!["crates/a".to_string()]);
+        assert_eq!(w.package.version.as_str(), "2.1.0");
+        assert_eq!(w.package.authors.len(), 2);
+        assert_eq!(w.package_keys.clone(), vec!["version".to_string(), "authors".to_string()]);
+    }
+}

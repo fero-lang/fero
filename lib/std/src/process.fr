@@ -1,0 +1,904 @@
+//! Processes, as Rust's std::process: this process's exit, abort and id,
+//! and what main returns; child processes as tokio::process (asynchronous
+//! only: docs/async.md): Command, Child, its piped streams, ExitStatus,
+//! Output.
+
+/// Ends the process with an exit code (no destructors run).
+pub fn exit(code: i32) -> ! {
+    // (Stdout's buffer goes out: Rust's cleanup.)
+    crate::io::flush_stdout();
+    crate::sys::exit(code)
+}
+
+/// Ends the process abnormally.
+pub fn abort() -> ! {
+    crate::sys::abort()
+}
+
+/// This process's id.
+pub fn id() -> u32 {
+    crate::sys::getpid()
+}
+
+/// A process's exit status, what main's result reports.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExitCode(u8);
+
+impl ExitCode {
+    /// Success (0).
+    pub const SUCCESS: ExitCode = ExitCode(0);
+    /// Failure (1).
+    pub const FAILURE: ExitCode = ExitCode(1);
+}
+
+impl crate::convert::From<u8> for ExitCode {
+    fn from(c: u8) -> ExitCode {
+        ExitCode(c)
+    }
+}
+
+/// What main may return: its exit status (Rust's Termination).
+pub trait Termination {
+    fn report(self) -> ExitCode;
+}
+
+impl Termination for () {
+    fn report(self) -> ExitCode {
+        ExitCode::SUCCESS
+    }
+}
+
+impl Termination for ExitCode {
+    fn report(self) -> ExitCode {
+        self
+    }
+}
+
+impl<T: Termination, E: crate::fmt::Debug> Termination for crate::result::Result<T, E> {
+    fn report(self) -> ExitCode {
+        match self {
+            crate::result::Result::Ok(v) => v.report(),
+            crate::result::Result::Err(e) => {
+                crate::io::eprintln!("Error: {:?}", e);
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+// The exit status of a report.
+pub(crate) fn code(c: ExitCode) -> i32 {
+    c.0 as i32
+}
+
+// --- Child processes (asynchronous only, as tokio::process: docs/async.md) ---
+
+use crate::{
+    ffi::{OsStr, OsString},
+    future::{Future, poll_fn},
+    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    option::Option::{self, None, Some},
+    path::{Path, PathBuf},
+    pin::Pin,
+    result::Result::{Err, Ok},
+    string::String,
+    sync::Arc,
+    task::{Context, JoinHandle, Poll},
+    vec::Vec,
+};
+
+/// How a child ended: its exit code, or (Unix) the signal that killed it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExitStatus {
+    // (Unix: the wait status; Windows: the exit code.)
+    pub(crate) raw: i32,
+}
+
+impl ExitStatus {
+    /// Whether it exited with 0.
+    pub fn success(&self) -> bool {
+        self.code() == Some(0)
+    }
+
+    /// Its exit code (none if a signal killed it).
+    #[cfg(not(target_os = "windows"))]
+    pub fn code(&self) -> Option<i32> {
+        if self.raw & 0x7f == 0 {
+            Some((self.raw >> 8) & 0xff)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn code(&self) -> Option<i32> {
+        Some(self.raw)
+    }
+
+    /// The signal that killed it (Unix's ExitStatusExt).
+    #[cfg(not(target_os = "windows"))]
+    pub fn signal(&self) -> Option<i32> {
+        let s = self.raw & 0x7f;
+        if s != 0 && s != 0x7f { Some(s) } else { None }
+    }
+}
+
+impl crate::fmt::Display for ExitStatus {
+    // (As Rust's: "exit status: 3", "signal: 9 (SIGKILL)"; Windows "exit
+    // code: 3".)
+    #[cfg(not(target_os = "windows"))]
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        if let Some(c) = self.code() {
+            return f.write_fmt(crate::format_args!("exit status: {}", c));
+        }
+        let s = self.raw & 0x7f;
+        let core = if self.raw & 0x80 != 0 {
+            " (core dumped)"
+        } else {
+            ""
+        };
+        match signal_name(s) {
+            Some(n) => f.write_fmt(crate::format_args!("signal: {} ({}){}", s, n, core)),
+            None => f.write_fmt(crate::format_args!("signal: {}{}", s, core)),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        if (self.raw as u32) & 0x8000_0000 != 0 {
+            f.write_fmt(crate::format_args!("exit code: {:#x}", self.raw as u32))
+        } else {
+            f.write_fmt(crate::format_args!("exit code: {}", self.raw))
+        }
+    }
+}
+
+// A signal's name (the ones POSIX numbers alike, and the platform's).
+#[cfg(not(target_os = "windows"))]
+fn signal_name(s: i32) -> Option<&'static str> {
+    match s {
+        1 => Some("SIGHUP"),
+        2 => Some("SIGINT"),
+        3 => Some("SIGQUIT"),
+        4 => Some("SIGILL"),
+        5 => Some("SIGTRAP"),
+        6 => Some("SIGABRT"),
+        8 => Some("SIGFPE"),
+        9 => Some("SIGKILL"),
+        11 => Some("SIGSEGV"),
+        13 => Some("SIGPIPE"),
+        14 => Some("SIGALRM"),
+        15 => Some("SIGTERM"),
+        _ => platform_signal_name(s),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_signal_name(s: i32) -> Option<&'static str> {
+    match s {
+        10 => Some("SIGBUS"),
+        12 => Some("SIGSYS"),
+        30 => Some("SIGUSR1"),
+        31 => Some("SIGUSR2"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn platform_signal_name(s: i32) -> Option<&'static str> {
+    match s {
+        7 => Some("SIGBUS"),
+        10 => Some("SIGUSR1"),
+        12 => Some("SIGUSR2"),
+        31 => Some("SIGSYS"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "js")]
+fn platform_signal_name(_s: i32) -> Option<&'static str> {
+    None
+}
+
+/// A finished child's status and what it wrote.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// What a child's standard stream is: this process's, nothing, a pipe, or
+/// another child's piped stream (ChildStdout::try_into, as tokio's).
+pub struct Stdio {
+    kind: u8,
+    fd: Option<crate::sys::FileDesc>,
+}
+
+const INHERIT: u8 = 0;
+const NULL: u8 = 1;
+const PIPED: u8 = 2;
+const GIVEN: u8 = 3;
+
+impl Stdio {
+    pub fn inherit() -> Stdio {
+        Stdio {
+            kind: INHERIT,
+            fd: None,
+        }
+    }
+
+    pub fn null() -> Stdio {
+        Stdio {
+            kind: NULL,
+            fd: None,
+        }
+    }
+
+    pub fn piped() -> Stdio {
+        Stdio {
+            kind: PIPED,
+            fd: None,
+        }
+    }
+
+    fn given(fd: crate::sys::FileDesc) -> Stdio {
+        Stdio {
+            kind: GIVEN,
+            fd: Some(fd),
+        }
+    }
+}
+
+impl crate::fmt::Debug for Stdio {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str(match self.kind {
+            INHERIT => "Inherit",
+            NULL => "Null",
+            PIPED => "MakePipe",
+            _ => "Fd(..)",
+        })
+    }
+}
+
+impl crate::convert::From<crate::fs::File> for Stdio {
+    fn from(f: crate::fs::File) -> Stdio {
+        Stdio::given(f.into_fd())
+    }
+}
+
+impl crate::convert::TryFrom<ChildStdin> for Stdio {
+    type Error = io::Error;
+
+    fn try_from(s: ChildStdin) -> io::Result<Stdio> {
+        Ok(Stdio::given(s.p.into_fd()?))
+    }
+}
+
+impl crate::convert::TryFrom<ChildStdout> for Stdio {
+    type Error = io::Error;
+
+    fn try_from(s: ChildStdout) -> io::Result<Stdio> {
+        Ok(Stdio::given(s.p.into_fd()?))
+    }
+}
+
+impl crate::convert::TryFrom<ChildStderr> for Stdio {
+    type Error = io::Error;
+
+    fn try_from(s: ChildStderr) -> io::Result<Stdio> {
+        Ok(Stdio::given(s.p.into_fd()?))
+    }
+}
+
+/// A process to start: its program, arguments, environment, directory and
+/// standard streams.
+#[derive(Debug)]
+pub struct Command {
+    program: OsString,
+    pub(crate) args: Vec<OsString>,
+    clear_env: bool,
+    // (Set: Some; removed: None.)
+    env: Vec<(OsString, Option<OsString>)>,
+    cwd: Option<PathBuf>,
+    stdio: [Option<u8>; 3],
+    // (Another child's streams given: GIVEN.)
+    given: [Option<crate::sys::FileDesc>; 3],
+    kill_on_drop: bool,
+    // Windows (os::windows::process::CommandExt): CreateProcessW's
+    // creation flags, and which arguments go into the command line as they
+    // are (raw_arg; the others are quoted as the C runtime parses them).
+    pub(crate) creation_flags: u32,
+    pub(crate) raw: Vec<bool>,
+}
+
+impl Command {
+    pub fn new<S: crate::convert::AsRef<OsStr>>(program: S) -> Command {
+        Command {
+            program: program.as_ref().to_os_string(),
+            args: Vec::new(),
+            clear_env: false,
+            env: Vec::new(),
+            cwd: None,
+            stdio: [None, None, None],
+            given: [None, None, None],
+            kill_on_drop: false,
+            creation_flags: 0,
+            raw: Vec::new(),
+        }
+    }
+
+    pub fn arg<S: crate::convert::AsRef<OsStr>>(&mut self, arg: S) -> &mut Command {
+        self.args.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    pub fn args<I: crate::iter::IntoIterator<Item = S>, S: crate::convert::AsRef<OsStr>>(
+        &mut self,
+        args: I,
+    ) -> &mut Command {
+        for a in args {
+            self.args.push(a.as_ref().to_os_string());
+        }
+        self
+    }
+
+    pub fn env<K: crate::convert::AsRef<OsStr>, V: crate::convert::AsRef<OsStr>>(
+        &mut self,
+        key: K,
+        val: V,
+    ) -> &mut Command {
+        self.env.push((
+            key.as_ref().to_os_string(),
+            Some(val.as_ref().to_os_string()),
+        ));
+        self
+    }
+
+    pub fn envs<
+        I: crate::iter::IntoIterator<Item = (K, V)>,
+        K: crate::convert::AsRef<OsStr>,
+        V: crate::convert::AsRef<OsStr>,
+    >(
+        &mut self,
+        vars: I,
+    ) -> &mut Command {
+        for (k, v) in vars {
+            self.env(k, v);
+        }
+        self
+    }
+
+    pub fn env_remove<K: crate::convert::AsRef<OsStr>>(&mut self, key: K) -> &mut Command {
+        self.env.push((key.as_ref().to_os_string(), None));
+        self
+    }
+
+    pub fn env_clear(&mut self) -> &mut Command {
+        self.clear_env = true;
+        self.env.clear();
+        self
+    }
+
+    pub fn current_dir<P: crate::convert::AsRef<Path>>(&mut self, dir: P) -> &mut Command {
+        self.cwd = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    pub fn stdin(&mut self, s: Stdio) -> &mut Command {
+        self.stdio[0] = Some(s.kind);
+        self.given[0] = s.fd;
+        self
+    }
+
+    pub fn stdout(&mut self, s: Stdio) -> &mut Command {
+        self.stdio[1] = Some(s.kind);
+        self.given[1] = s.fd;
+        self
+    }
+
+    pub fn stderr(&mut self, s: Stdio) -> &mut Command {
+        self.stdio[2] = Some(s.kind);
+        self.given[2] = s.fd;
+        self
+    }
+
+    /// Whether dropping the Child kills it (if it still runs), as tokio's.
+    pub fn kill_on_drop(&mut self, on: bool) -> &mut Command {
+        self.kill_on_drop = on;
+        self
+    }
+
+    pub fn get_program(&self) -> &OsStr {
+        &self.program
+    }
+
+    // The environment the child gets: NAME=value.
+    fn env_list(&self) -> Vec<OsString> {
+        let mut vars: Vec<(OsString, OsString)> = Vec::new();
+        if !self.clear_env {
+            for (k, v) in crate::env::vars_os() {
+                vars.push((k, v));
+            }
+        }
+        for (k, v) in self.env.iter() {
+            vars.retain(|(n, _)| !crate::sys::env_name_eq(n, k));
+            if let Some(v) = v {
+                vars.push((k.clone(), v.clone()));
+            }
+        }
+        let mut out = Vec::new();
+        for (k, v) in vars {
+            let mut s = k;
+            s.push("=");
+            s.push(&v);
+            out.push(s);
+        }
+        out
+    }
+
+    // Starts the child, each stream as set, else dflt's.
+    fn spawn_with(&mut self, dflt: [u8; 3]) -> io::Result<Child> {
+        let mut kinds = [0u8; 3];
+        let mut fds = [-1i64; 3];
+        // (The child's ends, closed here once it has them; the parent's.)
+        let mut theirs: Vec<crate::sys::FileDesc> = Vec::new();
+        let mut ours: [Option<crate::sys::FileDesc>; 3] = [None, None, None];
+        for i in 0..3 {
+            let k = match self.stdio[i] {
+                Some(k) => k,
+                None => dflt[i],
+            };
+            if k == INHERIT {
+                kinds[i] = crate::sys::STDIO_INHERIT;
+            } else if k == NULL {
+                kinds[i] = crate::sys::STDIO_NULL;
+            } else if k == GIVEN {
+                kinds[i] = crate::sys::STDIO_FD;
+                fds[i] = match &self.given[i] {
+                    Some(fd) => fd.raw(),
+                    None => -1,
+                };
+            } else {
+                let (r, w) = crate::sys::pipe_pair()?;
+                let (child, parent) = if i == 0 { (r, w) } else { (w, r) };
+                kinds[i] = crate::sys::STDIO_FD;
+                fds[i] = child;
+                theirs.push(crate::sys::FileDesc::new(child));
+                ours[i] = Some(crate::sys::FileDesc::new(parent));
+            }
+        }
+        let mut argv: Vec<OsString> = Vec::new();
+        argv.push(self.program.clone());
+        for a in self.args.iter() {
+            argv.push(a.clone());
+        }
+        let env = self.env_list();
+        let cwd: Option<&OsStr> = match &self.cwd {
+            Some(p) => Some(p.as_os_str()),
+            None => None,
+        };
+        let (pid, handle) = self.sys_spawn(&argv, &env, cwd, &kinds, &fds)?;
+        drop(theirs);
+        let mut child = Child {
+            pid,
+            handle: Arc::new(ProcHandle(handle)),
+            status: None,
+            waiting: None,
+            kill_on_drop: self.kill_on_drop,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+        };
+        if let Some(fd) = ours[0].take() {
+            child.stdin = Some(ChildStdin { p: Pipe::new(fd)? });
+        }
+        if let Some(fd) = ours[1].take() {
+            child.stdout = Some(ChildStdout { p: Pipe::new(fd)? });
+        }
+        if let Some(fd) = ours[2].take() {
+            child.stderr = Some(ChildStderr { p: Pipe::new(fd)? });
+        }
+        Ok(child)
+    }
+
+    /// Starts it (the streams this process's unless set).
+    pub fn spawn(&mut self) -> io::Result<Child> {
+        self.spawn_with([INHERIT, INHERIT, INHERIT])
+    }
+
+    /// Runs it to its end (the streams this process's unless set).
+    pub async fn status(&mut self) -> io::Result<ExitStatus> {
+        let mut c = self.spawn_with([INHERIT, INHERIT, INHERIT])?;
+        c.wait().await
+    }
+
+    /// Runs it to its end, its output kept (stdin nothing, stdout and
+    /// stderr piped, unless set).
+    pub async fn output(&mut self) -> io::Result<Output> {
+        let c = self.spawn_with([NULL, PIPED, PIPED])?;
+        c.wait_with_output().await
+    }
+
+    #[cfg(target_os = "windows")]
+    fn sys_spawn(
+        &self,
+        argv: &[OsString],
+        env: &[OsString],
+        cwd: Option<&OsStr>,
+        kinds: &[u8],
+        fds: &[i64],
+    ) -> io::Result<(i64, i64)> {
+        // (raw marks args; argv has the program first.)
+        let mut raw: Vec<bool> = Vec::with_capacity(argv.len());
+        raw.push(false);
+        for i in 0..self.args.len() {
+            raw.push(i < self.raw.len() && self.raw[i]);
+        }
+        crate::sys::spawn_ext(
+            &self.program,
+            argv,
+            &raw,
+            self.creation_flags,
+            env,
+            cwd,
+            kinds,
+            fds,
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn sys_spawn(
+        &self,
+        argv: &[OsString],
+        env: &[OsString],
+        cwd: Option<&OsStr>,
+        kinds: &[u8],
+        fds: &[i64],
+    ) -> io::Result<(i64, i64)> {
+        crate::sys::spawn(&self.program, argv, env, cwd, kinds, fds)
+    }
+}
+
+// A process's handle (Windows), released once nothing waits with it.
+struct ProcHandle(i64);
+
+impl crate::ops::Drop for ProcHandle {
+    fn drop(&mut self) {
+        crate::sys::close_process(self.0);
+    }
+}
+
+/// A running (or ended) child process.
+#[derive(Debug)]
+pub struct Child {
+    pid: i64,
+    handle: Arc<ProcHandle>,
+    status: Option<ExitStatus>,
+    waiting: Option<JoinHandle<io::Result<Option<i32>>>>,
+    kill_on_drop: bool,
+    /// Its standard input, if piped (dropping it closes it).
+    pub stdin: Option<ChildStdin>,
+    /// Its standard output, if piped.
+    pub stdout: Option<ChildStdout>,
+    /// Its standard error, if piped.
+    pub stderr: Option<ChildStderr>,
+}
+
+impl crate::fmt::Debug for ProcHandle {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str("ProcHandle")
+    }
+}
+
+impl Child {
+    /// Its process id (None once it was waited for).
+    pub fn id(&self) -> Option<u32> {
+        if self.status.is_some() {
+            None
+        } else {
+            Some(self.pid as u32)
+        }
+    }
+
+    // wait's poll: a blocking wait on the blocking pool.
+    fn poll_wait(&mut self, cx: &mut Context) -> Poll<io::Result<ExitStatus>> {
+        if let Some(s) = self.status {
+            return Poll::Ready(Ok(s));
+        }
+        if self.waiting.is_none() {
+            let pid = self.pid;
+            let h = self.handle.clone();
+            self.waiting = Some(crate::task::spawn_blocking(move || {
+                crate::sys::wait(pid, h.0, true)
+            }));
+        }
+        let r = match Pin::new(self.waiting.as_mut().unwrap()).poll(cx) {
+            Poll::Ready(r) => r,
+            Poll::Pending => return Poll::Pending,
+        };
+        self.waiting = None;
+        match r {
+            Ok(Ok(Some(raw))) => {
+                let s = ExitStatus { raw };
+                self.status = Some(s);
+                Poll::Ready(Ok(s))
+            }
+            Ok(Ok(None)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Other,
+                "wait returned no status",
+            ))),
+            Ok(Err(e)) => Poll::Ready(Err(e)),
+            Err(e) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Other,
+                crate::format!("{}", e),
+            ))),
+        }
+    }
+
+    /// Waits for it to end (its stdin closed first, as tokio's).
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        drop(self.stdin.take());
+        poll_fn(|cx: &mut Context| self.poll_wait(cx)).await
+    }
+
+    /// Its status if it has ended, else None (no waiting).
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let Some(s) = self.status {
+            return Ok(Some(s));
+        }
+        if self.waiting.is_some() {
+            // (A wait goes on: ended if it ended.)
+            if !self.waiting.as_ref().unwrap().is_finished() {
+                return Ok(None);
+            }
+            let mut cx = Context::from_waker(crate::task::Waker::noop());
+            return match self.poll_wait(&mut cx) {
+                Poll::Ready(Ok(s)) => Ok(Some(s)),
+                Poll::Ready(Err(e)) => Err(e),
+                Poll::Pending => Ok(None),
+            };
+        }
+        match crate::sys::wait(self.pid, self.handle.0, false)? {
+            Some(raw) => {
+                let s = ExitStatus { raw };
+                self.status = Some(s);
+                Ok(Some(s))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Kills it (not waiting for it).
+    pub fn start_kill(&mut self) -> io::Result<()> {
+        if self.status.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid argument: can't kill an exited process",
+            ));
+        }
+        crate::sys::kill(self.pid, self.handle.0)
+    }
+
+    /// Kills it and waits for it.
+    pub async fn kill(&mut self) -> io::Result<()> {
+        self.start_kill()?;
+        self.wait().await?;
+        Ok(())
+    }
+
+    /// Waits for it, what it writes to its piped stdout and stderr kept.
+    pub async fn wait_with_output(mut self) -> io::Result<Output> {
+        drop(self.stdin.take());
+        let mut out_pipe = self.stdout.take();
+        let mut err_pipe = self.stderr.take();
+        let read_out = async move {
+            let mut v = Vec::new();
+            if let Some(p) = &mut out_pipe {
+                p.read_to_end(&mut v).await?;
+            }
+            Ok::<Vec<u8>, io::Error>(v)
+        };
+        let read_err = async move {
+            let mut v = Vec::new();
+            if let Some(p) = &mut err_pipe {
+                p.read_to_end(&mut v).await?;
+            }
+            Ok::<Vec<u8>, io::Error>(v)
+        };
+        let (o, e) = crate::future::join(read_out, read_err).await;
+        let status = self.wait().await?;
+        Ok(Output {
+            status,
+            stdout: o?,
+            stderr: e?,
+        })
+    }
+}
+
+impl crate::ops::Drop for Child {
+    fn drop(&mut self) {
+        if self.kill_on_drop && self.status.is_none() {
+            let _ = crate::sys::kill(self.pid, self.handle.0);
+        }
+    }
+}
+
+// A pipe's end: Unix, non-blocking and polled by the reactor; Windows,
+// read and written blocking on the blocking pool (anonymous pipes cannot
+// be polled).
+#[cfg(not(target_os = "windows"))]
+struct Pipe {
+    reg: crate::task::driver::Registration,
+    fd: crate::sys::FileDesc,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Pipe {
+    fn new(fd: crate::sys::FileDesc) -> io::Result<Pipe> {
+        crate::sys::set_nonblocking(fd.raw())?;
+        let reg = crate::task::driver::Registration::new(fd.raw())?;
+        Ok(Pipe { reg, fd })
+    }
+
+    fn poll_read(&mut self, cx: &mut Context, buf: &mut ReadBuf) -> Poll<io::Result<()>> {
+        let fd = &self.fd;
+        let r = self
+            .reg
+            .poll_io(cx, crate::task::driver::Direction::Read, || {
+                fd.read(buf.initialize_unfilled())
+            });
+        match r {
+            Poll::Ready(Ok(n)) => {
+                buf.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_write(&mut self, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let fd = &self.fd;
+        self.reg
+            .poll_io(cx, crate::task::driver::Direction::Write, || fd.write(buf))
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    // The descriptor, no longer polled, blocking again (for a child).
+    fn into_fd(self) -> io::Result<crate::sys::FileDesc> {
+        let Pipe { reg, fd } = self;
+        drop(reg);
+        crate::sys::set_blocking(fd.raw())?;
+        Ok(fd)
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct PipeFile(crate::sys::FileDesc);
+
+#[cfg(target_os = "windows")]
+impl io::Read for PipeFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf) {
+            // (The writer closed: the end.)
+            Err(e) if e.raw_os_error() == Some(109) => Ok(0),
+            r => r,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl io::Write for PipeFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct Pipe {
+    b: crate::io::blocking::Blocking<PipeFile>,
+}
+
+#[cfg(target_os = "windows")]
+impl Pipe {
+    fn new(fd: crate::sys::FileDesc) -> io::Result<Pipe> {
+        Ok(Pipe {
+            b: crate::io::blocking::Blocking::new(PipeFile(fd)),
+        })
+    }
+
+    fn poll_read(&mut self, cx: &mut Context, buf: &mut ReadBuf) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.b).poll_read(cx, buf)
+    }
+
+    fn poll_write(&mut self, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.b).poll_write(cx, buf)
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.b).poll_flush(cx)
+    }
+
+    // The handle (none while a read or write of it is going on).
+    fn into_fd(self) -> io::Result<crate::sys::FileDesc> {
+        match self.b.into_inner() {
+            Some(PipeFile(fd)) => Ok(fd),
+            None => Err(io::Error::new(io::ErrorKind::Other, "the pipe is in use")),
+        }
+    }
+}
+
+/// A child's standard input (AsyncWrite; dropping it closes it).
+pub struct ChildStdin {
+    p: Pipe,
+}
+
+/// A child's standard output (AsyncRead).
+pub struct ChildStdout {
+    p: Pipe,
+}
+
+/// A child's standard error (AsyncRead).
+pub struct ChildStderr {
+    p: Pipe,
+}
+
+impl AsyncWrite for ChildStdin {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::get_mut(self).p.poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        Pin::get_mut(self).p.poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        Pin::get_mut(self).p.poll_flush(cx)
+    }
+}
+
+impl AsyncRead for ChildStdout {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        Pin::get_mut(self).p.poll_read(cx, buf)
+    }
+}
+
+impl AsyncRead for ChildStderr {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        Pin::get_mut(self).p.poll_read(cx, buf)
+    }
+}
+
+impl crate::fmt::Debug for ChildStdin {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str("ChildStdin { .. }")
+    }
+}
+
+impl crate::fmt::Debug for ChildStdout {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str("ChildStdout { .. }")
+    }
+}
+
+impl crate::fmt::Debug for ChildStderr {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str("ChildStderr { .. }")
+    }
+}

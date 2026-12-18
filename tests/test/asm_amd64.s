@@ -1,4 +1,4 @@
-// tests/run/asm.navi's #[asm] functions for amd64 (Intel syntax).
+// tests/run/asm.fr's #[asm] functions for amd64 (Intel syntax).
 
 add3:
     mov rax, qword ptr [rsp + 8]

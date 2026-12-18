@@ -1,0 +1,199 @@
+//! C calls (CCall) and the C entry of an extern "C" fn, the runtime's
+//! operations (registers stored, bulk memory, atomics), and defer records.
+
+use crate::{
+    arena::Mut,
+    backend::{abi, fngen::*, machine::*},
+    types,
+};
+
+impl FnGen {
+    /// Appends the function's C entry (see Machine::c_callback).
+    pub(crate) fn gen_c_entry(&mut self) {
+        let f = self.f;
+        let mut args: Vec<CArg> = Vec::new();
+        let mut nint = 0;
+        let mut nflt = 0;
+        let mut i = 1;
+        while i <= f.nargs {
+            let t = f.locals[i].ty;
+            let size = self.size(t);
+            if size > 8 || size == 0 {
+                self.g.errorf(format!("{}: a parameter of an extern \"C\" fn must be a number, bool, char or pointer", f.name));
+                return;
+            }
+            let a = abi::c_arg(self, t, false);
+            if a.float {
+                nflt += 1;
+            } else {
+                nint += 1;
+            }
+            args.push(a);
+            i += 1;
+        }
+        // (Those beyond the argument registers are read from C's frame.)
+        let _ = (nint, nflt);
+        let rt = f.locals[0].ty;
+        let rsize = self.size(rt);
+        if rsize > 8 {
+            self.g.errorf(
+                format!("{}: the result of an extern \"C\" fn must be a number, bool, char or pointer", f.name),
+            );
+            return;
+        }
+        let ret = if rsize == 0 {
+            0
+        } else if rt.kind == types::K_FLOAT {
+            2
+        } else {
+            1
+        };
+        let loc = self.g.loc_at("<C callback>", 0, 0);
+        let cb = CCallback {
+            sym: self.grp.sym.clone(),
+            loc,
+            args,
+            ret,
+            ret_f64: rt.f64,
+        };
+        let off = self.m.entry_point() as i64;
+        self.g.cur_c_off = off;
+        self.m.c_callback(&cb);
+    }
+
+    /// A C call (OP_CCALL): the argument words to the outgoing area (its
+    /// descriptor's slots), then Machine::call_c; the result in V1 (a narrow
+    /// integer zero-extended: C leaves the rest of the register undefined,
+    /// Windows' BOOLEAN is AL alone).
+    pub(crate) fn ssa_ccall(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
+        let d = match &v.aux {
+            crate::ssa::Aux::Call(d) => *d,
+            _ => return,
+        };
+        // (The extern fn's symbol declared first.)
+        let sym = match d.c_def {
+            Some(def) => self.g.extern_def_sym(def),
+            None => d.sym.clone(),
+        };
+        let mut fptr: Option<Mut<crate::ssa::Value>> = None;
+        for k in 0..d.slots.len() {
+            let s = &d.slots[k];
+            let x = v.args[k];
+            if s.kind == abi::S_CODE {
+                fptr = Some(x);
+            } else {
+                let r = self.ssa_in(x, V1);
+                if x.ty == crate::ssa::T_F64 {
+                    m.fstore(8, r, SP, s.off);
+                } else if x.ty == crate::ssa::T_F32 {
+                    m.fmov_from(V1, r, false);
+                    m.store(8, V1, SP, s.off);
+                } else {
+                    m.store(8, r, SP, s.off);
+                }
+            }
+        }
+        if let Some(fv) = fptr {
+            let f = self.ssa_in(fv, BASE);
+            if f != BASE {
+                m.mov(BASE, f);
+            }
+            m.call_c("", BASE, &d.cargs, d.float_ret, d.f64_ret, d.ret_size);
+        } else {
+            m.call_c(
+                sym.as_str(),
+                0,
+                &d.cargs,
+                d.float_ret,
+                d.f64_ret,
+                d.ret_size,
+            );
+        }
+        // (Zero-extended, signed or not, as every narrow integer is in a
+        // register: constants are, and comparisons extend what they need.)
+        if d.ext > 0 {
+            m.zero_ext(V1, V1, d.ext);
+        }
+    }
+
+    /// The runtime's operations: the saved registers stored, js-wasm32's
+    /// bulk memory, atomic operations (their results in V1).
+    pub(crate) fn ssa_system(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
+        let op = v.op;
+        match op {
+            crate::ssa::OP_SPILLREGS => {
+                let p = self.ssa_in(v.args[0], V1);
+                for k in 0..self.g.ti.num_saved {
+                    m.store(8, S0 + k as Reg, p, (8 * k) as i64);
+                }
+            }
+            crate::ssa::OP_MEMCOPY | crate::ssa::OP_MEMFILL => {
+                self.ssa_into(v.args[0], V1);
+                self.ssa_into(v.args[1], V2);
+                self.ssa_into(v.args[2], BASE);
+                if op == crate::ssa::OP_MEMCOPY {
+                    m.memory_copy(V1, V2, BASE);
+                } else {
+                    m.memory_fill(V1, V2, BASE);
+                }
+            }
+            // The address in I1, the operands in V1 and V2 (amd64's cmpxchg
+            // takes the old word in rax). aux_int: the size (0: 8), 0x10 a
+            // compare and swap giving the value read (not whether it was
+            // the old one), 0x100 a fence (a store of nothing).
+            crate::ssa::OP_ATOMICLOAD => {
+                let size = atomic_size(v.aux_int);
+                self.ssa_into(v.args[0], I1);
+                m.atomic_load(size, V1, I1);
+            }
+            crate::ssa::OP_ATOMICSTORE => {
+                if v.aux_int & 0x100 != 0 {
+                    m.fence();
+                } else {
+                    let size = atomic_size(v.aux_int);
+                    self.ssa_into(v.args[0], I1);
+                    self.ssa_into(v.args[1], V1);
+                    m.atomic_store(size, V1, I1);
+                }
+            }
+            crate::ssa::OP_ATOMICADD => {
+                let size = atomic_size(v.aux_int);
+                self.ssa_into(v.args[0], I1);
+                self.ssa_into(v.args[1], V2);
+                m.atomic_add(size, V1, V2, I1);
+                if size < 4 {
+                    m.zero_ext(V1, V1, size);
+                }
+            }
+            crate::ssa::OP_ATOMICCAS => {
+                // V1 = old (replaced by the word read), V2 = new; true if the
+                // word was old (or the word read).
+                let size = atomic_size(v.aux_int);
+                self.ssa_into(v.args[0], I1);
+                self.ssa_into(v.args[1], V1);
+                self.ssa_into(v.args[2], V2);
+                if size < 8 {
+                    m.zero_ext(V1, V1, size);
+                }
+                m.mov(BASE, V1);
+                m.atomic_cas(size, V1, V2, I1);
+                if size < 8 {
+                    m.zero_ext(V1, V1, size);
+                }
+                if v.aux_int & 0x10 == 0 {
+                    m.cmp(V1, BASE);
+                    m.set_cond(V1, EQ);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// The size of an atomic operation (its aux_int's low bits: 0 is 8).
+fn atomic_size(aux: i64) -> i64 {
+    let n = aux & 15;
+    if n == 0 { 8 } else { n }
+}

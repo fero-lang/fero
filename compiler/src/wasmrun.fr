@@ -1,0 +1,394 @@
+//! Runs a js-wasm32 module (docs/wasm.md) for fero test: in a
+//! headless browser (Chrome or Chromium, else Firefox; FERO_BROWSER names
+//! one), which loads it from a local HTTP server with the glue
+//! (lib/std/wasm/fero_wasm.js) and a page that sends the program's output
+//! and exit status back; that output is ours. fero wasm-page runs a module
+//! script of a directory the same way (the tests of js-wasm32 libraries,
+//! docs/wasm-bindgen.md).
+
+use std::{
+    http::{Method, Request, Response, Server, StatusCode},
+    io::Write,
+    sync::{Arc, mpsc::sync_channel},
+    time::Duration,
+};
+
+use crate::{driver, util};
+
+// The page: the program with the arguments and environment, its output
+// sent back in order (synchronous requests), then its status.
+fn page(args: &Vec<String>, env: &Vec<(String, String)>) -> String {
+    let mut a = String::new();
+    for s in args.iter() {
+        if a.len() > 0 {
+            a.push_str(", ");
+        }
+        a.push_str(js_string(s.as_str()).as_str());
+    }
+    let mut e = String::new();
+    for (k, v) in env.iter() {
+        if e.len() > 0 {
+            e.push_str(", ");
+        }
+        e.push_str(format!("{}: {}", js_string(k.as_str()), js_string(v.as_str())).as_str());
+    }
+    format!("<!doctype html>\n<html><head><meta charset=\"utf-8\"><script src=\"/fero_wasm.js\"></script></head>\n<body><script>\nfunction send(path, body) {{\n  const x = new XMLHttpRequest();\n  x.open(\"POST\", path, false);\n  x.send(body);\n}}\n(async () => {{\n  let code = 2;\n  try {{\n    const fero = new Fero({{ args: [{}], env: {{{}}},\n      output: (fd, t) => send(\"/out/\" + fd, t) }});\n    const {{ instance }} = await WebAssembly.instantiateStreaming(fetch(\"/app.wasm\"), fero.importObject());\n    code = await fero.run(instance);\n  }} catch (err) {{\n    send(\"/out/2\", \"fero: \" + (err && err.stack ? err.stack : err) + \"\\n\");\n  }}\n  send(\"/exit/\" + code, \"\");\n}})();\n</script></body></html>\n", a, e)
+}
+
+// The page of a module script (run_page): __out(fd, text) and
+// __exit(code) report as a program's page does.
+fn module_page(script: &str) -> String {
+    format!("<!doctype html>\n<html><head><meta charset=\"utf-8\"></head>\n<body><script>\nfunction __send(path, body) {{\n  const x = new XMLHttpRequest();\n  x.open(\"POST\", path, false);\n  x.send(body);\n}}\nglobalThis.__out = (fd, t) => __send(\"/out/\" + fd, t);\nglobalThis.__exit = (code) => __send(\"/exit/\" + code, \"\");\nwindow.addEventListener(\"error\", (e) => {{ __out(2, \"uncaught: \" + e.message + \"\\n\"); __exit(2); }});\nwindow.addEventListener(\"unhandledrejection\", (e) => {{ __out(2, \"unhandled: \" + (e.reason && e.reason.stack ? e.reason.stack : e.reason) + \"\\n\"); __exit(2); }});\n</script>\n<script type=\"module\" src=\"/{}\"></script>\n</body></html>\n", script)
+}
+
+/// fero wasm-page dir script: serves the files of dir and runs the module
+/// script there in a headless browser; its exit status (__exit's).
+pub fn page_command(args: &Vec<String>) -> i32 {
+    if args.len() != 2 {
+        eprintln!("usage: fero wasm-page <dir> <script.js>");
+        return 2;
+    }
+    let mut files: Vec<(String, Vec<u8>, String)> = Vec::new();
+    let rd = match std::fs::read_dir(args[0].as_str()) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fero: {}: {}", args[0], e);
+            return 1;
+        }
+    };
+    for e in rd {
+        let e = match e {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ty = if name.ends_with(".js") {
+            "text/javascript"
+        } else if name.ends_with(".wasm") {
+            "application/wasm"
+        } else if name.ends_with(".html") {
+            "text/html; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        };
+        match std::fs::read(e.path()) {
+            Ok(b) => files.push((format!("/{}", name), b, ty.to_string())),
+            Err(_) => continue,
+        }
+    }
+    serve(module_page(args[1].as_str()), files, 120000000000)
+}
+
+// s as a JS string literal.
+fn js_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '<' => out.push_str("\\u003c"),
+            _ => {
+                if (c as u32) < 0x20 {
+                    out.push_str(format!("\\u{:04x}", c as u32).as_str());
+                } else {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn path_sep() -> char {
+    ';'
+}
+
+#[cfg(not(target_os = "windows"))]
+fn path_sep() -> char {
+    ':'
+}
+
+// The file named name in a directory of $PATH.
+fn find_in_path(name: &str) -> Option<String> {
+    let path = std::env::var("PATH").ok()?;
+    let sep = path_sep();
+    for d in path.split(sep) {
+        let p = util::path_join(d, name);
+        if std::path::Path::new(p.as_str()).exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+// The browser to run: FERO_BROWSER, else Chrome or Chromium, else Firefox
+// (a path, and whether it is Firefox).
+fn browser() -> Option<(String, bool)> {
+    if let Ok(b) = std::env::var("FERO_BROWSER") {
+        let ff = b.to_lowercase().contains("firefox");
+        return Some((b, ff));
+    }
+    let chromes = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    ];
+    for c in chromes.iter() {
+        if std::path::Path::new(*c).exists() {
+            return Some((c.to_string(), false));
+        }
+    }
+    for n in [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ]
+    .iter()
+    {
+        if let Some(p) = find_in_path(*n) {
+            return Some((p, false));
+        }
+    }
+    let firefoxes = [
+        "/Applications/Firefox.app/Contents/MacOS/firefox",
+        "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+    ];
+    for f in firefoxes.iter() {
+        if std::path::Path::new(*f).exists() {
+            return Some((f.to_string(), true));
+        }
+    }
+    if let Some(p) = find_in_path("firefox") {
+        return Some((p, true));
+    }
+    None
+}
+
+// The endpoints tests/wasm/fetch.fr calls: echo (the request back:
+// method, target, headers, body), slow?ms=N (answers after N ms) and
+// big?n=N (N bytes).
+async fn test_endpoint(req: &mut Request, path: &str) -> Response {
+    let q = req.uri().to_string();
+    if path == "/__fero/echo" {
+        let mut out = format!("{} {}\n", req.method().as_str(), q);
+        for (k, v) in req.headers().iter() {
+            out.push_str(format!("{}: {}\n", k, v).as_str());
+        }
+        out.push('\n');
+        let body = req.bytes().await.unwrap_or(Vec::new());
+        out.push_str(String::from_utf8_lossy(body.as_slice()).as_ref());
+        let mut r = Response::from_string(out);
+        r.headers_mut().insert("access-control-allow-origin", "*");
+        return r;
+    }
+    if path == "/__fero/slow" {
+        std::time::sleep(Duration::from_millis(query_arg(q.as_str(), "ms"))).await;
+        return Response::from_string("slow");
+    }
+    if path == "/__fero/big" {
+        let n = query_arg(q.as_str(), "n") as usize;
+        let mut b: Vec<u8> = Vec::with_capacity(n);
+        for i in 0..n {
+            b.push(b'a' + (i % 26) as u8);
+        }
+        return Response::from_body(b);
+    }
+    Response::new(StatusCode::NOT_FOUND)
+}
+
+// The number name= in the request target q (0 if none).
+fn query_arg(q: &str, name: &str) -> u64 {
+    let key = format!("{}=", name);
+    match q.find(key.as_str()) {
+        Some(i) => {
+            let rest = &q[i + key.len()..];
+            let end = rest.find('&').unwrap_or(rest.len());
+            rest[..end].parse::<u64>().unwrap_or(0)
+        }
+        None => 0,
+    }
+}
+
+/// Runs the module at wasm with args and env (timeout: nanoseconds, 0 none);
+/// its exit status (1 for a timeout or a browser that cannot run).
+pub fn run(wasm: &str, args: &Vec<String>, env: &Vec<(String, String)>, timeout_ns: u64) -> i32 {
+    let module = match std::fs::read(wasm) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("fero: {}: {}", wasm, e);
+            return 1;
+        }
+    };
+    let std_dir = driver::std_crate().fs_root.clone();
+    let glue_path = util::path_join(std_dir.as_str(), "wasm/fero_wasm.js");
+    let glue = match std::fs::read(glue_path.as_str()) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("fero: {}: {}", glue_path, e);
+            return 1;
+        }
+    };
+    let mut files: Vec<(String, Vec<u8>, String)> = Vec::new();
+    files.push((
+        "/fero_wasm.js".to_string(),
+        glue,
+        "text/javascript".to_string(),
+    ));
+    files.push((
+        "/app.wasm".to_string(),
+        module,
+        "application/wasm".to_string(),
+    ));
+    serve(page(args, env), files, timeout_ns)
+}
+
+// Serves html at / and files (path, bytes, content type) to a headless
+// browser opening it until the page reports its exit status (or timeout:
+// nanoseconds, 0 none); the status (1 for a timeout or no browser).
+fn serve(html: String, files: Vec<(String, Vec<u8>, String)>, timeout_ns: u64) -> i32 {
+    let (b, firefox) = match browser() {
+        Some(x) => x,
+        None => {
+            eprintln!("fero: js-wasm32 programs run in a headless browser: none found (install Chrome, Chromium or Firefox, or set FERO_BROWSER)");
+            return 1;
+        }
+    };
+    let server = match std::task::block_on(async { Server::bind("127.0.0.1:0").await }) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("fero: {}", e);
+            return 1;
+        }
+    };
+    let (tx, rx) = sync_channel::<i32>(1);
+    let html = Arc::new(html);
+    let files = Arc::new(files);
+    let srv = server.clone();
+    let server_task = std::task::spawn(async move {
+        let _ = srv
+            .serve(move |mut req: Request| {
+                let html = html.clone();
+                let files = files.clone();
+                let tx = tx.clone();
+                async move {
+                    let path = req.path().to_string();
+                    if std::env::var("FERO_WASMRUN_DEBUG").is_ok() {
+                        eprintln!("wasmrun: {} {}", req.method().as_str(), path);
+                    }
+                    // For the tests of http::Client over fetch (tests/wasm).
+                    if path.starts_with("/__fero/") {
+                        return test_endpoint(&mut req, path.as_str()).await;
+                    }
+                    if *req.method() == Method::GET {
+                        if path == "/" {
+                            let mut r = Response::from_body(html.as_bytes().to_vec());
+                            r.headers_mut()
+                                .insert("content-type", "text/html; charset=utf-8");
+                            return r;
+                        }
+                        for (p, body, ty) in files.iter() {
+                            if *p == path {
+                                let mut r = Response::from_body(body.clone());
+                                r.headers_mut().insert("content-type", ty.as_str());
+                                return r;
+                            }
+                        }
+                        return Response::new(StatusCode::NOT_FOUND);
+                    }
+                    if let Some(fd) = path.strip_prefix("/out/") {
+                        let body = req.bytes().await.unwrap_or(Vec::new());
+                        if fd == "2" {
+                            let _ = std::io::stderr().write_all(body.as_slice());
+                        } else {
+                            let _ = std::io::stdout().write_all(body.as_slice());
+                            let _ = std::io::stdout().flush();
+                        }
+                        return Response::new(StatusCode::NO_CONTENT);
+                    }
+                    if let Some(c) = path.strip_prefix("/exit/") {
+                        let _ = tx.try_send(c.parse::<i32>().unwrap_or(2));
+                        return Response::new(StatusCode::NO_CONTENT);
+                    }
+                    Response::new(StatusCode::NOT_FOUND)
+                }
+            })
+            .await;
+    });
+    let url = format!("http://{}/", server.local_addr());
+    let profile = util::path_join(
+        std::env::temp_dir().to_str().unwrap_or("/tmp"),
+        format!("fero-browser-{}", std::process::id()).as_str(),
+    );
+    let _ = std::fs::create_dir_all(profile.as_str());
+    if firefox {
+        // A fresh profile: no updates (one would restart the browser instead
+        // of loading the page), first-run pages or reports.
+        let prefs = "user_pref(\"app.update.disabledForTesting\", true);
+user_pref(\"app.update.auto\", false);
+user_pref(\"app.update.staging.enabled\", false);
+user_pref(\"browser.shell.checkDefaultBrowser\", false);
+user_pref(\"browser.startup.homepage_override.mstone\", \"ignore\");
+user_pref(\"browser.aboutwelcome.enabled\", false);
+user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);
+user_pref(\"toolkit.telemetry.reportingpolicy.firstRun\", false);
+";
+        let _ = std::fs::write(
+            util::path_join(profile.as_str(), "user.js").as_str(),
+            prefs.as_bytes(),
+        );
+    }
+    let mut cmd = std::process::Command::new(b.as_str());
+    if firefox {
+        cmd.arg("--headless")
+            .arg("--no-remote")
+            .arg("--profile")
+            .arg(profile.as_str());
+    } else {
+        cmd.arg("--headless=new")
+            .arg("--disable-gpu")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-extensions")
+            .arg(format!("--user-data-dir={}", profile).as_str());
+    }
+    cmd.arg(url.as_str());
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("fero: {}: {}", b, e);
+            server.close();
+            let _ = std::task::block_on(async { server_task.await });
+            return 1;
+        }
+    };
+    let code = if timeout_ns > 0 {
+        match rx.recv_timeout(Duration::from_nanos(timeout_ns)) {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("fero: the program timed out in the browser");
+                1
+            }
+        }
+    } else {
+        match rx.recv() {
+            Ok(c) => c,
+            Err(_) => 1,
+        }
+    };
+    std::task::block_on(async {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    });
+    server.close();
+    let _ = std::task::block_on(async { server_task.await });
+    let _ = std::fs::remove_dir_all(profile.as_str());
+    code
+}

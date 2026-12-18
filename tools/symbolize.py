@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Symbolizes the addresses a navi program prints at a deadlock (the
+# Symbolizes the addresses a fero program prints at a deadlock (the
 # goroutines' return addresses) with the binary's symbols.
 #
 #   tools/symbolize.py path/to/binary < stderr-output
@@ -24,7 +24,7 @@ slide = 0
 m = re.search(r"mstart at (0x[0-9a-f]+)", text)
 if m:
     for a, n in syms:
-        if n in ("_navi_mstart", "navi_mstart"):
+        if n in ("_fero_mstart", "fero_mstart"):
             slide = int(m.group(1), 16) - a
 
 

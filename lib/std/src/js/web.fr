@@ -1,0 +1,506 @@
+//! Values, calls and Funcs (std::js on js-wasm32).
+
+use crate::{
+    boxed::Box,
+    fmt,
+    marker::{Send, Sync},
+    ops::{Drop, FnMut},
+    option::Option::{self, None, Some},
+    result::Result::{Err, Ok},
+    string::String,
+    sync::Arc,
+    vec::Vec,
+};
+
+#[link(wasm_import_module = "fero")]
+extern "C" {
+    fn js_get(v: u32, p: u32, n: u32) -> u32;
+    fn js_set(v: u32, p: u32, n: u32, x: u32);
+    fn js_delete(v: u32, p: u32, n: u32);
+    fn js_index(v: u32, i: u32) -> u32;
+    fn js_set_index(v: u32, i: u32, x: u32);
+    // >= 0: the result; < 0: the exception thrown (-1 - its id).
+    fn js_call(v: u32, p: u32, n: u32, args: u32, nargs: u32) -> i32;
+    fn js_invoke(v: u32, args: u32, nargs: u32) -> i32;
+    fn js_new(v: u32, args: u32, nargs: u32) -> i32;
+    fn js_number(x: f64) -> u32;
+    fn js_float(v: u32) -> f64;
+    fn js_string(p: u32, n: u32) -> u32;
+    // String(v) as UTF-8: its length (kept), then copied to p.
+    fn js_string_len(v: u32) -> u32;
+    fn js_string_copy(p: u32);
+    fn js_type(v: u32) -> i32;
+    fn js_truthy(v: u32) -> i32;
+    fn js_instance_of(v: u32, t: u32) -> i32;
+    fn js_length(v: u32) -> u32;
+    fn js_equal(a: u32, b: u32) -> i32;
+    fn js_release(v: u32);
+    fn js_copy_to_fero(p: u32, n: u32, v: u32) -> u32;
+    fn js_copy_to_js(v: u32, p: u32, n: u32) -> u32;
+    // A JS function calling Func id.
+    fn js_func(id: u32) -> u32;
+    // The event a JS function call made: its Func (-1: none, -2: export),
+    // this and arguments; its result.
+    fn js_event_func() -> i32;
+    fn js_event_this() -> u32;
+    fn js_event_nargs() -> u32;
+    fn js_event_arg(i: u32) -> u32;
+    fn js_event_return(v: u32);
+    // A call of an export (#[wasm_export]): its name; the error it threw.
+    fn js_event_export() -> u32;
+    fn js_event_throw(v: u32);
+    // An instance of an exported class (#[wasm_export] on a struct).
+    fn js_instance(p: u32, n: u32, h: u32) -> u32;
+    // An ES module the generated JS imported (#[wasm_import(module)]).
+    fn js_module(p: u32, n: u32) -> u32;
+}
+
+// The values the glue's table starts with.
+const UNDEFINED: u32 = 0;
+const NULL: u32 = 1;
+const TRUE: u32 = 2;
+const FALSE: u32 = 3;
+const GLOBAL: u32 = 4;
+const FIXED: u32 = 5;
+
+// A reference into the glue's table, released when no Value holds it.
+struct JsRef {
+    id: u32,
+}
+
+impl Drop for JsRef {
+    fn drop(&mut self) {
+        if self.id >= FIXED {
+            unsafe { js_release(self.id) };
+        }
+    }
+}
+
+/// A JavaScript value.
+#[derive(Clone)]
+pub struct Value {
+    r: Arc<JsRef>,
+}
+
+unsafe impl Send for Value {}
+unsafe impl Sync for Value {}
+
+/// The type of a [`Value`], as JavaScript's typeof (with null apart).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Type {
+    Undefined,
+    Null,
+    Boolean,
+    Number,
+    String,
+    Symbol,
+    Object,
+    Function,
+    BigInt,
+}
+
+fn value(id: u32) -> Value {
+    Value {
+        r: Arc::new(JsRef { id }),
+    }
+}
+
+/// A JS instance of the exported class named class for handle h.
+pub(crate) fn instance(class: &str, h: u32) -> Value {
+    let (p, n) = sp(class);
+    value(unsafe { js_instance(p, n, h) })
+}
+
+/// The ES module spec (as #[wasm_import(module = "...")] names it), which
+/// the library's generated JS imports.
+pub fn module(spec: &str) -> Value {
+    let (p, n) = sp(spec);
+    value(unsafe { js_module(p, n) })
+}
+
+/// The JavaScript global object (globalThis: window in a page).
+pub fn global() -> Value {
+    value(GLOBAL)
+}
+
+// A fero string's pointer and length for the glue.
+fn sp(s: &str) -> (u32, u32) {
+    (s.as_ptr() as usize as u32, s.len() as u32)
+}
+
+// The ids of args, in memory for the glue.
+fn ids(args: &[Value]) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::with_capacity(args.len());
+    for a in args.iter() {
+        v.push(a.r.id);
+    }
+    v
+}
+
+// A call's result, or its exception as a panic.
+fn result(r: i32, what: &str) -> Value {
+    if r >= 0 {
+        return value(r as u32);
+    }
+    let e = value((-1 - r) as u32);
+    let msg = if e.type_of() == Type::Object && e.get("message").type_of() == Type::String {
+        e.get("message").string()
+    } else {
+        e.string()
+    };
+    crate::panic::panic!("JavaScript error in {}: {}", what, msg)
+}
+
+impl Value {
+    /// JavaScript's undefined.
+    pub fn undefined() -> Value {
+        value(UNDEFINED)
+    }
+
+    /// JavaScript's null.
+    pub fn null() -> Value {
+        value(NULL)
+    }
+
+    /// The property p (v[p]).
+    pub fn get(&self, p: &str) -> Value {
+        let (a, n) = sp(p);
+        value(unsafe { js_get(self.r.id, a, n) })
+    }
+
+    /// Sets the property p (v[p] = x).
+    pub fn set<X: crate::convert::Into<Value>>(&self, p: &str, x: X) {
+        let x = x.into();
+        let (a, n) = sp(p);
+        unsafe { js_set(self.r.id, a, n, x.r.id) };
+    }
+
+    /// Deletes the property p.
+    pub fn delete(&self, p: &str) {
+        let (a, n) = sp(p);
+        unsafe { js_delete(self.r.id, a, n) };
+    }
+
+    /// The element i (v[i]).
+    pub fn index(&self, i: usize) -> Value {
+        value(unsafe { js_index(self.r.id, i as u32) })
+    }
+
+    /// Sets the element i (v[i] = x).
+    pub fn set_index<X: crate::convert::Into<Value>>(&self, i: usize, x: X) {
+        let x = x.into();
+        unsafe { js_set_index(self.r.id, i as u32, x.r.id) };
+    }
+
+    /// Calls the method m with args (v.m(...args)).
+    ///
+    /// # Panics
+    ///
+    /// If it throws.
+    pub fn call(&self, m: &str, args: &[Value]) -> Value {
+        let a = ids(args);
+        let (p, n) = sp(m);
+        let r = unsafe { js_call(self.r.id, p, n, a.as_ptr() as usize as u32, a.len() as u32) };
+        result(r, m)
+    }
+
+    /// Calls v as a function with args (v(...args)).
+    ///
+    /// # Panics
+    ///
+    /// If it throws.
+    pub fn invoke(&self, args: &[Value]) -> Value {
+        let a = ids(args);
+        let r = unsafe { js_invoke(self.r.id, a.as_ptr() as usize as u32, a.len() as u32) };
+        result(r, "invoke")
+    }
+
+    /// Calls v as a constructor with args (new v(...args)).
+    ///
+    /// # Panics
+    ///
+    /// If it throws.
+    pub fn new(&self, args: &[Value]) -> Value {
+        let a = ids(args);
+        let r = unsafe { js_new(self.r.id, a.as_ptr() as usize as u32, a.len() as u32) };
+        result(r, "new")
+    }
+
+    /// v.length.
+    pub fn length(&self) -> usize {
+        unsafe { js_length(self.r.id) as usize }
+    }
+
+    /// The number v is.
+    pub fn float(&self) -> f64 {
+        unsafe { js_float(self.r.id) }
+    }
+
+    /// The number v is, truncated.
+    pub fn int(&self) -> i64 {
+        self.float() as i64
+    }
+
+    /// Whether v is true.
+    pub fn bool(&self) -> bool {
+        self.r.id == TRUE
+    }
+
+    /// Whether v is truthy (as `!!v`).
+    pub fn truthy(&self) -> bool {
+        unsafe { js_truthy(self.r.id) != 0 }
+    }
+
+    /// String(v): a string's text, else its conversion ("[object Object]").
+    pub fn string(&self) -> String {
+        let n = unsafe { js_string_len(self.r.id) } as usize;
+        let mut b: Vec<u8> = Vec::with_capacity(n);
+        unsafe {
+            b.set_len(n);
+            js_string_copy(b.as_mut_ptr() as usize as u32);
+        }
+        String::from_utf8(b).unwrap_or(String::new())
+    }
+
+    /// v's type.
+    pub fn type_of(&self) -> Type {
+        match unsafe { js_type(self.r.id) } {
+            0 => Type::Undefined,
+            1 => Type::Null,
+            2 => Type::Boolean,
+            3 => Type::Number,
+            4 => Type::String,
+            5 => Type::Symbol,
+            7 => Type::Function,
+            8 => Type::BigInt,
+            _ => Type::Object,
+        }
+    }
+
+    pub fn is_undefined(&self) -> bool {
+        self.type_of() == Type::Undefined
+    }
+
+    pub fn is_null(&self) -> bool {
+        self.type_of() == Type::Null
+    }
+
+    /// Whether v is NaN.
+    pub fn is_nan(&self) -> bool {
+        self.type_of() == Type::Number && self.float().is_nan()
+    }
+
+    /// v instanceof t.
+    pub fn instance_of(&self, t: &Value) -> bool {
+        unsafe { js_instance_of(self.r.id, t.r.id) != 0 }
+    }
+
+    /// v === w.
+    pub fn equal(&self, w: &Value) -> bool {
+        unsafe { js_equal(self.r.id, w.r.id) != 0 }
+    }
+}
+
+impl crate::convert::From<f64> for Value {
+    fn from(x: f64) -> Value {
+        value(unsafe { js_number(x) })
+    }
+}
+
+impl crate::convert::From<i32> for Value {
+    fn from(x: i32) -> Value {
+        Value::from(x as f64)
+    }
+}
+
+impl crate::convert::From<i64> for Value {
+    fn from(x: i64) -> Value {
+        Value::from(x as f64)
+    }
+}
+
+impl crate::convert::From<u32> for Value {
+    fn from(x: u32) -> Value {
+        Value::from(x as f64)
+    }
+}
+
+impl crate::convert::From<usize> for Value {
+    fn from(x: usize) -> Value {
+        Value::from(x as f64)
+    }
+}
+
+impl crate::convert::From<bool> for Value {
+    fn from(b: bool) -> Value {
+        value(if b { TRUE } else { FALSE })
+    }
+}
+
+impl crate::convert::From<&str> for Value {
+    fn from(s: &str) -> Value {
+        let (p, n) = sp(s);
+        value(unsafe { js_string(p, n) })
+    }
+}
+
+impl crate::convert::From<String> for Value {
+    fn from(s: String) -> Value {
+        Value::from(s.as_str())
+    }
+}
+
+impl crate::convert::From<&Func> for Value {
+    fn from(f: &Func) -> Value {
+        f.value()
+    }
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.type_of() {
+            Type::String => f.write_fmt(crate::format_args!("{:?}", self.string())),
+            _ => f.write_str(self.string().as_str()),
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.string().as_str())
+    }
+}
+
+/// Copies the bytes of src (a Uint8Array or Uint8ClampedArray) to dst: how
+/// many (the shorter of the two lengths).
+pub fn copy_bytes_to_fero(dst: &mut [u8], src: &Value) -> usize {
+    unsafe {
+        js_copy_to_fero(dst.as_mut_ptr() as usize as u32, dst.len() as u32, src.r.id) as usize
+    }
+}
+
+/// Copies src to dst (a Uint8Array or Uint8ClampedArray): how many bytes.
+pub fn copy_bytes_to_js(dst: &Value, src: &[u8]) -> usize {
+    unsafe { js_copy_to_js(dst.r.id, src.as_ptr() as usize as u32, src.len() as u32) as usize }
+}
+
+// --- Functions ---------------------------------------------------------------
+
+/// A fero function JavaScript can call (Go's js.Func): JS calls it with its
+/// this and arguments; its result goes back. It stays callable until
+/// [`Func::release`].
+#[derive(Clone)]
+pub struct Func {
+    id: u32,
+    v: Value,
+}
+
+unsafe impl Send for Func {}
+unsafe impl Sync for Func {}
+
+struct FuncSlot {
+    cb: Option<Box<dyn FnMut(Value, Vec<Value>) -> Value>>,
+    released: bool,
+}
+
+static mut FUNCS: Option<Vec<FuncSlot>> = None;
+
+fn funcs_mut() -> &'static mut Vec<FuncSlot> {
+    unsafe {
+        if FUNCS.is_none() {
+            FUNCS = Some(Vec::new());
+        }
+        FUNCS.as_mut().unwrap()
+    }
+}
+
+impl Func {
+    pub fn new<F: FnMut(Value, Vec<Value>) -> Value + 'static>(f: F) -> Func {
+        let cb: Box<dyn FnMut(Value, Vec<Value>) -> Value> = Box::new(f);
+        let fs = funcs_mut();
+        let mut id = fs.len();
+        for i in 0..fs.len() {
+            if fs[i].cb.is_none() && fs[i].released {
+                id = i;
+                break;
+            }
+        }
+        let slot = FuncSlot {
+            cb: Some(cb),
+            released: false,
+        };
+        if id == fs.len() {
+            fs.push(slot);
+        } else {
+            fs[id] = slot;
+        }
+        let v = value(unsafe { js_func(id as u32) });
+        Func { id: id as u32, v }
+    }
+
+    /// The JS function.
+    pub fn value(&self) -> Value {
+        self.v.clone()
+    }
+
+    /// Makes it uncallable (JS calling it then throws).
+    pub fn release(&self) {
+        let fs = funcs_mut();
+        let idx = self.id as usize;
+        if idx < fs.len() {
+            fs[idx].released = true;
+            fs[idx].cb = None;
+        }
+    }
+}
+
+/// Runs the Funcs and export calls of the events JS made (from _fero_jscb for
+/// calls nested in a call to JS, and after _fero_idle resumes).
+pub(crate) fn handle_events() {
+    loop {
+        let f = unsafe { js_event_func() };
+        if f < 0 && f != -2 {
+            return;
+        }
+        let this = value(unsafe { js_event_this() });
+        let n = unsafe { js_event_nargs() };
+        let mut args: Vec<Value> = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            args.push(value(unsafe { js_event_arg(i) }));
+        }
+        // (-2: an export's, JS calling a #[wasm_export] function.)
+        if f == -2 {
+            let name = value(unsafe { js_event_export() }).string();
+            let r = super::call_export(name.as_str(), args);
+            match r {
+                Ok(v) => unsafe { js_event_return(v.r.id) },
+                Err(e) => {
+                    let ev = Value::from(e.message());
+                    unsafe { js_event_throw(ev.r.id) };
+                }
+            }
+            continue;
+        }
+        let idx = f as usize;
+        let cb_opt = {
+            let fs = funcs_mut();
+            if idx < fs.len() && !fs[idx].released {
+                fs[idx].cb.take()
+            } else {
+                None
+            }
+        };
+        let mut cb = match cb_opt {
+            Some(g) => g,
+            None => crate::panic::panic!("js: a released Func was called"),
+        };
+        let r = cb(this, args);
+        {
+            let fs = funcs_mut();
+            if idx < fs.len() && !fs[idx].released {
+                fs[idx].cb = Some(cb);
+            }
+        }
+        unsafe { js_event_return(r.r.id) };
+    }
+}

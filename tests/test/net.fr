@@ -1,0 +1,407 @@
+// std::net (docs/async.md): addresses, looking up localhost, a TCP echo
+// server with 100 clients (tasks), read timeouts (time::timeout) and
+// refused connections, UDP, shutdown and the halves of a stream, two tasks
+// accepting on one listener and reading one stream, a large transfer.
+//
+// (From tests/run/net.fr. Left out: close() (dropping closes); the
+// Windows check that a write of a heap buffer went to the kernel whole
+// where a stack buffer went 64 KB at a time (the old runtime's moving
+// stacks; std2's sockets take any buffer as it is).)
+use std::{
+    io::{AsyncReadExt, AsyncWriteExt, ErrorKind},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket, lookup_host},
+    sync::Arc,
+    task::{self, block_on},
+    time::{self, Duration, Instant},
+};
+
+#[test]
+fn addresses() {
+    let a: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let b: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let c: Ipv6Addr = "fe80:0:0:0:1:0:0:1".parse().unwrap();
+    let d: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+    assert_eq!(format!("{} {} {} {}", a, b, c, d), "127.0.0.1:8080 [2001:db8::1]:443 fe80::1:0:0:1 ::ffff:10.0.0.1");
+    assert_eq!(a.port(), 8080);
+    assert!(a.is_ipv4());
+    assert!(b.is_ipv6());
+    assert_eq!(a.ip(), IpAddr::from(Ipv4Addr::new(127, 0, 0, 1)));
+    assert!("1.2.3".parse::<Ipv4Addr>().is_err());
+    assert!("1::2::3".parse::<Ipv6Addr>().is_err());
+    assert!("127.0.0.1".parse::<SocketAddr>().is_err());
+    assert_eq!(format!("{} {}", Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED), "::1 ::");
+    assert!(Ipv4Addr::new(192, 168, 1, 1).is_private());
+    assert!(!Ipv4Addr::new(8, 8, 8, 8).is_private());
+    // Addresses are plain values (Copy).
+    let a2 = a;
+    assert_eq!(a, a2);
+}
+
+#[test]
+fn resolve_localhost() {
+    block_on(async {
+        // A name, and a (host, port) pair: looked up.
+        let mut found = false;
+        for x in lookup_host("localhost:80").await.unwrap() {
+            if x.ip().is_loopback() && x.port() == 80 {
+                found = true;
+            }
+        }
+        assert!(found);
+        let mut found = false;
+        for x in lookup_host(("localhost", 81)).await.unwrap() {
+            if x.ip().is_loopback() && x.port() == 81 {
+                found = true;
+            }
+        }
+        assert!(found);
+        // A literal address is given as it is.
+        let v: Vec<SocketAddr> = lookup_host("127.0.0.1:7").await.unwrap().collect();
+        assert_eq!(v, vec!["127.0.0.1:7".parse::<SocketAddr>().unwrap()]);
+    });
+}
+
+#[test]
+fn tcp_echo_many_clients() {
+    let ok = block_on(async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        assert!(l.set_ttl(64).is_ok());
+        assert_eq!(l.ttl().unwrap(), 64);
+        let n = 100;
+        let server = task::spawn(async move {
+            let mut hs = Vec::new();
+            for _ in 0..n {
+                let (mut s, _) = l.accept().await.unwrap();
+                hs.push(task::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    loop {
+                        let k = s.read(&mut buf).await.unwrap();
+                        if k == 0 {
+                            break;
+                        }
+                        s.write_all(&buf[0..k]).await.unwrap();
+                    }
+                }));
+            }
+            for h in hs {
+                h.await.unwrap();
+            }
+        });
+        let mut hs = Vec::new();
+        for k in 0..n {
+            hs.push(task::spawn(async move {
+                let mut s = TcpStream::connect(addr).await.unwrap();
+                assert_eq!(s.peer_addr().unwrap(), addr);
+                let msg = format!("hello {}", k);
+                s.write_all(msg.as_bytes()).await.unwrap();
+                // The end of what is written: the server's read ends, and
+                // it ends the connection.
+                s.shutdown().await.unwrap();
+                let mut got = String::new();
+                s.read_to_string(&mut got).await.unwrap();
+                got == msg
+            }));
+        }
+        let mut ok = 0;
+        for h in hs {
+            if h.await.unwrap() {
+                ok += 1;
+            }
+        }
+        server.await.unwrap();
+        ok
+    });
+    assert_eq!(ok, 100);
+}
+
+#[test]
+fn read_timeout_and_refused() {
+    block_on(async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        // The peer says nothing (and stays open).
+        let (peer, _) = l.accept().await.unwrap();
+        let t0 = Instant::now();
+        let mut buf = [0u8; 8];
+        let r = time::timeout(Duration::from_millis(50), c.read(&mut buf)).await;
+        let elapsed = t0.elapsed();
+        assert!(r.is_err());
+        assert!(elapsed >= Duration::from_millis(50));
+        assert!(elapsed < Duration::from_secs(5));
+        // The stream is still usable after a read timed out.
+        let mut p = peer;
+        p.write_all(b"late").await.unwrap();
+        let k = time::timeout(Duration::from_secs(10), c.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..k], b"late");
+        drop(c);
+        drop(p);
+        drop(l);
+        // Nothing listens: connection refused.
+        let e = TcpStream::connect(addr).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ConnectionRefused);
+    });
+}
+
+#[test]
+fn udp() {
+    block_on(async {
+        let u1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let u2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let p1 = u1.local_addr().unwrap();
+        let p2 = u2.local_addr().unwrap();
+        let rx = task::spawn(async move {
+            let mut b = [0u8; 32];
+            let (n, from) = u2.recv_from(&mut b).await.unwrap();
+            u2.send_to(&b[0..n], from).await.unwrap();
+            (n, from)
+        });
+        u1.send_to(b"ping", p2).await.unwrap();
+        let mut rb = [0u8; 32];
+        let (n, from) = u1.recv_from(&mut rb).await.unwrap();
+        assert_eq!(from, p2);
+        assert_eq!(rx.await.unwrap(), (4, p1));
+        assert_eq!(std::str::from_utf8(&rb[0..n]).unwrap(), "ping");
+        // A datagram longer than the buffer: what fits.
+        let u3 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        u1.send_to(b"long datagram", u3.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut small = [0u8; 4];
+        match u3.recv_from(&mut small).await {
+            Ok((k, _)) => {
+                assert_eq!(k, 4);
+                assert_eq!(std::str::from_utf8(&small[0..k]).unwrap(), "long");
+            }
+            // (Windows: recvfrom's WSAEMSGSIZE, 10040, is an error, as with
+            // Rust's std and tokio; the old std turned it into what fits.)
+            Err(e) => {
+                assert!(cfg_windows());
+                assert_eq!(e.raw_os_error(), Some(10040));
+            }
+        }
+        // Connected sockets: send and recv.
+        u1.connect(u3.local_addr().unwrap()).await.unwrap();
+        u3.connect(p1).await.unwrap();
+        u1.send(b"hi").await.unwrap();
+        let k = u3.recv(&mut rb).await.unwrap();
+        assert_eq!(&rb[..k], b"hi");
+        // Nothing comes: a timeout.
+        assert!(time::timeout(Duration::from_millis(30), u3.recv(&mut rb))
+                .await
+                .is_err());
+    });
+}
+
+// shutdown ends the writing side only: the peer reads the end, and can
+// still write back. into_split's writing half ends the writing side when
+// dropped; reunite puts the halves together again.
+#[test]
+fn shutdown_and_halves() {
+    block_on(async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = task::spawn(async move {
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut got = Vec::new();
+                s.read_to_end(&mut got).await.unwrap();
+                // Read to the end, and still writes back.
+                let back = format!("got {}", got.len());
+                s.write_all(back.as_bytes()).await.unwrap();
+                out.push(got);
+            }
+            out
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"abc").await.unwrap();
+        c.shutdown().await.unwrap();
+        // Written after the shutdown: an error.
+        assert!(c.write_all(b"more").await.is_err());
+        let mut reply = String::new();
+        c.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, "got 3");
+
+        let c = TcpStream::connect(addr).await.unwrap();
+        let (mut r, mut w) = c.into_split();
+        w.write_all(b"split").await.unwrap();
+        assert_eq!(w.peer_addr().unwrap(), addr);
+        let w2 = {
+            // Reunited: the same stream.
+            let s = r.reunite(w).unwrap();
+            let (r2, w2) = s.into_split();
+            r = r2;
+            w2
+        };
+        drop(w2);
+        let mut reply = String::new();
+        r.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, "got 5");
+        let got = server.await.unwrap();
+        assert_eq!(got, vec![b"abc".to_vec(), b"split".to_vec()]);
+
+        // split: the borrowed halves, used at once (an echo through
+        // io::aio::copy).
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let echo = task::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let (mut rh, mut wh) = s.split();
+            let n = std::io::aio::copy(&mut rh, &mut wh).await.unwrap();
+            wh.shutdown().await.unwrap();
+            n
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"through copy").await.unwrap();
+        c.shutdown().await.unwrap();
+        let mut back = Vec::new();
+        c.read_to_end(&mut back).await.unwrap();
+        assert_eq!(back, b"through copy".to_vec());
+        assert_eq!(echo.await.unwrap(), 12);
+    });
+}
+
+// Two tasks accepting on one listener, and two reading one stream: each
+// operation finishes, and the stream's bytes are read once in all.
+// (Both wait at once: the driver keeps every waiter of a socket.)
+#[test]
+fn concurrent_accepts_and_reads() {
+    block_on(async {
+        let l = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = l.local_addr().unwrap();
+        let mut hs = Vec::new();
+        for _ in 0..2 {
+            let ll = l.clone();
+            hs.push(task::spawn(async move {
+                let (s, _) = ll.accept().await.unwrap();
+                s.peer_addr().unwrap()
+            }));
+        }
+        time::sleep(Duration::from_millis(50)).await;
+        let c1 = TcpStream::connect(addr).await.unwrap();
+        time::sleep(Duration::from_millis(20)).await;
+        let c2 = TcpStream::connect(addr).await.unwrap();
+        let mut peers = Vec::new();
+        for h in hs {
+            peers.push(
+                time::timeout(Duration::from_secs(20), h)
+                    .await
+                    .expect("an accept did not end in 20 s")
+                    .unwrap(),
+            );
+        }
+        peers.sort();
+        let mut want = vec![c1.local_addr().unwrap(), c2.local_addr().unwrap()];
+        want.sort();
+        assert_eq!(peers, want);
+
+        // 200 writes of 10 bytes, a millisecond apart, read by two tasks.
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let writer = task::spawn(async move {
+            let (mut w, _) = l2.accept().await.unwrap();
+            for _ in 0..200 {
+                w.write_all(b"0123456789").await.unwrap();
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let c = TcpStream::connect(a2).await.unwrap();
+        let (r, _w) = c.into_split();
+        let r = Arc::new(r);
+        let mut hs = Vec::new();
+        for _ in 0..2 {
+            let rr = r.clone();
+            hs.push(task::spawn(async move {
+                let mut b = [0u8; 16];
+                let mut n = 0;
+                loop {
+                    rr.readable().await.unwrap();
+                    match rr.try_read(&mut b) {
+                        Ok(0) => break,
+                        Ok(m) => n += m,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(e) => panic!("read: {}", e),
+                    }
+                }
+                n
+            }));
+        }
+        writer.await.unwrap();
+        let mut total = 0;
+        for h in hs {
+            total += time::timeout(Duration::from_secs(30), h)
+                .await
+                .expect("a reader did not end in 30 s")
+                .unwrap();
+        }
+        assert_eq!(total, 2000);
+    });
+}
+
+// A large write and read: 1 MB, the first write taking what fits, the
+// reads into a heap buffer and a stack one turn by turn.
+#[test]
+fn large_reads_and_writes() {
+    block_on(async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let n = 1 << 20;
+        let h = task::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut data: Vec<u8> = Vec::with_capacity(n);
+            for i in 0..n {
+                data.push((i * 7 % 251) as u8);
+            }
+            let first = s.write(&data).await.unwrap();
+            s.write_all(&data[first..]).await.unwrap();
+            first
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let mut got: Vec<u8> = Vec::new();
+        let mut big = vec_of(256 << 10);
+        let mut small = [0u8; 4096];
+        let mut turn = 0;
+        while got.len() < n {
+            let k = if turn % 2 == 0 {
+                let k = c.read(&mut big).await.unwrap();
+                got.extend_from_slice(&big[..k]);
+                k
+            } else {
+                let k = c.read(&mut small).await.unwrap();
+                got.extend_from_slice(&small[..k]);
+                k
+            };
+            assert!(k > 0);
+            turn += 1;
+        }
+        let first = h.await.unwrap();
+        assert!(first > 0 && first <= n);
+        assert_eq!(got.len(), n);
+        for i in 0..n {
+            assert_eq!(got[i], (i * 7 % 251) as u8);
+        }
+        // The writer is gone: the end.
+        assert_eq!(c.read(&mut small).await.unwrap(), 0);
+    });
+}
+
+fn vec_of(n: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(n);
+    v.resize(n, 0);
+    v
+}
+
+#[cfg(target_os = "windows")]
+fn cfg_windows() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cfg_windows() -> bool {
+    false
+}

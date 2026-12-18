@@ -1,0 +1,592 @@
+#![allow(dead_code)]
+
+use std::{
+    fs,
+    io::AsyncWriteExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+// Each integration test binary runs in parallel with the other test binaries,
+// and each `fero` invocation is itself multithreaded. Limit concurrent `fero`
+// subprocesses within one test binary to avoid OOM on CI runners.
+static FERO_ACTIVE: Mutex<usize> = Mutex::new(0);
+static FERO_LIMIT: AtomicUsize = AtomicUsize::new(1);
+static FERO_CV: Condvar = Condvar::new();
+
+pub fn set_fero_slots(n: usize) {
+    FERO_LIMIT.store(if n > 0 { n } else { 1 }, Ordering::Release);
+}
+
+struct FeroSlot;
+
+impl FeroSlot {
+    fn acquire() -> FeroSlot {
+        let mut active = FERO_ACTIVE.lock().unwrap();
+        while *active >= FERO_LIMIT.load(Ordering::Acquire) {
+            active = FERO_CV.wait(active).unwrap();
+        }
+        *active += 1;
+        FeroSlot
+    }
+}
+
+impl Drop for FeroSlot {
+    fn drop(&mut self) {
+        let mut active = FERO_ACTIVE.lock().unwrap();
+        *active -= 1;
+        FERO_CV.notify_one();
+    }
+}
+
+pub fn check(cond: bool, msg: String) {
+    if !cond {
+        panic!("{}", msg);
+    }
+}
+
+pub fn lines(ls: &[&str]) -> String {
+    let mut s = String::new();
+    for l in ls.iter() {
+        s.push_str(*l);
+        s.push('\n');
+    }
+    s
+}
+
+pub struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    pub fn new(prefix: &str) -> TempDir {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let name = format!("fero-it-{}-{}-{}", prefix, pid, seq);
+        let dir = std::env::temp_dir().join(name.as_str());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        TempDir { path: dir }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+
+    pub fn str(&self) -> String {
+        to_slash(self.path.as_path())
+    }
+
+    pub fn join(&self, rel: &str) -> PathBuf {
+        self.path.join(rel)
+    }
+
+    pub fn join_str(&self, rel: &str) -> String {
+        to_slash(self.path.join(rel).as_path())
+    }
+
+    pub fn mkdir(&self, rel: &str) -> PathBuf {
+        let p = self.path.join(rel);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    pub fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.path.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+        p
+    }
+
+    pub fn copy_dir(&self, src: &Path, dst_rel: &str) -> PathBuf {
+        let dst = self.path.join(dst_rel);
+        copy_dir_all(src, dst.as_path());
+        dst
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+pub fn copy_dir_all(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let e = entry.unwrap();
+        let name = e.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s == "target" {
+            continue;
+        }
+        let sp = e.path();
+        let dp = dst.join(&name);
+        if sp.is_dir() {
+            copy_dir_all(sp.as_path(), dp.as_path());
+        } else {
+            fs::copy(&sp, &dp).unwrap();
+        }
+    }
+}
+
+pub fn to_slash(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_windows() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_windows() -> bool {
+    false
+}
+
+pub fn exe_ext() -> &'static str {
+    if is_windows() { ".exe" } else { "" }
+}
+
+pub fn repo_root() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    if let Ok(bin) = std::env::var("FERO_BIN_EXE_fero") {
+        if let Some(p) = Path::new(bin.as_str()).parent() {
+            candidates.push(p.to_path_buf());
+        }
+    }
+    for start in candidates {
+        let mut cur = start;
+        loop {
+            if cur.join("lib/std/fero.toml").exists() && cur.join("tests").is_dir() {
+                return cur;
+            }
+            match cur.parent() {
+                Some(p) if p != cur.as_path() => cur = p.to_path_buf(),
+                _ => break,
+            }
+        }
+    }
+    panic!("cannot find repository root containing lib/std and tests");
+}
+
+pub fn fero_bin() -> String {
+    if let Ok(p) = std::env::var("FERO_BIN_EXE_fero") {
+        if p.len() > 0 {
+            return p;
+        }
+    }
+    if let Ok(p) = std::env::var("FERO") {
+        if p.len() > 0 {
+            return p;
+        }
+    }
+    panic!("FERO_BIN_EXE_fero (or FERO) is not set");
+}
+
+pub fn std_dir() -> String {
+    to_slash(repo_root().join("lib/std").as_path())
+}
+
+pub fn to_file_url(p: &Path) -> String {
+    let s = to_slash(p);
+    if s.starts_with('/') {
+        format!("file://{}", s)
+    } else {
+        format!("file:///{}", s)
+    }
+}
+
+pub fn normalize_crlf(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+pub fn read_text(p: &Path) -> String {
+    normalize_crlf(fs::read_to_string(p).unwrap().as_str())
+}
+
+pub struct CmdOutput {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub raw_stdout: Vec<u8>,
+    pub raw_stderr: Vec<u8>,
+}
+
+impl CmdOutput {
+    pub fn success(&self) -> bool {
+        self.code == 0
+    }
+
+    pub fn combined(&self) -> String {
+        let mut out = self.stdout.clone();
+        out.push_str(self.stderr.as_str());
+        out
+    }
+}
+
+pub fn run_cmd(
+    bin: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    envs: &[(&str, &str)],
+    stdin_data: Option<&[u8]>,
+) -> CmdOutput {
+    let bin_s = bin.to_string();
+    let mut arg_list: Vec<String> = Vec::new();
+    for a in args.iter() {
+        arg_list.push((*a).to_string());
+    }
+    let cwd_opt = cwd.map(|p| p.to_path_buf());
+    let mut env_list: Vec<(String, String)> = Vec::new();
+    for (k, v) in envs.iter() {
+        env_list.push(((*k).to_string(), (*v).to_string()));
+    }
+    let stdin_vec: Option<Vec<u8>> = stdin_data.map(|b| b.to_vec());
+
+    let out = std::task::block_on(async move {
+        let mut cmd = Command::new(bin_s.as_str());
+        for a in arg_list.iter() {
+            cmd.arg(a.as_str());
+        }
+        if let Some(d) = &cwd_opt {
+            cmd.current_dir(d);
+        }
+        for (k, v) in env_list.iter() {
+            cmd.env(k.as_str(), v.as_str());
+        }
+        if let Some(input) = stdin_vec {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let writer = std::task::spawn(async move {
+                let _ = stdin.write_all(input.as_slice()).await;
+                let _ = stdin.shutdown().await;
+            });
+            let res = child.wait_with_output().await.unwrap();
+            let _ = writer.await;
+            res
+        } else {
+            cmd.output().await.unwrap()
+        }
+    });
+
+    let code = match out.status.code() {
+        Some(c) => c,
+        None => -1,
+    };
+    let stdout = normalize_crlf(String::from_utf8_lossy(out.stdout.as_slice()).as_ref());
+    let stderr = normalize_crlf(String::from_utf8_lossy(out.stderr.as_slice()).as_ref());
+    CmdOutput {
+        code,
+        stdout,
+        stderr,
+        raw_stdout: out.stdout,
+        raw_stderr: out.stderr,
+    }
+}
+
+/// Runs a command with stdout and stderr merged at the OS fd level (like
+/// `2>&1`).
+pub fn run_cmd_merged(
+    bin: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    envs: &[(&str, &str)],
+    stdin_data: Option<&[u8]>,
+) -> CmdOutput {
+    let bin_s = bin.to_string();
+    let mut arg_list: Vec<String> = Vec::new();
+    for a in args.iter() {
+        arg_list.push((*a).to_string());
+    }
+    let cwd_opt = cwd.map(|p| p.to_path_buf());
+    let mut env_list: Vec<(String, String)> = Vec::new();
+    for (k, v) in envs.iter() {
+        env_list.push(((*k).to_string(), (*v).to_string()));
+    }
+    let stdin_vec: Option<Vec<u8>> = stdin_data.map(|b| b.to_vec());
+    let tmp = TempDir::new("merged");
+    let out_path = tmp.join("out.txt");
+    let out_f1 = fs::File::create(&out_path).unwrap();
+    let out_f2 = out_f1.try_clone().unwrap();
+
+    let status = std::task::block_on(async move {
+        let mut cmd = Command::new(bin_s.as_str());
+        for a in arg_list.iter() {
+            cmd.arg(a.as_str());
+        }
+        if let Some(d) = &cwd_opt {
+            cmd.current_dir(d);
+        }
+        for (k, v) in env_list.iter() {
+            cmd.env(k.as_str(), v.as_str());
+        }
+        if stdin_vec.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        cmd.stdout(Stdio::from(out_f1)).stderr(Stdio::from(out_f2));
+        let mut child = cmd.spawn().unwrap();
+        let writer = if let Some(input) = stdin_vec {
+            let mut stdin = child.stdin.take().unwrap();
+            Some(std::task::spawn(async move {
+                let _ = stdin.write_all(input.as_slice()).await;
+                let _ = stdin.shutdown().await;
+            }))
+        } else {
+            None
+        };
+        let st = child.wait().await.unwrap();
+        if let Some(w) = writer {
+            let _ = w.await;
+        }
+        st
+    });
+
+    let buf = fs::read(&out_path).unwrap();
+    let code = match status.code() {
+        Some(c) => c,
+        None => -1,
+    };
+    let merged = normalize_crlf(String::from_utf8_lossy(buf.as_slice()).as_ref());
+    CmdOutput {
+        code,
+        stdout: merged,
+        stderr: String::new(),
+        raw_stdout: buf,
+        raw_stderr: Vec::new(),
+    }
+}
+
+pub fn fero(args: &[&str]) -> CmdOutput {
+    let root = repo_root();
+    fero_in(args, Some(root.as_path()), &[], None)
+}
+
+pub fn fero_in(
+    args: &[&str],
+    cwd: Option<&Path>,
+    envs: &[(&str, &str)],
+    stdin_data: Option<&[u8]>,
+) -> CmdOutput {
+    let mut has_std = false;
+    for (k, _) in envs.iter() {
+        if *k == "FERO_STD" {
+            has_std = true;
+            break;
+        }
+    }
+    let std_path = std_dir();
+    let mut full_envs: Vec<(&str, &str)> = Vec::new();
+    if !has_std {
+        full_envs.push(("FERO_STD", std_path.as_str()));
+    }
+    for (k, v) in envs.iter() {
+        full_envs.push((*k, *v));
+    }
+    let _slot = FeroSlot::acquire();
+    let bin = fero_bin();
+    run_cmd(bin.as_str(), args, cwd, full_envs.as_slice(), stdin_data)
+}
+
+pub fn git(dir: &Path, args: &[&str]) -> CmdOutput {
+    let dir_s = to_slash(dir);
+    let mut full: Vec<&str> = Vec::new();
+    full.push("-C");
+    full.push(dir_s.as_str());
+    full.push("-c");
+    full.push("user.email=t@t");
+    full.push("-c");
+    full.push("user.name=t");
+    for a in args.iter() {
+        full.push(*a);
+    }
+    let out = run_cmd("git", full.as_slice(), None, &[], None);
+    check(
+        out.success(),
+        format!("git {:?} failed ({}):\n{}", args, out.code, out.combined()),
+    );
+    out
+}
+
+pub fn sorted_fero_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd {
+            if let Ok(e) = e {
+                let p = e.path();
+                if p.is_file() && to_slash(p.as_path()).ends_with(".fr") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diag {
+    pub line: usize,
+    pub kind: String,
+    pub text: String,
+}
+
+pub fn parse_annotations(src: &str) -> Vec<Diag> {
+    let mut out: Vec<Diag> = Vec::new();
+    let mut last: usize = 0;
+    for (idx, raw_line) in src.lines().enumerate() {
+        let nr = idx + 1;
+        let pos = match raw_line.find("//~") {
+            Some(i) => i,
+            None => continue,
+        };
+        let mut r = &raw_line[pos + 3..];
+        let mut t = nr;
+        if r.starts_with('|') {
+            t = last;
+            r = &r[1..];
+        } else {
+            while r.starts_with('^') {
+                t -= 1;
+                r = &r[1..];
+            }
+        }
+        last = t;
+        r = r.trim_start_matches(' ');
+        let (k, m) = match r.find(' ') {
+            Some(sp) => (&r[0..sp], r[sp + 1..].trim_start_matches(' ')),
+            None => (r, ""),
+        };
+        let kind = if k == "WARNING" {
+            "WARN".to_string()
+        } else {
+            k.to_string()
+        };
+        out.push(Diag {
+            line: t,
+            kind,
+            text: m.to_string(),
+        });
+    }
+    out
+}
+
+pub fn parse_diags(output: &str) -> Vec<Diag> {
+    let mut out: Vec<Diag> = Vec::new();
+    for line in output.lines() {
+        if let Some(d) = parse_diag_line(line) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn parse_diag_line(line: &str) -> Option<Diag> {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    for i in 0..n {
+        if bytes[i] == b':' {
+            let mut j = i + 1;
+            let l_start = j;
+            while j < n && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > l_start && j < n && bytes[j] == b':' {
+                let line_num = line[l_start..j].parse::<usize>().ok()?;
+                let mut k = j + 1;
+                let c_start = k;
+                while k < n && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > c_start && k + 1 < n && bytes[k] == b':' && bytes[k + 1] == b' ' {
+                    let mut msg = &line[k + 2..];
+                    let mut kind = "ERROR";
+                    if let Some(rest) = msg.strip_prefix("warning: ") {
+                        kind = "WARN";
+                        msg = rest;
+                    } else if let Some(rest) = msg.strip_prefix("note: ") {
+                        kind = "NOTE";
+                        msg = rest;
+                    }
+                    return Some(Diag {
+                        line: line_num,
+                        kind: kind.to_string(),
+                        text: msg.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn match_diags(want: &[Diag], got: &[Diag]) -> Result<(), String> {
+    let mut used: Vec<bool> = Vec::new();
+    for _ in 0..want.len() {
+        used.push(false);
+    }
+    let mut diff = String::new();
+    for g in got.iter() {
+        let mut found = false;
+        for (i, w) in want.iter().enumerate() {
+            if !used[i] && w.line == g.line && w.kind == g.kind && g.text.contains(w.text.as_str())
+            {
+                used[i] = true;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            diff.push_str(format!("unexpected: {}: {} {}\n", g.line, g.kind, g.text).as_str());
+        }
+    }
+    for (i, w) in want.iter().enumerate() {
+        if !used[i] {
+            diff.push_str(format!("missing: {}: {} {}\n", w.line, w.kind, w.text).as_str());
+        }
+    }
+    if diff.len() > 0 { Err(diff) } else { Ok(()) }
+}
+
+pub fn last_non_empty_line(s: &str) -> &str {
+    let mut last = "";
+    for line in s.lines() {
+        if line.len() > 0 {
+            last = line;
+        }
+    }
+    last
+}
+
+pub fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        if &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}

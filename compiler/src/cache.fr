@@ -1,0 +1,516 @@
+//! The build cache (like Go's): a successful build records the source
+//! files it read, with their SHA-256, under a key made of the compiler, the
+//! options and the crate. A later build with the same key whose files are
+//! all unchanged copies the recorded output instead of compiling.
+//!
+//! The cache lives in $FERO_CACHE (default ~/Library/Caches/fero on macOS,
+//! ~/.cache/fero elsewhere); FERO_CACHE=off disables it. Files that a
+//! build looked for but did not find (mod foo; with neither foo.fr nor
+//! foo/mod.fr) are not recorded: creating one is noticed only through the
+//! file that declares the module.
+//!
+//! As Go's cache, entries not used for 5 days are removed (a build that
+//! stores looks at most once a day; a hit marks its entry used at most once
+//! an hour).
+
+use crate::{sha256, util};
+
+/// The files read by this run (source files, and those include_str and
+/// include_bytes read): (path, sha256 hex).
+pub static mut READ: Vec<(String, String)> = Vec::new();
+
+/// Records a source file read by the build.
+pub fn note(path: &str, src: &String) {
+    READ.push((path.to_string(), hex(&sha256::sum(src.as_bytes()))));
+}
+
+/// Records a file of bytes read by the build (include_bytes).
+pub fn note_bytes(path: &str, b: &Vec<u8>) {
+    READ.push((path.to_string(), hex(&sha256::sum(b.as_slice()))));
+}
+
+/// Records a file whose SHA-256 hex digest is already known.
+pub fn note_hash(path: &str, digest_hex: &str) {
+    READ.push((path.to_string(), digest_hex.to_string()));
+}
+
+/// Whether any editor overlay buffers are active.
+pub fn has_overlay() -> bool {
+    OVERLAY.len() > 0
+}
+
+/// Returns (size, mtime_secs, mtime_nanos) for path, or None if unavailable.
+pub fn stat_sig(path: &str) -> Option<(u64, u64, u32)> {
+    let m = std::fs::metadata(path).ok()?;
+    let t = m.modified().ok()?;
+    let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((m.len(), d.as_secs(), d.subsec_nanos()))
+}
+
+/// Source texts that stand in for files (an editor's unsaved buffers, for
+/// fero lsp): (path, contents).
+pub static mut OVERLAY: Vec<(String, String)> = Vec::new();
+
+/// The text of a source file: its overlay, or what is on disk.
+pub fn read_source(path: &str) -> std::io::Result<String> {
+    for (p, src) in OVERLAY.iter() {
+        if p == path {
+            return Ok(src.clone());
+        }
+    }
+    std::fs::read_to_string(path)
+}
+
+pub fn hex(d: &[u8]) -> String {
+    let digits = "0123456789abcdef".as_bytes();
+    let mut s = String::new();
+    for b in d.iter() {
+        s.push(digits[(*b >> 4) as usize] as char);
+        s.push(digits[(*b & 15) as usize] as char);
+    }
+    s
+}
+
+fn home_cache() -> Option<String> {
+    if cfg_windows() {
+        return Some(util::path_join(
+            std::env::var("LOCALAPPDATA").ok()?.as_str(),
+            "fero",
+        ));
+    }
+    let home = std::env::var("HOME").ok()?;
+    if cfg_macos() {
+        Some(util::path_join(home.as_str(), "Library/Caches/fero"))
+    } else {
+        Some(util::path_join(home.as_str(), ".cache/fero"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cfg_macos() -> bool {
+    true
+}
+#[cfg(not(target_os = "macos"))]
+fn cfg_macos() -> bool {
+    false
+}
+#[cfg(target_os = "windows")]
+fn cfg_windows() -> bool {
+    true
+}
+#[cfg(not(target_os = "windows"))]
+fn cfg_windows() -> bool {
+    false
+}
+
+/// The directory of the checkouts of git dependencies (see deps): $FERO_PKG,
+/// else pkg in the cache's default place (FERO_CACHE=off or not).
+pub fn pkg_dir() -> Option<String> {
+    let d = match std::env::var("FERO_PKG") {
+        Ok(v) => v,
+        Err(_) => util::path_join(home_cache()?.as_str(), "pkg"),
+    };
+    if std::fs::create_dir_all(d.as_str()).is_err() {
+        return None;
+    }
+    Some(d)
+}
+
+/// The cache directory (created on first use), or None if disabled.
+pub fn dir() -> Option<String> {
+    let d = match std::env::var("FERO_CACHE") {
+        Ok(v) => {
+            if v == "off" {
+                return None;
+            }
+            v
+        }
+        Err(_) => home_cache()?,
+    };
+    if std::fs::create_dir_all(d.as_str()).is_err() {
+        return None;
+    }
+    Some(d)
+}
+
+/// The path of the running compiler (argv[0], searched in $PATH if it has
+/// no slash; Windows: ';' separates PATH, and .exe may be left out).
+fn self_path() -> Option<String> {
+    let a0 = std::env::args().next()?;
+    if a0.contains('/') || cfg_windows() && a0.contains('\\') {
+        return Some(a0);
+    }
+    let path = std::env::var("PATH").ok()?;
+    let sep = if cfg_windows() { ';' } else { ':' };
+    for d in path.split(sep) {
+        let p = util::path_join(d, a0.as_str());
+        if std::path::Path::new(p.as_str()).exists() {
+            return Some(p);
+        }
+        let pe = format!("{}.exe", p);
+        if cfg_windows() && std::path::Path::new(pe.as_str()).exists() {
+            return Some(pe);
+        }
+    }
+    None
+}
+
+fn rd32(b: &Vec<u8>, at: usize) -> u32 {
+    (b[at] as u32) | (b[at + 1] as u32) << 8 | (b[at + 2] as u32) << 16 | (b[at + 3] as u32) << 24
+}
+
+/// The identity of the running compiler: the UUID of its Mach-O image (a
+/// hash of its contents, written by the linker), else the hash of the
+/// whole file.
+pub fn compiler_id() -> Option<String> {
+    if COMPILER_ID.len() == 0 {
+        COMPILER_ID = compiler_id_now()?;
+    }
+    Some(COMPILER_ID.clone())
+}
+
+// compiler_id, found once per run.
+static mut COMPILER_ID: String = String::new();
+
+fn compiler_id_now() -> Option<String> {
+    let sp = self_path()?;
+    let sig = stat_sig(sp.as_str());
+    let now = now_secs();
+    let cid_file = match dir() {
+        Some(d) => Some(util::path_join(
+            d.as_str(),
+            format!("cid-{}", hex(&sha256::sum(sp.as_bytes()))).as_str(),
+        )),
+        None => None,
+    };
+    if let (Some((sz, ms, mn)), Some(cf)) = (sig, &cid_file) {
+        if ms + 1 < now {
+            if let Ok(text) = std::fs::read_to_string(cf.as_str()) {
+                let want = format!("{} {} {} ", sz, ms, mn);
+                if let Some(rest) = text.strip_prefix(want.as_str()) {
+                    let id = rest.trim();
+                    if id.len() > 0 {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let data = std::fs::read(sp.as_str()).ok()?;
+    let mut id_out: Option<String> = None;
+    if data.len() > 32 && rd32(&data, 0) == 0xfeedfacf {
+        let ncmds = rd32(&data, 16) as usize;
+        let mut at = 32;
+        let mut i = 0;
+        while i < ncmds && at + 8 <= data.len() {
+            let cmd = rd32(&data, at);
+            let size = rd32(&data, at + 4) as usize;
+            if cmd == 0x1b && at + 24 <= data.len() {
+                id_out = Some(hex(&data[at + 8..at + 24]));
+                break;
+            }
+            if size == 0 {
+                break;
+            }
+            at += size;
+            i += 1;
+        }
+    }
+    let id = match id_out {
+        Some(v) => v,
+        None => hex(&sha256::sum(data.as_slice())),
+    };
+    if let (Some((sz, ms, mn)), Some(cf)) = (sig, &cid_file) {
+        if ms + 1 < now {
+            let line = format!("{} {} {} {}\n", sz, ms, mn, id);
+            let _ = std::fs::write(cf.as_str(), line.as_bytes());
+        }
+    }
+    Some(id)
+}
+
+/// The cache key of a build: the compiler, the options and the crate path.
+pub fn key(options: &str, root: &str) -> Option<String> {
+    let id = compiler_id()?;
+    let pwd = match std::env::var("PWD") {
+        Ok(p) => p,
+        Err(_) => String::new(),
+    };
+    let std_dir = match std::env::var("FERO_STD") {
+        Ok(v) => v,
+        Err(_) => "-".to_string(),
+    };
+    let env = format!("FERO_STD={}\nlinker {} bionic {}\n{}{}", std_dir, crate::driver::linker_cc(), crate::driver::bionic(), crate::dflags::key(), crate::driver::build_info_key("", true));
+    let text = format!("fero {}\n{}\n{}\n{}\n{}", id, options, pwd, root, env);
+    Some(hex(&sha256::sum(text.as_bytes())))
+}
+
+/// Copies the cached output of key to out if every recorded source file is
+/// unchanged.
+pub fn lookup(key: &str, out: &str) -> bool {
+    let d = match dir() {
+        Some(d) => d,
+        None => return false,
+    };
+    let manifest = match std::fs::read_to_string(
+        util::path_join(d.as_str(), format!("{}.m", key).as_str()).as_str(),
+    ) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    for line in manifest.lines() {
+        let sp = match line.find(' ') {
+            Some(i) => i,
+            None => return false,
+        };
+        let want = &line[0..sp];
+        let path = &line[sp + 1..];
+        let src = match std::fs::read(path) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if hex(&sha256::sum(src.as_slice())) != want {
+            return false;
+        }
+    }
+    let data = match std::fs::read(
+        util::path_join(d.as_str(), format!("{}.out", key).as_str()).as_str(),
+    ) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let same = match std::fs::read(out) {
+        Ok(cur) => cur == data,
+        Err(_) => false,
+    };
+    if !same && crate::driver::write_new(out, data.as_slice()).is_err() {
+        return false;
+    }
+    for ext in ["m", "out", "w"].iter() {
+        mark_used(util::path_join(d.as_str(), format!("{}.{}", key, *ext).as_str()).as_str());
+    }
+    // The build's warnings again (as cargo replays them).
+    if let Ok(w) =
+        std::fs::read_to_string(util::path_join(d.as_str(), format!("{}.w", key).as_str()).as_str())
+    {
+        if w.len() > 0 {
+            eprintln!("{}", w);
+        }
+    }
+    true
+}
+
+/// Records the output out of a successful build under key, with the
+/// build's warnings.
+pub fn store(key: &str, out: &str, warnings: &str) {
+    let d = match dir() {
+        Some(d) => d,
+        None => return,
+    };
+    let data = match std::fs::read(out) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let mut m = String::new();
+    for (path, h) in READ.iter() {
+        m.push_str(h.as_str());
+        m.push(' ');
+        m.push_str(path.as_str());
+        m.push('\n');
+    }
+    if std::fs::write(
+        util::path_join(d.as_str(), format!("{}.w", key).as_str()).as_str(),
+        warnings.as_bytes(),
+    )
+    .is_err()
+    {
+        return;
+    }
+    // The output first: a manifest without its output is a miss.
+    if std::fs::write(
+        util::path_join(d.as_str(), format!("{}.out", key).as_str()).as_str(),
+        data.as_slice(),
+    )
+    .is_err()
+    {
+        return;
+    }
+    let _ = std::fs::write(
+        util::path_join(d.as_str(), format!("{}.m", key).as_str()).as_str(),
+        m.as_bytes(),
+    );
+    trim(d.as_str());
+}
+
+// Seconds since the Unix epoch.
+pub fn now_secs() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(t) => t.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+// The last modification of path, in seconds since the epoch (0: unknown).
+fn mtime(path: &str) -> u64 {
+    let m = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return 0,
+    };
+    let t = match m.modified() {
+        Ok(t) => t,
+        Err(_) => return 0,
+    };
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+// Marks an entry's file used now, if it was not within the last hour.
+pub fn mark_used(path: &str) {
+    let t = mtime(path);
+    if t == 0 || t + 3600 > now_secs() {
+        return;
+    }
+    if let Ok(f) = std::fs::File::options().write(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+// Removes the entries of dir not used for 5 days, at most once a day
+// (trim.txt holds when it last did).
+pub fn trim(dir: &str) {
+    let now = now_secs();
+    let mark = util::path_join(dir, "trim.txt");
+    if let Ok(s) = std::fs::read_to_string(mark.as_str()) {
+        if let Ok(last) = s.trim().parse::<u64>() {
+            if last + 86400 > now {
+                return;
+            }
+        }
+    }
+    if std::fs::write(mark.as_str(), format!("{}\n", now).as_bytes()).is_err() {
+        return;
+    }
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for e in rd {
+        let e: std::fs::DirEntry = match e {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name: String = e.file_name().to_string_lossy().into_owned();
+        if !(name.ends_with(".m")
+            || name.ends_with(".out")
+            || name.ends_with(".w")
+            || name.ends_with(".lib")
+            || name.ends_with(".feroh")
+            || name.ends_with(".dx"))
+        {
+            continue;
+        }
+        let p = util::path_join(dir, name.as_str());
+        let t = mtime(p.as_str());
+        if t != 0 && t + 5 * 86400 < now {
+            let _ = std::fs::remove_file(p.as_str());
+        }
+    }
+}
+
+/// fero clean: removes the build cache (--cache; the git dependencies'
+/// checkouts kept in it stay) and the checkouts (--pkg), as go clean's
+/// -cache and -modcache, saying how much went.
+pub fn clean_command(a: &crate::cli::CleanArgs) -> i32 {
+    if !a.cache && !a.pkg {
+        eprintln!("fero clean: say what to remove: --cache (the build cache) or --pkg (the checkouts of git dependencies)");
+        return 2;
+    }
+    let pkg = match std::env::var("FERO_PKG") {
+        Ok(v) => Some(v),
+        Err(_) => home_cache().map(|h| util::path_join(h.as_str(), "pkg")),
+    };
+    let mut code = 0;
+    if a.cache {
+        let d = match std::env::var("FERO_CACHE") {
+            Ok(v) => {
+                if v == "off" {
+                    None
+                } else {
+                    Some(v)
+                }
+            }
+            Err(_) => home_cache(),
+        };
+        if let Some(d) = d {
+            let mut n = (0u64, 0u64);
+            if let Ok(rd) = std::fs::read_dir(d.as_str()) {
+                for e in rd {
+                    let e = match e {
+                        Ok(e) => e,
+                        Err(_) => continue,
+                    };
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let p = util::path_join(d.as_str(), name.as_str());
+                    if let Some(k) = &pkg {
+                        if &p == k {
+                            continue;
+                        }
+                    }
+                    if let Err(err) = remove(p.as_str(), &mut n) {
+                        eprintln!("fero clean: {}: {}", p, err);
+                        code = 1;
+                    }
+                }
+            }
+            println!("removed the build cache ({}): {}, {}", d, files(n.0), mib(n.1));
+        }
+    }
+    if a.pkg {
+        if let Some(k) = pkg {
+            let mut n = (0u64, 0u64);
+            if std::path::Path::new(k.as_str()).exists() {
+                if let Err(err) = remove(k.as_str(), &mut n) {
+                    eprintln!("fero clean: {}: {}", k, err);
+                    code = 1;
+                }
+            }
+            println!("removed the checkouts of git dependencies ({}): {}, {}", k, files(n.0), mib(n.1));
+        }
+    }
+    code
+}
+
+// Removes path (a file, or a directory and all in it), counting the files
+// and their bytes into n.
+fn remove(path: &str, n: &mut (u64, u64)) -> std::io::Result<()> {
+    let m = std::fs::symlink_metadata(path)?;
+    if !m.is_dir() {
+        n.0 += 1;
+        n.1 += m.len();
+        return std::fs::remove_file(path);
+    }
+    for e in std::fs::read_dir(path)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        remove(util::path_join(path, name.as_str()).as_str(), n)?;
+    }
+    std::fs::remove_dir(path)
+}
+
+fn files(n: u64) -> String {
+    if n == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{} files", n)
+    }
+}
+
+fn mib(b: u64) -> String {
+    if b >= 1 << 30 {
+        format!("{:.1} GiB", (b as f64 / 1073741824.0))
+    } else {
+        format!("{:.1} MiB", (b as f64 / 1048576.0))
+    }
+}

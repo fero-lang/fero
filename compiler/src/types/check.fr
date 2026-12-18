@@ -1,0 +1,701 @@
+//! Item-level checks: ADTs, impls and traits.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref},
+    resolve::{self, Crate, Def, Node},
+    syntax::{ast, ast::Item},
+    types::{collect::*, lower::*, *},
+};
+
+/// Reports whether t counts as defined in crate cr for the orphan rule: a
+/// struct or enum of the crate, possibly behind & or &mut, or a dyn type of
+/// one of its traits.
+fn is_local(t: Ref<Type>, cr: Mut<Crate>) -> bool {
+    match t.kind {
+        K_ADT => t.d().krate.is_same(cr),
+        K_REF => is_local(t.el(), cr),
+        K_DYN => t.bounds.len() > 0 && t.bounds[0].trait_def().krate.is_same(cr),
+        _ => false,
+    }
+}
+
+/// The type parameter t is, possibly behind & or &mut (fundamental, as
+/// Rust's): one no other type covers.
+fn uncovered_param(t: Ref<Type>) -> Option<Ref<Type>> {
+    match t.kind {
+        K_PARAM => Some(t),
+        K_REF => uncovered_param(t.el()),
+        _ => None,
+    }
+}
+
+fn self_desc(s: Ref<ast::SelfParam>) -> &'static str {
+    if s.is_ref && s.is_mut {
+        return "&mut self";
+    }
+    if s.is_ref {
+        return "&self";
+    }
+    "self"
+}
+
+/// A struct or enum's field types, flattened (for the infinite size check).
+struct FieldTypes {
+    def: Mut<Def>,
+    types: Vec<Ref<Type>>,
+}
+
+impl Collector {
+    /// Reports duplicate fields and types of infinite size.
+    pub fn check_adt(&mut self, d: Mut<Def>) {
+        let ai = self.adt(d);
+        self.check_dup_fields(d, &ai.fields);
+        for v in ai.variants.iter() {
+            self.check_dup_fields(d, &v.fields);
+        }
+        let ft = adt_field_types(ai);
+        let mut on_stack: HashMap<u32, bool> = HashMap::new();
+        if self.contains_by_value(ft, d, &mut on_stack, 0) {
+            self.errorf(d.file, d.pos, format!("recursive type {} has infinite size; put the recursive field behind a reference (&{})", d.name, d.name));
+        }
+    }
+
+    fn check_dup_fields(&mut self, d: Mut<Def>, fields: &Vec<Mut<Field>>) {
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        for f in fields.iter() {
+            if seen.contains_key(&f.name) {
+                self.errorf(
+                    d.file,
+                    f.pos,
+                    format!("field {} is declared more than once", f.name),
+                );
+            }
+            seen.insert(f.name.clone(), true);
+        }
+    }
+
+    /// Reports whether the fields contain target by value (not behind a
+    /// reference, pointer or slice).
+    fn contains_by_value(
+        &mut self,
+        ft: FieldTypes,
+        target: Mut<Def>,
+        on_stack: &mut HashMap<u32, bool>,
+        depth: i32,
+    ) -> bool {
+        if depth > 64 || on_stack.contains_key(&ft.def.id) {
+            return false;
+        }
+        on_stack.insert(ft.def.id, true);
+        let mut hit = false;
+        for t in ft.types.iter() {
+            if self.type_contains(*t, target, on_stack, depth) {
+                hit = true;
+                break;
+            }
+        }
+        on_stack.remove(&ft.def.id);
+        hit
+    }
+
+    fn type_contains(
+        &mut self,
+        t: Ref<Type>,
+        target: Mut<Def>,
+        on_stack: &mut HashMap<u32, bool>,
+        depth: i32,
+    ) -> bool {
+        match t.kind {
+            K_ADT => {
+                if t.d().id == target.id {
+                    return true;
+                }
+                let inner = self.adt(t.d());
+                // Check the definition with these arguments substituted.
+                let m = param_map(Some(inner.generics), &t.args);
+                let raw = adt_field_types(inner);
+                let mut types = Vec::new();
+                for x in raw.types.iter() {
+                    types.push(subst(self.ctx(), *x, &m, None));
+                }
+                self.contains_by_value(
+                    FieldTypes {
+                        def: inner.def,
+                        types,
+                    },
+                    target,
+                    on_stack,
+                    depth + 1,
+                )
+            }
+            K_TUPLE => {
+                for e in t.elems.iter() {
+                    if self.type_contains(*e, target, on_stack, depth) {
+                        return true;
+                    }
+                }
+                false
+            }
+            K_ARRAY => t.len > 0 && self.type_contains(t.el(), target, on_stack, depth),
+            _ => false,
+        }
+    }
+
+    pub fn check_impl(&mut self, d: Mut<Def>) {
+        let ii = self.impl_info(d);
+        let n = impl_decl(d);
+        if n.trait_path.is_none() {
+            self.check_inherent_impl(d, ii);
+            return;
+        }
+        let itr = match ii.trait_ref {
+            Some(t) => t,
+            None => return,
+        }; // the trait path was already reported
+        let ti = match self.trait_info(itr.trait_def()) {
+            Some(t) => t,
+            None => return,
+        };
+        let trait_is_unsafe = ti.def.is_unsafe_trait();
+        if trait_is_unsafe && !n.is_unsafe && !n.negative {
+            self.errorf(
+                d.file,
+                d.pos,
+                format!("implementing the unsafe trait {} requires an unsafe impl", ti.def.name),
+            );
+        } else if !trait_is_unsafe && n.is_unsafe {
+            self.errorf(
+                d.file,
+                d.pos,
+                format!("trait {} is not unsafe, so it cannot have an unsafe impl", ti.def.name),
+            );
+        }
+        // The orphan rule (Rust's, RFC 2451): a trait of another crate
+        // takes a local type among the self type and the trait's arguments,
+        // and no type parameter uncovered before the first one (else
+        // another crate could write an impl overlapping this one).
+        if !d.krate.is_std && !ti.def.krate.is_same(d.krate) {
+            let mut tys: Vec<Ref<Type>> = Vec::new();
+            tys.push(ii.self_ty);
+            for a in itr.args.iter() {
+                tys.push(*a);
+            }
+            let mut local = false;
+            for t in tys.iter() {
+                if is_local(*t, d.krate) {
+                    local = true;
+                    break;
+                }
+                if let Some(p) = uncovered_param(*t) {
+                    self.errorf(d.file, d.pos, format!("type parameter {} must be covered by another type when it appears before the first local type (impl {} for {}); only traits defined in this crate can be implemented for a type parameter", p, trait_ref_string(itr), ii.self_ty));
+                    local = true;
+                    break;
+                }
+            }
+            if !local {
+                self.errorf(d.file, d.pos, format!("only traits defined in this crate can be implemented for types defined outside of it (impl {} for {})", trait_ref_string(itr), ii.self_ty));
+            }
+        }
+        let tname = itr.trait_def().name.clone();
+        for (name, item) in ii.items.iter() {
+            let tit = match ti.items.get(name) {
+                Some(x) => *x,
+                None => {
+                    self.errorf(
+                        item.file,
+                        item.pos,
+                        format!("{} is not a member of trait {}", name, tname),
+                    );
+                    continue;
+                }
+            };
+            if tit.kind != item.kind {
+                self.errorf(item.file, item.pos, format!("{} is an {} in trait {}, but an {} here", name, resolve::def_kind_name(tit.kind), tname, resolve::def_kind_name(item.kind)));
+                continue;
+            }
+            if item.kind == resolve::DEF_ASSOC_FN {
+                self.check_method_shape(*item, tit, itr.trait_def());
+            }
+        }
+        let mut missing: Vec<String> = Vec::new();
+        for it in ti.order.iter() {
+            // (A negative impl has none.)
+            if n.negative || ii.items.contains_key(&it.name) || self.has_default(*it) {
+                continue;
+            }
+            missing.push(it.name.clone());
+        }
+        if missing.len() > 0 {
+            missing.sort();
+            self.errorf(
+                d.file,
+                d.pos,
+                format!("not all items of trait {} are implemented; missing: {}", tname, missing.join(", ")),
+            );
+        }
+    }
+
+    /// A #[test] function is fn() and a #[bench] one fn() or fn(&mut
+    /// Bencher) (no generic parameters); #[should_panic] is well formed;
+    /// #[caller_args] comes with #[track_caller].
+    /// (The test driver used to check these, printing the first one
+    /// wrong, without a position: build and the language server saw none.)
+    pub fn check_fn_attrs(&mut self, d: Mut<Def>) {
+        let fd = match &d.node {
+            Node::Item(Item::Fn(f)) => *f,
+            _ => return,
+        };
+        // #[caller_args] gives the argument source with the call's
+        // Location: only a #[track_caller] function receives that.
+        if crate::types::collect::has_attr(&fd.base.attrs, "caller_args")
+            && !crate::types::collect::has_attr(&fd.base.attrs, "track_caller")
+        {
+            self.errorf(
+                d.file,
+                d.pos,
+                "#[caller_args] needs #[track_caller]: the arguments' source comes with the call's location"
+                    .to_string(),
+            );
+        }
+        let test = crate::types::collect::has_attr(&fd.base.attrs, "test");
+        let bench = crate::types::collect::has_attr(&fd.base.attrs, "bench");
+        if !test && !bench {
+            return;
+        }
+        let sig = self.fn_sig(d);
+        let ok_params =
+            sig.params.len() == 0 || bench && sig.params.len() == 1 && sig.params[0].kind == K_REF;
+        if sig.generics.params.len() > 0
+            || !ok_params
+            || sig.ret.kind != K_TUPLE
+            || sig.ret.elems.len() != 0
+        {
+            let (attr, what) = if bench {
+                ("bench", "fn() or fn(&mut Bencher)")
+            } else {
+                ("test", "fn()")
+            };
+            self.errorf(
+                d.file,
+                d.pos,
+                format!("a #[{}] function must be {}: no generic parameters, returning ()", attr, what),
+            );
+        }
+        if let Err(e) = crate::mir::harness::panic_spec(d) {
+            self.errorf(d.file, d.pos, e);
+        }
+        if let Err(e) = crate::mir::harness::ignore_spec(d) {
+            self.errorf(d.file, d.pos, e);
+        }
+    }
+
+    /// Reports whether a trait item has a default (body, value or type).
+    fn has_default(&self, it: Mut<Def>) -> bool {
+        it.has_default_item()
+    }
+
+    /// Compares the receiver and parameter count of an impl method with the
+    /// trait declaration; full signature comparison happens later.
+    fn check_method_shape(&mut self, imp: Mut<Def>, decl: Mut<Def>, trait_def: Mut<Def>) {
+        resolve::ensure_loaded(self.info.res, decl);
+        let is = fn_decl(imp);
+        let ds = fn_decl(decl);
+        match (is.self_param, ds.self_param) {
+            (None, Some(_)) => {
+                self.errorf(imp.file, imp.pos, format!("method {} has a self parameter in trait {} but not here", imp.name, trait_def.name));
+                return;
+            }
+            (Some(_), None) => {
+                self.errorf(imp.file, imp.pos, format!("method {} has a self parameter here but not in trait {}", imp.name, trait_def.name));
+                return;
+            }
+            (Some(a), Some(b)) => {
+                if a.is_ref != b.is_ref || a.is_ref && a.is_mut != b.is_mut {
+                    self.errorf(imp.file, imp.pos, format!("method {} takes {} but the declaration in trait {} takes {}", imp.name, self_desc(a), trait_def.name, self_desc(b)));
+                    return;
+                }
+            }
+            _ => {}
+        }
+        if is.params.len() != ds.params.len() {
+            self.errorf(imp.file, imp.pos, format!("method {} has {} parameter{} but the declaration in trait {} has {}", imp.name, is.params.len(), plural(is.params.len()), trait_def.name, ds.params.len()));
+        }
+    }
+
+    fn check_inherent_impl(&mut self, d: Mut<Def>, ii: Mut<ImplInfo>) {
+        let t = ii.self_ty;
+        match t.kind {
+            K_ERROR => {}
+            K_ADT => {
+                if !t.d().krate.is_same(d.krate) {
+                    self.errorf(d.file, d.pos, format!("cannot define an inherent impl for {}, which is defined in crate {}; use a trait instead", t, t.d().krate.name));
+                }
+            }
+            K_PARAM | K_PROJ | K_OPAQUE => {
+                self.errorf(
+                    d.file,
+                    d.pos,
+                    format!("cannot define an inherent impl for the type parameter {}", t),
+                );
+            }
+            _ if !d.krate.is_std => {
+                self.errorf(
+                    d.file,
+                    d.pos,
+                    format!("inherent impls for {} can only be defined in std; use a trait instead", t),
+                );
+            }
+            _ => {}
+        }
+        for (_, it) in ii.items.iter() {
+            if it.kind == resolve::DEF_ASSOC_TYPE {
+                self.errorf(
+                    it.file,
+                    it.pos,
+                    "associated types are only allowed in trait impls".to_string(),
+                );
+            }
+        }
+    }
+
+    pub fn check_trait(&mut self, d: Mut<Def>) {
+        let ti = match self.trait_info(d) {
+            Some(t) => t,
+            None => return,
+        };
+        // Supertrait cycles: the walk stops at repeats, so look for d among
+        // its own supertraits.
+        let mut cycle = false;
+        for s in ti.supers.iter() {
+            for t in self.supertraits(*s).iter() {
+                if t.trait_def().id == d.id {
+                    cycle = true;
+                }
+            }
+        }
+        if cycle {
+            self.errorf(
+                d.file,
+                d.pos,
+                format!("trait {} is its own supertrait (through a cycle)", d.name),
+            );
+        }
+    }
+}
+
+fn adt_field_types(ai: Mut<AdtInfo>) -> FieldTypes {
+    let mut types = Vec::new();
+    for f in ai.fields.iter() {
+        types.push(f.ty);
+    }
+    for v in ai.variants.iter() {
+        for f in v.fields.iter() {
+            types.push(f.ty);
+        }
+    }
+    FieldTypes { def: ai.def, types }
+}
+
+// --- Signatures as text ------------------------------------------------------
+
+fn qual_name(d: Mut<Def>) -> String {
+    if let Some(p) = d.parent {
+        if p.kind == resolve::DEF_TRAIT {
+            return format!("{}::{}", p.name, d.name);
+        }
+    }
+    d.name.clone()
+}
+
+fn bounds_string(bs: &Vec<Ref<TraitRef>>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for b in bs.iter() {
+        if !is_sized(*b) {
+            parts.push(trait_ref_string(*b));
+        }
+    }
+    parts.join(" + ")
+}
+
+// Whether tr is std's Sized (implied, as Rust shows signatures: not shown).
+fn is_sized(tr: Ref<TraitRef>) -> bool {
+    let d = tr.trait_def();
+    d.krate.is_std && d.name == "Sized" && d.kind == resolve::DEF_TRAIT
+}
+
+impl Info {
+    /// The collected signature of a definition, for tests and dumps ("" for
+    /// definitions without a signature).
+    pub fn sig_string(&self, d: Mut<Def>) -> String {
+        let k = d.kind;
+        match k {
+            resolve::DEF_STRUCT | resolve::DEF_ENUM => {
+                return match self.get_adt(d) {
+                    Some(ai) => adt_sig(ai),
+                    None => String::new(),
+                };
+            }
+            resolve::DEF_FN | resolve::DEF_ASSOC_FN | resolve::DEF_EXTERN_FN => {
+                return match self.get_fn_sig(d) {
+                    Some(fs) => self.fn_sig_string(fs),
+                    None => String::new(),
+                };
+            }
+            resolve::DEF_TRAIT => {
+                let ti = match self.traits.get(&d.id) {
+                    Some(t) => *t,
+                    None => return String::new(),
+                };
+                let mut b = format!("trait {}", d.name);
+                write_generics(&mut b, ti.generics);
+                let supers = if ti.rsupers.len() > 0 {
+                    &ti.rsupers
+                } else {
+                    &ti.supers
+                };
+                let bs = bounds_string(supers);
+                if bs.len() > 0 {
+                    b.push_str(": ");
+                    b.push_str(bs.as_str());
+                }
+                write_where(&mut b, ti.generics);
+                return b;
+            }
+            resolve::DEF_IMPL => {
+                let ii = match self.get_impl(d) {
+                    Some(t) => t,
+                    None => return String::new(),
+                };
+                let mut b = "impl".to_string();
+                write_generics(&mut b, ii.generics);
+                b.push(' ');
+                if let Some(tr) = ii.rtrait_ref.or(ii.trait_ref) {
+                    if ii.negative {
+                        b.push('!');
+                    }
+                    b.push_str(trait_ref_string(tr).as_str());
+                    b.push_str(" for ");
+                }
+                b.push_str(type_string(ii.rself_ty.unwrap_or(ii.self_ty)).as_str());
+                write_where(&mut b, ii.generics);
+                return b;
+            }
+            resolve::DEF_TYPE_ALIAS => {
+                let ai = match self.aliases.get(&d.id) {
+                    Some(t) => *t,
+                    None => return String::new(),
+                };
+                let mut b = format!("type {}", d.name);
+                write_generics(&mut b, ai.generics);
+                b.push_str(&format!(" = {}", ai.rty.unwrap_or(ai.ty)));
+                return b;
+            }
+            resolve::DEF_ASSOC_TYPE => {
+                let ai = match self.assoc.get(&d.id) {
+                    Some(t) => *t,
+                    None => return String::new(),
+                };
+                let mut s = format!("type {}", qual_name(d));
+                write_generics(&mut s, ai.generics);
+                let bs = bounds_string(&ai.bounds);
+                if bs.len() > 0 {
+                    s.push_str(&format!(": {}", bs));
+                }
+                if let Some(v) = ai.rvalue.or(ai.value) {
+                    s.push_str(&format!(" = {}", v));
+                }
+                write_where(&mut s, ai.generics);
+                return s;
+            }
+            resolve::DEF_CONST | resolve::DEF_ASSOC_CONST => {
+                let ci = self.consts[&d.id];
+                return format!("const {}: {}", qual_name(d), ci.rty.unwrap_or(ci.ty));
+            }
+            resolve::DEF_STATIC | resolve::DEF_EXTERN_STATIC => {
+                let ci = self.consts[&d.id];
+                let t = ci.rty.unwrap_or(ci.ty);
+                if ci.is_mut {
+                    return format!("static mut {}: {}", d.name, t);
+                }
+                return format!("static {}: {}", d.name, t);
+            }
+            _ => {}
+        }
+        String::new()
+    }
+
+    fn fn_sig_string(&self, fs: Mut<FnSig>) -> String {
+        let mut b = String::new();
+        if fs.abi.len() > 0 {
+            b.push_str(&format!("extern {} ", crate::util::quote(fs.abi.as_str())));
+        }
+        if fs.is_const {
+            b.push_str("const ");
+        }
+        if fs.is_unsafe {
+            b.push_str("unsafe ");
+        }
+        b.push_str(&format!("fn {}", qual_name(fs.def)));
+        write_generics(&mut b, fs.generics);
+        b.push('(');
+        // (With regions when it has them.)
+        let (st, params, ret) = match fs.rsig {
+            Some(r) => (r.self_ty, &r.r().params, r.ret),
+            None => (fs.self_ty, &fs.r().params, fs.ret),
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(s) = st {
+            parts.push(type_string(s));
+        }
+        for p in params.iter() {
+            parts.push(type_string(*p));
+        }
+        b.push_str(parts.join(", ").as_str());
+        b.push(')');
+        if !same(fs.ret, self.ctx.unit) {
+            b.push_str(&format!(" -> {}", ret));
+        }
+        write_where(&mut b, fs.generics);
+        b
+    }
+}
+
+fn adt_sig(ai: Mut<AdtInfo>) -> String {
+    let mut b = if ai.is_enum {
+        "enum ".to_string()
+    } else {
+        "struct ".to_string()
+    };
+    b.push_str(ai.def.name.as_str());
+    write_generics(&mut b, ai.generics);
+    if !ai.is_enum {
+        write_fields(&mut b, ai.kind.clone(), &ai.fields);
+        return b;
+    }
+    b.push_str(" { ");
+    for i in 0..ai.variants.len() {
+        let v = ai.variants[i];
+        if i > 0 {
+            b.push_str(", ");
+        }
+        b.push_str(v.def.name.as_str());
+        write_fields(&mut b, v.kind.clone(), &v.fields);
+        if v.kind == ast::StructKind::Unit {
+            b.push_str(&format!(" = {}", v.discr));
+        }
+    }
+    b.push_str(" }");
+    b
+}
+
+fn write_fields(b: &mut String, kind: ast::StructKind, fields: &Vec<Mut<Field>>) {
+    let mut parts: Vec<String> = Vec::new();
+    match kind {
+        ast::StructKind::Tuple => {
+            for f in fields.iter() {
+                parts.push(type_string(f.rty.unwrap_or(f.ty)));
+            }
+            b.push('(');
+            b.push_str(parts.join(", ").as_str());
+            b.push(')');
+        }
+        ast::StructKind::Named => {
+            for f in fields.iter() {
+                parts.push(format!("{}: {}", f.name, f.rty.unwrap_or(f.ty)));
+            }
+            b.push_str(" { ");
+            b.push_str(parts.join(", ").as_str());
+            b.push_str(" }");
+        }
+        ast::StructKind::Unit => {}
+    }
+}
+
+/// The item's own parameters with their simple bounds.
+fn write_generics(b: &mut String, g: Mut<Generics>) {
+    if g.lifetimes.len() == 0 && g.params.len() == 0 {
+        return;
+    }
+    b.push('<');
+    let mut first = true;
+    for l in g.lifetimes.iter() {
+        if !first {
+            b.push_str(", ");
+        }
+        first = false;
+        b.push('\'');
+        b.push_str(l.name.as_str());
+        let mut outs: Vec<String> = Vec::new();
+        for o in g.outlives.iter() {
+            if o.ty.kind == K_REGION && o.ty.int == R_PARAM && o.ty.d().id == l.id {
+                outs.push(type_string(o.bound));
+            }
+        }
+        if outs.len() > 0 {
+            b.push_str(": ");
+            b.push_str(outs.join(" + ").as_str());
+        }
+    }
+    for i in 0..g.params.len() {
+        let p = g.params[i];
+        if !first {
+            b.push_str(", ");
+        }
+        first = false;
+        b.push_str(p.def.name.as_str());
+        let mut bounds: Vec<Ref<TraitRef>> = Vec::new();
+        for pr in g.preds.iter() {
+            let tr = pr.rtrait_ref.unwrap_or(pr.trait_ref);
+            if same_opt(tr.self_ty, Some(p.ty)) {
+                bounds.push(tr);
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let bs = bounds_string(&bounds);
+        if bs.len() > 0 {
+            parts.push(bs);
+        }
+        for o in g.outlives.iter() {
+            if same(o.ty, p.ty) {
+                parts.push(type_string(o.bound));
+            }
+        }
+        if parts.len() > 0 {
+            b.push_str(": ");
+            b.push_str(parts.join(" + ").as_str());
+        }
+        if let Some(dt) = p.default {
+            b.push_str(&format!(" = {}", dt));
+        }
+    }
+    b.push('>');
+}
+
+/// Predicates whose self type is not one of the item's own parameters.
+fn write_where(b: &mut String, g: Mut<Generics>) {
+    let mut own: HashMap<u32, bool> = HashMap::new();
+    for p in g.params.iter() {
+        own.insert(p.ty.id, true);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for pr in g.preds.iter() {
+        let tr = pr.rtrait_ref.unwrap_or(pr.trait_ref);
+        let s = tr.self_ty.unwrap();
+        if own.contains_key(&s.id) || is_sized(tr) {
+            continue;
+        }
+        parts.push(format!("{}: {}", s, trait_ref_string(tr)));
+    }
+    for o in g.outlives.iter() {
+        if o.ty.kind == K_REGION || own.contains_key(&o.ty.id) {
+            continue;
+        }
+        parts.push(format!("{}: {}", o.ty, o.bound));
+    }
+    if parts.len() > 0 {
+        b.push_str(" where ");
+        b.push_str(parts.join(", ").as_str());
+    }
+}

@@ -1,0 +1,357 @@
+//! Tests for native `select { ... }` expressions.
+
+use std::{
+    future::{self, Future},
+    pin::Pin,
+    sync::{
+        Arc,
+        aio::mpsc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, block_on, spawn},
+    time::{Duration, sleep},
+};
+
+struct Yield(u32, i32);
+
+impl Future for Yield {
+    type Output = i32;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<i32> {
+        let this = unsafe { self.get_unchecked_mut() };
+        if this.0 == 0 {
+            Poll::Ready(this.1)
+        } else {
+            this.0 -= 1;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+struct DropCounter {
+    count: Arc<AtomicUsize>,
+    polls: u32,
+    val: i32,
+}
+
+impl Future for DropCounter {
+    type Output = i32;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<i32> {
+        let this = unsafe { self.get_unchecked_mut() };
+        if this.polls == 0 {
+            Poll::Ready(this.val)
+        } else {
+            this.polls -= 1;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+async fn slow_val(polls: u32, val: i32) -> i32 {
+    Yield(polls, val).await
+}
+
+async fn slow_opt(polls: u32, val: Option<String>) -> Option<String> {
+    let _ = Yield(polls, 0).await;
+    val
+}
+
+#[test]
+fn basic_non_unpin_select() {
+    let r = block_on(async {
+        select {
+            a = slow_val(4, 10) => a + 1,
+            b = slow_val(1, 20) => b + 2,
+            c = slow_val(3, 30) => c + 3,
+        }
+    });
+    assert_eq!(r, 22);
+}
+
+#[test]
+fn omitted_pattern_shorthand() {
+    let r = block_on(async {
+        select {
+            slow_val(5, 1) => "first",
+            slow_val(1, 2) => "second",
+        }
+    });
+    assert_eq!(r, "second");
+}
+
+#[test]
+fn loser_dropped_before_arm_body_and_borrow_released() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut state = 100;
+    let d1 = drops.clone();
+    let d2 = drops.clone();
+    let res = block_on(async {
+        select {
+            v = DropCounter {
+                count: d1,
+                polls: 5,
+                val: 1,
+            } =>
+            {
+                // Both futures must already be dropped before arm body runs.
+                assert_eq!(drops.load(Ordering::SeqCst), 2);
+                state += v;
+                state
+            }
+            v = DropCounter {
+                count: d2,
+                polls: 1,
+                val: 2,
+            } =>
+            {
+                assert_eq!(drops.load(Ordering::SeqCst), 2);
+                state += v;
+                state
+            }
+        }
+    });
+    assert_eq!(res, 102);
+    assert_eq!(state, 102);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn guard_disables_without_evaluating_future() {
+    let evaluated = Arc::new(AtomicBool::new(false));
+    let ev = evaluated.clone();
+    let enabled = false;
+    let r = block_on(async {
+        select {
+            _ = async {
+                ev.store(true, Ordering::SeqCst);
+                1
+            }, if enabled =>
+            {
+                10
+            }
+            v = slow_val(1, 42), if !enabled => v,
+        }
+    });
+    assert_eq!(r, 42);
+    assert!(!evaluated.load(Ordering::SeqCst));
+}
+
+#[test]
+fn guards_evaluated_before_futures_borrowing_state() {
+    let mut x = 5;
+    let r = block_on(async {
+        let borrow_fut = |p: &mut i32| async move {
+            *p += 1;
+            *p
+        };
+        select {
+            v = borrow_fut(&mut x), if x == 5 => v,
+            _ = future::pending::<()>(), if x == 99 => 0,
+        }
+    });
+    assert_eq!(r, 6);
+    assert_eq!(x, 6);
+}
+
+#[test]
+fn refutable_pattern_disables_arm_and_falls_through_to_else() {
+    let r = block_on(async {
+        select {
+            Some(s) = slow_opt(0, None) => s,
+            Some(s) = slow_opt(2, Some("winner".to_string())) => s,
+            else => "else".to_string(),
+        }
+    });
+    assert_eq!(r, "winner");
+
+    let r2 = block_on(async {
+        select {
+            Some(s) = slow_opt(0, None) => s,
+            Some(s) = slow_opt(1, None) => s,
+            else => "all_closed".to_string(),
+        }
+    });
+    assert_eq!(r2, "all_closed");
+}
+
+#[test]
+fn refutable_or_and_ref_patterns() {
+    let r = block_on(async {
+        select {
+            Ok(v) | Err(v) = async {
+                let _ = Yield(1, 0).await;
+                let res: Result<i32, i32> = Err(77);
+                res
+            } =>
+            {
+                v
+            }
+            Some(ref s) = slow_opt(0, None) => s.len() as i32,
+            else => -1,
+        }
+    });
+    assert_eq!(r, 77);
+
+    let r2 = block_on(async {
+        select {
+            Some(ref s) = slow_opt(1, Some("hello".to_string())) => s.len(),
+            else => 0,
+        }
+    });
+    assert_eq!(r2, 5);
+}
+
+#[test]
+fn all_disabled_without_else_panics() {
+    let res = std::panic::catch_unwind(|| {
+        block_on(async {
+            let off = false;
+            select {
+                _ = future::ready(1), if off => 1,
+                Some(x) = slow_opt(0, None) => x.len(),
+            }
+        })
+    });
+    assert!(res.is_err());
+}
+
+#[test]
+fn reuse_future_across_loop_with_mut_ref_and_pin() {
+    // 1. Unpin future (Sleep) reused with &mut timer.
+    let n = block_on(async {
+        let mut timer = sleep(Duration::from_millis(80));
+        let mut count = 0;
+        loop {
+            select {
+                _ = &mut timer => break count,
+                _ = sleep(Duration::from_millis(15)) => {
+                    count += 1;
+                }
+            }
+        }
+    });
+    assert!(n >= 1);
+
+    // 2. Non-Unpin async block reused with stack std::pin::pin + &mut.
+    let (ticks, result) = block_on(async {
+        let mut work = std::pin::pin(slow_val(5, 99));
+        let mut ticks = 0;
+        let res = loop {
+            select {
+                v = &mut work => break v,
+                _ = Yield(1, 0) => {
+                    ticks += 1;
+                }
+            }
+        };
+        (ticks, res)
+    });
+    assert_eq!(result, 99);
+    assert!(ticks >= 1);
+}
+
+#[test]
+fn multi_channel_event_loop() {
+    let sum = block_on(async {
+        let (tx1, mut rx1) = mpsc::channel::<i32>(4);
+        let (tx2, mut rx2) = mpsc::channel::<i32>(4);
+        let h1 = spawn(async move {
+            tx1.send(1).await.unwrap();
+            tx1.send(2).await.unwrap();
+            tx1.send(3).await.unwrap();
+        });
+        let h2 = spawn(async move {
+            tx2.send(10).await.unwrap();
+            tx2.send(20).await.unwrap();
+        });
+        let mut total = 0;
+        let mut open1 = true;
+        let mut open2 = true;
+        loop {
+            select {
+                v = rx1.recv(), if open1 => match v {
+                    Some(x) => total += x,
+                    None => open1 = false,
+                },
+                v = rx2.recv(), if open2 => match v {
+                    Some(x) => total += x,
+                    None => open2 = false,
+                },
+                else => break,
+            }
+        }
+        h1.await.unwrap();
+        h2.await.unwrap();
+        total
+    });
+    assert_eq!(sum, 36);
+}
+
+#[test]
+fn random_fairness_no_starvation() {
+    let (c0, c1, c2) = block_on(async {
+        let mut c0 = 0;
+        let mut c1 = 0;
+        let mut c2 = 0;
+        for _ in 0..300 {
+            select {
+                _ = future::ready(()) => c0 += 1,
+                _ = future::ready(()) => c1 += 1,
+                _ = future::ready(()) => c2 += 1,
+            }
+        }
+        (c0, c1, c2)
+    });
+    assert_eq!(c0 + c1 + c2, 300);
+    assert!(c0 > 20);
+    assert!(c1 > 20);
+    assert!(c2 > 20);
+}
+
+#[test]
+fn cancellation_drops_all_active_branches() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let d1 = drops.clone();
+    let d2 = drops.clone();
+    block_on(async {
+        let inner = async {
+            select {
+                _ = DropCounter {
+                    count: d1,
+                    polls: 100,
+                    val: 1,
+                } => {}
+                _ = DropCounter {
+                    count: d2,
+                    polls: 100,
+                    val: 2,
+                } => {}
+            }
+        };
+        select {
+            _ = inner => panic!("should not finish"),
+            _ = Yield(1, 0) => {}
+        }
+    });
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn select_still_usable_as_identifier() {
+    let select = 123;
+    assert_eq!(select, 123);
+    let r = block_on(future::select(future::ready(7), future::pending::<i32>()));
+    match r {
+        future::Either::Left((v, _)) => assert_eq!(v, 7),
+        future::Either::Right(_) => panic!("unexpected"),
+    }
+}

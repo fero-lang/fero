@@ -1,0 +1,662 @@
+// Async std::tls servers: TlsAcceptor with certificates and keys made by Go
+// 1.26 (P-256 in PKCS#8, P-384 in SEC 1, RSA in PKCS#1, Ed25519 in PKCS#8),
+// std::tls clients over localhost: TLS 1.3, TLS 1.2 with each suite (AES-GCM,
+// ChaCha20, AES-CBC), ALPN, SNI, version limits, client certificates in each
+// ClientAuth mode, session resumption, io::aio::split, and mid-record read
+// timeout recovery. (The https test moves to G6 once std::http is ported.)
+
+use std::{
+    io::{self, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicI32, Ordering},
+    },
+    task::{self, block_on},
+    time::{self, Duration},
+    tls::{
+        Certificate, ClientAuth, Identity, Protocol, TlsAcceptor, TlsConnector, TlsConnectorBuilder,
+    },
+};
+
+fn identity(cert: &str, key: &str) -> Identity {
+    Identity::from_pkcs8(cert.as_bytes(), key.as_bytes()).unwrap()
+}
+
+fn root() -> Certificate {
+    Certificate::from_pem(ROOT.as_bytes()).unwrap()
+}
+
+// A server on a free port: each connection answers "n\n" with SNI, ALPN
+// and n bytes, then closes. Returns the port.
+async fn server(acceptor: TlsAcceptor) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    task::spawn(async move {
+        loop {
+            let (stream, _) = match l.accept().await {
+                Ok(c) => c,
+                Err(_) => break,
+            };
+            let a = acceptor.clone();
+            task::spawn(async move {
+                let mut tls = match a.accept(stream).await {
+                    Ok(t) => t,
+                    Err(_) => return,
+                };
+                let mut line: Vec<u8> = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    if tls.read(&mut byte).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0]);
+                }
+                let n = String::from_utf8_lossy(line.as_slice())
+                    .parse::<usize>()
+                    .unwrap_or(0);
+                let alpn = match tls.negotiated_alpn().unwrap() {
+                    Some(p) => String::from_utf8_lossy(p.as_slice()).into_owned(),
+                    None => "-".to_string(),
+                };
+                let peer = match tls.peer_certificate().unwrap() {
+                    Some(c) => c.subject().common_name().to_string(),
+                    None => "-".to_string(),
+                };
+                let head = format!("{} {} {}\n", tls.server_name().unwrap_or("-"), alpn, peer);
+                let _ = tls.write_all(head.as_bytes()).await;
+                let mut data: Vec<u8> = Vec::new();
+                for i in 0..n {
+                    data.push((i % 251) as u8);
+                }
+                let _ = tls.write_all(data.as_slice()).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+// Connects with b, asks for n bytes; returns the head line.
+async fn fetch(
+    b: &mut TlsConnectorBuilder,
+    port: u16,
+    host: &str,
+    n: usize,
+) -> Result<String, String> {
+    b.add_root_certificate(root()).disable_built_in_roots(true);
+    let c = b.build().unwrap();
+    let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut tls = match c.connect(host, s).await {
+        Ok(t) => t,
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Err(e) = tls.write_all(format!("{}\n", n).as_bytes()).await {
+        return Err(e.to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    // (TLS 1.3: a server's refusal of the client certificate comes after
+    // the client's handshake.)
+    if let Err(e) = tls.read_to_end(&mut out).await {
+        return Err(e.to_string());
+    }
+    let text_end = out.iter().position(|b: &u8| -> bool { *b == b'\n' }).unwrap();
+    let head = String::from_utf8_lossy(&out[..text_end]).into_owned();
+    let data = &out[text_end + 1..];
+    assert_eq!(data.len(), n);
+    for i in 0..n {
+        assert_eq!(data[i], (i % 251) as u8);
+    }
+    Ok(head)
+}
+
+#[test]
+fn versions_and_suites() {
+    block_on(async {
+        let ids = [
+            (identity(EC256_PEM, EC256_KEY), true),
+            (identity(EC384_PEM, EC384_KEY), true),
+            (identity(RSA_PEM, RSA_KEY), false),
+        ];
+        for (id, ecdsa) in ids.iter() {
+            let port = server(TlsAcceptor::new(id.clone()).unwrap()).await;
+            // TLS 1.3, each suite.
+            for suite in [0x1301u16, 0x1302, 0x1303].iter() {
+                let mut b = TlsConnector::builder();
+                b.min_protocol_version(Some(Protocol::Tlsv13))
+                    .test_cipher_suites(&[*suite]);
+                assert_eq!(fetch(&mut b, port, "localhost", 40000).await.unwrap(), "localhost - -".to_string());
+            }
+            // TLS 1.2, each suite of the key's kind.
+            let suites: [u16; 5] = if *ecdsa {
+                [0xc02b, 0xc02c, 0xcca9, 0xc009, 0xc00a]
+            } else {
+                [0xc02f, 0xc030, 0xcca8, 0xc013, 0xc014]
+            };
+            for suite in suites.iter() {
+                let mut b = TlsConnector::builder();
+                b.max_protocol_version(Some(Protocol::Tlsv12))
+                    .test_cipher_suites(&[*suite]);
+                assert_eq!(fetch(&mut b, port, "localhost", 40000).await.unwrap(), "localhost - -".to_string());
+            }
+            // By IP address: no SNI.
+            assert_eq!(fetch(&mut TlsConnector::builder(), port, "127.0.0.1", 10)
+                    .await
+                    .unwrap(), "- - -".to_string());
+            // Another name.
+            assert!(fetch(&mut TlsConnector::builder(), port, "example.com", 10)
+                    .await
+                    .unwrap_err()
+                    .contains("not example.com"));
+        }
+    });
+}
+
+// Splitting a TlsStream via io::aio::split shares the connection safely across
+// read and write halves (consecutive record sequence numbers, then unsplit).
+#[test]
+fn stream_split_shares_the_connection() {
+    block_on(async {
+        let port = server(TlsAcceptor::new(identity(EC256_PEM, EC256_KEY)).unwrap()).await;
+        let mut b = TlsConnector::builder();
+        b.add_root_certificate(root()).disable_built_in_roots(true);
+        let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let tls = b.build().unwrap().connect("localhost", s).await.unwrap();
+        let (mut r, mut w) = io::aio::split(tls);
+        w.write_all(b"1").await.unwrap();
+        w.write_all(b"0\n").await.unwrap();
+        w.flush().await.unwrap();
+        let mut out: Vec<u8> = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out.len(), "localhost - -\n".len() + 10);
+        let tls2 = r.unsplit(w);
+        let _tcp = tls2.into_inner();
+    });
+}
+
+#[test]
+fn alpn_and_limits() {
+    block_on(async {
+        let mut ab = TlsAcceptor::builder(identity(EC256_PEM, EC256_KEY));
+        ab.alpn_protocols(&["h2", "http/1.1"]);
+        let port = server(ab.build().unwrap()).await;
+        let mut b = TlsConnector::builder();
+        b.request_alpns(&["http/1.1", "h2"]);
+        // (The server's preference.)
+        assert_eq!(fetch(&mut b, port, "localhost", 10).await.unwrap(), "localhost h2 -".to_string());
+        let mut b12 = TlsConnector::builder();
+        b12.request_alpns(&["http/1.1"])
+            .max_protocol_version(Some(Protocol::Tlsv12));
+        assert_eq!(fetch(&mut b12, port, "localhost", 10).await.unwrap(), "localhost http/1.1 -".to_string());
+        // No protocol in common: refused.
+        let mut bx = TlsConnector::builder();
+        bx.request_alpns(&["spdy/3"]);
+        assert!(fetch(&mut bx, port, "localhost", 10).await.is_err());
+        // A TLS 1.2-only server and a TLS 1.3-only client.
+        let mut a12 = TlsAcceptor::builder(identity(RSA_PEM, RSA_KEY));
+        a12.max_protocol_version(Some(Protocol::Tlsv12));
+        let p12 = server(a12.build().unwrap()).await;
+        assert_eq!(fetch(&mut TlsConnector::builder(), p12, "localhost", 10)
+                .await
+                .unwrap(), "localhost - -".to_string());
+        let mut c13 = TlsConnector::builder();
+        c13.min_protocol_version(Some(Protocol::Tlsv13));
+        assert!(fetch(&mut c13, p12, "localhost", 10).await.is_err());
+        // A key that is not the certificate's.
+        assert!(Identity::from_pkcs8(EC256_PEM.as_bytes(), EC384_KEY.as_bytes()).is_err());
+    });
+}
+
+#[test]
+fn client_certificates() {
+    block_on(async {
+        let ec = identity(CLIENT_EC_PEM, CLIENT_EC_KEY);
+        let rsa = identity(CLIENT_RSA_PEM, CLIENT_RSA_KEY);
+        let ca = Certificate::from_pem(CLIENT_ROOT.as_bytes()).unwrap();
+        let acceptor = |mode: ClientAuth| -> TlsAcceptor {
+            let mut b = TlsAcceptor::builder(identity(EC256_PEM, EC256_KEY));
+            b.client_auth(mode).add_client_ca(ca.clone());
+            b.build().unwrap()
+        };
+        let verify = server(acceptor(ClientAuth::RequireAndVerifyClientCert)).await;
+        for v12 in [false, true].iter() {
+            for (id, cn) in [(ec.clone(), "client_ec"), (rsa.clone(), "client_rsa")].iter() {
+                let mut b = TlsConnector::builder();
+                b.identity(id.clone());
+                if *v12 {
+                    b.max_protocol_version(Some(Protocol::Tlsv12));
+                }
+                assert_eq!(fetch(&mut b, verify, "localhost", 1000).await.unwrap(), format!("localhost - {}", cn));
+            }
+            // None: refused.
+            let mut none = TlsConnector::builder();
+            if *v12 {
+                none.max_protocol_version(Some(Protocol::Tlsv12));
+            }
+            assert!(fetch(&mut none, verify, "localhost", 10).await.is_err());
+            // One the client CAs did not issue (a server certificate).
+            let mut other = TlsConnector::builder();
+            other.identity(identity(EC384_PEM, EC384_KEY));
+            if *v12 {
+                other.max_protocol_version(Some(Protocol::Tlsv12));
+            }
+            assert!(fetch(&mut other, verify, "localhost", 10).await.is_err());
+        }
+        // Asked but optional: none is fine, one sent is checked (and named).
+        let request = server(acceptor(ClientAuth::RequestClientCert)).await;
+        assert_eq!(fetch(&mut TlsConnector::builder(), request, "localhost", 10)
+                .await
+                .unwrap(), "localhost - -".to_string());
+        let if_given = server(acceptor(ClientAuth::VerifyClientCertIfGiven)).await;
+        assert_eq!(fetch(&mut TlsConnector::builder(), if_given, "localhost", 10)
+                .await
+                .unwrap(), "localhost - -".to_string());
+        let mut with = TlsConnector::builder();
+        with.identity(rsa.clone());
+        assert_eq!(fetch(&mut with, if_given, "localhost", 10).await.unwrap(), "localhost - client_rsa".to_string());
+        let mut bad = TlsConnector::builder();
+        bad.identity(identity(EC384_PEM, EC384_KEY));
+        assert!(fetch(&mut bad, if_given, "localhost", 10).await.is_err());
+        // Required, any: an unverifiable one is taken.
+        let any = server(acceptor(ClientAuth::RequireAnyClientCert)).await;
+        let mut b2 = TlsConnector::builder();
+        b2.identity(identity(EC384_PEM, EC384_KEY));
+        assert_eq!(fetch(&mut b2, any, "localhost", 10).await.unwrap(), "localhost - localhost".to_string());
+        assert!(fetch(&mut TlsConnector::builder(), any, "localhost", 10).await.is_err());
+    });
+}
+
+#[test]
+fn ed25519() {
+    block_on(async {
+        // An Ed25519 chain (the CA's signatures Ed25519 too), TLS 1.3 and 1.2
+        // (ECDHE-ECDSA suites), and an Ed25519 client certificate.
+        let ca = Certificate::from_pem(ED_ROOT.as_bytes()).unwrap();
+        let mut ab = TlsAcceptor::builder(identity(ED_SERVER_PEM, ED_SERVER_KEY));
+        ab.client_auth(ClientAuth::VerifyClientCertIfGiven)
+            .add_client_ca(ca.clone());
+        let port = server(ab.build().unwrap()).await;
+        for v12 in [false, true].iter() {
+            let mut b = TlsConnector::builder();
+            b.add_root_certificate(ca.clone());
+            if *v12 {
+                b.max_protocol_version(Some(Protocol::Tlsv12));
+            }
+            assert_eq!(fetch(&mut b, port, "localhost", 1000).await.unwrap(), "localhost - -".to_string());
+            let mut c = TlsConnector::builder();
+            c.add_root_certificate(ca.clone())
+                .identity(identity(ED_CLIENT_PEM, ED_CLIENT_KEY));
+            if *v12 {
+                c.max_protocol_version(Some(Protocol::Tlsv12));
+            }
+            assert_eq!(fetch(&mut c, port, "localhost", 10).await.unwrap(), "localhost - client_ed25519".to_string());
+            // Not trusting the Ed25519 root: refused.
+            let mut d = TlsConnector::builder();
+            if *v12 {
+                d.max_protocol_version(Some(Protocol::Tlsv12));
+            }
+            assert!(fetch(&mut d, port, "localhost", 10).await.is_err());
+        }
+    });
+}
+
+// Connects with b (its roots added), asks for 10 bytes: whether the
+// handshake resumed, the head line and the server's certificates seen.
+async fn fetch_resumed(b: &mut TlsConnectorBuilder, port: u16) -> (bool, String, usize) {
+    b.add_root_certificate(root()).disable_built_in_roots(true);
+    let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut tls = b.build().unwrap().connect("localhost", s).await.unwrap();
+    tls.write_all(b"10\n").await.unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    tls.read_to_end(&mut out).await.unwrap();
+    let end = out.iter().position(|b: &u8| -> bool { *b == b'\n' }).unwrap();
+    (
+        tls.did_resume(),
+        String::from_utf8_lossy(&out[..end]).into_owned(),
+        tls.peer_certificates().len(),
+    )
+}
+
+#[test]
+fn resumption() {
+    block_on(async {
+        // Tickets (TLS 1.3 PSKs, TLS 1.2 RFC 5077): a connector with a session
+        // cache resumes (the server's certificates and the client's kept from
+        // the session), one without never does, another acceptor's ticket is
+        // not taken.
+        let ca = Certificate::from_pem(CLIENT_ROOT.as_bytes()).unwrap();
+        let mut ab = TlsAcceptor::builder(identity(EC256_PEM, EC256_KEY));
+        ab.client_auth(ClientAuth::VerifyClientCertIfGiven)
+            .add_client_ca(ca.clone());
+        let port = server(ab.build().unwrap()).await;
+        let other = server(ab.build().unwrap()).await;
+        for v12 in [false, true].iter() {
+            let mut b = TlsConnector::builder();
+            b.session_cache(4)
+                .identity(identity(CLIENT_EC_PEM, CLIENT_EC_KEY));
+            if *v12 {
+                b.max_protocol_version(Some(Protocol::Tlsv12));
+            }
+            let (r1, h1, n1) = fetch_resumed(&mut b, port).await;
+            assert!(!r1);
+            assert_eq!(h1, "localhost - client_ec".to_string());
+            let (r2, h2, n2) = fetch_resumed(&mut b, port).await;
+            assert!(r2);
+            assert_eq!(h2, "localhost - client_ec".to_string());
+            assert_eq!(n2, n1);
+            let (r3, _, _) = fetch_resumed(&mut b, port).await;
+            assert!(r3);
+            // The other acceptor cannot open the ticket: a full handshake (and
+            // its ticket replaces the cached one, which this one cannot open).
+            let (r4, _, _) = fetch_resumed(&mut b, other).await;
+            assert!(!r4);
+            let (r5, _, _) = fetch_resumed(&mut b, port).await;
+            assert!(!r5);
+            let mut plain = TlsConnector::builder();
+            if *v12 {
+                plain.max_protocol_version(Some(Protocol::Tlsv12));
+            }
+            let (r6, _, _) = fetch_resumed(&mut plain, port).await;
+            let (r7, _, _) = fetch_resumed(&mut plain, port).await;
+            assert!(!r6 && !r7);
+        }
+    });
+}
+
+// Copies TLS records from a to b; once stall == 1, the first record of
+// type 23 (application data) is sent 3 bytes first (stall -> 2), the
+// rest 300 ms later. With mark set, sets stall to 1 at the first record
+// of type 23 from a, before passing it on.
+async fn relay<R: io::AsyncRead + Unpin, W: io::AsyncWrite + Unpin>(
+    mut a: R,
+    mut b: W,
+    stall: Arc<AtomicI32>,
+    mark: bool,
+) {
+    let mut held = false;
+    loop {
+        let mut hdr = [0u8; 5];
+        if a.read_exact(&mut hdr).await.is_err() {
+            break;
+        }
+        let len = ((hdr[3] as usize) << 8) | hdr[4] as usize;
+        let mut body: Vec<u8> = Vec::new();
+        body.resize(len, 0);
+        if a.read_exact(&mut body).await.is_err() {
+            break;
+        }
+        let mut rec: Vec<u8> = Vec::new();
+        rec.extend_from_slice(&hdr);
+        rec.extend_from_slice(body.as_slice());
+        if mark && hdr[0] == 23 && stall.load(Ordering::SeqCst) == 0 {
+            stall.store(1, Ordering::SeqCst);
+        }
+        if !mark && stall.load(Ordering::SeqCst) == 1 && !held && hdr[0] == 23 {
+            held = true;
+            let _ = b.write_all(&rec[..3]).await;
+            stall.store(2, Ordering::SeqCst);
+            time::sleep(Duration::from_millis(300)).await;
+            let _ = b.write_all(&rec[3..]).await;
+        } else if b.write_all(rec.as_slice()).await.is_err() {
+            break;
+        }
+    }
+    let _ = b.shutdown().await;
+}
+
+// Cancelling an async read via time::timeout inside a stalled TLS record keeps
+// the partial record bytes buffered in TlsStream, so a subsequent read finishes
+// decrypting cleanly once the rest of the record arrives.
+#[test]
+fn read_timeout_inside_record_resumes_cleanly() {
+    block_on(async {
+        let port = server(TlsAcceptor::new(identity(EC256_PEM, EC256_KEY)).unwrap()).await;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pport = l.local_addr().unwrap().port();
+        let stall = Arc::new(AtomicI32::new(0));
+        let stall_bg = stall.clone();
+        task::spawn(async move {
+            let (c, _) = l.accept().await.unwrap();
+            let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (cr, cw) = c.into_split();
+            let (sr, sw) = s.into_split();
+            let st1 = stall_bg.clone();
+            task::spawn(async move { relay(cr, sw, st1, true).await });
+            relay(sr, cw, stall_bg, false).await;
+        });
+        let mut b = TlsConnector::builder();
+        b.max_protocol_version(Some(Protocol::Tlsv12))
+            .add_root_certificate(root())
+            .disable_built_in_roots(true);
+        let s = TcpStream::connect(("127.0.0.1", pport)).await.unwrap();
+        let mut tls = b.build().unwrap().connect("localhost", s).await.unwrap();
+        tls.write_all(b"100\n").await.unwrap();
+        while stall.load(Ordering::SeqCst) != 2 {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut buf = [0u8; 64];
+        let r = time::timeout(Duration::from_millis(80), tls.read(&mut buf)).await;
+        assert!(r.is_err());
+        // The stream is still intact: reading again finishes the record cleanly.
+        let mut out: Vec<u8> = Vec::new();
+        time::timeout(Duration::from_secs(5), tls.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        let text_end = out.iter().position(|b: &u8| -> bool { *b == b'\n' }).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out[..text_end]).into_owned(), "localhost - -".to_string());
+        assert_eq!(out.len() - text_end - 1, 100);
+    });
+}
+
+const ED_ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBIDCB06ADAgECAgEBMAUGAytlcDAXMRUwEwYDVQQDEwxlZDI1NTE5IHJvb3Qw
+IBcNMjUwMTAxMDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMBcxFTATBgNVBAMTDGVk
+MjU1MTkgcm9vdDAqMAUGAytlcAMhAOqug4Ff3BRnzivlQOiloXfbZoMO+62SgSG5
+08PMs3pRo0IwQDAOBgNVHQ8BAf8EBAMCAgQwDwYDVR0TAQH/BAUwAwEB/zAdBgNV
+HQ4EFgQUPl0gIDTo2x7nu7h529GnEHmZxagwBQYDK2VwA0EAhtjpwIs07XwZdWRU
+RBHIraY1z7j+TOy9ii/PWeo76r8RTnej8nrbtb5heb8yGsga0eE/tcRW+o2SAkJW
+t3qfCg==
+-----END CERTIFICATE-----
+";
+
+const ED_SERVER_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBOTCB7KADAgECAgECMAUGAytlcDAXMRUwEwYDVQQDEwxlZDI1NTE5IHJvb3Qw
+IBcNMjUwMTAxMDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMBQxEjAQBgNVBAMTCWxv
+Y2FsaG9zdDAqMAUGAytlcAMhAMPfosir7qhzlT6oRo6N3Dshou0cuFSeGiLED2pS
+32HRo14wXDAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHwYD
+VR0jBBgwFoAUPl0gIDTo2x7nu7h529GnEHmZxagwFAYDVR0RBA0wC4IJbG9jYWxo
+b3N0MAUGAytlcANBANurjGjmXB96qqGnuBQpsa/+f/Xinyvj4BUdBZCHaJ+Vf/yt
+2b2Q+ykPlft0o1Vs/d7s0lNEGx6y6mdYik/CZA4=
+-----END CERTIFICATE-----
+";
+
+const ED_SERVER_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIGXkuTV2sHFM6SgUmOqJvQUbFxRaj2i7ujaE3iQAp+dW
+-----END PRIVATE KEY-----
+";
+
+const ED_CLIENT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBQzCB9qADAgECAgEDMAUGAytlcDAXMRUwEwYDVQQDEwxlZDI1NTE5IHJvb3Qw
+IBcNMjUwMTAxMDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMBkxFzAVBgNVBAMMDmNs
+aWVudF9lZDI1NTE5MCowBQYDK2VwAyEAuW7IPsDLGKufikNKxyjkJ5nsy5q92MDh
+b/nieqp8sk+jYzBhMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcD
+AjAfBgNVHSMEGDAWgBQ+XSAgNOjbHue7uHnb0acQeZnFqDAZBgNVHREEEjAQgg5j
+bGllbnRfZWQyNTUxOTAFBgMrZXADQQCBR3lhutqjSd1xroElqsKi2XNT/tJp/nBR
+fqr9pAecgAsoWcxfN2kxTpPyeQ9cEIAk45fbw2hgYqQ2VNe8dY4L
+-----END CERTIFICATE-----
+";
+
+const ED_CLIENT_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIKoi+9dRXcugsNZZSDlhkqODNg/39Qlh5W7+wmB3DQHy
+-----END PRIVATE KEY-----
+";
+
+const ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBojCCASigAwIBAgIBATAKBggqhkjOPQQDAzAZMRcwFQYDVQQDEw5uYXZpIHRl
+c3Qgcm9vdDAgFw0yNjExMjQxNTM2MDFaGA8yMTI2MTAzMTE2MzYwMVowGTEXMBUG
+A1UEAxMObmF2aSB0ZXN0IHJvb3QwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAATvFeSS
+IJbf4zQN6hRvpLGrFl1hdfaNQtZs8bG9kYvfLUFedUG7IfuOPdUXTIsqK0Qt13Dc
+GEk/qDSK7tRW3raczmqc38gYQeZNr6DX4TaL1mFPjyNpkLZe3t9ffY74MTijQjBA
+MA4GA1UdDwEB/wQEAwICBDAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRVe16e
+agLHMModiC5gUr2/Mzll1DAKBggqhkjOPQQDAwNoADBlAjEAozzJr8/tMHVgdJ91
+aFLsMhK2XOFFTKwKoAmS5JNJRs+8qgZ2a9nX/rBsIcobWkvTAjAjiUD6gXNbkVy2
+AkcvpsLze7angVcHRC8uu5IpKCMStdWD1sUmv5E9wCsKn+/etv0=
+-----END CERTIFICATE-----";
+
+const EC256_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBkjCCARigAwIBAgIBAjAKBggqhkjOPQQDAzAZMRcwFQYDVQQDEw5uYXZpIHRl
+c3Qgcm9vdDAgFw0yNjExMjQxNTM2MDFaGA8yMTI2MTAzMTE2MzYwMVowFDESMBAG
+A1UEAxMJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEicc7CVX5
+1ZlO1lqIMjXh1G+N/otazay0OVF/M+/nsY67OwCuE0pWKvJyLi6rQiwC+W13Nk1F
+TRs74+L93/a2Y6NUMFIwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHwYDVR0jBBgwFoAU
+VXtenmoCxzDKHYguYFK9vzM5ZdQwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAAB
+MAoGCCqGSM49BAMDA2gAMGUCMQDcEysx+rwTCL1rDAVl3zfFbpwPSeXxqWYeta7l
++6BJ7x7V4kg2hgh/s7N1hWA4hl4CMGDjD4zHPpIu3ACTGN1g7Ud+Yc3m18SJSfv2
+ZGL+Ul7+RB0Tc5okD1dcAsvZkqo9wg==
+-----END CERTIFICATE-----";
+
+const EC256_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTd8dIIjuW5S4KY+M
+f0aL+xEx0DcnkK+7ws/gwsXfoLihRANCAASJxzsJVfnVmU7WWogyNeHUb43+i1rN
+rLQ5UX8z7+exjrs7AK4TSlYq8nIuLqtCLAL5bXc2TUVNGzvj4v3f9rZj
+-----END PRIVATE KEY-----";
+
+const EC384_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBrzCCATWgAwIBAgIBAzAKBggqhkjOPQQDAzAZMRcwFQYDVQQDEw5uYXZpIHRl
+c3Qgcm9vdDAgFw0yNjExMjQxNTM2MDFaGA8yMTI2MTAzMTE2MzYwMVowFDESMBAG
+A1UEAxMJbG9jYWxob3N0MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE8xlWJ5J5y/jl
+DPWXOvifPevDRYgFA6c64MyTJ6OtnBlmcvWLiZnzSW4xxeRKstr0Q38Gp6BWuo7j
+x+56bHHFfs9qOaJofmnK9QM9+eUbBALd7piJQhq0Kyqtoxm2slS0o1QwUjATBgNV
+HSUEDDAKBggrBgEFBQcDATAfBgNVHSMEGDAWgBRVe16eagLHMModiC5gUr2/Mzll
+1DAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZIzj0EAwMDaAAwZQIw
+fKRNSbyKp2esvGpJN7QVrwWK3SGQ+k8P6rUGwIDRPk51TycK8tba7aR7aq4QsQ1n
+AjEAqRNwrSTLTzBhxDoJxWbfucQ577EGNUei10HeoZgy6uMA9DZhAwoKzi/9tk/v
+tMxq
+-----END CERTIFICATE-----";
+
+const EC384_KEY: &str = "-----BEGIN EC PRIVATE KEY-----
+MIGkAgEBBDCK88gtJOlGDjGxirtEAdg3x6Wg7sTXM1AHDOLfXeCG82Ltsv28wnlq
+1/Qo9DmjCRmgBwYFK4EEACKhZANiAATzGVYnknnL+OUM9Zc6+J8968NFiAUDpzrg
+zJMno62cGWZy9YuJmfNJbjHF5Eqy2vRDfwanoFa6juPH7npsccV+z2o5omh+acr1
+Az355RsEAt3umIlCGrQrKq2jGbayVLQ=
+-----END EC PRIVATE KEY-----";
+
+const RSA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIICXTCCAeOgAwIBAgIBBDAKBggqhkjOPQQDAzAZMRcwFQYDVQQDEw5uYXZpIHRl
+c3Qgcm9vdDAgFw0yNjExMjQxNTM2MDFaGA8yMTI2MTAzMTE2MzYwMVowFDESMBAG
+A1UEAxMJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA
+8VJ4vv5KSykvfbebTfr+98tIrI8FmJGkRTDnR32OfvXoENmgbdNykMzd8sJ/c9Lj
+xdGtmaLHhMDgY7NNknHq42JdJNIdWSN9yigJLturCwTdxCN9pnWIwyP2MBWVhzKa
+981HMlPSzNnLO6zAgORLamb9xx0QP+/wsY7t01/BgZCuJvxhMVidoXCc7oyarM0u
+Ns8ZfWi5K9w86mBZd+/g4YVlYLSIDAEl01hAym3t2i8JkG7kKapfQav9dVWR1TJa
+IXZidIJpCLwIrIVkMpjN9YVT//hhIWe26oAvdK0OtWYnTcHuzZehVcBvaMFxB2mM
+wJIpdCTPO0K80hvgbcrY9QIDAQABo1QwUjATBgNVHSUEDDAKBggrBgEFBQcDATAf
+BgNVHSMEGDAWgBRVe16eagLHMModiC5gUr2/Mzll1DAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwCgYIKoZIzj0EAwMDaAAwZQIwFkobriRr68O7C4TtABTvjQF0
+TPpKzAAu14LzgKZJqJAj348T8zm82cWBtmk03qdnAjEAy2oyrDVhRi2UtnU+oJBL
+Xn2o9LIvwQFtbMDf5+GgTvBNuqSIPvFuyrHpApkLAYZW
+-----END CERTIFICATE-----";
+
+const RSA_KEY: &str = "-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEA8VJ4vv5KSykvfbebTfr+98tIrI8FmJGkRTDnR32OfvXoENmg
+bdNykMzd8sJ/c9LjxdGtmaLHhMDgY7NNknHq42JdJNIdWSN9yigJLturCwTdxCN9
+pnWIwyP2MBWVhzKa981HMlPSzNnLO6zAgORLamb9xx0QP+/wsY7t01/BgZCuJvxh
+MVidoXCc7oyarM0uNs8ZfWi5K9w86mBZd+/g4YVlYLSIDAEl01hAym3t2i8JkG7k
+KapfQav9dVWR1TJaIXZidIJpCLwIrIVkMpjN9YVT//hhIWe26oAvdK0OtWYnTcHu
+zZehVcBvaMFxB2mMwJIpdCTPO0K80hvgbcrY9QIDAQABAoIBAAwC7Nuk0JHZJPH+
+9430FkjDJ4TfQYoMhb6j5n8acsNC/iAIlQGiaqtmZw20PJ/JOWkZPKjO/1tONl0A
+CbZmUSisNrKkeq17JMGxKHPanzLXNSqUEab9Zqc/3Psbt+uYyznWT9rjbTShCoqX
+2KURt+c95RfKDIsCKFrOIGxK8di/AA3anlWRTd0tfKO54hBob6iUf7pF6pvKqEPR
+4Ys+NBkdr982aE8llG9T1jw25zpxyvNJX2gE3ld2CGT/c5IiFNKlI0NeJdBhzCVt
+7TSqcrTFFe+xozQXIgXiBMyYaUJgVDaSc++xgi8ou5CQWCjNFRk8lZOM3ci89Wy1
+94HwgGkCgYEA+Rmh7lpQ4WfBn4RcW/UzRtqOkCHmH/Errgls26pnpJbJZ9IjKz9c
+2nYqdriLW75x9PKd0SaAuT2bYy8BW/y4+RRPniFEP9UBGJPDeKrcDPSDf95SfV0V
+aAXi4u3gFPpIVmMYWtpUc2cCehj/FW2z+tleMK/tvbP12SCvtrvj/+cCgYEA+AGv
+gWwraNeimr/Y1diF9vn7w6+C1+D3f8XxWAtk0IO6L7aSByKBy9eV4y3kLx5TptFG
+HHpF32/dwmAVEXa3TYgNqSGwpfFd+gu5ZPhN1VAhepqKMcv8cVgiCFuy7oZpHC+s
+DKPigJj4cnaJAtQoUJVLm9YS3PpzLLRz1jM8NMMCgYA7iZTak1uhhFsS9V/d2s1W
+sgZBDNkj6VC3WClcl24OOLwKxH8DZzGaRYQAvDsSwoIaOaLeyoUZwU/SdPmuMslD
+P0eIVAsr9o08gpTF0pClyAtmFI1CyWzEYCPKeXCFkwyXGThI/sYQjx5YcIEHbiEG
+Y83PdT0tikXIj7dvxZjJIQKBgQDjtUB8d2HgEGUm6tDff794xYwI3wQmzFLSiV8P
+tN5qqRfxKRMo4+EC1T206fTh4llyCCH0kbvH7EFTb77IWxTwZeQND3bO1i+wHsWp
+VGa6XalvlacfE6kENKSCwhcm9Fhb3dV9gZe89Tbgeb9QzpT5cCqMueB17qqDOGhH
+GqHD2wKBgQDD8kBY+UlLpAF0nZyO+90FgeHzBg51jqcz935MILaDf5XB+74QQhkP
+yiugziWMloTGJ40BobCPyfSlEoCA4WI/cDTWSB0s2xVRX6QnGzAYhBsblzAoJUOc
+3fIP7cljWkFxAuOyzAC58GEDdGZKgOmtbv9y1W/7IXs9RJo/SuRkmw==
+-----END RSA PRIVATE KEY-----";
+
+const CLIENT_ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBaTCCAQ+gAwIBAgIBCjAKBggqhkjOPQQDAjAbMRkwFwYDVQQDExBuYXZpIGNs
+aWVudCByb290MCAXDTI2MTEyNDE1NTE0OVoYDzIxMjYxMDMxMTY1MTQ5WjAbMRkw
+FwYDVQQDExBuYXZpIGNsaWVudCByb290MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD
+QgAEE7IwYLou78lzpiCtaj7ry+/rg2XwHofnyf7+QWvPC9qv+3Npk58mqJFJ2NiU
+WEr6av89ktDcFcbSQb9fZ5gZZ6NCMEAwDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB
+/wQFMAMBAf8wHQYDVR0OBBYEFF+IOtrSDk4QqdK+LEDv9FF7U6pRMAoGCCqGSM49
+BAMCA0gAMEUCIQDEEgPQBp3iOMkuR/iteUAx/GdxjnlDBhqX1y0FpGofxgIgbo8o
+yTdN06HMRTwKXG+NHfFf4HHdRcodlM+pK5slMro=
+-----END CERTIFICATE-----";
+
+const CLIENT_EC_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBWDCB/qADAgECAgELMAoGCCqGSM49BAMCMBsxGTAXBgNVBAMTEG5hdmkgY2xp
+ZW50IHJvb3QwIBcNMjYxMTI0MTU1MTQ5WhgPMjEyNjEwMzExNjUxNDlaMBQxEjAQ
+BgNVBAMMCWNsaWVudF9lYzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABLbKK6yP
+nTEN96+Ld1cVJnm0o2gL3+QlUmWSY6SfE5RpMEOx2t3bCw60q2aRfQWUVUOsYhAK
+Qg7Y4CtUV7E0go+jODA2MBMGA1UdJQQMMAoGCCsGAQUFBwMCMB8GA1UdIwQYMBaA
+FF+IOtrSDk4QqdK+LEDv9FF7U6pRMAoGCCqGSM49BAMCA0kAMEYCIQCWXnyJC9wn
+tsoqElkK1VdLuMGmoNdD1o37ppO+/L31tQIhAJD5ZAhK8WtKOEkvsygkN0yJs+F1
+O9AeV0sECzuu8eEs
+-----END CERTIFICATE-----";
+
+const CLIENT_EC_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgasJSZbk53/6piZ9E
+2p6+/9mavm1U5cj4oZN6wK2jYqihRANCAAS2yiusj50xDfevi3dXFSZ5tKNoC9/k
+JVJlkmOknxOUaTBDsdrd2wsOtKtmkX0FlFVDrGIQCkIO2OArVFexNIKP
+-----END PRIVATE KEY-----";
+
+const CLIENT_RSA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIICJTCCAcqgAwIBAgIBDDAKBggqhkjOPQQDAjAbMRkwFwYDVQQDExBuYXZpIGNs
+aWVudCByb290MCAXDTI2MTEyNDE1NTE0OVoYDzIxMjYxMDMxMTY1MTQ5WjAVMRMw
+EQYDVQQDDApjbGllbnRfcnNhMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKC
+AQEAwSr+KmL2CcHHcWbUzQmlr48dF6dRH7JrxkaWxNfzyxF+db5h77mzfgASCAF4
+juLQlWU4c0FXlzJdPXZkSoe3Y0s4PrR0YZQvgl4DOZEWtty6dfAS6hh0/1dvuURL
+8fd9TErvGOT76T96PbU/kQGtRphWd93a5vcD93q5Og17ihQ2f6/A5DA9vx6vRgbZ
+kBMO9ZeeFBtmEsnHuBerCQSOE+yGG1atyqO1Rr4z2xlqFNmHz++lmIxgDUKLDfZP
+cUHQET0NqfHtXX1cbes1qtoaBCTuwaVUJInAYK6oIPfd8eUVf13rPxBylf0Cpz93
+9Q6E3ny3WgRJ+wfhGTbLocv/XQIDAQABozgwNjATBgNVHSUEDDAKBggrBgEFBQcD
+AjAfBgNVHSMEGDAWgBRfiDra0g5OEKnSvixA7/RRe1OqUTAKBggqhkjOPQQDAgNJ
+ADBGAiEArBhkXHbVUxbiWIskioB5Cwbr1aGCHcKcxd29CydWJbgCIQCA4h2LPB5+
+0Fm7Geo1GUP4UgLxxnKs+wf6AKenUoBcAQ==
+-----END CERTIFICATE-----";
+
+const CLIENT_RSA_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDBKv4qYvYJwcdx
+ZtTNCaWvjx0Xp1EfsmvGRpbE1/PLEX51vmHvubN+ABIIAXiO4tCVZThzQVeXMl09
+dmRKh7djSzg+tHRhlC+CXgM5kRa23Lp18BLqGHT/V2+5REvx931MSu8Y5PvpP3o9
+tT+RAa1GmFZ33drm9wP3erk6DXuKFDZ/r8DkMD2/Hq9GBtmQEw71l54UG2YSyce4
+F6sJBI4T7IYbVq3Ko7VGvjPbGWoU2YfP76WYjGANQosN9k9xQdARPQ2p8e1dfVxt
+6zWq2hoEJO7BpVQkicBgrqgg993x5RV/Xes/EHKV/QKnP3f1DoTefLdaBEn7B+EZ
+Nsuhy/9dAgMBAAECggEAJWH3nCZYrRy2R0j6R8/lI6uTmr9DoNm7p7yDcwbD5Hm3
+OnwkoesTRIAo/SmjtitI6JCVMyDjHZyelMVztUS8hdfJw8DSgQvXgehFwX9FoQ/o
+eeiDEJC5G61FLtp7xBD8S6Z4zR2LbuFc+9I2wg5MBUx392yU73vAZcV3UTfIv7jB
+DI1xjCU3lbsRVyyZnwpJs8tpryYS85cFSVfuXZScDC2Cplg6OgvKRGd0llRe2I8P
+c/c9bwkDo+esJk9FO8NSclq4EKBjVQK5mJ5Ia5VtciJf7FpYIyMktL3NiwRluK/F
+z85ZrrCVZEpYzSZikST/Gqo3zVHnH7C8R6u9jSyBIQKBgQD5VaUtCcuGIsEpPrGV
+j9NeCRNRoWUSiHdV+kJw4s0qrRxGIMlmXg7RP4SCgndmQfmDgiuLVpZZQgk4AEsj
+Gr0V2aHe1WlQ4wU73Jh8KDlHIhS+O72teRMy3BAak/2bqmn25RaqpaTRY3vZbJ7z
+6kLWhnBGLR49pDOoY32y63B8ZQKBgQDGVPa78qPHb76Rtej1sT+dleHx7fGGg1GP
+BZrHWYaetT06wPz37pwcR0vrZrPLP31f+zKLSQlpA2QdTWxJmtTvtnE1/R2S3M6V
+2lU6DD/L2PayAxqbZajQvBikqmM5PCCU/kThgmJxr34CqqWwUPc78e3AkgI8q0il
+dKsA1fcbmQKBgFaksm+CNd14+lLQ3Hkyr6q/0JzPTwYvsfiIrMn5pn4sBeVAw3v1
+N4TzY6LOn5tDVeejNmqHPlvqHLX/NB0Qz6BmLl/3HU/kdA8nSz3p5G2ZpEevDuzX
+ZBqKanYx8zFC+Ou5FDVctnek8IbPvjTYtT1DHoTkbNvS0bi0ShwAwOgZAoGAZ1yi
+ViNHXcoL7E58wYcFm3AgmAAk7rCDkeEe4CP1N8NGzNcFP4VYUJiLpXwZ2aQWCC6X
+EeYXhGYjB+5wsA+ESAWyDKwEfKSc+ZYW8rCtkuRY9T8O38vkZhyRT0gJfCus41l8
+tnZILe2C44rh3PjlUJVuDf1KMyolKy2ZbU8VgIkCgYEA3Jjb1voHKTe9cp+tBXsA
+WV0hnO2V19aPCGBX80toEADjhBnf8j3shi+b/mlER4i6AhtDtmjH5ajaTzLq9pJB
+OqikbANcwsbLGmZQQn5+9hY8ITEYa+KUdJUQmIGPeMToFujjav5d4EFZdD9kkwJm
+wUHdXAU6EUiN8DpXC2XhKG4=
+-----END PRIVATE KEY-----";

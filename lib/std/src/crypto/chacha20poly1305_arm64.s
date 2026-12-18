@@ -1,4 +1,4 @@
-// crypto/chacha20poly1305.navi's #[asm] functions for arm64: ChaCha20 on
+// crypto/chacha20poly1305.fr's #[asm] functions for arm64: ChaCha20 on
 // four blocks at a time in NEON, as Go's x/crypto/chacha20/chacha_arm64.s;
 // Poly1305's blocks with the carry instructions.
 
@@ -246,7 +246,7 @@ chacha20_blocks:
 
 // poly1305_blocks(h, r, m, n, hibit): h = (h + block + hibit 2^128) r,
 // partly reduced mod 2^130 - 5, for the n 16-byte blocks at m (the
-// algorithm of poly1305_generic in chacha20poly1305.navi, Go's).
+// algorithm of poly1305_generic in chacha20poly1305.fr, Go's).
 poly1305_blocks:
     ldr x0, [sp]
     ldr x1, [sp, #8]

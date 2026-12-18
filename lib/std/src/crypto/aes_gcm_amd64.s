@@ -1,4 +1,4 @@
-// crypto/aes_gcm.navi's #[asm] functions for amd64 (AES-NI and
+// crypto/aes_gcm.fr's #[asm] functions for amd64 (AES-NI and
 // PCLMULQDQ).
 
 // ghash_blocks(h, y, data, n): y = (y ^ block) * H in GF(2^128), for each

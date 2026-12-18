@@ -1,4 +1,4 @@
-// crypto/aes_gcm.navi's #[asm] functions for arm64 (AES and PMULL), as
+// crypto/aes_gcm.fr's #[asm] functions for arm64 (AES and PMULL), as
 // Go's gcm_arm64.s: eight blocks at a time.
 
 // ghash_blocks(hp, y, data, n): y = (y ^ block) * H in GF(2^128), for each

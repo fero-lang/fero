@@ -1,4 +1,4 @@
-// Ed25519's #[asm] functions for arm64 (crypto/ed25519.navi).
+// Ed25519's #[asm] functions for arm64 (crypto/ed25519.fr).
 
 // lookup_affine(table, idx, neg): Ed25519's table[idx - 1] of 8 affine
 // points (15 words each: y + x, y - x, 2dT), every entry read; idx 0 the

@@ -1,0 +1,1182 @@
+//! Loading a crate's files and collecting its items into modules.
+
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
+
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut, alloc_str},
+    resolve::*,
+    syntax::{
+        ast::*,
+        parser,
+        source::{Errors, File, Origin, Pos},
+        token::{COMMA, EQ, IDENT, STRING},
+    },
+    util,
+};
+
+impl Resolver {
+    /// Parses the crate's files and builds its module tree, following Rust's
+    /// rules for `mod name;`.
+    pub fn load(&mut self, mut c: Mut<Crate>, root: &str) {
+        let mut files: HashMap<String, Ref<SourceFile>> = HashMap::new();
+        match crate::feroh::preloaded_crate(c.name.as_str()) {
+            Some(pre) => {
+                if let Some(h) = crate::feroh_res::hydrate_decls(self, c, pre) {
+                    self.hydrated.push(h);
+                    return;
+                }
+                files = pre.files.clone();
+                c.preloaded = true;
+            }
+            None => self.parse_levels(c, root, util::path_dir(root).as_str(), &mut files),
+        }
+        let root_file = match files.get(&root.to_string()) {
+            Some(f) => *f,
+            None => {
+                c.sources = files;
+                return;
+            }
+        };
+        let mut rm = new_module(c, None, c.name.as_str());
+        c.root = Some(rm);
+        rm.dir = util::path_dir(root);
+        rm.path_dir = rm.dir.clone();
+        let mut root_def = self.new_def(
+            DEF_MOD,
+            c.name.as_str(),
+            Some(root_file.file),
+            Node::None,
+            0,
+            None,
+            c,
+        );
+        root_def.module = Some(rm);
+        rm.def = Some(root_def);
+        rm.file = Some(root_file.file);
+        c.files.push(root_file);
+        if self.cfg_enabled(root_file.file, &root_file.attrs) {
+            self.collect_items(rm, root_file.file, &root_file.items, &mut files);
+        }
+        c.sources = files;
+        self.decide_derives();
+    }
+
+    // parse_tree parses p and every file reachable through mod declarations.
+    fn parse_tree(
+        &mut self,
+        c: Mut<Crate>,
+        p: &str,
+        dir: &str,
+        files: &mut HashMap<String, Ref<SourceFile>>,
+    ) {
+        let full = crate_file(c, p);
+        let src = match crate::cache::read_source(full.as_str()) {
+            Ok(s) => s,
+            Err(_) => {
+                self.errorf(
+                    None,
+                    0,
+                    format!("crate {}: open {}: no such file or directory", c.name, p),
+                );
+                return;
+            }
+        };
+        crate::cache::note(full.as_str(), &src);
+        let f = File::new(in_crate(c.dir.as_str(), p).as_str(), src);
+        let (sf, errs) = parser::parse_file(f);
+        for d in errs.diags.iter() {
+            self.errorf(Some(sf.file), d.pos, d.msg.clone());
+        }
+        files.insert(p.to_string(), sf);
+        if !self.cfg_enabled_quiet(&sf.attrs) {
+            return;
+        }
+        let mut found: Vec<(String, String)> = Vec::new();
+        self.find_mod_files(c, &sf.items, dir, util::path_dir(p).as_str(), &mut found);
+        for (child, child_dir) in found.iter() {
+            if !files.contains_key(child) {
+                self.parse_tree(c, child.as_str(), child_dir.as_str(), files);
+            }
+        }
+    }
+
+    // Parses root, then the files its mod declarations name, and so on, a
+    // level at a time: the files of a level are parsed on several threads.
+    // Each file numbers its nodes from its own range of ids, given in order
+    // and sized by the file, so the ids do not depend on the threads.
+    fn parse_levels(
+        &mut self,
+        c: Mut<Crate>,
+        root: &str,
+        dir: &str,
+        files: &mut HashMap<String, Ref<SourceFile>>,
+    ) {
+        let mut level: Vec<(String, String)> = Vec::new();
+        level.push((root.to_string(), dir.to_string()));
+        let mut queued: HashMap<String, bool> = HashMap::new();
+        queued.insert(root.to_string(), true);
+        while level.len() > 0 {
+            let mut srcs: Vec<Ref<File>> = Vec::new();
+            let mut paths: Vec<(String, String)> = Vec::new();
+            let mut bases: Vec<u32> = Vec::new();
+            for (p, d) in level.iter() {
+                let full = crate_file(c, p.as_str());
+                let src = match crate::cache::read_source(full.as_str()) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        self.errorf(
+                            None,
+                            0,
+                            format!("crate {}: open {}: no such file or directory", c.name, p),
+                        );
+                        continue;
+                    }
+                };
+                crate::cache::note(full.as_str(), &src);
+                let base = reserve_ids(id_bound(src.len()));
+                srcs.push(File::new(
+                    in_crate(c.dir.as_str(), p.as_str()).as_str(),
+                    src,
+                ));
+                paths.push((p.clone(), d.clone()));
+                bases.push(base);
+            }
+            let parsed = parse_all(&srcs, &bases);
+            let mut next: Vec<(String, String)> = Vec::new();
+            let mut i = 0;
+            while i < parsed.len() {
+                let (sf, errs, end) = parsed[i];
+                if end > bases[i] + id_bound(srcs[i].src.len()) {
+                    panic!("parse: more nodes than ids reserved for the file");
+                }
+                for d in errs.diags.iter() {
+                    self.errorf(Some(sf.file), d.pos, d.msg.clone());
+                }
+                let (p, d) = &paths[i];
+                files.insert(p.clone(), sf);
+                i += 1;
+                if !self.cfg_enabled_quiet(&sf.attrs) {
+                    continue;
+                }
+                let mut found: Vec<(String, String)> = Vec::new();
+                self.find_mod_files(
+                    c,
+                    &sf.items,
+                    d.as_str(),
+                    util::path_dir(p.as_str()).as_str(),
+                    &mut found,
+                );
+                for (child, child_dir) in found.iter() {
+                    if queued.contains_key(child) {
+                        continue;
+                    }
+                    queued.insert(child.clone(), true);
+                    next.push((child.clone(), child_dir.clone()));
+                }
+            }
+            level = next;
+        }
+    }
+
+    // The module files items declare (and their modules' directories):
+    // dir is the directory of the modules declared there, path_dir what a
+    // #[path] there is relative to (Module::path_dir).
+    fn find_mod_files(
+        &self,
+        c: Mut<Crate>,
+        items: &Vec<Item>,
+        dir: &str,
+        path_dir: &str,
+        found: &mut Vec<(String, String)>,
+    ) {
+        for it in items.iter() {
+            if let Item::Mod(m) = it {
+                if !self.cfg_enabled_quiet(&m.base.attrs) {
+                    continue;
+                }
+                if m.inline {
+                    let d = util::path_join(dir, m.name.value.as_str());
+                    self.find_mod_files(c, &m.items, d.as_str(), d.as_str(), found);
+                    continue;
+                }
+                if let Some(r) = mod_path_attr(c, &m.base.attrs, path_dir) {
+                    if let Ok(p) = r {
+                        if file_exists(c, p.as_str()) {
+                            let cd = child_dir(p.as_str(), true);
+                            found.push((p, cd));
+                        }
+                    }
+                    continue;
+                }
+                let (p, _) = mod_file(c, dir, m.name.value.as_str());
+                if p.len() > 0 {
+                    let cd = child_dir(p.as_str(), false);
+                    found.push((p, cd));
+                }
+            }
+        }
+    }
+
+    pub fn collect_items(
+        &mut self,
+        mut m: Mut<Module>,
+        file: Ref<File>,
+        items: &Vec<Item>,
+        files: &mut HashMap<String, Ref<SourceFile>>,
+    ) {
+        m.file = Some(file);
+        for it in items.iter() {
+            self.collect_item(m, file, it, files);
+        }
+    }
+
+    fn define(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        it: &Item,
+        kind: DefKind,
+        name: Ref<Name>,
+        vis: &Visibility,
+        nss: &[Namespace],
+    ) -> Mut<Def> {
+        let mut d = self.new_def(
+            kind,
+            name.value.as_str(),
+            Some(file),
+            Node::Item(*it),
+            name.pos,
+            m.def,
+            m.krate,
+        );
+        d.vis = *vis;
+        for ns in nss.iter() {
+            self.bind(m, file, *ns, name, res_def(d), *vis);
+        }
+        d
+    }
+
+    pub fn collect_item(
+        &mut self,
+        mut m: Mut<Module>,
+        file: Ref<File>,
+        it: &Item,
+        files: &mut HashMap<String, Ref<SourceFile>>,
+    ) {
+        let base = it.base();
+        if !self.cfg_enabled(file, &base.attrs) {
+            return;
+        }
+        m.items.push(*it);
+        let mut c = m.krate;
+        let vis = self.visibility(m, file, base);
+        match it {
+            Item::Fn(f) => {
+                let orig = if f.is_async {
+                    Item::Fn(alloc_mut((*f).r().clone()))
+                } else {
+                    *it
+                };
+                self.desugar_async_fn(file, *f);
+                let d = self.define(m, file, it, DEF_FN, f.name, &vis, &[VALUE_NS]);
+                // #[derive_macro(Name)]: the derive Name (MACRO_NS); as
+                // #[attr_macro(name)], the attribute name.
+                if let Some(md) = crate::macros::macro_decl(&f.base.attrs) {
+                    self.bind(m, file, MACRO_NS, md.name, res_def(d), vis);
+                }
+                if let Some(md) = crate::macros::attr_macro_decl(&f.base.attrs) {
+                    self.bind(m, file, MACRO_NS, md.name, res_def(d), vis);
+                }
+                self.attr_macros_of(m, file, &orig);
+            }
+            Item::Struct(s) => {
+                if s.kind == StructKind::Named {
+                    self.define(m, file, it, DEF_STRUCT, s.name, &vis, &[TYPE_NS]);
+                } else {
+                    let mut d =
+                        self.define(m, file, it, DEF_STRUCT, s.name, &vis, &[TYPE_NS, VALUE_NS]);
+                    d.ctor = true;
+                }
+                self.derive(m, file, it, files);
+            }
+            Item::Enum(e) => {
+                let mut d = self.define(m, file, it, DEF_ENUM, e.name, &vis, &[TYPE_NS]);
+                let mut em = new_module(c, Some(m), e.name.value.as_str());
+                em.is_enum = true;
+                em.def = Some(d);
+                d.module = Some(em);
+                for v in e.variants.iter() {
+                    let mut vd = self.new_def(
+                        DEF_VARIANT,
+                        v.name.value.as_str(),
+                        Some(file),
+                        Node::Variant(*v),
+                        v.name.pos,
+                        Some(d),
+                        c,
+                    );
+                    vd.vis = vis;
+                    self.bind(em, file, TYPE_NS, v.name, res_def(vd), public());
+                    if v.kind != StructKind::Named {
+                        vd.ctor = true;
+                        self.bind(em, file, VALUE_NS, v.name, res_def(vd), public());
+                    }
+                }
+                self.derive(m, file, it, files);
+            }
+            Item::Trait(t) => {
+                let d = self.define(m, file, it, DEF_TRAIT, t.name, &vis, &[TYPE_NS]);
+                self.collect_assoc(m, d, file, &t.items);
+            }
+            Item::TypeAlias(t) => {
+                self.define(m, file, it, DEF_TYPE_ALIAS, t.name, &vis, &[TYPE_NS]);
+            }
+            Item::Const(k) => {
+                if k.name.value == "_" {
+                    self.new_def(
+                        DEF_CONST,
+                        "_",
+                        Some(file),
+                        Node::Item(*it),
+                        k.name.pos,
+                        m.def,
+                        c,
+                    );
+                } else {
+                    self.define(m, file, it, DEF_CONST, k.name, &vis, &[VALUE_NS]);
+                }
+            }
+            Item::Static(s) => {
+                self.expand_thread_local(file, it);
+                self.define(m, file, it, DEF_STATIC, s.name, &vis, &[VALUE_NS]);
+                self.expand_register(m, file, it);
+                self.expand_global_allocator(m, file, it);
+                self.check_link_section(file, it);
+            }
+            Item::Impl(im) => {
+                let mut d = self.new_def(
+                    DEF_IMPL,
+                    "",
+                    Some(file),
+                    Node::Item(*it),
+                    it.pos(),
+                    m.def,
+                    c,
+                );
+                d.vis = public();
+                self.collect_assoc(m, d, file, &im.items);
+                self.attr_macros_of(m, file, it);
+            }
+            Item::Extern(eb) => {
+                self.attr_macros_of(m, file, it);
+                // extern "js": declarations an attribute macro implements
+                // with functions of the same names (check_js_decls).
+                if eb.abi == "js" {
+                    for ei in eb.items.iter() {
+                        if self.cfg_enabled(file, &ei.base().attrs) {
+                            self.js_decls
+                                .push(alloc_mut(expand::JsDecl { m, file, it: *ei }));
+                        }
+                    }
+                    return;
+                }
+                let lib = self.link_attr(file, &eb.base.attrs);
+                for ei in eb.items.iter() {
+                    if !self.cfg_enabled(file, &ei.base().attrs) {
+                        continue;
+                    }
+                    let evis = self.visibility(m, file, ei.base());
+                    match ei {
+                        Item::Fn(f) => {
+                            let mut d = self.new_def(
+                                DEF_EXTERN_FN,
+                                f.name.value.as_str(),
+                                Some(file),
+                                Node::Item(*ei),
+                                f.name.pos,
+                                m.def,
+                                c,
+                            );
+                            d.vis = evis;
+                            d.nonblocking = attr_named(&eb.base.attrs, "nonblocking")
+                                || attr_named(&f.base.attrs, "nonblocking");
+                            d.link = lib.clone();
+                            self.bind(m, file, VALUE_NS, f.name, res_def(d), evis);
+                        }
+                        Item::Static(s) => {
+                            let mut d = self.new_def(
+                                DEF_EXTERN_STATIC,
+                                s.name.value.as_str(),
+                                Some(file),
+                                Node::Item(*ei),
+                                s.name.pos,
+                                m.def,
+                                c,
+                            );
+                            d.vis = evis;
+                            self.bind(m, file, VALUE_NS, s.name, res_def(d), evis);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Item::Mod(md) => {
+                let mut d = self.define(m, file, it, DEF_MOD, md.name, &vis, &[TYPE_NS]);
+                let mut child = new_module(c, Some(m), md.name.value.as_str());
+                child.def = Some(d);
+                d.module = Some(child);
+                if md.inline {
+                    child.dir = util::path_join(m.dir.as_str(), md.name.value.as_str());
+                    child.path_dir = child.dir.clone();
+                    self.collect_items(child, file, &md.items, files);
+                    return;
+                }
+                let attr = mod_path_attr(c, &md.base.attrs, m.path_dir.as_str());
+                // (A file #[path] names is as a mod.fr: its modules are
+                // beside it, as Rust's.)
+                let by_attr = attr.is_some();
+                let p = match attr {
+                    Some(Ok(p)) => {
+                        if !file_exists(c, p.as_str()) {
+                            self.errorf(
+                                Some(file),
+                                md.name.pos,
+                                format!("file not found for module {}: {}", md.name.value, p),
+                            );
+                            return;
+                        }
+                        p
+                    }
+                    Some(Err(e)) => {
+                        self.errorf(Some(file), md.name.pos, e);
+                        return;
+                    }
+                    None => {
+                        let (p, candidates) = mod_file(c, m.dir.as_str(), md.name.value.as_str());
+                        if p.len() == 0 {
+                            if candidates.len() == 2 && file_exists(c, candidates[0].as_str()) {
+                                self.errorf(Some(file), md.name.pos, format!("module {} is defined in both {} and {}", md.name.value, candidates[0], candidates[1]));
+                            } else {
+                                self.errorf(Some(file), md.name.pos, format!("file not found for module {} (looked for {} and {})", md.name.value, candidates[0], candidates[1]));
+                            }
+                            return;
+                        }
+                        p
+                    }
+                };
+                let pf = match files.get(&p) {
+                    Some(f) => *f,
+                    None => return,
+                };
+                child.dir = child_dir(p.as_str(), by_attr);
+                child.path_dir = util::path_dir(p.as_str());
+                child.file = Some(pf.file);
+                c.files.push(pf);
+                if self.cfg_enabled(pf.file, &pf.attrs) {
+                    self.collect_items(child, pf.file, &pf.items, files);
+                }
+            }
+            Item::Use(u) => {
+                self.collect_use(m, file, u.tree, &Vec::new(), &vis);
+            }
+            Item::MacroDef(md) => {
+                self.define(m, file, it, DEF_MACRO, md.name, &vis, &[MACRO_NS]);
+            }
+            Item::MacroCall(_) => {}
+        }
+    }
+
+    // A struct's or enum's derives, expanded once the crate is loaded
+    // (decide_derives).
+    fn derive(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        it: &Item,
+        _files: &mut HashMap<String, Ref<SourceFile>>,
+    ) {
+        let attrs = match it {
+            Item::Struct(s) => s.base.attrs.clone(),
+            Item::Enum(e) => e.base.attrs.clone(),
+            _ => return,
+        };
+        let refs = crate::derive::refs(&attrs);
+        if refs.len() == 0 && !expand::odd_attrs(it) {
+            return;
+        }
+        self.derives.push(alloc_mut(expand::Pending {
+            m,
+            file,
+            it: *it,
+            refs,
+            done: Vec::new(),
+            krate: m.krate.name.clone(),
+        }));
+    }
+
+    // The impls the built-in derives (crate::derive) of it expand to
+    // (those in names), parsed as a file of their own and collected into
+    // the same module. The file is named after the item's (file and
+    // position: names in it are its own, symbols::def_id).
+    // The code (all the derives'), its errors reported. Positions in it map
+    // to the item's file (source::Origin): what comes from the item's parts
+    // to them, the rest to the item.
+    pub fn expand_builtin(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        it: &Item,
+        names: &Vec<String>,
+    ) -> String {
+        if names.len() == 0 {
+            return String::new();
+        }
+        // A crate read from its export data has its derives' code there.
+        if m.krate.preloaded {
+            let w = crate::derive::what(it, names);
+            if w.len() == 0
+                || self.collect_stored(m, format!("{}[{}@{}]", file.name, w, it.pos()).as_str())
+            {
+                return String::new();
+            }
+        }
+        let (code, what, errs) = crate::derive::expand(it, names);
+        for e in errs.iter() {
+            self.errorf(
+                Some(file),
+                if e.pos >= 0 { e.pos } else { it.pos() },
+                e.msg.clone(),
+            );
+        }
+        if code.is_empty() {
+            return String::new();
+        }
+        let src = code.text().to_string();
+        let name = format!("{}[{}@{}]", file.name, what, it.pos());
+        if expand::RECORD {
+            expand::EXPANDED.push((m.krate.name.clone(), what.clone(), src.clone()));
+        }
+        let mut spans: Vec<(Pos, Pos, Pos)> = Vec::new();
+        for sp in code.spans().iter() {
+            spans.push((sp.start as Pos, sp.end as Pos, sp.pos as Pos));
+        }
+        let origin = alloc(Origin {
+            file,
+            at: it.pos(),
+            spans,
+            what,
+        });
+        let (sf, perrs) = parser::parse_file(File::generated(name.as_str(), src, origin));
+        for d in perrs.diags.iter() {
+            self.errorf(
+                Some(sf.file),
+                d.pos,
+                format!("internal error in derived code: {}", d.msg),
+            );
+        }
+        self.keep_generated(m, name.as_str(), sf);
+        let mut files: HashMap<String, Ref<SourceFile>> = HashMap::new();
+        for gi in sf.items.iter() {
+            self.collect_item(m, sf.file, gi, &mut files);
+        }
+        sf.file.src.clone()
+    }
+
+    // The path in its crate of a file named name (as the crate's sources
+    // and export data key it).
+    fn crate_path(c: Mut<Crate>, name: &str) -> String {
+        let prefix = format!("{}/", c.dir);
+        if name.starts_with(prefix.as_str()) {
+            name[prefix.len()..].to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// Keeps a derive's generated file with the crate's sources (its export
+    /// data stores it: a crate read from there does not expand again).
+    pub fn keep_generated(&mut self, m: Mut<Module>, name: &str, sf: Ref<SourceFile>) {
+        let mut c = m.krate;
+        let p = Resolver::crate_path(c, name);
+        c.sources.insert(p, sf);
+    }
+
+    /// Collects the items of the generated file name from the export data
+    /// of m's crate (read from it); false if it has none.
+    pub fn collect_stored(&mut self, m: Mut<Module>, name: &str) -> bool {
+        let c = m.krate;
+        let sf = match c.sources.get(&Resolver::crate_path(c, name)) {
+            Some(s) => *s,
+            None => return false,
+        };
+        let mut files: HashMap<String, Ref<SourceFile>> = HashMap::new();
+        for gi in sf.items.iter() {
+            self.collect_item(m, sf.file, gi, &mut files);
+        }
+        true
+    }
+
+    // collect_assoc creates defs for the items of an impl or trait.
+    pub fn collect_assoc_items(
+        &mut self,
+        m: Mut<Module>,
+        parent: Mut<Def>,
+        file: Ref<File>,
+        items: &Vec<Item>,
+    ) {
+        self.collect_assoc(m, parent, file, items);
+    }
+
+    fn collect_assoc(
+        &mut self,
+        m: Mut<Module>,
+        parent: Mut<Def>,
+        file: Ref<File>,
+        items: &Vec<Item>,
+    ) {
+        for it in items.iter() {
+            let base = it.base();
+            if !self.cfg_enabled(file, &base.attrs) {
+                continue;
+            }
+            let mut vis = public();
+            if parent.kind == DEF_IMPL && !is_trait_impl(parent.r()) {
+                vis = self.visibility(m, file, base);
+            }
+            if let Item::Fn(f) = it {
+                self.desugar_async_fn(file, *f);
+            }
+            let mut d = match it {
+                Item::Fn(f) => self.new_def(
+                    DEF_ASSOC_FN,
+                    f.name.value.as_str(),
+                    Some(file),
+                    Node::Item(*it),
+                    f.name.pos,
+                    Some(parent),
+                    parent.krate,
+                ),
+                Item::Const(k) => self.new_def(
+                    DEF_ASSOC_CONST,
+                    k.name.value.as_str(),
+                    Some(file),
+                    Node::Item(*it),
+                    k.name.pos,
+                    Some(parent),
+                    parent.krate,
+                ),
+                Item::TypeAlias(t) => self.new_def(
+                    DEF_ASSOC_TYPE,
+                    t.name.value.as_str(),
+                    Some(file),
+                    Node::Item(*it),
+                    t.name.pos,
+                    Some(parent),
+                    parent.krate,
+                ),
+                Item::MacroCall(_) => continue,
+                _ => {
+                    self.errorf(Some(file), it.pos(), format!("only functions, constants and types are allowed in {} blocks", def_kind_name(parent.kind)));
+                    continue;
+                }
+            };
+            d.vis = vis;
+        }
+    }
+
+    pub fn visibility(&mut self, m: Mut<Module>, file: Ref<File>, base: &ItemBase) -> Visibility {
+        let named = m.nearest_named();
+        match base.vis {
+            Vis::Pub => public(),
+            Vis::Crate => Visibility {
+                restricted: m.krate.root,
+            },
+            Vis::Super => match named.parent {
+                None => {
+                    self.errorf(
+                        Some(file),
+                        base.start,
+                        "pub(super) is not allowed in the crate root".to_string(),
+                    );
+                    Visibility {
+                        restricted: Some(named),
+                    }
+                }
+                Some(p) => Visibility {
+                    restricted: Some(p.nearest_named()),
+                },
+            },
+            Vis::Private => Visibility {
+                restricted: Some(m),
+            },
+        }
+    }
+
+    pub fn bind(
+        &mut self,
+        mut m: Mut<Module>,
+        file: Ref<File>,
+        ns: Namespace,
+        name: Ref<Name>,
+        res: Res,
+        vis: Visibility,
+    ) {
+        if m.bindings[ns].contains_key(&name.value) {
+            self.errorf(
+                Some(file),
+                name.pos,
+                format!("the name {} is defined multiple times in {}", name.value, m.path()),
+            );
+            return;
+        }
+        m.bindings[ns].insert(
+            name.value.clone(),
+            alloc_mut(Binding {
+                res,
+                vis,
+                import: None,
+            }),
+        );
+    }
+
+    // collect_use flattens a use tree into imports.
+    fn collect_use(
+        &mut self,
+        mut m: Mut<Module>,
+        file: Ref<File>,
+        t: Ref<UseTree>,
+        prefix: &Vec<Ref<Name>>,
+        vis: &Visibility,
+    ) {
+        let mut segs: Vec<Ref<Name>> = prefix.clone();
+        if let Some(p) = t.prefix {
+            for s in p.segments.iter() {
+                segs.push(s.name);
+            }
+        }
+        if t.glob {
+            if segs.len() == 0 {
+                let rp = m.krate.root.unwrap().def.unwrap().pos;
+                self.errorf(Some(file), rp, "glob import needs a path".to_string());
+                return;
+            }
+            let imp = alloc_mut(Import {
+                module: m,
+                file,
+                segs: segs.clone(),
+                name: String::new(),
+                pos: segs[0].pos,
+                glob: true,
+                vis: *vis,
+                done: false,
+            });
+            self.imports.push(imp);
+            m.glob_srcs.push(imp);
+            return;
+        }
+        if t.group {
+            for ch in t.children.iter() {
+                self.collect_use(m, file, *ch, &segs, vis);
+            }
+            return;
+        }
+        let mut last = segs[segs.len() - 1];
+        if last.value == "self" {
+            if segs.len() == 1 {
+                self.errorf(
+                    Some(file),
+                    last.pos,
+                    "self import can only appear in a group with a non-empty prefix".to_string(),
+                );
+                return;
+            }
+            segs.pop();
+            last = segs[segs.len() - 1];
+        }
+        let name = match t.alias {
+            Some(a) => a.value.clone(),
+            None => last.value.clone(),
+        };
+        self.imports.push(alloc_mut(Import {
+            module: m,
+            file,
+            segs,
+            name,
+            pos: last.pos,
+            glob: false,
+            vis: *vis,
+            done: false,
+        }));
+    }
+}
+
+pub fn is_trait_impl(d: &Def) -> bool {
+    match &d.node {
+        Node::Item(Item::Impl(im)) => im.trait_path.is_some(),
+        _ => false,
+    }
+}
+
+fn file_exists(c: Mut<Crate>, p: &str) -> bool {
+    std::path::Path::new(crate_file(c, p).as_str()).exists()
+}
+
+// Where a crate's file p is on disk (one of its package's build output:
+// $OUT_DIR/x in the crate, crate::buildscript::real_path).
+fn crate_file(c: Mut<Crate>, p: &str) -> String {
+    crate::buildscript::real_path(in_crate(c.fs_root.as_str(), p).as_str())
+}
+
+// A crate's file p: under base (its directory), unless p is absolute.
+fn in_crate(base: &str, p: &str) -> String {
+    let b = p.as_bytes();
+    if p.starts_with("/") || b.len() > 2 && b[1] == b':' && b[2] == b'/' {
+        return p.to_string();
+    }
+    util::path_join(base, p)
+}
+
+/// The files the #[path = "..."] of modules in source file `file` name
+/// (relative ones, by the rules mod_path_attr follows: at the file's top
+/// level from its directory, in an inline module from that module's
+/// directory), for a crate's cache key, made before its files are read: a
+/// file outside the crate's src/ changes the key too. root: file is the
+/// crate's root, or a file a #[path] names (whose modules are beside it,
+/// as a mod.fr's). decls: the files `mod name;` may be in too (both
+/// mod_file looks for).
+pub fn module_paths(file: &str, src: &str, root: bool, decls: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if !decls && !src.contains("path") {
+        return out;
+    }
+    let top = util::path_dir(file);
+    let base = util::path_base(file);
+    let children = if root || base == "mod.fr" {
+        top.clone()
+    } else {
+        util::path_join(top.as_str(), strip_src_ext(base.as_str()))
+    };
+    let f = File::new(file, String::new());
+    let mut lx = crate::syntax::lexer::Lexer::new(alloc_str(src.to_string()), 0, Errors::new(f));
+    let mut toks: Vec<crate::syntax::token::Token> = Vec::new();
+    loop {
+        let t = lx.next();
+        if t.kind == crate::syntax::token::EOF {
+            break;
+        }
+        toks.push(t);
+    }
+    use crate::syntax::token::{KW_MOD, L_BRACE, L_BRACKET, POUND, R_BRACE, SEMI};
+    // The inline modules open: (the brace depth inside, the name).
+    let mut inline: Vec<(usize, String)> = Vec::new();
+    let mut depth = 0;
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.kind == KW_MOD
+            && i + 2 < toks.len()
+            && toks[i + 1].kind == IDENT
+            && toks[i + 2].kind == L_BRACE
+        {
+            depth += 1;
+            inline.push((depth, toks[i + 1].text.to_string()));
+            i += 3;
+            continue;
+        }
+        if decls
+            && t.kind == KW_MOD
+            && i + 2 < toks.len()
+            && toks[i + 1].kind == IDENT
+            && toks[i + 2].kind == SEMI
+        {
+            let mut d = children.clone();
+            for (_, n) in inline.iter() {
+                d = util::path_join(d.as_str(), n.as_str());
+            }
+            let name = toks[i + 1].text;
+            out.push(util::path_join(d.as_str(), format!("{}.fr", name).as_str()));
+            out.push(util::path_join(
+                util::path_join(d.as_str(), name).as_str(),
+                "mod.fr",
+            ));
+        }
+        if t.kind == L_BRACE {
+            depth += 1;
+        } else if t.kind == R_BRACE {
+            if inline
+                .last()
+                .map(|x: &(usize, String)| -> bool { x.0 == depth })
+                .unwrap_or(false)
+            {
+                inline.pop();
+            }
+            depth = depth.saturating_sub(1);
+        } else if t.kind == POUND
+            && i + 4 < toks.len()
+            && toks[i + 1].kind == L_BRACKET
+            && toks[i + 2].kind == IDENT
+            && toks[i + 2].text == "path"
+            && toks[i + 3].kind == EQ
+            && toks[i + 4].kind == STRING
+        {
+            let v = String::from_utf8_lossy(crate::mir::expr::unquote(toks[i + 4].text).as_slice())
+                .into_owned();
+            if !v.starts_with("$OUT_DIR/") {
+                let mut d = if inline.len() == 0 {
+                    top.clone()
+                } else {
+                    children.clone()
+                };
+                for (_, n) in inline.iter() {
+                    d = util::path_join(d.as_str(), n.as_str());
+                }
+                out.push(util::path_clean(in_crate(d.as_str(), v.as_str()).as_str()));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+// A module's #[path = "..."] (as Rust's): the file, relative to path_dir
+// (Module::path_dir) unless absolute; $OUT_DIR/ is the package's build
+// output (crate::buildscript). None without #[path]; the error for one
+// that is not a string, or $OUT_DIR without a build script.
+fn mod_path_attr(
+    c: Mut<Crate>,
+    attrs: &Vec<Ref<Attr>>,
+    path_dir: &str,
+) -> Option<Result<String, String>> {
+    for a in attrs.iter() {
+        if a.path.segments.len() != 1 || a.path.segments[0].name.value != "path" {
+            continue;
+        }
+        let Some(v) = crate::resolve::expand::section_name(*a) else {
+            return Some(Err(
+                "#[path] takes a string: #[path = \"file.fr\"]".to_string()
+            ));
+        };
+        let Some(rest) = v.strip_prefix("$OUT_DIR/") else {
+            return Some(Ok(util::path_clean(
+                in_crate(path_dir, v.as_str()).as_str(),
+            )));
+        };
+        // (Named $OUT_DIR/rest in the crate, wherever the output is: the
+        // crate's export data and symbols do not depend on where.)
+        let in_pkg = util::path_join(c.fs_root.as_str(), "build.fr");
+        return Some(match crate::buildscript::out_dir(in_pkg.as_str()) {
+            Some(_) => Ok(util::path_clean(format!("$OUT_DIR/{}", rest).as_str())),
+            None => Err("#[path = \"$OUT_DIR/...\"]: the package has no build script (build.fr) to make $OUT_DIR".to_string()),
+        });
+    }
+    None
+}
+
+fn strip_src_ext(base: &str) -> &str {
+    match base.strip_suffix(".fr") {
+        Some(s) => s,
+        None => base,
+    }
+}
+
+// mod_file returns the file holding module name declared in a module whose
+// child directory is dir, or "" and the candidates if none or both exist.
+fn mod_file(c: Mut<Crate>, dir: &str, name: &str) -> (String, Vec<String>) {
+    let a = util::path_join(dir, format!("{}.fr", name).as_str());
+    let b = util::path_join(util::path_join(dir, name).as_str(), "mod.fr");
+    let ea = file_exists(c, a.as_str());
+    let eb = file_exists(c, b.as_str());
+    let mut cands = Vec::new();
+    if ea && eb {
+        cands.push(a);
+        cands.push(b);
+        return (String::new(), cands);
+    }
+    if ea {
+        return (a, cands);
+    }
+    if eb {
+        return (b, cands);
+    }
+    cands.push(a);
+    cands.push(b);
+    (String::new(), cands)
+}
+
+// child_dir is the directory for modules declared in the file at p.
+fn child_dir(p: &str, is_root: bool) -> String {
+    let base = util::path_base(p);
+    if is_root || base == "mod.fr" {
+        return util::path_dir(p);
+    }
+    let stem = strip_src_ext(base.as_str());
+    util::path_join(util::path_dir(p).as_str(), stem)
+}
+
+// The ids a file of n bytes may use (a node per byte is far more than any
+// file has).
+fn id_bound(n: usize) -> u32 {
+    (2 * n + 64) as u32
+}
+
+// Parses srcs[i] with ids from bases[i], on as many threads as can run;
+// (file, errors, the id after its last) in order.
+fn parse_all(srcs: &Vec<Ref<File>>, bases: &Vec<u32>) -> Vec<(Ref<SourceFile>, Mut<Errors>, u32)> {
+    let n = srcs.len();
+    let mut want = crate::jobserver::limit();
+    if want > n {
+        want = n;
+    }
+    let _tokens = if want > 1 {
+        crate::jobserver::acquire_up_to(want - 1)
+    } else {
+        crate::jobserver::Tokens::empty()
+    };
+    let nw = if want > 1 { 1 + _tokens.count() } else { want };
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, Ref<SourceFile>, Mut<Errors>, u32)> = Vec::new();
+    if nw <= 1 {
+        done = parse_some(srcs, bases, &next);
+    } else {
+        let scope = crate::arena::current_scope();
+        thread::scope(|s| {
+            let next = &next;
+            let mut hs = Vec::new();
+            for _ in 0..nw {
+                hs.push(s.spawn(move || {
+                    let _sg = crate::arena::enter_worker_scope(scope);
+                    parse_some(srcs, bases, next)
+                }));
+            }
+            for h in hs.into_iter() {
+                for d in h.join().unwrap().iter() {
+                    done.push(*d);
+                }
+            }
+        });
+    }
+    let mut out: Vec<Option<(Ref<SourceFile>, Mut<Errors>, u32)>> = Vec::new();
+    for _ in srcs.iter() {
+        out.push(None);
+    }
+    for (i, sf, e, end) in done.iter() {
+        out[*i] = Some((*sf, *e, *end));
+    }
+    let mut res = Vec::new();
+    for o in out.iter() {
+        res.push(o.unwrap());
+    }
+    res
+}
+
+fn parse_some(
+    srcs: &Vec<Ref<File>>,
+    bases: &Vec<u32>,
+    next: &AtomicUsize,
+) -> Vec<(usize, Ref<SourceFile>, Mut<Errors>, u32)> {
+    let mut res = Vec::new();
+    loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= srcs.len() {
+            return res;
+        }
+        let mut ids = IdGen { next: bases[i] };
+        let (sf, errs) = parser::parse_file_ids(srcs[i], &mut ids);
+        res.push((i, sf, errs, ids.next));
+    }
+}
+
+// Whether attrs has #[name].
+fn attr_named(attrs: &Vec<Ref<Attr>>, name: &str) -> bool {
+    for a in attrs.iter() {
+        if a.path.segments.len() == 1 && a.path.segments[0].name.value == name {
+            return true;
+        }
+    }
+    false
+}
+
+impl Resolver {
+    /// The library of an extern block: #[link(name = "...", kind = "dylib"
+    /// or "framework")] as "kind:name"; "" without one or for the C library
+    /// itself (name "c"). fero links no static libraries. On js-wasm32,
+    /// #[link(wasm_import_module = "m")] (Rust's) imports from module m:
+    /// "wasm:m".
+    fn link_attr(&mut self, file: Ref<File>, attrs: &Vec<Ref<Attr>>) -> String {
+        for a in attrs.iter() {
+            if a.path.segments.len() != 1 || a.path.segments[0].name.value != "link" {
+                continue;
+            }
+            let t = &a.args;
+            let mut name = String::new();
+            let mut kind = "dylib".to_string();
+            let mut module = String::new();
+            let mut i = 0;
+            while i < t.len() {
+                if i + 2 >= t.len()
+                    || t[i].kind != IDENT
+                    || t[i + 1].kind != EQ
+                    || t[i + 2].kind != STRING
+                {
+                    self.errorf(
+                        Some(file),
+                        a.hash,
+                        "malformed #[link]: expected name = \"...\"".to_string(),
+                    );
+                    return String::new();
+                }
+                let v = t[i + 2].text.trim_matches('"').to_string();
+                match t[i].text {
+                    "name" => name = v,
+                    "kind" => kind = v,
+                    "wasm_import_module" => module = v,
+                    _ => {
+                        self.errorf(
+                            Some(file),
+                            a.hash,
+                            format!("unknown #[link] option {}", t[i].text),
+                        );
+                        return String::new();
+                    }
+                }
+                i += 3;
+                if i < t.len() && t[i].kind == COMMA {
+                    i += 1;
+                }
+            }
+            if module.len() > 0 {
+                return format!("wasm:{}", module);
+            }
+            if name.len() == 0 {
+                self.errorf(Some(file), a.hash, "#[link] needs a name".to_string());
+                return String::new();
+            }
+            if kind == "static" {
+                self.errorf(
+                    Some(file),
+                    a.hash,
+                    "fero links only dynamic libraries: kind = \"static\" is not supported"
+                        .to_string(),
+                );
+                return String::new();
+            }
+            if kind != "dylib" && kind != "framework" {
+                self.errorf(
+                    Some(file),
+                    a.hash,
+                    format!("unknown #[link] kind {} (dylib or framework)", util::quote(kind.as_str())),
+                );
+                return String::new();
+            }
+            if name == "c" && kind == "dylib" {
+                return String::new();
+            }
+            return format!("{}:{}", kind, name);
+        }
+        String::new()
+    }
+}

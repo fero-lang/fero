@@ -1,0 +1,733 @@
+//! X25519 Diffie-Hellman key agreement (RFC 7748), with the API of the
+//! `x25519-dalek` crate: [`StaticSecret`](crate::crypto::x25519::StaticSecret)
+//! (random or from bytes), the [`PublicKey`](crate::crypto::x25519::PublicKey)
+//! of a secret, and `diffie_hellman` with another's public key;
+//! [`x25519(k, u)`](crate::crypto::x25519::x25519) is the function itself.
+//!
+//! # Security
+//!
+//! The shared secret is not a key: derive keys from it with a KDF such as
+//! [`crate::crypto::hkdf`]. Check
+//! [`SharedSecret::was_contributory`](crate::crypto::x25519::SharedSecret::was_contributory)
+//! when the peer could send a low-order point.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::crypto::x25519::{PublicKey, StaticSecret};
+//!
+//! let alice = StaticSecret::random();
+//! let bob = StaticSecret::random();
+//! let ab = alice.diffie_hellman(&PublicKey::from(&bob));
+//! let ba = bob.diffie_hellman(&PublicKey::from(&alice));
+//! assert_eq!(ab.to_bytes(), ba.to_bytes());
+//! ```
+//!
+//! Constant-time: the field (mod 2^255 - 19) in five 51-bit limbs, the
+//! Montgomery ladder with masked swaps.
+
+use super::le64;
+use crate::rand::{RngCore, rngs::OsRng};
+
+const MASK51: u64 = (1 << 51) - 1;
+
+/// sqrt(-1) = 2^((p-1)/4) (Go's sqrtM1).
+const SQRT_M1: Fe = Fe {
+    l: [
+        1718705420411056,
+        234908883556509,
+        2233514472574048,
+        2117202627021982,
+        765476049583133,
+    ],
+};
+
+// The limbs' bounds keep every sum below 2^128 (and the high words from
+// wrapping), so the arithmetic wraps unchecked, as Go's fe_generic.go.
+
+// x0*y0 + ... + x4*y4 as (lo, hi) words.
+#[inline(always)]
+fn mac5(
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    x2: u64,
+    y2: u64,
+    x3: u64,
+    y3: u64,
+    x4: u64,
+    y4: u64,
+) -> (u64, u64) {
+    let mut acc = x0.widening_mul(y0);
+    acc = add_wide(acc, x1.widening_mul(y1));
+    acc = add_wide(acc, x2.widening_mul(y2));
+    acc = add_wide(acc, x3.widening_mul(y3));
+    add_wide(acc, x4.widening_mul(y4))
+}
+
+// x0*y0 + x1*y1 + x2*y2 as (lo, hi) words.
+#[inline(always)]
+fn mac3(x0: u64, y0: u64, x1: u64, y1: u64, x2: u64, y2: u64) -> (u64, u64) {
+    let acc = add_wide(x0.widening_mul(y0), x1.widening_mul(y1));
+    add_wide(acc, x2.widening_mul(y2))
+}
+
+#[inline(always)]
+fn add_wide(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    let (lo, c) = a.0.carrying_add(b.0, false);
+    let (hi, _) = a.1.carrying_add(b.1, c);
+    (lo, hi)
+}
+
+// A (lo, hi) value shifted right by 51 (it fits a word: below 2^115).
+#[inline(always)]
+fn shr51(a: (u64, u64)) -> (u64, u64) {
+    ((a.0 >> 51) | (a.1 << 13), 0)
+}
+
+// The five column sums reduced to limbs below 2^52 (each column's bits
+// above 51 carried into the next, the top's times 19 into the first).
+#[inline(always)]
+fn reduce_cols(
+    out: &mut Fe,
+    c0: (u64, u64),
+    c1: (u64, u64),
+    c2: (u64, u64),
+    c3: (u64, u64),
+    c4: (u64, u64),
+) {
+    let r0 = c0.0 & MASK51;
+    let (l1, h1) = add_wide(c1, shr51(c0));
+    let r1 = l1 & MASK51;
+    let (l2, h2) = add_wide(c2, shr51((l1, h1)));
+    let r2 = l2 & MASK51;
+    let (l3, h3) = add_wide(c3, shr51((l2, h2)));
+    let r3 = l3 & MASK51;
+    let (l4, h4) = add_wide(c4, shr51((l3, h3)));
+    let r4 = l4 & MASK51;
+    let top = shr51((l4, h4)).0;
+    let r0b = r0.wrapping_add(top.wrapping_mul(19));
+    out.l[0] = r0b & MASK51;
+    out.l[1] = r1.wrapping_add(r0b >> 51);
+    out.l[2] = r2;
+    out.l[3] = r3;
+    out.l[4] = r4;
+}
+
+// An element of GF(2^255 - 19): five 51-bit limbs, least significant
+// first (each a little over 51 bits between reductions).
+// (Also crypto::ed25519's.)
+#[derive(Clone, Copy)]
+pub(crate) struct Fe {
+    pub(crate) l: [u64; 5],
+}
+
+// Each limb's bits above 51 carried into the next (the top's times 19
+// into the first): every limb below 2^52 after.
+#[inline(always)]
+fn carry5(out: &mut Fe, l0: u64, l1: u64, l2: u64, l3: u64, l4: u64) {
+    let a1 = l1.wrapping_add(l0 >> 51);
+    let a2 = l2.wrapping_add(a1 >> 51);
+    let a3 = l3.wrapping_add(a2 >> 51);
+    let a4 = l4.wrapping_add(a3 >> 51);
+    out.l[0] = (l0 & MASK51).wrapping_add((a4 >> 51).wrapping_mul(19));
+    out.l[1] = a1 & MASK51;
+    out.l[2] = a2 & MASK51;
+    out.l[3] = a3 & MASK51;
+    out.l[4] = a4 & MASK51;
+}
+
+impl Fe {
+    pub(crate) fn zero() -> Fe {
+        Fe { l: [0; 5] }
+    }
+
+    pub(crate) fn one() -> Fe {
+        Fe { l: [1, 0, 0, 0, 0] }
+    }
+
+    // From 32 little-endian bytes (the top bit ignored).
+    pub(crate) fn from_bytes(b: &[u8]) -> Fe {
+        Fe {
+            l: [
+                le64(b, 0) & MASK51,
+                (le64(b, 6) >> 3) & MASK51,
+                (le64(b, 12) >> 6) & MASK51,
+                (le64(b, 19) >> 1) & MASK51,
+                (le64(b, 24) >> 12) & MASK51,
+            ],
+        }
+    }
+
+    // The operations write their result into self (as Go's
+    // field.Element: no 40-byte result to copy back); the *_self variants
+    // update self in place without aliasing borrows.
+
+    pub(crate) fn carry(&self) -> Fe {
+        let mut r = Fe::zero();
+        carry5(
+            &mut r, self.l[0], self.l[1], self.l[2], self.l[3], self.l[4],
+        );
+        r
+    }
+
+    pub(crate) fn set_add(&mut self, x: &Fe, o: &Fe) {
+        let a = &x.l;
+        let b = &o.l;
+        carry5(
+            self,
+            a[0].wrapping_add(b[0]),
+            a[1].wrapping_add(b[1]),
+            a[2].wrapping_add(b[2]),
+            a[3].wrapping_add(b[3]),
+            a[4].wrapping_add(b[4]),
+        );
+    }
+
+    pub(crate) fn set_add_self(&mut self, o: &Fe) {
+        let a = self.l;
+        let b = &o.l;
+        carry5(
+            self,
+            a[0].wrapping_add(b[0]),
+            a[1].wrapping_add(b[1]),
+            a[2].wrapping_add(b[2]),
+            a[3].wrapping_add(b[3]),
+            a[4].wrapping_add(b[4]),
+        );
+    }
+
+    pub(crate) fn set_double_self(&mut self) {
+        let a = self.l;
+        carry5(
+            self,
+            a[0].wrapping_add(a[0]),
+            a[1].wrapping_add(a[1]),
+            a[2].wrapping_add(a[2]),
+            a[3].wrapping_add(a[3]),
+            a[4].wrapping_add(a[4]),
+        );
+    }
+
+    // self - o, plus 4p so that limbs stay positive.
+    pub(crate) fn set_sub(&mut self, x: &Fe, o: &Fe) {
+        let a = &x.l;
+        let b = &o.l;
+        carry5(
+            self,
+            a[0].wrapping_add(0x1fffffffffffb4).wrapping_sub(b[0]),
+            a[1].wrapping_add(0x1ffffffffffffc).wrapping_sub(b[1]),
+            a[2].wrapping_add(0x1ffffffffffffc).wrapping_sub(b[2]),
+            a[3].wrapping_add(0x1ffffffffffffc).wrapping_sub(b[3]),
+            a[4].wrapping_add(0x1ffffffffffffc).wrapping_sub(b[4]),
+        );
+    }
+
+    pub(crate) fn set_sub_self(&mut self, o: &Fe) {
+        let a = self.l;
+        let b = &o.l;
+        carry5(
+            self,
+            a[0].wrapping_add(0x1fffffffffffb4).wrapping_sub(b[0]),
+            a[1].wrapping_add(0x1ffffffffffffc).wrapping_sub(b[1]),
+            a[2].wrapping_add(0x1ffffffffffffc).wrapping_sub(b[2]),
+            a[3].wrapping_add(0x1ffffffffffffc).wrapping_sub(b[3]),
+            a[4].wrapping_add(0x1ffffffffffffc).wrapping_sub(b[4]),
+        );
+    }
+
+    pub(crate) fn mul(&self, o: &Fe) -> Fe {
+        let mut r = Fe::zero();
+        r.set_mul(self, o);
+        r
+    }
+
+    pub(crate) fn set_mul(&mut self, x: &Fe, o: &Fe) {
+        let a = &x.l;
+        let b = &o.l;
+        let b1_19 = b[1].wrapping_mul(19);
+        let b2_19 = b[2].wrapping_mul(19);
+        let b3_19 = b[3].wrapping_mul(19);
+        let b4_19 = b[4].wrapping_mul(19);
+        // Each column a sum of five products, as (lo, hi) words.
+        let c0 = mac5(
+            a[0], b[0], a[1], b4_19, a[2], b3_19, a[3], b2_19, a[4], b1_19,
+        );
+        let c1 = mac5(
+            a[0], b[1], a[1], b[0], a[2], b4_19, a[3], b3_19, a[4], b2_19,
+        );
+        let c2 = mac5(a[0], b[2], a[1], b[1], a[2], b[0], a[3], b4_19, a[4], b3_19);
+        let c3 = mac5(a[0], b[3], a[1], b[2], a[2], b[1], a[3], b[0], a[4], b4_19);
+        let c4 = mac5(a[0], b[4], a[1], b[3], a[2], b[2], a[3], b[1], a[4], b[0]);
+        reduce_cols(self, c0, c1, c2, c3, c4);
+    }
+
+    pub(crate) fn set_mul_self(&mut self, o: &Fe) {
+        let a = self.l;
+        let b = &o.l;
+        let b1_19 = b[1].wrapping_mul(19);
+        let b2_19 = b[2].wrapping_mul(19);
+        let b3_19 = b[3].wrapping_mul(19);
+        let b4_19 = b[4].wrapping_mul(19);
+        let c0 = mac5(
+            a[0], b[0], a[1], b4_19, a[2], b3_19, a[3], b2_19, a[4], b1_19,
+        );
+        let c1 = mac5(
+            a[0], b[1], a[1], b[0], a[2], b4_19, a[3], b3_19, a[4], b2_19,
+        );
+        let c2 = mac5(a[0], b[2], a[1], b[1], a[2], b[0], a[3], b4_19, a[4], b3_19);
+        let c3 = mac5(a[0], b[3], a[1], b[2], a[2], b[1], a[3], b[0], a[4], b4_19);
+        let c4 = mac5(a[0], b[4], a[1], b[3], a[2], b[2], a[3], b[1], a[4], b[0]);
+        reduce_cols(self, c0, c1, c2, c3, c4);
+    }
+
+    // self * self with the products a[i] a[j] (i != j) once, doubled (Go's
+    // feSquareGeneric).
+    pub(crate) fn square(&self) -> Fe {
+        let mut r = Fe::zero();
+        r.set_square(self);
+        r
+    }
+
+    pub(crate) fn set_square(&mut self, x: &Fe) {
+        let l = &x.l;
+        let l0_2 = l[0].wrapping_mul(2);
+        let l1_2 = l[1].wrapping_mul(2);
+        let l1_38 = l[1].wrapping_mul(38);
+        let l2_38 = l[2].wrapping_mul(38);
+        let l3_38 = l[3].wrapping_mul(38);
+        let l3_19 = l[3].wrapping_mul(19);
+        let l4_19 = l[4].wrapping_mul(19);
+        let c0 = mac3(l[0], l[0], l1_38, l[4], l2_38, l[3]);
+        let c1 = mac3(l0_2, l[1], l2_38, l[4], l3_19, l[3]);
+        let c2 = mac3(l0_2, l[2], l[1], l[1], l3_38, l[4]);
+        let c3 = mac3(l0_2, l[3], l1_2, l[2], l4_19, l[4]);
+        let c4 = mac3(l0_2, l[4], l1_2, l[3], l[2], l[2]);
+        reduce_cols(self, c0, c1, c2, c3, c4);
+    }
+
+    pub(crate) fn set_square_self(&mut self) {
+        let l = self.l;
+        let l0_2 = l[0].wrapping_mul(2);
+        let l1_2 = l[1].wrapping_mul(2);
+        let l1_38 = l[1].wrapping_mul(38);
+        let l2_38 = l[2].wrapping_mul(38);
+        let l3_38 = l[3].wrapping_mul(38);
+        let l3_19 = l[3].wrapping_mul(19);
+        let l4_19 = l[4].wrapping_mul(19);
+        let c0 = mac3(l[0], l[0], l1_38, l[4], l2_38, l[3]);
+        let c1 = mac3(l0_2, l[1], l2_38, l[4], l3_19, l[3]);
+        let c2 = mac3(l0_2, l[2], l[1], l[1], l3_38, l[4]);
+        let c3 = mac3(l0_2, l[3], l1_2, l[2], l4_19, l[4]);
+        let c4 = mac3(l0_2, l[4], l1_2, l[3], l[2], l[2]);
+        reduce_cols(self, c0, c1, c2, c3, c4);
+    }
+
+    pub(crate) fn set_mul_small(&mut self, x: &Fe, k: u64) {
+        let t0 = x.l[0].widening_mul(k);
+        let t1 = add_wide(x.l[1].widening_mul(k), shr51(t0));
+        let t2 = add_wide(x.l[2].widening_mul(k), shr51(t1));
+        let t3 = add_wide(x.l[3].widening_mul(k), shr51(t2));
+        let t4 = add_wide(x.l[4].widening_mul(k), shr51(t3));
+        let r0 = (t0.0 & MASK51).wrapping_add(shr51(t4).0.wrapping_mul(19));
+        self.l[0] = r0 & MASK51;
+        self.l[1] = (t1.0 & MASK51).wrapping_add(r0 >> 51);
+        self.l[2] = t2.0 & MASK51;
+        self.l[3] = t3.0 & MASK51;
+        self.l[4] = t4.0 & MASK51;
+    }
+
+    pub(crate) fn square_n(&self, n: usize) -> Fe {
+        let mut x = self.square();
+        for _ in 1..n {
+            x.set_square_self();
+        }
+        x
+    }
+
+    // self^(p-2) = 1/self (ref10's addition chain).
+    pub(crate) fn invert(&self) -> Fe {
+        let z = self;
+        let t0 = z.square();
+        let mut t1 = t0.square_n(2);
+        t1 = z.mul(&t1);
+        let t0b = t0.mul(&t1);
+        let mut t2 = t0b.square();
+        t1 = t1.mul(&t2);
+        t2 = t1.square_n(5);
+        t1 = t2.mul(&t1);
+        t2 = t1.square_n(10);
+        t2 = t2.mul(&t1);
+        let mut t3 = t2.square_n(20);
+        t2 = t3.mul(&t2);
+        t2 = t2.square_n(10);
+        t1 = t2.mul(&t1);
+        t2 = t1.square_n(50);
+        t2 = t2.mul(&t1);
+        t3 = t2.square_n(100);
+        t2 = t3.mul(&t2);
+        t2 = t2.square_n(50);
+        t1 = t2.mul(&t1);
+        t1 = t1.square_n(5);
+        t1.mul(&t0b)
+    }
+
+    // The 32 little-endian bytes of the fully reduced value.
+    pub(crate) fn add(&self, o: &Fe) -> Fe {
+        let mut r = Fe::zero();
+        r.set_add(self, o);
+        r
+    }
+
+    pub(crate) fn sub(&self, o: &Fe) -> Fe {
+        let mut r = Fe::zero();
+        r.set_sub(self, o);
+        r
+    }
+
+    pub(crate) fn neg(&self) -> Fe {
+        Fe::zero().sub(self)
+    }
+
+    /// Whether the two are the same element (canonical encodings equal).
+    pub(crate) fn equal(&self, o: &Fe) -> u64 {
+        let a = self.to_bytes();
+        let b = o.to_bytes();
+        let mut d = 0u8;
+        for i in 0..32 {
+            d = d | (a[i] ^ b[i]);
+        }
+        ((d as u64).wrapping_sub(1) >> 63) & 1
+    }
+
+    /// The low bit of the canonical encoding (Go's IsNegative).
+    pub(crate) fn is_negative(&self) -> u64 {
+        (self.to_bytes()[0] & 1) as u64
+    }
+
+    /// c ? a : b (c is 0 or 1), in constant time.
+    pub(crate) fn choose(c: u64, a: &Fe, b: &Fe) -> Fe {
+        let m = 0u64.wrapping_sub(c);
+        let mut r = Fe::zero();
+        for i in 0..5 {
+            r.l[i] = (a.l[i] & m) | (b.l[i] & !m);
+        }
+        r
+    }
+
+    /// self^((p-5)/8) = self^(2^252 - 3) (Go's Pow22523 chain).
+    pub(crate) fn pow22523(&self) -> Fe {
+        let x = self;
+        let mut t0 = x.square();
+        let mut t1 = t0.square_n(2);
+        t1 = x.mul(&t1);
+        t0 = t0.mul(&t1);
+        t0 = t0.square();
+        t0 = t1.mul(&t0);
+        t1 = t0.square_n(5);
+        t0 = t1.mul(&t0);
+        t1 = t0.square_n(10);
+        t1 = t1.mul(&t0);
+        let mut t2 = t1.square_n(20);
+        t1 = t2.mul(&t1);
+        t1 = t1.square_n(10);
+        t0 = t1.mul(&t0);
+        t1 = t0.square_n(50);
+        t1 = t1.mul(&t0);
+        t2 = t1.square_n(100);
+        t1 = t2.mul(&t1);
+        t1 = t1.square_n(50);
+        t0 = t1.mul(&t0);
+        t0 = t0.square_n(2);
+        t0.mul(x)
+    }
+
+    /// The non-negative square root of u/v and 1 if it is a square, else
+    /// some element and 0 (Go's SqrtRatio).
+    pub(crate) fn sqrt_ratio(u: &Fe, v: &Fe) -> (Fe, u64) {
+        let v2 = v.square();
+        let uv3 = u.mul(&v2.mul(v));
+        let uv7 = uv3.mul(&v2.square());
+        let r = uv3.mul(&uv7.pow22523());
+        let check = v.mul(&r.square());
+        let u_neg = u.neg();
+        let correct = check.equal(u);
+        let flipped = check.equal(&u_neg);
+        let flipped_i = check.equal(&u_neg.mul(&SQRT_M1));
+        let r_prime = r.mul(&SQRT_M1);
+        let r = Fe::choose(flipped | flipped_i, &r_prime, &r);
+        let r = Fe::choose(r.is_negative(), &r.neg(), &r);
+        (r, correct | flipped)
+    }
+
+    pub(crate) fn to_bytes(&self) -> [u8; 32] {
+        let h = self.carry().carry();
+        let mut l = h.l;
+        // q = 1 if h >= p.
+        let mut q = (l[0] + 19) >> 51;
+        q = (l[1] + q) >> 51;
+        q = (l[2] + q) >> 51;
+        q = (l[3] + q) >> 51;
+        q = (l[4] + q) >> 51;
+        l[0] += 19 * q;
+        l[1] += l[0] >> 51;
+        l[0] = l[0] & MASK51;
+        l[2] += l[1] >> 51;
+        l[1] = l[1] & MASK51;
+        l[3] += l[2] >> 51;
+        l[2] = l[2] & MASK51;
+        l[4] += l[3] >> 51;
+        l[3] = l[3] & MASK51;
+        l[4] = l[4] & MASK51;
+        let w: [u64; 4] = [
+            l[0] | (l[1] << 51),
+            (l[1] >> 13) | (l[2] << 38),
+            (l[2] >> 26) | (l[3] << 25),
+            (l[3] >> 39) | (l[4] << 12),
+        ];
+        let mut out: [u8; 32] = [0; 32];
+        for i in 0..32 {
+            out[i] = (w[i / 8] >> (8 * (i % 8))) as u8;
+        }
+        out
+    }
+}
+
+// Swaps a and b if swap is 1, in constant time.
+fn cswap(swap: u64, a: &mut Fe, b: &mut Fe) {
+    let mask = 0u64.wrapping_sub(swap);
+    let t0 = mask & (a.l[0] ^ b.l[0]);
+    let t1 = mask & (a.l[1] ^ b.l[1]);
+    let t2 = mask & (a.l[2] ^ b.l[2]);
+    let t3 = mask & (a.l[3] ^ b.l[3]);
+    let t4 = mask & (a.l[4] ^ b.l[4]);
+    a.l[0] = a.l[0] ^ t0;
+    a.l[1] = a.l[1] ^ t1;
+    a.l[2] = a.l[2] ^ t2;
+    a.l[3] = a.l[3] ^ t3;
+    a.l[4] = a.l[4] ^ t4;
+    b.l[0] = b.l[0] ^ t0;
+    b.l[1] = b.l[1] ^ t1;
+    b.l[2] = b.l[2] ^ t2;
+    b.l[3] = b.l[3] ^ t3;
+    b.l[4] = b.l[4] ^ t4;
+}
+
+/// The base point's u-coordinate (9).
+pub const X25519_BASEPOINT_BYTES: [u8; 32] = [
+    9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Computes X25519(k, u): the scalar `k` (clamped) times the point with
+/// u-coordinate `u` (RFC 7748 section 5). Both are 32 bytes,
+/// little-endian.
+///
+/// # Examples
+///
+/// RFC 7748, section 5.2, the first test vector:
+///
+/// ```
+/// use std::{crypto::x25519::x25519, hex};
+///
+/// let k =
+///     hex::decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4").unwrap();
+/// let u =
+///     hex::decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c").unwrap();
+/// let out = x25519(k.as_slice(), u.as_slice());
+/// assert_eq!(hex::encode(out), "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+/// ```
+pub fn x25519(k: &[u8], u: &[u8]) -> [u8; 32] {
+    if k.len() != 32 || u.len() != 32 {
+        crate::panic::panic!("x25519: k and u are 32 bytes");
+    }
+    let mut s: [u8; 32] = [0; 32];
+    for i in 0..32 {
+        s[i] = k[i];
+    }
+    s[0] = s[0] & 248;
+    s[31] = s[31] & 127;
+    s[31] = s[31] | 64;
+    let x1 = Fe::from_bytes(u);
+    let mut x2 = Fe::one();
+    let mut z2 = Fe::zero();
+    let mut x3 = x1;
+    let mut z3 = Fe::one();
+    let mut tmp0 = Fe::zero();
+    let mut tmp1 = Fe::zero();
+    let mut swap = 0u64;
+    let mut t: i64 = 254;
+    // Go's ladder (crypto/ecdh's x25519ScalarMult), in place.
+    while t >= 0 {
+        let bit = ((s[(t / 8) as usize] >> (t % 8) as u8) & 1) as u64;
+        swap = swap ^ bit;
+        cswap(swap, &mut x2, &mut x3);
+        cswap(swap, &mut z2, &mut z3);
+        swap = bit;
+        tmp0.set_sub(&x3, &z3);
+        tmp1.set_sub(&x2, &z2);
+        x2.set_add_self(&z2);
+        z2.set_add(&x3, &z3);
+        z3.set_mul(&tmp0, &x2);
+        z2.set_mul_self(&tmp1);
+        tmp0.set_square(&tmp1);
+        tmp1.set_square(&x2);
+        x3.set_add(&z3, &z2);
+        let z2_old = z2;
+        z2.set_sub(&z3, &z2_old);
+        x2.set_mul(&tmp1, &tmp0);
+        tmp1.set_sub_self(&tmp0);
+        z2.set_square_self();
+        z3.set_mul_small(&tmp1, 121666);
+        x3.set_square_self();
+        tmp0.set_add_self(&z3);
+        z3.set_mul(&x1, &z2);
+        z2.set_mul(&tmp1, &tmp0);
+        t -= 1;
+    }
+    cswap(swap, &mut x2, &mut x3);
+    cswap(swap, &mut z2, &mut z3);
+    x2.mul(&z2.invert()).to_bytes()
+}
+
+/// An X25519 secret key, which can be used for many exchanges.
+///
+/// # Examples
+///
+/// RFC 7748, section 6.1:
+///
+/// ```
+/// use std::{
+///     crypto::x25519::{PublicKey, StaticSecret},
+///     hex,
+/// };
+///
+/// let alice = StaticSecret::from_bytes(
+///     hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+///         .unwrap()
+///         .as_slice(),
+/// );
+/// let alice_public = PublicKey::from(&alice);
+/// assert_eq!(hex::encode(alice_public.as_bytes()), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+///
+/// let bob_public = PublicKey::from_bytes(
+///     hex::decode("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+///         .unwrap()
+///         .as_slice(),
+/// );
+/// let shared = alice.diffie_hellman(&bob_public);
+/// assert_eq!(hex::encode(shared.as_bytes()), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+/// ```
+#[derive(Clone)]
+pub struct StaticSecret {
+    k: [u8; 32],
+}
+
+impl StaticSecret {
+    /// Generates a random secret with the operating system's random source.
+    pub fn random() -> StaticSecret {
+        let mut k: [u8; 32] = [0; 32];
+        OsRng.fill_bytes(&mut k);
+        StaticSecret { k }
+    }
+
+    /// Makes a secret of its 32 bytes (clamped when used, as RFC 7748
+    /// says).
+    ///
+    /// # Panics
+    ///
+    /// If `b` is shorter than 32 bytes.
+    pub fn from_bytes(b: &[u8]) -> StaticSecret {
+        let mut k: [u8; 32] = [0; 32];
+        for i in 0..32 {
+            k[i] = b[i];
+        }
+        StaticSecret { k }
+    }
+
+    /// Returns the secret's 32 bytes.
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.k
+    }
+
+    /// Returns the secret shared with the holder of the public key
+    /// `their`: both sides compute the same value.
+    pub fn diffie_hellman(&self, their: &PublicKey) -> SharedSecret {
+        SharedSecret {
+            s: x25519(&self.k, &their.u),
+        }
+    }
+}
+
+/// An X25519 public key: a u-coordinate, 32 bytes.
+///
+/// Made from a secret with `PublicKey::from(&secret)`, or from bytes
+/// received from a peer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PublicKey {
+    u: [u8; 32],
+}
+
+impl PublicKey {
+    /// Makes a public key of its 32 bytes.
+    ///
+    /// # Panics
+    ///
+    /// If `b` is shorter than 32 bytes.
+    pub fn from_bytes(b: &[u8]) -> PublicKey {
+        let mut u: [u8; 32] = [0; 32];
+        for i in 0..32 {
+            u[i] = b[i];
+        }
+        PublicKey { u }
+    }
+
+    /// Returns a reference to the 32 bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.u
+    }
+
+    /// Returns the 32 bytes.
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.u
+    }
+}
+
+impl<'a> From<&'a StaticSecret> for PublicKey {
+    fn from(s: &'a StaticSecret) -> PublicKey {
+        PublicKey {
+            u: x25519(&s.k, &X25519_BASEPOINT_BYTES),
+        }
+    }
+}
+
+/// The result of a Diffie-Hellman exchange: 32 bytes both sides share.
+///
+/// Derive keys from it with a KDF such as [`crate::crypto::hkdf`] rather
+/// than using it directly.
+#[derive(Clone)]
+pub struct SharedSecret {
+    s: [u8; 32],
+}
+
+impl SharedSecret {
+    /// Returns a reference to the 32 bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.s
+    }
+
+    /// Returns the 32 bytes.
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.s
+    }
+
+    /// Whether the secret is not all zeros (their key was not a
+    /// low-order point), in constant time.
+    pub fn was_contributory(&self) -> bool {
+        let mut acc = 0u8;
+        for b in self.s.iter() {
+            acc = acc | *b;
+        }
+        acc != 0
+    }
+}

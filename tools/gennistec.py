@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Generates lib/std/src/crypto/nistec_p256.navi and nistec_p384.navi, as Go
+# Generates lib/std/src/crypto/nistec_p256.fr and nistec_p384.fr, as Go
 # generates crypto/internal/fips140/nistec from a template: each curve's
 # field arithmetic on fixed-size arrays of 64-bit limbs (Montgomery form,
 # multiplication unrolled, no allocation), its points (Jacobian, the
@@ -841,7 +841,7 @@ def scalar_code(key, c):
 def main():
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
     for key, c in CURVES.items():
-        path = os.path.join(root, 'lib', 'std', 'src', 'crypto', f'nistec_{key}.navi')
+        path = os.path.join(root, 'lib', 'std', 'src', 'crypto', f'nistec_{key}.fr')
         with open(path, 'w') as f:
             f.write(gen(key, c) + scalar_code(key, c))
         print(path)

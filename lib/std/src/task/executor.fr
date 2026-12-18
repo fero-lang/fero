@@ -1,0 +1,1009 @@
+//! The async runtime (docs/async.md, as tokio's multi-thread runtime and
+//! Go's scheduler): worker threads (FERO_WORKERS, else as many as the
+//! machine has), each with a queue of its own and a slot for the task the
+//! running one woke (run next), a queue for tasks scheduled from outside;
+//! a worker with nothing to do takes from the others' queues (half of
+//! one), else parks: one parked worker waits in the reactor's poller (the
+//! timers' next deadline its timeout; as Go's netpoll, no thread of its
+//! own), the others on a condition variable. New work wakes a parked
+//! worker, else the poller. Started on first use; it lives as long as the
+//! process. Blocking calls go to a pool of threads of their own.
+//!
+//! A task is an Arc<Task>: its future (the spawned one, wrapped to keep
+//! its result for the JoinHandle: TaskFuture) and a state word. Its waker
+//! schedules it: once (a task already queued is not again); a task woken
+//! while it runs is queued again after its poll.
+
+use crate::{
+    any::Any,
+    boxed::Box,
+    cell::{Cell, UnsafeCell},
+    collections::VecDeque,
+    fmt,
+    future::Future,
+    marker::{Send, Sync},
+    ops::{Drop, FnOnce},
+    option::Option::{self, None, Some},
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    result::Result::{self, Err, Ok},
+    string::String,
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    sys::{Event, Poller},
+    task::{Context, Poll, Wake, Waker, driver, timer},
+    time::{Duration, Instant},
+    vec::Vec,
+};
+
+// A task's state bits.
+const SCHEDULED: usize = 1;
+const RUNNING: usize = 2;
+// Woken while it ran: queued again after its poll.
+const NOTIFIED: usize = 4;
+const DONE: usize = 8;
+const CANCELLED: usize = 16;
+
+type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// A spawned task.
+pub(crate) struct Task {
+    state: AtomicUsize,
+    // (Touched only by the worker running it: RUNNING.)
+    future: UnsafeCell<Option<BoxFuture>>,
+    id: u64,
+}
+
+unsafe impl Send for Task {}
+unsafe impl Sync for Task {}
+
+impl Wake for Task {
+    fn wake(self: Arc<Self>) {
+        wake_task(self);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        wake_task(self.clone());
+    }
+}
+
+// Schedules t unless it is queued, done, or running (then it is queued
+// again after its poll).
+fn wake_task(t: Arc<Task>) {
+    loop {
+        let s = t.state.load(Ordering::Acquire);
+        if s & DONE != 0 || s & SCHEDULED != 0 {
+            return;
+        }
+        let new = if s & RUNNING != 0 {
+            if s & NOTIFIED != 0 {
+                return;
+            }
+            s | NOTIFIED
+        } else {
+            s | SCHEDULED
+        };
+        if t.state
+            .compare_exchange(s, new, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if s & RUNNING == 0 {
+                runtime().schedule(t, true);
+            }
+            return;
+        }
+    }
+}
+
+// --- What a JoinHandle waits for
+// ----------------------------------------------
+
+/// A task's failure: it panicked or was cancelled (aborted).
+pub struct JoinError {
+    id: u64,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+impl JoinError {
+    /// Whether the task was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.panic.is_none()
+    }
+
+    /// Whether the task panicked.
+    pub fn is_panic(&self) -> bool {
+        self.panic.is_some()
+    }
+
+    /// The panic's payload (panics if it was cancelled).
+    pub fn into_panic(self) -> Box<dyn Any + Send> {
+        match self.try_into_panic() {
+            Ok(p) => p,
+            Err(_) => crate::panic::panic!("`JoinError` reason is not a panic."),
+        }
+    }
+
+    /// The panic's payload, or the error if it was cancelled.
+    pub fn try_into_panic(self) -> Result<Box<dyn Any + Send>, JoinError> {
+        match self.panic {
+            Some(p) => Ok(p),
+            None => Err(JoinError {
+                id: self.id,
+                panic: None,
+            }),
+        }
+    }
+
+    /// The task's id.
+    pub fn id(&self) -> Id {
+        Id(self.id)
+    }
+}
+
+// The panic's message, if its payload is a string.
+fn payload_text(p: &Box<dyn Any + Send>) -> Option<&str> {
+    if let Some(s) = p.downcast_ref::<&'static str>() {
+        return Some(*s);
+    }
+    if let Some(s) = p.downcast_ref::<String>() {
+        return Some(s.as_str());
+    }
+    None
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.panic {
+            None => f.write_fmt(crate::format_args!("task {} was cancelled", self.id)),
+            Some(p) => match payload_text(p) {
+                Some(m) => f.write_fmt(
+                    crate::format_args!("task {} panicked with message {:?}", self.id, m),
+                ),
+                None => f.write_fmt(crate::format_args!("task {} panicked", self.id)),
+            },
+        }
+    }
+}
+
+impl fmt::Debug for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.panic {
+            None => f.write_fmt(crate::format_args!("JoinError::Cancelled(Id({}))", self.id)),
+            Some(p) => match payload_text(p) {
+                Some(m) => f.write_fmt(
+                    crate::format_args!("JoinError::Panic(Id({}), {:?}, ...)", self.id, m),
+                ),
+                None => f.write_fmt(crate::format_args!("JoinError::Panic(Id({}), ...)", self.id)),
+            },
+        }
+    }
+}
+
+impl crate::error::Error for JoinError {}
+
+/// A task's id (unique while the process runs).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct Id(u64);
+
+impl fmt::Display for Id {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+// A task's result, for its JoinHandle.
+pub(crate) struct JoinState<T> {
+    done: AtomicBool,
+    result: Mutex<Option<Result<T, JoinError>>>,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl<T> JoinState<T> {
+    fn new() -> JoinState<T> {
+        JoinState {
+            done: AtomicBool::new(false),
+            result: Mutex::new(None),
+            waker: Mutex::new(None),
+        }
+    }
+
+    fn complete(&self, r: Result<T, JoinError>) {
+        *self.result.lock().unwrap() = Some(r);
+        self.done.store(true, Ordering::Release);
+        let w = self.waker.lock().unwrap().take();
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+}
+
+// A spawned future: its value (or its panic) kept for the JoinHandle; if
+// it is dropped before it finishes (aborted), the task was cancelled.
+struct TaskFuture<F: Future> {
+    fut: F,
+    join: Arc<JoinState<F::Output>>,
+    id: u64,
+}
+
+impl<F: Future> Future for TaskFuture<F> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
+        // (fut stays where it is: pinned with this.)
+        let this = unsafe { self.get_unchecked_mut() };
+        let fut = unsafe { Pin::new_unchecked(&mut this.fut) };
+        match crate::panic::catch_unwind(AssertUnwindSafe(|| fut.poll(cx))) {
+            Ok(Poll::Ready(v)) => {
+                this.join.complete(Ok(v));
+                Poll::Ready(())
+            }
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(p) => {
+                this.join.complete(Err(JoinError {
+                    id: this.id,
+                    panic: Some(p),
+                }));
+                Poll::Ready(())
+            }
+        }
+    }
+}
+
+impl<F: Future> Drop for TaskFuture<F> {
+    fn drop(&mut self) {
+        if !self.join.done.load(Ordering::Acquire) {
+            self.join.complete(Err(JoinError {
+                id: self.id,
+                panic: None,
+            }));
+        }
+    }
+}
+
+/// A spawned task's handle: a future of its result (Err if it panicked or
+/// was aborted). Dropping it detaches the task (it runs on).
+pub struct JoinHandle<T> {
+    join: Arc<JoinState<T>>,
+    task: Option<Arc<Task>>,
+    id: u64,
+}
+
+impl<T> JoinHandle<T> {
+    /// Cancels the task: its future is dropped (at once if it is not
+    /// running, else after its poll); awaiting it gives a cancelled
+    /// JoinError, unless it finished first.
+    pub fn abort(&self) {
+        if let Some(t) = &self.task {
+            abort_task(t);
+        }
+    }
+
+    /// Whether the task has finished (or was cancelled).
+    pub fn is_finished(&self) -> bool {
+        self.join.done.load(Ordering::Acquire)
+    }
+
+    /// A handle that may only abort the task.
+    pub fn abort_handle(&self) -> AbortHandle {
+        AbortHandle {
+            task: self.task.clone(),
+            id: self.id,
+        }
+    }
+
+    /// The task's id.
+    pub fn id(&self) -> Id {
+        Id(self.id)
+    }
+}
+
+impl<T> Future for JoinHandle<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<T, JoinError>> {
+        let this = Pin::get_mut(self);
+        if !this.join.done.load(Ordering::Acquire) {
+            *this.join.waker.lock().unwrap() = Some(cx.waker().clone());
+            if !this.join.done.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+        }
+        match this.join.result.lock().unwrap().take() {
+            Some(r) => Poll::Ready(r),
+            None => crate::panic::panic!("`JoinHandle` polled after completion"),
+        }
+    }
+}
+
+impl<T> fmt::Debug for JoinHandle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_fmt(crate::format_args!("JoinHandle {{ id: {} }}", self.id))
+    }
+}
+
+/// A handle that aborts a task (JoinHandle::abort_handle).
+#[derive(Clone)]
+pub struct AbortHandle {
+    task: Option<Arc<Task>>,
+    id: u64,
+}
+
+impl AbortHandle {
+    /// As JoinHandle::abort.
+    pub fn abort(&self) {
+        if let Some(t) = &self.task {
+            abort_task(t);
+        }
+    }
+
+    /// Whether the task has finished (or was cancelled).
+    pub fn is_finished(&self) -> bool {
+        match &self.task {
+            Some(t) => t.state.load(Ordering::Acquire) & DONE != 0,
+            None => false,
+        }
+    }
+
+    /// The task's id.
+    pub fn id(&self) -> Id {
+        Id(self.id)
+    }
+}
+
+impl fmt::Debug for AbortHandle {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_fmt(crate::format_args!("AbortHandle {{ id: {} }}", self.id))
+    }
+}
+
+fn abort_task(t: &Arc<Task>) {
+    loop {
+        let s = t.state.load(Ordering::Acquire);
+        if s & (DONE | CANCELLED) != 0 {
+            return;
+        }
+        if t.state
+            .compare_exchange(s, s | CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break;
+        }
+    }
+    // (Run, to drop its future.)
+    wake_task(t.clone());
+}
+
+/// Runs future on the runtime's workers, at once: its handle.
+pub(crate) fn spawn<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let rt = runtime();
+    let id = rt.ids.fetch_add(1, Ordering::Relaxed);
+    let join = Arc::new(JoinState::new());
+    let b: Box<dyn Future<Output = ()> + Send> = Box::new(TaskFuture {
+        fut: future,
+        join: join.clone(),
+        id,
+    });
+    let task = Arc::new(Task {
+        state: AtomicUsize::new(SCHEDULED),
+        future: UnsafeCell::new(Some(Box::into_pin(b))),
+        id,
+    });
+    rt.schedule(task.clone(), false);
+    JoinHandle {
+        join,
+        task: Some(task),
+        id,
+    }
+}
+
+/// Runs f on the blocking pool: its handle (it cannot be aborted).
+#[cfg(not(target_os = "js"))]
+pub(crate) fn spawn_blocking<F, R>(f: F) -> JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let rt = runtime();
+    let id = rt.ids.fetch_add(1, Ordering::Relaxed);
+    let join = Arc::new(JoinState::new());
+    let j = join.clone();
+    rt.blocking.run(Box::new(move || {
+        let r = crate::panic::catch_unwind(AssertUnwindSafe(f));
+        j.complete(match r {
+            Ok(v) => Ok(v),
+            Err(p) => Err(JoinError { id, panic: Some(p) }),
+        });
+    }));
+    JoinHandle {
+        join,
+        task: None,
+        id,
+    }
+}
+
+#[cfg(target_os = "js")]
+pub(crate) fn spawn_blocking<F, R>(f: F) -> JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let rt = runtime();
+    let id = rt.ids.fetch_add(1, Ordering::Relaxed);
+    let join = Arc::new(JoinState::new());
+    let r = crate::panic::catch_unwind(AssertUnwindSafe(f));
+    join.complete(match r {
+        Ok(v) => Ok(v),
+        Err(p) => Err(JoinError { id, panic: Some(p) }),
+    });
+    JoinHandle {
+        join,
+        task: None,
+        id,
+    }
+}
+
+// --- The runtime
+// ----------------------------------------------------------------
+
+// The parked workers: how many wait on the condition variable, whether one
+// waits in the poller.
+struct Idle {
+    sleepers: usize,
+    polling: bool,
+}
+
+pub(crate) struct Runtime {
+    inject: Mutex<VecDeque<Arc<Task>>>,
+    locals: Vec<Mutex<VecDeque<Arc<Task>>>>,
+    idle: Mutex<Idle>,
+    // (idle.sleepers, read without the lock.)
+    sleeping: AtomicUsize,
+    wake: Condvar,
+    pub(crate) poller: Poller,
+    /// The registrations of the poller's descriptors (crate::task::driver).
+    pub(crate) io: Mutex<driver::Slab>,
+    origin: Instant,
+    wheel: Mutex<timer::Wheel>,
+    // The tick the poller waits until (u64::MAX: none, or not waiting).
+    poll_until: AtomicU64,
+    blocking: Blocking,
+    ids: AtomicU64,
+}
+
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+// This thread's worker (its index + 1; 0: not a worker), the task its
+// running task woke last (run next), and how many times in a row that
+// slot was used.
+#[thread_local]
+static WORKER: Cell<usize> = Cell::new(0);
+#[thread_local]
+static LIFO: Cell<Option<Arc<Task>>> = Cell::new(None);
+#[thread_local]
+static LIFO_RUNS: Cell<usize> = Cell::new(0);
+
+// How many times in a row the LIFO slot is run before the queue (tokio's
+// MAX_LIFO_POLLS_PER_TICK).
+const LIFO_LIMIT: usize = 3;
+// Every this many tasks a worker looks at the shared queue and the timers
+// first (Go's and tokio's 61).
+const FAIRNESS: usize = 61;
+
+/// The runtime (made, and its workers started, on first use).
+#[cfg(not(target_os = "js"))]
+pub(crate) fn runtime() -> &'static Runtime {
+    let rt = RUNTIME.get_or_init(Runtime::new);
+    if !STARTED.load(Ordering::Acquire) && !STARTED.swap(true, Ordering::AcqRel) {
+        for i in 0..rt.locals.len() {
+            let k = i;
+            let r = crate::thread::Builder::new()
+                .name(String::from("async-worker"))
+                .spawn(move || worker(rt, k));
+            if let Err(e) = r {
+                crate::panic::panic!("failed to start an async worker thread: {}", e);
+            }
+        }
+    }
+    rt
+}
+
+/// On js-wasm32 (single-threaded): no worker threads; block_on and
+/// std::js::lib_main drive ready tasks and timers directly via step_js.
+#[cfg(target_os = "js")]
+pub(crate) fn runtime() -> &'static Runtime {
+    RUNTIME.get_or_init(Runtime::new)
+}
+
+#[cfg(target_os = "js")]
+pub(crate) fn step_js() -> bool {
+    let rt = runtime();
+    rt.fire_timers();
+    let mut ran = false;
+    for _ in 0..64 {
+        let next = if let Some(t) = LIFO.take() {
+            Some(t)
+        } else if let Some(t) = rt.inject.lock().unwrap().pop_front() {
+            Some(t)
+        } else {
+            rt.locals[0].lock().unwrap().pop_front()
+        };
+        match next {
+            Some(t) => {
+                ran = true;
+                run(t);
+                rt.fire_timers();
+            }
+            None => break,
+        }
+    }
+    ran
+}
+
+#[cfg(target_os = "js")]
+pub(crate) fn next_timer_ms() -> i64 {
+    let rt = runtime();
+    match rt.timer_timeout() {
+        Some(d) => {
+            let ms = d.as_millis();
+            if ms > 2147483647 {
+                2147483647
+            } else {
+                ms as i64
+            }
+        }
+        None => -1,
+    }
+}
+
+/// Whether this thread is one of the runtime's workers.
+pub(crate) fn on_worker() -> bool {
+    WORKER.get() != 0
+}
+
+// How many workers: FERO_WORKERS, else the machine's parallelism.
+fn worker_count() -> usize {
+    if let Ok(v) = crate::env::var("FERO_WORKERS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    match crate::thread::available_parallelism() {
+        Ok(n) => n.get(),
+        Err(_) => 1,
+    }
+}
+
+impl Runtime {
+    fn new() -> Runtime {
+        let n = worker_count();
+        let mut locals = Vec::with_capacity(n);
+        for _ in 0..n {
+            locals.push(Mutex::new(VecDeque::new()));
+        }
+        let poller = match Poller::new() {
+            Ok(p) => p,
+            Err(e) => crate::panic::panic!("failed to make the async runtime's poller: {}", e),
+        };
+        Runtime {
+            inject: Mutex::new(VecDeque::new()),
+            locals,
+            idle: Mutex::new(Idle {
+                sleepers: 0,
+                polling: false,
+            }),
+            sleeping: AtomicUsize::new(0),
+            wake: Condvar::new(),
+            poller,
+            io: Mutex::new(driver::Slab::new()),
+            origin: Instant::now(),
+            wheel: Mutex::new(timer::Wheel::new()),
+            poll_until: AtomicU64::new(u64::MAX),
+            blocking: Blocking::new(),
+            ids: AtomicU64::new(1),
+        }
+    }
+
+    // Queues t: on this worker (woken by its running task: run next), else
+    // for any worker, waking one.
+    fn schedule(&self, t: Arc<Task>, woken: bool) {
+        let w = WORKER.get();
+        if w != 0 {
+            if woken {
+                if let Some(old) = LIFO.replace(Some(t)) {
+                    self.locals[w - 1].lock().unwrap().push_back(old);
+                }
+            } else {
+                self.locals[w - 1].lock().unwrap().push_back(t);
+            }
+            // (Others may take it.)
+            if self.sleeping.load(Ordering::Acquire) > 0 {
+                self.notify();
+            }
+            return;
+        }
+        self.inject.lock().unwrap().push_back(t);
+        self.notify();
+    }
+
+    // Wakes a parked worker: one on the condition variable, else the one
+    // in the poller.
+    fn notify(&self) {
+        let g = self.idle.lock().unwrap();
+        if g.sleepers > 0 {
+            self.wake.notify_one();
+        } else if g.polling {
+            let _ = self.poller.notify();
+        }
+    }
+
+    // The next task for worker i (tick: how many it ran).
+    fn next_task(&self, i: usize, tick: usize) -> Option<Arc<Task>> {
+        if tick % FAIRNESS == 0 {
+            if let Some(t) = self.inject.lock().unwrap().pop_front() {
+                return Some(t);
+            }
+        }
+        if LIFO_RUNS.get() < LIFO_LIMIT {
+            if let Some(t) = LIFO.take() {
+                LIFO_RUNS.set(LIFO_RUNS.get() + 1);
+                return Some(t);
+            }
+        } else if let Some(t) = LIFO.take() {
+            // (The slot's task waits its turn: the queue's go first.)
+            self.locals[i].lock().unwrap().push_back(t);
+        }
+        LIFO_RUNS.set(0);
+        if let Some(t) = self.locals[i].lock().unwrap().pop_front() {
+            return Some(t);
+        }
+        // The shared queue: a batch (the rest to this worker's queue).
+        {
+            let mut inj = self.inject.lock().unwrap();
+            if let Some(t) = inj.pop_front() {
+                let n = inj.len() / self.locals.len();
+                if n > 0 {
+                    let mut mine = self.locals[i].lock().unwrap();
+                    let mut k = 0;
+                    while k < n && k < 128 {
+                        match inj.pop_front() {
+                            Some(x) => mine.push_back(x),
+                            None => break,
+                        }
+                        k += 1;
+                    }
+                }
+                return Some(t);
+            }
+        }
+        self.steal(i)
+    }
+
+    // Half of another worker's queue (from its back), the first to run.
+    fn steal(&self, i: usize) -> Option<Arc<Task>> {
+        let n = self.locals.len();
+        for k in 1..n {
+            let j = (i + k) % n;
+            let mut taken: VecDeque<Arc<Task>> = VecDeque::new();
+            {
+                let mut other = self.locals[j].lock().unwrap();
+                let half = (other.len() + 1) / 2;
+                for _ in 0..half {
+                    match other.pop_back() {
+                        Some(t) => taken.push_front(t),
+                        None => break,
+                    }
+                }
+            }
+            if let Some(first) = taken.pop_front() {
+                if taken.len() > 0 {
+                    let mut mine = self.locals[i].lock().unwrap();
+                    for t in taken {
+                        mine.push_back(t);
+                    }
+                }
+                return Some(first);
+            }
+        }
+        None
+    }
+
+    // Whether worker i has, or could take, a task (its run-next slot too:
+    // the timers fired as it parks fill it).
+    fn has_work(&self, i: usize) -> bool {
+        let l = LIFO.take();
+        let mine = l.is_some();
+        LIFO.set(l);
+        if mine {
+            return true;
+        }
+        if self.inject.lock().unwrap().len() > 0 {
+            return true;
+        }
+        for j in 0..self.locals.len() {
+            if self.locals[j].lock().unwrap().len() > 0 {
+                return true;
+            }
+        }
+        let _ = i;
+        false
+    }
+
+    // Parks worker i: in the poller if none is (until the next timer), else
+    // on the condition variable; then fires the timers due.
+    fn park(&self, i: usize, events: &mut Vec<Event>) {
+        self.fire_timers();
+        let mut g = self.idle.lock().unwrap();
+        if self.has_work(i) {
+            return;
+        }
+        if !g.polling {
+            g.polling = true;
+            drop(g);
+            let timeout = self.timer_timeout();
+            if let Err(e) = self.poller.wait(events, timeout) {
+                crate::panic::panic!("the async runtime's poller failed: {}", e);
+            }
+            self.poll_until.store(u64::MAX, Ordering::Release);
+            if events.len() > 0 {
+                driver::dispatch(&self.io, events);
+            }
+            let mut g = self.idle.lock().unwrap();
+            g.polling = false;
+            // (Another parked worker waits in the poller now.)
+            if g.sleepers > 0 {
+                self.wake.notify_one();
+            }
+            drop(g);
+            self.fire_timers();
+            return;
+        }
+        g.sleepers += 1;
+        self.sleeping.fetch_add(1, Ordering::AcqRel);
+        let mut g = self.wake.wait(g).unwrap();
+        g.sleepers -= 1;
+        self.sleeping.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    // A look at the poller without waiting, unless a parked worker waits
+    // in it (busy workers would leave I/O events waiting: tokio's
+    // maintenance).
+    fn poll_now(&self, events: &mut Vec<Event>) {
+        {
+            let mut g = self.idle.lock().unwrap();
+            if g.polling {
+                return;
+            }
+            g.polling = true;
+        }
+        let r = self.poller.wait(events, Some(Duration::ZERO));
+        self.idle.lock().unwrap().polling = false;
+        if r.is_ok() && events.len() > 0 {
+            driver::dispatch(&self.io, events);
+        }
+    }
+
+    // --- Timers --------------------------------------------------------------
+
+    // The tick of instant t (rounded up: a timer is never early).
+    pub(crate) fn tick_of(&self, t: Instant) -> u64 {
+        match t.checked_duration_since(self.origin) {
+            Some(d) => {
+                let ns = d.as_nanos();
+                ((ns + 999_999) / 1_000_000) as u64
+            }
+            None => 0,
+        }
+    }
+
+    fn now_tick(&self) -> u64 {
+        (Instant::now().duration_since(self.origin).as_nanos() / 1_000_000) as u64
+    }
+
+    /// Registers e: false if it is due already.
+    pub(crate) fn add_timer(&self, e: Arc<timer::Entry>) -> bool {
+        let when = e.when.load(Ordering::Relaxed);
+        if when <= self.now_tick() {
+            return false;
+        }
+        if !self.wheel.lock().unwrap().insert(e) {
+            return false;
+        }
+        // (Before the poller's wake: it wakes earlier.)
+        if when < self.poll_until.load(Ordering::Acquire) {
+            let _ = self.poller.notify();
+        }
+        true
+    }
+
+    // How long the poller may wait: until the next timer (None: none).
+    fn timer_timeout(&self) -> Option<Duration> {
+        let next = self.wheel.lock().unwrap().next_deadline();
+        match next {
+            Some(t) => {
+                self.poll_until.store(t, Ordering::Release);
+                let now = self.now_tick();
+                Some(Duration::from_millis(if t > now { t - now } else { 0 }))
+            }
+            None => {
+                self.poll_until.store(u64::MAX - 1, Ordering::Release);
+                None
+            }
+        }
+    }
+
+    // Fires the timers due.
+    fn fire_timers(&self) {
+        let now = self.now_tick();
+        let mut wake: Vec<Waker> = Vec::new();
+        self.wheel.lock().unwrap().advance(now, &mut wake);
+        for w in wake {
+            w.wake();
+        }
+    }
+}
+
+// Runs task t (it is scheduled).
+fn run(t: Arc<Task>) {
+    let mut s = t.state.load(Ordering::Acquire);
+    loop {
+        let new = (s & !SCHEDULED) | RUNNING;
+        match t
+            .state
+            .compare_exchange(s, new, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => break,
+            Err(x) => s = x,
+        }
+    }
+    let slot = unsafe { &mut *t.future.get() };
+    let mut done = s & CANCELLED != 0;
+    if !done {
+        let waker = Waker::from(t.clone());
+        let mut cx = Context::from_waker(&waker);
+        done = match slot {
+            Some(f) => f.as_mut().poll(&mut cx).is_ready(),
+            None => true,
+        };
+    }
+    loop {
+        let s = t.state.load(Ordering::Acquire);
+        if done || s & CANCELLED != 0 {
+            // (Dropping the future: its JoinHandle's result, if none.)
+            *slot = None;
+            t.state.store(DONE, Ordering::Release);
+            return;
+        }
+        if s & NOTIFIED != 0 {
+            let new = (s & !(NOTIFIED | RUNNING)) | SCHEDULED;
+            if t.state
+                .compare_exchange(s, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // (After what is queued: it yielded.)
+                let w = WORKER.get();
+                if w != 0 {
+                    runtime().locals[w - 1].lock().unwrap().push_back(t);
+                } else {
+                    runtime().inject.lock().unwrap().push_back(t);
+                }
+                return;
+            }
+        } else if t
+            .state
+            .compare_exchange(s, s & !RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+// A worker's loop.
+fn worker(rt: &'static Runtime, i: usize) {
+    WORKER.set(i + 1);
+    let mut events: Vec<Event> = Vec::new();
+    let mut tick = 0;
+    loop {
+        tick += 1;
+        if tick % FAIRNESS == 0 {
+            rt.fire_timers();
+            rt.poll_now(&mut events);
+        }
+        match rt.next_task(i, tick) {
+            Some(t) => run(t),
+            None => rt.park(i, &mut events),
+        }
+    }
+}
+
+// --- The blocking pool ------------------------------------------------------
+
+// The most threads the pool has (tokio's).
+const BLOCKING_MAX: usize = 512;
+
+// A job of the pool: a closure, called once from its box.
+trait Job {
+    fn run(self: Box<Self>);
+}
+
+impl<F: FnOnce()> Job for F {
+    fn run(self: Box<Self>) {
+        let f = *self;
+        f();
+    }
+}
+
+struct BlockingState {
+    queue: VecDeque<Box<dyn Job + Send>>,
+    idle: usize,
+    threads: usize,
+}
+
+struct Blocking {
+    state: Mutex<BlockingState>,
+    cond: Condvar,
+}
+
+impl Blocking {
+    fn new() -> Blocking {
+        Blocking {
+            state: Mutex::new(BlockingState {
+                queue: VecDeque::new(),
+                idle: 0,
+                threads: 0,
+            }),
+            cond: Condvar::new(),
+        }
+    }
+
+    // Runs job on an idle thread, else a new one (up to the most; else it
+    // waits for one).
+    fn run(&'static self, job: Box<dyn Job + Send>) {
+        let mut g = self.state.lock().unwrap();
+        g.queue.push_back(job);
+        if g.idle > 0 {
+            self.cond.notify_one();
+            return;
+        }
+        if g.threads < BLOCKING_MAX {
+            g.threads += 1;
+            drop(g);
+            let r = crate::thread::Builder::new()
+                .name(String::from("async-blocking"))
+                .spawn(move || self.thread());
+            if let Err(e) = r {
+                crate::panic::panic!("failed to start a blocking pool thread: {}", e);
+            }
+        }
+    }
+
+    // A pool thread: jobs until none comes for 10 seconds.
+    fn thread(&self) {
+        let mut g = self.state.lock().unwrap();
+        loop {
+            if let Some(job) = g.queue.pop_front() {
+                drop(g);
+                job.run();
+                g = self.state.lock().unwrap();
+                continue;
+            }
+            g.idle += 1;
+            let (g2, r) = self.cond.wait_timeout(g, Duration::from_secs(10)).unwrap();
+            g = g2;
+            g.idle -= 1;
+            if r.timed_out() && g.queue.len() == 0 {
+                g.threads -= 1;
+                return;
+            }
+        }
+    }
+}

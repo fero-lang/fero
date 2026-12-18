@@ -1,0 +1,4175 @@
+//! Declarative macros (`macro_rules!`): module-scoped with normal visibility
+//! (`pub`, `pub(crate)`, `pub(super)`, private) and standard path / `use`
+//! resolution in `MACRO_NS` (no `#[macro_export]`).
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut, alloc_str},
+    resolve::{self, Def, Module, Node, Resolver},
+    syntax::{
+        ast::*,
+        parser,
+        source::{File, Origin, Pos},
+        token::*,
+    },
+};
+
+const MAX_MACRO_DEPTH: usize = 256;
+
+// --- Token trees -------------------------------------------------------------
+
+#[derive(Clone)]
+enum TT {
+    Leaf(Token),
+    Group {
+        delim: u8, // 0 = (), 1 = [], 2 = {}
+        open: Pos,
+        close: Pos,
+        body: Vec<TT>,
+    },
+}
+
+fn open_kind(delim: u8) -> Kind {
+    match delim {
+        0 => L_PAREN,
+        1 => L_BRACKET,
+        _ => L_BRACE,
+    }
+}
+
+fn close_kind(delim: u8) -> Kind {
+    match delim {
+        0 => R_PAREN,
+        1 => R_BRACKET,
+        _ => R_BRACE,
+    }
+}
+
+fn to_tts(toks: &Vec<Token>) -> Vec<TT> {
+    let mut i = 0;
+    to_tts_inner(toks, &mut i, 0)
+}
+
+fn to_tts_inner(toks: &Vec<Token>, i: &mut usize, stop: Kind) -> Vec<TT> {
+    let mut out: Vec<TT> = Vec::new();
+    while *i < toks.len() {
+        let tk = toks[*i];
+        if stop != 0 && tk.kind == stop {
+            *i += 1;
+            return out;
+        }
+        *i += 1;
+        match tk.kind {
+            L_PAREN => {
+                let body = to_tts_inner(toks, i, R_PAREN);
+                let close = if *i > 0 { toks[*i - 1].pos } else { tk.pos };
+                out.push(TT::Group {
+                    delim: 0,
+                    open: tk.pos,
+                    close,
+                    body,
+                });
+            }
+            L_BRACKET => {
+                let body = to_tts_inner(toks, i, R_BRACKET);
+                let close = if *i > 0 { toks[*i - 1].pos } else { tk.pos };
+                out.push(TT::Group {
+                    delim: 1,
+                    open: tk.pos,
+                    close,
+                    body,
+                });
+            }
+            L_BRACE => {
+                let body = to_tts_inner(toks, i, R_BRACE);
+                let close = if *i > 0 { toks[*i - 1].pos } else { tk.pos };
+                out.push(TT::Group {
+                    delim: 2,
+                    open: tk.pos,
+                    close,
+                    body,
+                });
+            }
+            _ => out.push(TT::Leaf(tk)),
+        }
+    }
+    out
+}
+
+fn flatten_tt(tt: &TT, out: &mut Vec<Token>) {
+    match tt {
+        TT::Leaf(tk) => out.push(*tk),
+        TT::Group {
+            delim,
+            open,
+            close,
+            body,
+        } => {
+            out.push(Token {
+                kind: open_kind(*delim),
+                pos: *open,
+                end: *open + 1,
+                text: "",
+            });
+            for x in body.iter() {
+                flatten_tt(x, out);
+            }
+            out.push(Token {
+                kind: close_kind(*delim),
+                pos: *close,
+                end: *close + 1,
+                text: "",
+            });
+        }
+    }
+}
+
+fn flatten_tts(tts: &[TT]) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::new();
+    for tt in tts.iter() {
+        flatten_tt(tt, &mut out);
+    }
+    out
+}
+
+// --- Pattern IR --------------------------------------------------------------
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RepKind {
+    ZeroOrMore, // *
+    OneOrMore,  // +
+    ZeroOrOne,  // ?
+}
+
+#[derive(Clone)]
+enum PatTT {
+    Lit(Token),
+    Group {
+        delim: u8,
+        body: Vec<PatTT>,
+    },
+    Meta {
+        name: String,
+        frag: String,
+    },
+    Rep {
+        body: Vec<PatTT>,
+        sep: Option<Token>,
+        kind: RepKind,
+    },
+}
+
+fn parse_pat_tts(tts: &Vec<TT>) -> Result<Vec<PatTT>, String> {
+    let mut out: Vec<PatTT> = Vec::new();
+    let mut i = 0;
+    while i < tts.len() {
+        match &tts[i] {
+            TT::Leaf(tk) if tk.kind == DOLLAR => {
+                if i + 1 >= tts.len() {
+                    return Err("unexpected '$' at end of macro pattern".to_string());
+                }
+                match &tts[i + 1] {
+                    TT::Group { delim: 0, body, .. } => {
+                        let inner = parse_pat_tts(body)?;
+                        i += 2;
+                        if i >= tts.len() {
+                            return Err("expected '*', '+' or '?' after $(...)".to_string());
+                        }
+                        let mut sep: Option<Token> = None;
+                        let kind = match &tts[i] {
+                            TT::Leaf(op) if op.kind == STAR => {
+                                i += 1;
+                                RepKind::ZeroOrMore
+                            }
+                            TT::Leaf(op) if op.kind == PLUS => {
+                                i += 1;
+                                RepKind::OneOrMore
+                            }
+                            TT::Leaf(op) if op.kind == QUESTION => {
+                                i += 1;
+                                RepKind::ZeroOrOne
+                            }
+                            TT::Leaf(s) => {
+                                sep = Some(*s);
+                                i += 1;
+                                if i >= tts.len() {
+                                    return Err(
+                                        "expected '*', '+' or '?' after repetition separator"
+                                            .to_string(),
+                                    );
+                                }
+                                match &tts[i] {
+                                    TT::Leaf(op) if op.kind == STAR => {
+                                        i += 1;
+                                        RepKind::ZeroOrMore
+                                    }
+                                    TT::Leaf(op) if op.kind == PLUS => {
+                                        i += 1;
+                                        RepKind::OneOrMore
+                                    }
+                                    TT::Leaf(op) if op.kind == QUESTION => {
+                                        i += 1;
+                                        RepKind::ZeroOrOne
+                                    }
+                                    _ => {
+                                        return Err(
+                                            "expected '*', '+' or '?' after repetition separator"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(
+                                    "expected separator or '*', '+', '?' after $(...)".to_string()
+                                );
+                            }
+                        };
+                        out.push(PatTT::Rep {
+                            body: inner,
+                            sep,
+                            kind,
+                        });
+                    }
+                    TT::Leaf(nm) if nm.kind == IDENT || is_keyword(nm.kind) => {
+                        let mname = if nm.kind == IDENT {
+                            nm.text.to_string()
+                        } else {
+                            kind_name(nm.kind).to_string()
+                        };
+                        if i + 3 >= tts.len() {
+                            return Err(
+                                format!("expected ':fragment' after ${} in macro pattern", mname),
+                            );
+                        }
+                        match (&tts[i + 2], &tts[i + 3]) {
+                            (TT::Leaf(col), TT::Leaf(fk))
+                                if col.kind == COLON && fk.kind == IDENT =>
+                            {
+                                let frag = fk.text.to_string();
+                                if !valid_frag(frag.as_str()) {
+                                    return Err(
+                                        format!("unknown macro fragment specifier '{}'", frag),
+                                    );
+                                }
+                                out.push(PatTT::Meta { name: mname, frag });
+                                i += 4;
+                            }
+                            _ => {
+                                return Err(
+                                    format!("expected ':fragment' after ${} in macro pattern", mname),
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "expected identifier or '(' after '$' in macro pattern".to_string()
+                        );
+                    }
+                }
+            }
+            TT::Group { delim, body, .. } => {
+                let inner = parse_pat_tts(body)?;
+                out.push(PatTT::Group {
+                    delim: *delim,
+                    body: inner,
+                });
+                i += 1;
+            }
+            TT::Leaf(tk) => {
+                out.push(PatTT::Lit(*tk));
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn valid_frag(f: &str) -> bool {
+    match f {
+        "expr" | "ty" | "pat" | "stmt" | "block" | "item" | "path" | "ident" | "literal"
+        | "lifetime" | "vis" | "meta" | "tt" => true,
+        _ => false,
+    }
+}
+
+fn tok_eq(a: &Token, b: &Token) -> bool {
+    a.kind == b.kind && a.text == b.text
+}
+
+// --- Bindings & Backtracking Matcher -----------------------------------------
+
+#[derive(Clone)]
+enum BindVal {
+    One(Vec<Token>),
+    Seq(Vec<BindVal>),
+}
+
+type Bindings = HashMap<String, BindVal>;
+
+fn collect_pat_vars(pats: &Vec<PatTT>, out: &mut Vec<String>) {
+    for p in pats.iter() {
+        match p {
+            PatTT::Meta { name, .. } => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            PatTT::Group { body, .. } => collect_pat_vars(body, out),
+            PatTT::Rep { body, .. } => collect_pat_vars(body, out),
+            PatTT::Lit(_) => {}
+        }
+    }
+}
+
+fn tt_token_len(tt: &TT) -> usize {
+    match tt {
+        TT::Leaf(_) => 1,
+        TT::Group { body, .. } => {
+            let mut n = 2;
+            for x in body.iter() {
+                n += tt_token_len(x);
+            }
+            n
+        }
+    }
+}
+
+// Whether an expr capture should be wrapped in parentheses to preserve
+// operator precedence (e.g. `mul!(1 + 2)` -> `(1 + 2) * 2`).
+fn needs_expr_parens(toks: &Vec<Token>) -> bool {
+    if toks.len() <= 1 {
+        return false;
+    }
+    // Already enclosed in a single balanced (), [], or {} pair?
+    let first = toks[0].kind;
+    if first == L_PAREN || first == L_BRACKET || first == L_BRACE {
+        let close = match first {
+            L_PAREN => R_PAREN,
+            L_BRACKET => R_BRACKET,
+            _ => R_BRACE,
+        };
+        let mut depth = 0i32;
+        let mut i = 0;
+        let mut wraps_all = false;
+        while i < toks.len() {
+            let k = toks[i].kind;
+            if k == L_PAREN || k == L_BRACKET || k == L_BRACE {
+                depth += 1;
+            } else if k == R_PAREN || k == R_BRACKET || k == R_BRACE {
+                depth -= 1;
+                if depth == 0 && k == close {
+                    wraps_all = i == toks.len() - 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if wraps_all {
+            return false;
+        }
+    }
+    // Check if there is any top-level binary/cast/range/assign/control op.
+    let mut depth = 0i32;
+    for i in 0..toks.len() {
+        let k = toks[i].kind;
+        if k == L_PAREN || k == L_BRACKET || k == L_BRACE {
+            depth += 1;
+        } else if k == R_PAREN || k == R_BRACKET || k == R_BRACE {
+            depth -= 1;
+        } else if depth == 0 {
+            match k {
+                PLUS | MINUS | SLASH | PERCENT | CARET | OR | AND_AND | OR_OR | SHL | SHR | EQ
+                | EQ_EQ | NE | LT | GT | LE | GE | PLUS_EQ | MINUS_EQ | STAR_EQ | SLASH_EQ
+                | PERCENT_EQ | CARET_EQ | AND_EQ | OR_EQ | SHL_EQ | SHR_EQ | DOT_DOT
+                | DOT_DOT_EQ | KW_AS | KW_IF | KW_MATCH | KW_LOOP | KW_WHILE | KW_FOR
+                | KW_RETURN | KW_BREAK | KW_MOVE | KW_ASYNC => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn wrap_expr_if_needed(toks: Vec<Token>) -> Vec<Token> {
+    if !needs_expr_parens(&toks) {
+        return toks;
+    }
+    let lo = toks[0].pos;
+    let hi = toks[toks.len() - 1].end;
+    let mut out: Vec<Token> = Vec::with_capacity(toks.len() + 2);
+    out.push(Token {
+        kind: L_PAREN,
+        pos: lo,
+        end: lo,
+        text: "",
+    });
+    for t in toks.into_iter() {
+        out.push(t);
+    }
+    out.push(Token {
+        kind: R_PAREN,
+        pos: hi,
+        end: hi,
+        text: "",
+    });
+    out
+}
+
+// Matches a single metavariable fragment at `tts[ti..]`.
+// Returns Some((new_ti, captured_tokens)) on success.
+fn match_frag(file: Ref<File>, frag: &str, tts: &[TT], ti: usize) -> Option<(usize, Vec<Token>)> {
+    match frag {
+        "tt" => {
+            if ti >= tts.len() {
+                return None;
+            }
+            let mut toks = Vec::new();
+            flatten_tt(&tts[ti], &mut toks);
+            Some((ti + 1, toks))
+        }
+        "ident" => {
+            if ti >= tts.len() {
+                return None;
+            }
+            match &tts[ti] {
+                TT::Leaf(tk) if tk.kind == IDENT || is_keyword(tk.kind) => {
+                    let mut v = Vec::new();
+                    v.push(*tk);
+                    Some((ti + 1, v))
+                }
+                _ => None,
+            }
+        }
+        "lifetime" => {
+            if ti >= tts.len() {
+                return None;
+            }
+            match &tts[ti] {
+                TT::Leaf(tk) if tk.kind == LIFETIME => {
+                    let mut v = Vec::new();
+                    v.push(*tk);
+                    Some((ti + 1, v))
+                }
+                _ => None,
+            }
+        }
+        "block" => {
+            if ti >= tts.len() {
+                return None;
+            }
+            match &tts[ti] {
+                TT::Group { delim: 2, .. } => {
+                    let mut toks = Vec::new();
+                    flatten_tt(&tts[ti], &mut toks);
+                    Some((ti + 1, toks))
+                }
+                _ => None,
+            }
+        }
+        "literal" => {
+            if ti >= tts.len() {
+                return None;
+            }
+            match &tts[ti] {
+                TT::Leaf(tk) => {
+                    if tk.kind == MINUS && ti + 1 < tts.len() {
+                        if let TT::Leaf(tk2) = &tts[ti + 1] {
+                            if tk2.kind == INT || tk2.kind == FLOAT {
+                                let mut v = Vec::new();
+                                v.push(*tk);
+                                v.push(*tk2);
+                                return Some((ti + 2, v));
+                            }
+                        }
+                    }
+                    match tk.kind {
+                        INT | FLOAT | CHAR | BYTE | STRING | RAW_STRING | BYTE_STRING | KW_TRUE
+                        | KW_FALSE => {
+                            let mut v = Vec::new();
+                            v.push(*tk);
+                            Some((ti + 1, v))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => {
+            // Parser-driven fragments: expr, ty, pat, stmt, item, path, vis,
+            // meta.
+            let flat = flatten_tts(&tts[ti..]);
+            let consumed = parser::parse_fragment_prefix(file, &flat, frag)?;
+            // Map flat token count back to TT index (must land on a TT
+            // boundary).
+            let mut acc = 0usize;
+            let mut j = ti;
+            while acc < consumed && j < tts.len() {
+                acc += tt_token_len(&tts[j]);
+                j += 1;
+            }
+            if acc != consumed {
+                return None;
+            }
+            let cap = flat[0..consumed].to_vec();
+            let cap = if frag == "expr" {
+                wrap_expr_if_needed(cap)
+            } else {
+                cap
+            };
+            Some((j, cap))
+        }
+    }
+}
+
+fn match_seq(
+    file: Ref<File>,
+    pats: &[PatTT],
+    pi: usize,
+    tts: &[TT],
+    ti: usize,
+    binds: &Bindings,
+) -> Option<Bindings> {
+    if pi == pats.len() {
+        if ti == tts.len() {
+            return Some(binds.clone());
+        }
+        return None;
+    }
+    match &pats[pi] {
+        PatTT::Lit(want) => {
+            if ti >= tts.len() {
+                return None;
+            }
+            match &tts[ti] {
+                TT::Leaf(got) if tok_eq(want, got) => {
+                    match_seq(file, pats, pi + 1, tts, ti + 1, binds)
+                }
+                _ => None,
+            }
+        }
+        PatTT::Group { delim, body } => {
+            if ti >= tts.len() {
+                return None;
+            }
+            match &tts[ti] {
+                TT::Group {
+                    delim: gdelim,
+                    body: gbody,
+                    ..
+                } if *gdelim == *delim => {
+                    let b2 = match_seq(file, body.as_slice(), 0, gbody.as_slice(), 0, binds)?;
+                    match_seq(file, pats, pi + 1, tts, ti + 1, &b2)
+                }
+                _ => None,
+            }
+        }
+        PatTT::Meta { name, frag } => {
+            let (next_ti, cap) = match_frag(file, frag.as_str(), tts, ti)?;
+            let mut b2 = binds.clone();
+            b2.insert(name.clone(), BindVal::One(cap));
+            match_seq(file, pats, pi + 1, tts, next_ti, &b2)
+        }
+        PatTT::Rep { body, sep, kind } => {
+            let mut vars: Vec<String> = Vec::new();
+            collect_pat_vars(body, &mut vars);
+            let mut empty_acc: HashMap<String, Vec<BindVal>> = HashMap::new();
+            for v in vars.iter() {
+                empty_acc.insert(v.clone(), Vec::new());
+            }
+            match_rep(
+                file,
+                body.as_slice(),
+                *sep,
+                *kind,
+                &vars,
+                0,
+                &empty_acc,
+                pats,
+                pi + 1,
+                tts,
+                ti,
+                binds,
+            )
+        }
+    }
+}
+
+// Matches a repetition body starting at `tts[ti..]`, returning all valid
+// `(next_ti, iter_bindings)` pairs for one single iteration (usually 0 or 1).
+fn match_one_iter(
+    file: Ref<File>,
+    body: &[PatTT],
+    bi: usize,
+    tts: &[TT],
+    ti: usize,
+    binds: &Bindings,
+    out: &mut Vec<(usize, Bindings)>,
+) {
+    if bi == body.len() {
+        out.push((ti, binds.clone()));
+        return;
+    }
+    match &body[bi] {
+        PatTT::Lit(want) => {
+            if ti < tts.len() {
+                if let TT::Leaf(got) = &tts[ti] {
+                    if tok_eq(want, got) {
+                        match_one_iter(file, body, bi + 1, tts, ti + 1, binds, out);
+                    }
+                }
+            }
+        }
+        PatTT::Group { delim, body: gpat } => {
+            if ti < tts.len() {
+                if let TT::Group {
+                    delim: gd,
+                    body: gb,
+                    ..
+                } = &tts[ti]
+                {
+                    if *gd == *delim {
+                        if let Some(b2) =
+                            match_seq(file, gpat.as_slice(), 0, gb.as_slice(), 0, binds)
+                        {
+                            match_one_iter(file, body, bi + 1, tts, ti + 1, &b2, out);
+                        }
+                    }
+                }
+            }
+        }
+        PatTT::Meta { name, frag } => {
+            if let Some((next_ti, cap)) = match_frag(file, frag.as_str(), tts, ti) {
+                let mut b2 = binds.clone();
+                b2.insert(name.clone(), BindVal::One(cap));
+                match_one_iter(file, body, bi + 1, tts, next_ti, &b2, out);
+            }
+        }
+        PatTT::Rep {
+            body: rbody,
+            sep,
+            kind,
+        } => {
+            let mut vars: Vec<String> = Vec::new();
+            collect_pat_vars(rbody, &mut vars);
+            let mut acc: HashMap<String, Vec<BindVal>> = HashMap::new();
+            for v in vars.iter() {
+                acc.insert(v.clone(), Vec::new());
+            }
+            let mut states: Vec<(usize, Bindings)> = Vec::new();
+            collect_rep_states(
+                file,
+                rbody.as_slice(),
+                *sep,
+                *kind,
+                &vars,
+                0,
+                &acc,
+                tts,
+                ti,
+                binds,
+                &mut states,
+            );
+            for (nti, nb) in states.into_iter() {
+                match_one_iter(file, body, bi + 1, tts, nti, &nb, out);
+            }
+        }
+    }
+}
+
+fn collect_rep_states(
+    file: Ref<File>,
+    body: &[PatTT],
+    sep: Option<Token>,
+    kind: RepKind,
+    vars: &Vec<String>,
+    count: usize,
+    acc: &HashMap<String, Vec<BindVal>>,
+    tts: &[TT],
+    ti: usize,
+    outer_binds: &Bindings,
+    out: &mut Vec<(usize, Bindings)>,
+) {
+    // Try matching one more iteration (greedy first).
+    let can_more = kind != RepKind::ZeroOrOne || count == 0;
+    if can_more {
+        let mut iter_ti = ti;
+        let mut sep_ok = true;
+        if count > 0 {
+            if let Some(s) = sep {
+                if iter_ti < tts.len() {
+                    if let TT::Leaf(got) = &tts[iter_ti] {
+                        if tok_eq(&s, got) {
+                            iter_ti += 1;
+                        } else {
+                            sep_ok = false;
+                        }
+                    } else {
+                        sep_ok = false;
+                    }
+                } else {
+                    sep_ok = false;
+                }
+            }
+        }
+        if sep_ok {
+            let mut iters: Vec<(usize, Bindings)> = Vec::new();
+            let empty_b: Bindings = HashMap::new();
+            match_one_iter(file, body, 0, tts, iter_ti, &empty_b, &mut iters);
+            for (nti, ib) in iters.into_iter() {
+                // Prevent infinite loop on empty match (e.g. $($v:vis)*).
+                if nti == ti {
+                    continue;
+                }
+                let mut acc2 = acc.clone();
+                for v in vars.iter() {
+                    if let Some(val) = ib.get(v) {
+                        acc2.get_mut(v).unwrap().push(val.clone());
+                    }
+                }
+                collect_rep_states(
+                    file,
+                    body,
+                    sep,
+                    kind,
+                    vars,
+                    count + 1,
+                    &acc2,
+                    tts,
+                    nti,
+                    outer_binds,
+                    out,
+                );
+            }
+        }
+    }
+    // Finish repetition if count satisfies kind.
+    if kind != RepKind::OneOrMore || count >= 1 {
+        let mut b2 = outer_binds.clone();
+        for v in vars.iter() {
+            b2.insert(v.clone(), BindVal::Seq(acc[v].clone()));
+        }
+        out.push((ti, b2));
+    }
+}
+
+fn match_rep(
+    file: Ref<File>,
+    body: &[PatTT],
+    sep: Option<Token>,
+    kind: RepKind,
+    vars: &Vec<String>,
+    count: usize,
+    acc: &HashMap<String, Vec<BindVal>>,
+    rest_pats: &[PatTT],
+    rest_pi: usize,
+    tts: &[TT],
+    ti: usize,
+    outer_binds: &Bindings,
+) -> Option<Bindings> {
+    // Try matching another iteration first (greedy), then backtrack to
+    // rest_pats.
+    let can_more = kind != RepKind::ZeroOrOne || count == 0;
+    if can_more {
+        let mut iter_ti = ti;
+        let mut sep_ok = true;
+        if count > 0 {
+            if let Some(s) = sep {
+                if iter_ti < tts.len() {
+                    if let TT::Leaf(got) = &tts[iter_ti] {
+                        if tok_eq(&s, got) {
+                            iter_ti += 1;
+                        } else {
+                            sep_ok = false;
+                        }
+                    } else {
+                        sep_ok = false;
+                    }
+                } else {
+                    sep_ok = false;
+                }
+            }
+        }
+        if sep_ok {
+            let mut iters: Vec<(usize, Bindings)> = Vec::new();
+            let empty_b: Bindings = HashMap::new();
+            match_one_iter(file, body, 0, tts, iter_ti, &empty_b, &mut iters);
+            for (nti, ib) in iters.into_iter() {
+                if nti == ti {
+                    continue;
+                }
+                let mut acc2 = acc.clone();
+                for v in vars.iter() {
+                    if let Some(val) = ib.get(v) {
+                        acc2.get_mut(v).unwrap().push(val.clone());
+                    }
+                }
+                if let Some(res) = match_rep(
+                    file,
+                    body,
+                    sep,
+                    kind,
+                    vars,
+                    count + 1,
+                    &acc2,
+                    rest_pats,
+                    rest_pi,
+                    tts,
+                    nti,
+                    outer_binds,
+                ) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    if kind == RepKind::OneOrMore && count == 0 {
+        return None;
+    }
+    let mut b2 = outer_binds.clone();
+    for v in vars.iter() {
+        b2.insert(v.clone(), BindVal::Seq(acc[v].clone()));
+    }
+    match_seq(file, rest_pats, rest_pi, tts, ti, &b2)
+}
+
+// --- Transcriber -------------------------------------------------------------
+
+fn lookup_bind<'a>(val: &'a BindVal, indices: &Vec<usize>) -> Option<&'a BindVal> {
+    let mut cur = val;
+    for idx in indices.iter() {
+        match cur {
+            BindVal::Seq(vs) => {
+                if *idx >= vs.len() {
+                    return None;
+                }
+                cur = &vs[*idx];
+            }
+            BindVal::One(_) => return Some(cur),
+        }
+    }
+    Some(cur)
+}
+
+fn collect_tmpl_vars(tts: &Vec<TT>, out: &mut Vec<String>) {
+    let mut i = 0;
+    while i < tts.len() {
+        match &tts[i] {
+            TT::Leaf(tk) if tk.kind == DOLLAR => {
+                if i + 1 < tts.len() {
+                    match &tts[i + 1] {
+                        TT::Leaf(d2) if d2.kind == DOLLAR => {
+                            i += 2;
+                            continue;
+                        }
+                        TT::Group { delim: 0, body, .. } => {
+                            collect_tmpl_vars(body, out);
+                            i += 2;
+                            continue;
+                        }
+                        TT::Leaf(nm) if nm.kind == IDENT || is_keyword(nm.kind) => {
+                            let s = if nm.kind == IDENT {
+                                nm.text.to_string()
+                            } else {
+                                kind_name(nm.kind).to_string()
+                            };
+                            if s != "crate" && !out.contains(&s) {
+                                out.push(s);
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            TT::Group { body, .. } => {
+                collect_tmpl_vars(body, out);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn transcribe_tts(
+    tts: &Vec<TT>,
+    binds: &Bindings,
+    indices: &mut Vec<usize>,
+    def_crate: &str,
+    call_pos: Pos,
+    out: &mut Vec<Token>,
+) -> Result<(), String> {
+    let mut i = 0;
+    while i < tts.len() {
+        match &tts[i] {
+            TT::Leaf(tk) if tk.kind == DOLLAR => {
+                if i + 1 >= tts.len() {
+                    out.push(Token {
+                        pos: call_pos,
+                        end: call_pos,
+                        ..*tk
+                    });
+                    i += 1;
+                    continue;
+                }
+                match &tts[i + 1] {
+                    // $$ -> literal $ (for macro-generating macros).
+                    TT::Leaf(d2) if d2.kind == DOLLAR => {
+                        out.push(Token {
+                            pos: call_pos,
+                            end: call_pos,
+                            ..*d2
+                        });
+                        i += 2;
+                    }
+                    // $( ... )sep* / + / ?
+                    TT::Group { delim: 0, body, .. } => {
+                        i += 2;
+                        if i >= tts.len() {
+                            return Err("expected '*', '+' or '?' after $(...) in macro template"
+                                .to_string());
+                        }
+                        let mut sep: Option<Token> = None;
+                        match &tts[i] {
+                            TT::Leaf(op)
+                                if op.kind == STAR || op.kind == PLUS || op.kind == QUESTION =>
+                            {
+                                i += 1;
+                            }
+                            TT::Leaf(s) => {
+                                sep = Some(Token {
+                                    pos: call_pos,
+                                    end: call_pos,
+                                    ..*s
+                                });
+                                i += 1;
+                                if i >= tts.len() {
+                                    return Err(
+                                        "expected '*', '+' or '?' after separator in macro template"
+                                            .to_string(),
+                                    );
+                                }
+                                match &tts[i] {
+                                    TT::Leaf(op)
+                                        if op.kind == STAR
+                                            || op.kind == PLUS
+                                            || op.kind == QUESTION =>
+                                    {
+                                        i += 1;
+                                    }
+                                    _ => {
+                                        return Err(
+                                            "expected '*', '+' or '?' after separator in macro template"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(
+                                    "expected '*', '+' or '?' after $(...) in macro template"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        // Determine repetition count from referenced repeating
+                        // variables.
+                        let mut vars: Vec<String> = Vec::new();
+                        collect_tmpl_vars(body, &mut vars);
+                        let mut count: Option<usize> = None;
+                        for v in vars.iter() {
+                            if let Some(bv) = binds.get(v) {
+                                if let Some(BindVal::Seq(vs)) = lookup_bind(bv, indices) {
+                                    match count {
+                                        None => count = Some(vs.len()),
+                                        Some(prev) if prev != vs.len() => {
+                                            return Err(
+                                                format!("macro repetition count mismatch: {} vs {}", prev, vs.len()),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        let n = match count {
+                            Some(n) => n,
+                            None => {
+                                return Err("macro repetition contains no repeating metavariable"
+                                    .to_string());
+                            }
+                        };
+                        for k in 0..n {
+                            if k > 0 {
+                                if let Some(s) = sep {
+                                    out.push(s);
+                                }
+                            }
+                            indices.push(k);
+                            transcribe_tts(body, binds, indices, def_crate, call_pos, out)?;
+                            indices.pop();
+                        }
+                    }
+                    // $crate -> ::<defining_crate>
+                    TT::Leaf(nm) if nm.kind == KW_CRATE => {
+                        out.push(Token {
+                            kind: PATH_SEP,
+                            pos: call_pos,
+                            end: call_pos,
+                            text: "",
+                        });
+                        out.push(Token {
+                            kind: IDENT,
+                            pos: call_pos,
+                            end: call_pos,
+                            text: alloc_str(def_crate.to_string()),
+                        });
+                        i += 2;
+                    }
+                    // $var
+                    TT::Leaf(nm) if nm.kind == IDENT || is_keyword(nm.kind) => {
+                        let vname = if nm.kind == IDENT {
+                            nm.text.to_string()
+                        } else {
+                            kind_name(nm.kind).to_string()
+                        };
+                        match binds.get(&vname) {
+                            Some(bv) => match lookup_bind(bv, indices) {
+                                Some(BindVal::One(toks)) => {
+                                    for t in toks.iter() {
+                                        out.push(*t);
+                                    }
+                                }
+                                Some(BindVal::Seq(_)) => {
+                                    return Err(
+                                        format!("metavariable ${} is still repeating at this depth", vname),
+                                    );
+                                }
+                                None => {
+                                    return Err(format!("metavariable ${} out of bounds", vname));
+                                }
+                            },
+                            None => {
+                                // Unbound $ident: pass through literally (e.g.
+                                // inside nested macro_rules!).
+                                out.push(Token {
+                                    pos: call_pos,
+                                    end: call_pos,
+                                    ..*tk
+                                });
+                                out.push(Token {
+                                    pos: call_pos,
+                                    end: call_pos,
+                                    ..*nm
+                                });
+                            }
+                        }
+                        i += 2;
+                    }
+                    _ => {
+                        out.push(Token {
+                            pos: call_pos,
+                            end: call_pos,
+                            ..*tk
+                        });
+                        i += 1;
+                    }
+                }
+            }
+            TT::Group { delim, body, .. } => {
+                out.push(Token {
+                    kind: open_kind(*delim),
+                    pos: call_pos,
+                    end: call_pos,
+                    text: "",
+                });
+                transcribe_tts(body, binds, indices, def_crate, call_pos, out)?;
+                out.push(Token {
+                    kind: close_kind(*delim),
+                    pos: call_pos,
+                    end: call_pos,
+                    text: "",
+                });
+                i += 1;
+            }
+            TT::Leaf(tk) => {
+                out.push(Token {
+                    pos: call_pos,
+                    end: call_pos,
+                    ..*tk
+                });
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expands a single `MacroCall` against `md` (defined in crate `def_crate`),
+/// returning the transcribed token list.
+fn expand_call_tokens(
+    file: Ref<File>,
+    md: Mut<MacroDef>,
+    def_crate: &str,
+    mc: Ref<MacroCall>,
+) -> Result<Vec<Token>, String> {
+    let call_tts = to_tts(&mc.tokens);
+    let empty: Bindings = HashMap::new();
+    for rule in md.rules.iter() {
+        let pat_tts = to_tts(&rule.pat);
+        let pats = parse_pat_tts(&pat_tts)?;
+        if let Some(binds) = match_seq(file, pats.as_slice(), 0, call_tts.as_slice(), 0, &empty) {
+            let tmpl_tts = to_tts(&rule.tmpl);
+            let mut out: Vec<Token> = Vec::new();
+            let mut indices: Vec<usize> = Vec::new();
+            transcribe_tts(
+                &tmpl_tts,
+                &binds,
+                &mut indices,
+                def_crate,
+                mc.path.pos(),
+                &mut out,
+            )?;
+            return Ok(out);
+        }
+    }
+    Err(format!("no rules expected the tokens in macro invocation {}!", md.name.value))
+}
+
+// --- Macro lookup (module-scoped MACRO_NS + local block macros) --------------
+
+enum LookupResult {
+    Found(Mut<MacroDef>, String), // (macro_def, defining_crate_name)
+    NotFound,
+    Error(String),
+}
+
+fn lookup_macro(
+    r: &Resolver,
+    m: Mut<Module>,
+    locals: &Vec<HashMap<String, (Mut<MacroDef>, String)>>,
+    path: Ref<Path>,
+) -> LookupResult {
+    let segs = &path.segments;
+    if segs.len() == 0 {
+        return LookupResult::NotFound;
+    }
+    if segs.len() == 1 {
+        let name = segs[0].name.value.as_str();
+        // 1. Block-local macro_rules! scopes (innermost first).
+        let mut li = locals.len();
+        while li > 0 {
+            li -= 1;
+            if let Some((md, cn)) = locals[li].get(&name.to_string()) {
+                return LookupResult::Found(*md, cn.clone());
+            }
+        }
+        // 2. Module scope (and enclosing anonymous block modules).
+        let mut x: Option<Mut<Module>> = Some(m);
+        while let Some(cur) = x {
+            let (b, st) = r.lookup_in(cur, name, resolve::MACRO_NS, m);
+            if st == resolve::imports::FOUND {
+                return check_macro_def(r.info, b.unwrap().res.def, name);
+            }
+            if st == resolve::imports::PRIVATE {
+                return LookupResult::Error(format!("macro {} is private", name));
+            }
+            if st == resolve::imports::AMBIGUOUS {
+                return LookupResult::Error(
+                    format!("macro {} is ambiguous (imported by more than one glob)", name),
+                );
+            }
+            if !cur.anonymous {
+                break;
+            }
+            x = cur.parent;
+        }
+        // 3. Prelude.
+        if let Some(pm) = m.krate.prelude {
+            let (b, st) = r.lookup_in(pm, name, resolve::MACRO_NS, m);
+            if st == resolve::imports::FOUND {
+                return check_macro_def(r.info, b.unwrap().res.def, name);
+            }
+        }
+        return LookupResult::NotFound;
+    }
+    // Multi-segment path: prefix::name
+    let mut prefix: Vec<Ref<Name>> = Vec::with_capacity(segs.len() - 1);
+    let mut i = 0;
+    while i + 1 < segs.len() {
+        prefix.push(segs[i].name);
+        i += 1;
+    }
+    let last = segs[segs.len() - 1].name.value.as_str();
+    let src = match r.module_path(m, &prefix) {
+        Ok(sm) => sm,
+        Err(e) => return LookupResult::Error(e.msg),
+    };
+    let (b, st) = r.lookup_in(src, last, resolve::MACRO_NS, m);
+    match st {
+        resolve::imports::FOUND => check_macro_def(r.info, b.unwrap().res.def, last),
+        resolve::imports::PRIVATE => {
+            LookupResult::Error(format!("macro {} is private in {}", last, src.path()))
+        }
+        resolve::imports::AMBIGUOUS => {
+            LookupResult::Error(format!("macro {} is ambiguous in {}", last, src.path()))
+        }
+        _ => LookupResult::NotFound,
+    }
+}
+
+fn check_macro_def(info: Mut<resolve::Info>, def: Option<Mut<Def>>, name: &str) -> LookupResult {
+    match def {
+        Some(d) => {
+            if d.kind == resolve::DEF_MACRO {
+                resolve::ensure_loaded(info, d);
+                if let Node::Item(Item::MacroDef(md)) = d.node {
+                    return LookupResult::Found(md, d.krate.name.clone());
+                }
+            }
+            LookupResult::Error(format!("{} is not a macro_rules! macro", name))
+        }
+        None => LookupResult::NotFound,
+    }
+}
+
+// --- Item-level expansion (runs in fixed-point loop with imports) ------------
+
+/// Expands all currently resolvable item-level `macro_rules!` invocations in
+/// non-preloaded crates (in modules, `impl` blocks, and `trait` blocks).
+/// Returns true if any macro expanded.
+pub fn expand_item_macros(r: &mut Resolver) -> bool {
+    let mut changed = false;
+    let crates = r.info.crates.clone();
+    for c in crates.iter() {
+        if c.preloaded_resolve {
+            continue;
+        }
+        if let Some(root) = c.root {
+            let mut seq = 0u32;
+            if expand_module_items(r, root, false, &mut seq) {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn expand_module_items(
+    r: &mut Resolver,
+    mut m: Mut<Module>,
+    report_missing: bool,
+    seq: &mut u32,
+) -> bool {
+    let mut changed = false;
+    let locals: Vec<HashMap<String, (Mut<MacroDef>, String)>> = Vec::new();
+    let mut new_items: Vec<Item> = Vec::with_capacity(m.items.len());
+    let old_items = m.items.clone();
+    for it in old_items.iter() {
+        match it {
+            Item::MacroCall(mci) => {
+                let file = m.file.unwrap();
+                match lookup_macro(r, m, &locals, mci.call.path) {
+                    LookupResult::Found(md, def_crate) => {
+                        match expand_call_tokens(file, md, def_crate.as_str(), mci.call) {
+                            Ok(mut toks) => {
+                                *seq += 1;
+                                let gname = format!("{}[macro {}@{}#{}]", file.name, md.name.value, mci.call.path.pos(), *seq);
+                                let mut off: Pos = 1;
+                                for tk in toks.iter_mut() {
+                                    let len = if tk.text.len() > 0 {
+                                        tk.text.len() as Pos
+                                    } else {
+                                        1
+                                    };
+                                    tk.pos = off;
+                                    tk.end = off + len;
+                                    off += len + 1;
+                                }
+                                let gfile = File::with_lines_origin(
+                                    gname.as_str(),
+                                    vec![0],
+                                    alloc(Origin {
+                                        file,
+                                        at: mci.call.path.pos(),
+                                        spans: Vec::new(),
+                                        what: format!("macro {}!", md.name.value),
+                                    }),
+                                );
+                                let (gen_items, errs) =
+                                    parser::parse_tokens_items(gfile, &toks, mci.call.path.pos());
+                                for d in errs.diags.iter() {
+                                    r.errorf(Some(file), mci.call.path.pos(), d.msg.clone());
+                                }
+                                r.keep_generated(
+                                    m,
+                                    gname.as_str(),
+                                    alloc(SourceFile {
+                                        file: gfile,
+                                        attrs: Vec::new(),
+                                        items: gen_items.clone(),
+                                    }),
+                                );
+                                let mut files = m.krate.sources.clone();
+                                for gi in gen_items.iter() {
+                                    // collect_item appends to m.items; we
+                                    // manage m.items
+                                    // cleanly by
+                                    // collecting
+                                    // into a temporary
+                                    // push and draining
+                                    // into new_items.
+                                    let before = m.items.len();
+                                    r.collect_item(m, gfile, gi, &mut files);
+                                    for k in before..m.items.len() {
+                                        new_items.push(m.items[k]);
+                                    }
+                                    m.items.truncate(before);
+                                }
+                                let mut cr = m.krate;
+                                cr.sources = files;
+                                changed = true;
+                            }
+                            Err(msg) => {
+                                r.errorf(Some(file), mci.call.path.pos(), msg);
+                                changed = true;
+                            }
+                        }
+                    }
+                    LookupResult::Error(msg) => {
+                        if report_missing {
+                            r.errorf(Some(file), mci.call.path.pos(), msg);
+                        } else {
+                            new_items.push(*it);
+                        }
+                    }
+                    LookupResult::NotFound => {
+                        if report_missing {
+                            let pn = crate::syntax::print::path(mci.call.path);
+                            r.errorf(
+                                Some(file),
+                                mci.call.path.pos(),
+                                format!("cannot find macro {}! in this scope", pn),
+                            );
+                        } else {
+                            new_items.push(*it);
+                        }
+                    }
+                }
+            }
+            Item::Impl(im) => {
+                if expand_assoc_macros(r, m, *it, &mut im.m().items, report_missing) {
+                    changed = true;
+                }
+                new_items.push(*it);
+            }
+            Item::Trait(tr) => {
+                if expand_assoc_macros(r, m, *it, &mut tr.m().items, report_missing) {
+                    changed = true;
+                }
+                new_items.push(*it);
+            }
+            _ => {
+                new_items.push(*it);
+            }
+        }
+    }
+    m.items = new_items;
+    let children = m.children.clone();
+    for ch in children.iter() {
+        if !ch.is_enum && expand_module_items(r, *ch, report_missing, seq) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn expand_assoc_macros(
+    r: &mut Resolver,
+    m: Mut<Module>,
+    parent_item: Item,
+    items: &mut Vec<Item>,
+    report_missing: bool,
+) -> bool {
+    let mut has_call = false;
+    for it in items.iter() {
+        if let Item::MacroCall(_) = it {
+            has_call = true;
+            break;
+        }
+    }
+    if !has_call {
+        return false;
+    }
+    let parent_def = match r.info.def_of.get(&parent_item.id()) {
+        Some(d) => *d,
+        None => return false,
+    };
+    let file = match parent_def.file {
+        Some(f) => f,
+        None => match m.file {
+            Some(f) => f,
+            None => return false,
+        },
+    };
+    let locals: Vec<HashMap<String, (Mut<MacroDef>, String)>> = Vec::new();
+    let mut changed = false;
+    let mut out: Vec<Item> = Vec::with_capacity(items.len());
+    for it in items.iter() {
+        match it {
+            Item::MacroCall(mci) => match lookup_macro(r, m, &locals, mci.call.path) {
+                LookupResult::Found(md, def_crate) => {
+                    match expand_call_tokens(file, md, def_crate.as_str(), mci.call) {
+                        Ok(toks) => {
+                            let (gen_items, errs) =
+                                parser::parse_tokens_items(file, &toks, mci.call.path.pos());
+                            for d in errs.diags.iter() {
+                                r.errorf(Some(file), mci.call.path.pos(), d.msg.clone());
+                            }
+                            r.collect_assoc_items(m, parent_def, file, &gen_items);
+                            for gi in gen_items.into_iter() {
+                                out.push(gi);
+                            }
+                            changed = true;
+                        }
+                        Err(msg) => {
+                            r.errorf(Some(file), mci.call.path.pos(), msg);
+                            changed = true;
+                        }
+                    }
+                }
+                LookupResult::Error(msg) => {
+                    if report_missing {
+                        r.errorf(Some(file), mci.call.path.pos(), msg);
+                    } else {
+                        out.push(*it);
+                    }
+                }
+                LookupResult::NotFound => {
+                    if report_missing {
+                        let pn = crate::syntax::print::path(mci.call.path);
+                        r.errorf(
+                            Some(file),
+                            mci.call.path.pos(),
+                            format!("cannot find macro {}! in this scope", pn),
+                        );
+                    } else {
+                        out.push(*it);
+                    }
+                }
+            },
+            _ => out.push(*it),
+        }
+    }
+    *items = out;
+    changed
+}
+
+// --- Body / Signature / Type / Pattern expansion -----------------------------
+
+/// Finishes any remaining item-level macro calls (reporting errors for
+/// unresolved ones), then expands all expression, statement, type, and pattern
+/// macro invocations across all non-preloaded crates.
+pub fn expand_all_macros(r: &mut Resolver) {
+    let crates = r.info.crates.clone();
+    // Run one more item-level pass (handles macros emitted by derive/attr
+    // macros) and report any unresolved item-level macro calls.
+    for c in crates.iter() {
+        if c.preloaded_resolve {
+            continue;
+        }
+        if let Some(root) = c.root {
+            let mut seq = 10000u32;
+            let mut iters = 0;
+            while iters < 32 && expand_module_items(r, root, false, &mut seq) {
+                iters += 1;
+            }
+            expand_module_items(r, root, true, &mut seq);
+        }
+    }
+    // Expand all body / signature / type / pattern macro calls.
+    for c in crates.iter() {
+        if c.preloaded_resolve {
+            continue;
+        }
+        if let Some(root) = c.root {
+            let mut exp = BodyExpander {
+                r: &mut *r,
+                locals: Vec::new(),
+                depth: 0,
+            };
+            exp.expand_module(root);
+        }
+    }
+}
+
+struct BodyExpander<'a> {
+    r: &'a mut Resolver,
+    locals: Vec<HashMap<String, (Mut<MacroDef>, String)>>,
+    depth: usize,
+}
+
+impl<'a> BodyExpander<'a> {
+    fn expand_module(&mut self, m: Mut<Module>) {
+        let items = m.items.clone();
+        for it in items.iter() {
+            let file = match self.r.info.def_of.get(&it.id()) {
+                Some(d) => match d.file {
+                    Some(f) => f,
+                    None => m.file.unwrap(),
+                },
+                None => match m.file {
+                    Some(f) => f,
+                    None => continue,
+                },
+            };
+            self.expand_item(m, file, it);
+        }
+        let children = m.children.clone();
+        for ch in children.iter() {
+            if !ch.is_enum {
+                self.expand_module(*ch);
+            }
+        }
+    }
+
+    fn expand_generics(&mut self, m: Mut<Module>, file: Ref<File>, mut g: Mut<Generics>) {
+        let mut i = 0;
+        while i < g.params.len() {
+            let p = g.params[i];
+            let mut changed = false;
+            let mut new_bounds: Vec<Ref<Bound>> = Vec::with_capacity(p.bounds.len());
+            for b in p.bounds.iter() {
+                let nb = self.expand_bound(m, file, *b);
+                if !nb.is_same(*b) {
+                    changed = true;
+                }
+                new_bounds.push(nb);
+            }
+            let new_def = match p.default {
+                Some(dt) => {
+                    let ndt = self.expand_type(m, file, dt);
+                    if !ndt.is_same(dt) {
+                        changed = true;
+                    }
+                    Some(ndt)
+                }
+                None => None,
+            };
+            let new_ty = match p.ty {
+                Some(ct) => {
+                    let nct = self.expand_type(m, file, ct);
+                    if !nct.is_same(ct) {
+                        changed = true;
+                    }
+                    Some(nct)
+                }
+                None => None,
+            };
+            if changed {
+                g.params[i] = alloc(GenericParam {
+                    id: p.id,
+                    name: p.name,
+                    bounds: new_bounds,
+                    default: new_def,
+                    ty: new_ty,
+                });
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < g.wheres.len() {
+            let w = g.wheres[i];
+            if let WherePredicate::Type { binder, ty, bounds } = w.r() {
+                let nty = self.expand_type(m, file, *ty);
+                let mut changed = !nty.is_same(*ty);
+                let mut nbs: Vec<Ref<Bound>> = Vec::with_capacity(bounds.len());
+                for b in bounds.iter() {
+                    let nb = self.expand_bound(m, file, *b);
+                    if !nb.is_same(*b) {
+                        changed = true;
+                    }
+                    nbs.push(nb);
+                }
+                if changed {
+                    g.wheres[i] = alloc(WherePredicate::Type {
+                        binder: binder.clone(),
+                        ty: nty,
+                        bounds: nbs,
+                    });
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn expand_bound(&mut self, m: Mut<Module>, file: Ref<File>, b: Ref<Bound>) -> Ref<Bound> {
+        match b.r() {
+            Bound::Trait {
+                binder,
+                maybe,
+                path,
+            } => {
+                let np = self.expand_path(m, file, *path);
+                if np.is_same(*path) {
+                    b
+                } else {
+                    alloc(Bound::Trait {
+                        binder: binder.clone(),
+                        maybe: *maybe,
+                        path: np,
+                    })
+                }
+            }
+            Bound::Lifetime(_) => b,
+        }
+    }
+
+    fn expand_path(&mut self, m: Mut<Module>, file: Ref<File>, p: Ref<Path>) -> Ref<Path> {
+        let mut changed = false;
+        let nqself = match p.qself {
+            Some(q) => {
+                let nty = self.expand_type(m, file, q.ty);
+                let ntp = match q.trait_path {
+                    Some(tp) => Some(self.expand_path(m, file, tp)),
+                    None => None,
+                };
+                let tp_changed = match (q.trait_path, ntp) {
+                    (Some(a), Some(b)) => !a.is_same(b),
+                    _ => false,
+                };
+                if !nty.is_same(q.ty) || tp_changed {
+                    changed = true;
+                    Some(alloc(QSelf {
+                        lt: q.lt,
+                        ty: nty,
+                        trait_path: ntp,
+                    }))
+                } else {
+                    Some(q)
+                }
+            }
+            None => None,
+        };
+        let mut nsegs: Vec<Ref<PathSegment>> = Vec::with_capacity(p.segments.len());
+        for s in p.segments.iter() {
+            match s.args {
+                Some(a) => {
+                    let na = self.expand_generic_args(m, file, a);
+                    if !na.is_same(a) {
+                        changed = true;
+                        nsegs.push(alloc(PathSegment {
+                            name: s.name,
+                            args: Some(na),
+                        }));
+                    } else {
+                        nsegs.push(*s);
+                    }
+                }
+                None => nsegs.push(*s),
+            }
+        }
+        if !changed {
+            p
+        } else {
+            alloc(Path {
+                id: p.id,
+                segments: nsegs,
+                qself: nqself,
+            })
+        }
+    }
+
+    fn expand_generic_args(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        a: Ref<GenericArgs>,
+    ) -> Ref<GenericArgs> {
+        let mut changed = false;
+        let mut nargs: Vec<Ref<Type>> = Vec::with_capacity(a.args.len());
+        for t in a.args.iter() {
+            let nt = self.expand_type(m, file, *t);
+            if !nt.is_same(*t) {
+                changed = true;
+            }
+            nargs.push(nt);
+        }
+        let mut nbinds: Vec<Ref<AssocBinding>> = Vec::with_capacity(a.bindings.len());
+        for b in a.bindings.iter() {
+            let nt = self.expand_type(m, file, b.ty);
+            let na = match b.args {
+                Some(ba) => Some(self.expand_generic_args(m, file, ba)),
+                None => None,
+            };
+            let a_chg = match (b.args, na) {
+                (Some(x), Some(y)) => !x.is_same(y),
+                _ => false,
+            };
+            if !nt.is_same(b.ty) || a_chg {
+                changed = true;
+                nbinds.push(alloc(AssocBinding {
+                    name: b.name,
+                    args: na,
+                    ty: nt,
+                }));
+            } else {
+                nbinds.push(*b);
+            }
+        }
+        if !changed {
+            a
+        } else {
+            alloc(GenericArgs {
+                lt: a.lt,
+                lifetimes: a.lifetimes.clone(),
+                args: nargs,
+                bindings: nbinds,
+                paren: a.paren,
+            })
+        }
+    }
+
+    fn expand_item(&mut self, m: Mut<Module>, file: Ref<File>, it: &Item) {
+        match it {
+            Item::Fn(f) => {
+                let mut fm = *f;
+                self.expand_generics(m, file, fm.generics);
+                for i in 0..fm.params.len() {
+                    let p = fm.params[i];
+                    let npat = self.expand_pat(m, file, p.pat);
+                    let nty = match p.ty {
+                        Some(t) => Some(self.expand_type(m, file, t)),
+                        None => None,
+                    };
+                    let tchg = match (p.ty, nty) {
+                        (Some(a), Some(b)) => !a.is_same(b),
+                        _ => false,
+                    };
+                    if !npat.is_same(p.pat) || tchg {
+                        fm.params[i] = alloc(Param { pat: npat, ty: nty });
+                    }
+                }
+                if let Some(res) = fm.result {
+                    fm.result = Some(self.expand_type(m, file, res));
+                }
+                if let Some(body) = fm.body {
+                    fm.body = Some(self.expand_expr(m, file, body));
+                }
+            }
+            Item::Struct(s) => {
+                let mut sm = *s;
+                self.expand_generics(m, file, sm.generics);
+                for i in 0..sm.fields.len() {
+                    let fd = sm.fields[i];
+                    let nt = self.expand_type(m, file, fd.ty);
+                    if !nt.is_same(fd.ty) {
+                        sm.fields[i] = alloc(Field {
+                            id: fd.id,
+                            attrs: fd.attrs.clone(),
+                            vis: fd.vis,
+                            name: fd.name,
+                            ty: nt,
+                        });
+                    }
+                }
+            }
+            Item::Enum(e) => {
+                let mut em = *e;
+                self.expand_generics(m, file, em.generics);
+                for i in 0..em.variants.len() {
+                    let v = em.variants[i];
+                    let mut changed = false;
+                    let mut nfs: Vec<Ref<Field>> = Vec::with_capacity(v.fields.len());
+                    for fd in v.fields.iter() {
+                        let nt = self.expand_type(m, file, fd.ty);
+                        if !nt.is_same(fd.ty) {
+                            changed = true;
+                            nfs.push(alloc(Field {
+                                id: fd.id,
+                                attrs: fd.attrs.clone(),
+                                vis: fd.vis,
+                                name: fd.name,
+                                ty: nt,
+                            }));
+                        } else {
+                            nfs.push(*fd);
+                        }
+                    }
+                    let ndisc = match v.discriminant {
+                        Some(dx) => {
+                            let ndx = self.expand_expr(m, file, dx);
+                            if !ndx.is_same(dx) {
+                                changed = true;
+                            }
+                            Some(ndx)
+                        }
+                        None => None,
+                    };
+                    if changed {
+                        em.variants[i] = alloc(Variant {
+                            id: v.id,
+                            attrs: v.attrs.clone(),
+                            name: v.name,
+                            kind: v.kind,
+                            fields: nfs,
+                            discriminant: ndisc,
+                        });
+                    }
+                }
+            }
+            Item::TypeAlias(t) => {
+                let mut tm = *t;
+                self.expand_generics(m, file, tm.generics);
+                for i in 0..tm.bounds.len() {
+                    tm.bounds[i] = self.expand_bound(m, file, tm.bounds[i]);
+                }
+                if let Some(ty) = tm.ty {
+                    tm.ty = Some(self.expand_type(m, file, ty));
+                }
+            }
+            Item::Const(c) => {
+                let mut cm = *c;
+                cm.ty = self.expand_type(m, file, cm.ty);
+                if let Some(v) = cm.value {
+                    cm.value = Some(self.expand_expr(m, file, v));
+                }
+            }
+            Item::Static(s) => {
+                let mut sm = *s;
+                sm.ty = self.expand_type(m, file, sm.ty);
+                if let Some(v) = sm.value {
+                    sm.value = Some(self.expand_expr(m, file, v));
+                }
+            }
+            Item::Impl(im) => {
+                let mut imm = *im;
+                self.expand_generics(m, file, imm.generics);
+                if let Some(tp) = imm.trait_path {
+                    imm.trait_path = Some(self.expand_path(m, file, tp));
+                }
+                imm.ty = self.expand_type(m, file, imm.ty);
+                let sub = imm.items.clone();
+                for ai in sub.iter() {
+                    self.expand_item(m, file, ai);
+                }
+            }
+            Item::Trait(tr) => {
+                let mut trm = *tr;
+                self.expand_generics(m, file, trm.generics);
+                for i in 0..trm.supers.len() {
+                    trm.supers[i] = self.expand_bound(m, file, trm.supers[i]);
+                }
+                let sub = trm.items.clone();
+                for ai in sub.iter() {
+                    self.expand_item(m, file, ai);
+                }
+            }
+            Item::Extern(eb) => {
+                let sub = eb.items.clone();
+                for ei in sub.iter() {
+                    self.expand_item(m, file, ei);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expand_type(&mut self, m: Mut<Module>, file: Ref<File>, t: Ref<Type>) -> Ref<Type> {
+        match &t.r().kind {
+            TypeKind::MacroCall(mc) => {
+                if self.depth >= MAX_MACRO_DEPTH {
+                    self.r.errorf(
+                        Some(file),
+                        mc.path.pos(),
+                        "macro expansion recursion limit reached".to_string(),
+                    );
+                    return alloc(Type {
+                        id: new_id(),
+                        kind: TypeKind::Infer(mc.path.pos()),
+                    });
+                }
+                match lookup_macro(self.r, m, &self.locals, mc.path) {
+                    LookupResult::Found(md, def_crate) => {
+                        match expand_call_tokens(file, md, def_crate.as_str(), *mc) {
+                            Ok(toks) => {
+                                let (nt, errs) =
+                                    parser::parse_tokens_type(file, &toks, mc.path.pos());
+                                for d in errs.diags.iter() {
+                                    self.r.errorf(Some(file), mc.path.pos(), d.msg.clone());
+                                }
+                                self.depth += 1;
+                                let out = self.expand_type(m, file, nt);
+                                self.depth -= 1;
+                                out
+                            }
+                            Err(msg) => {
+                                self.r.errorf(Some(file), mc.path.pos(), msg);
+                                alloc(Type {
+                                    id: new_id(),
+                                    kind: TypeKind::Infer(mc.path.pos()),
+                                })
+                            }
+                        }
+                    }
+                    LookupResult::Error(msg) => {
+                        self.r.errorf(Some(file), mc.path.pos(), msg);
+                        alloc(Type {
+                            id: new_id(),
+                            kind: TypeKind::Infer(mc.path.pos()),
+                        })
+                    }
+                    LookupResult::NotFound => {
+                        let pn = crate::syntax::print::path(mc.path);
+                        self.r.errorf(
+                            Some(file),
+                            mc.path.pos(),
+                            format!("cannot find macro {}! in this scope", pn),
+                        );
+                        alloc(Type {
+                            id: new_id(),
+                            kind: TypeKind::Infer(mc.path.pos()),
+                        })
+                    }
+                }
+            }
+            TypeKind::Path(p) => {
+                let np = self.expand_path(m, file, *p);
+                if np.is_same(*p) {
+                    t
+                } else {
+                    alloc(Type {
+                        id: t.id,
+                        kind: TypeKind::Path(np),
+                    })
+                }
+            }
+            TypeKind::Ref {
+                amp,
+                lifetime,
+                is_mut,
+                elem,
+            } => {
+                let ne = self.expand_type(m, file, *elem);
+                if ne.is_same(*elem) {
+                    t
+                } else {
+                    alloc(Type {
+                        id: t.id,
+                        kind: TypeKind::Ref {
+                            amp: *amp,
+                            lifetime: *lifetime,
+                            is_mut: *is_mut,
+                            elem: ne,
+                        },
+                    })
+                }
+            }
+            TypeKind::Ptr { star, is_mut, elem } => {
+                let ne = self.expand_type(m, file, *elem);
+                if ne.is_same(*elem) {
+                    t
+                } else {
+                    alloc(Type {
+                        id: t.id,
+                        kind: TypeKind::Ptr {
+                            star: *star,
+                            is_mut: *is_mut,
+                            elem: ne,
+                        },
+                    })
+                }
+            }
+            TypeKind::Slice { lbrack, elem } => {
+                let ne = self.expand_type(m, file, *elem);
+                if ne.is_same(*elem) {
+                    t
+                } else {
+                    alloc(Type {
+                        id: t.id,
+                        kind: TypeKind::Slice {
+                            lbrack: *lbrack,
+                            elem: ne,
+                        },
+                    })
+                }
+            }
+            TypeKind::Array { lbrack, elem, len } => {
+                let ne = self.expand_type(m, file, *elem);
+                let nl = self.expand_expr(m, file, *len);
+                if ne.is_same(*elem) && nl.is_same(*len) {
+                    t
+                } else {
+                    alloc(Type {
+                        id: t.id,
+                        kind: TypeKind::Array {
+                            lbrack: *lbrack,
+                            elem: ne,
+                            len: nl,
+                        },
+                    })
+                }
+            }
+            TypeKind::Tuple { lparen, elems } => {
+                let mut chg = false;
+                let mut nes: Vec<Ref<Type>> = Vec::with_capacity(elems.len());
+                for e in elems.iter() {
+                    let ne = self.expand_type(m, file, *e);
+                    if !ne.is_same(*e) {
+                        chg = true;
+                    }
+                    nes.push(ne);
+                }
+                if !chg {
+                    t
+                } else {
+                    alloc(Type {
+                        id: t.id,
+                        kind: TypeKind::Tuple {
+                            lparen: *lparen,
+                            elems: nes,
+                        },
+                    })
+                }
+            }
+            TypeKind::Fn {
+                start,
+                binder,
+                abi,
+                params,
+                result,
+            } => {
+                let mut chg = false;
+                let mut nps: Vec<Ref<Type>> = Vec::with_capacity(params.len());
+                for p in params.iter() {
+                    let np = self.expand_type(m, file, *p);
+                    if !np.is_same(*p) {
+                        chg = true;
+                    }
+                    nps.push(np);
+                }
+                let nres = match result {
+                    Some(r) => {
+                        let nr = self.expand_type(m, file, *r);
+                        if !nr.is_same(*r) {
+                            chg = true;
+                        }
+                        Some(nr)
+                    }
+                    None => None,
+                };
+                if !chg {
+                    t
+                } else {
+                    alloc(Type {
+                        id: t.id,
+                        kind: TypeKind::Fn {
+                            start: *start,
+                            binder: binder.clone(),
+                            abi: abi.clone(),
+                            params: nps,
+                            result: nres,
+                        },
+                    })
+                }
+            }
+            TypeKind::Dyn { pos, bounds } => {
+                let mut chg = false;
+                let mut nbs: Vec<Ref<Bound>> = Vec::with_capacity(bounds.len());
+                for b in bounds.iter() {
+                    let nb = self.expand_bound(m, file, *b);
+                    if !nb.is_same(*b) {
+                        chg = true;
+                    }
+                    nbs.push(nb);
+                }
+                if !chg {
+                    t
+                } else {
+                    alloc(Type {
+                        id: t.id,
+                        kind: TypeKind::Dyn {
+                            pos: *pos,
+                            bounds: nbs,
+                        },
+                    })
+                }
+            }
+            TypeKind::Impl { pos, bounds } => {
+                let mut chg = false;
+                let mut nbs: Vec<Ref<Bound>> = Vec::with_capacity(bounds.len());
+                for b in bounds.iter() {
+                    let nb = self.expand_bound(m, file, *b);
+                    if !nb.is_same(*b) {
+                        chg = true;
+                    }
+                    nbs.push(nb);
+                }
+                if !chg {
+                    t
+                } else {
+                    alloc(Type {
+                        id: t.id,
+                        kind: TypeKind::Impl {
+                            pos: *pos,
+                            bounds: nbs,
+                        },
+                    })
+                }
+            }
+            TypeKind::Const(x) => {
+                let nx = self.expand_expr(m, file, *x);
+                if nx.is_same(*x) {
+                    t
+                } else {
+                    alloc(Type {
+                        id: t.id,
+                        kind: TypeKind::Const(nx),
+                    })
+                }
+            }
+            _ => t,
+        }
+    }
+
+    fn expand_pat(&mut self, m: Mut<Module>, file: Ref<File>, p: Ref<Pat>) -> Ref<Pat> {
+        match &p.r().kind {
+            PatKind::MacroCall(mc) => {
+                if self.depth >= MAX_MACRO_DEPTH {
+                    self.r.errorf(
+                        Some(file),
+                        mc.path.pos(),
+                        "macro expansion recursion limit reached".to_string(),
+                    );
+                    return alloc(Pat {
+                        id: new_id(),
+                        kind: PatKind::Wild(mc.path.pos()),
+                    });
+                }
+                match lookup_macro(self.r, m, &self.locals, mc.path) {
+                    LookupResult::Found(md, def_crate) => {
+                        match expand_call_tokens(file, md, def_crate.as_str(), *mc) {
+                            Ok(toks) => {
+                                let (np, errs) =
+                                    parser::parse_tokens_pat(file, &toks, mc.path.pos());
+                                for d in errs.diags.iter() {
+                                    self.r.errorf(Some(file), mc.path.pos(), d.msg.clone());
+                                }
+                                self.depth += 1;
+                                let out = self.expand_pat(m, file, np);
+                                self.depth -= 1;
+                                out
+                            }
+                            Err(msg) => {
+                                self.r.errorf(Some(file), mc.path.pos(), msg);
+                                alloc(Pat {
+                                    id: new_id(),
+                                    kind: PatKind::Wild(mc.path.pos()),
+                                })
+                            }
+                        }
+                    }
+                    LookupResult::Error(msg) => {
+                        self.r.errorf(Some(file), mc.path.pos(), msg);
+                        alloc(Pat {
+                            id: new_id(),
+                            kind: PatKind::Wild(mc.path.pos()),
+                        })
+                    }
+                    LookupResult::NotFound => {
+                        let pn = crate::syntax::print::path(mc.path);
+                        self.r.errorf(
+                            Some(file),
+                            mc.path.pos(),
+                            format!("cannot find macro {}! in this scope", pn),
+                        );
+                        alloc(Pat {
+                            id: new_id(),
+                            kind: PatKind::Wild(mc.path.pos()),
+                        })
+                    }
+                }
+            }
+            PatKind::Ident {
+                by_ref,
+                is_mut,
+                name,
+                sub,
+            } => match sub {
+                Some(sp) => {
+                    let nsp = self.expand_pat(m, file, *sp);
+                    if nsp.is_same(*sp) {
+                        p
+                    } else {
+                        alloc(Pat {
+                            id: p.id,
+                            kind: PatKind::Ident {
+                                by_ref: *by_ref,
+                                is_mut: *is_mut,
+                                name: *name,
+                                sub: Some(nsp),
+                            },
+                        })
+                    }
+                }
+                None => p,
+            },
+            PatKind::Tuple { lparen, elems } => {
+                let mut chg = false;
+                let mut nes: Vec<Ref<Pat>> = Vec::with_capacity(elems.len());
+                for e in elems.iter() {
+                    let ne = self.expand_pat(m, file, *e);
+                    if !ne.is_same(*e) {
+                        chg = true;
+                    }
+                    nes.push(ne);
+                }
+                if !chg {
+                    p
+                } else {
+                    alloc(Pat {
+                        id: p.id,
+                        kind: PatKind::Tuple {
+                            lparen: *lparen,
+                            elems: nes,
+                        },
+                    })
+                }
+            }
+            PatKind::TupleStruct { path, elems } => {
+                let mut chg = false;
+                let mut nes: Vec<Ref<Pat>> = Vec::with_capacity(elems.len());
+                for e in elems.iter() {
+                    let ne = self.expand_pat(m, file, *e);
+                    if !ne.is_same(*e) {
+                        chg = true;
+                    }
+                    nes.push(ne);
+                }
+                if !chg {
+                    p
+                } else {
+                    alloc(Pat {
+                        id: p.id,
+                        kind: PatKind::TupleStruct {
+                            path: *path,
+                            elems: nes,
+                        },
+                    })
+                }
+            }
+            PatKind::Struct { path, fields, rest } => {
+                let mut chg = false;
+                let mut nfs: Vec<Ref<FieldPat>> = Vec::with_capacity(fields.len());
+                for f in fields.iter() {
+                    let np = self.expand_pat(m, file, f.pat);
+                    if !np.is_same(f.pat) {
+                        chg = true;
+                        nfs.push(alloc(FieldPat {
+                            name: f.name,
+                            pat: np,
+                        }));
+                    } else {
+                        nfs.push(*f);
+                    }
+                }
+                if !chg {
+                    p
+                } else {
+                    alloc(Pat {
+                        id: p.id,
+                        kind: PatKind::Struct {
+                            path: *path,
+                            fields: nfs,
+                            rest: *rest,
+                        },
+                    })
+                }
+            }
+            PatKind::Slice { lbrack, elems } => {
+                let mut chg = false;
+                let mut nes: Vec<Ref<Pat>> = Vec::with_capacity(elems.len());
+                for e in elems.iter() {
+                    let ne = self.expand_pat(m, file, *e);
+                    if !ne.is_same(*e) {
+                        chg = true;
+                    }
+                    nes.push(ne);
+                }
+                if !chg {
+                    p
+                } else {
+                    alloc(Pat {
+                        id: p.id,
+                        kind: PatKind::Slice {
+                            lbrack: *lbrack,
+                            elems: nes,
+                        },
+                    })
+                }
+            }
+            PatKind::Ref { amp, pat: inner } => {
+                let ni = self.expand_pat(m, file, *inner);
+                if ni.is_same(*inner) {
+                    p
+                } else {
+                    alloc(Pat {
+                        id: p.id,
+                        kind: PatKind::Ref { amp: *amp, pat: ni },
+                    })
+                }
+            }
+            PatKind::Or(alts) => {
+                let mut chg = false;
+                let mut nas: Vec<Ref<Pat>> = Vec::with_capacity(alts.len());
+                for a in alts.iter() {
+                    let na = self.expand_pat(m, file, *a);
+                    if !na.is_same(*a) {
+                        chg = true;
+                    }
+                    nas.push(na);
+                }
+                if !chg {
+                    p
+                } else {
+                    alloc(Pat {
+                        id: p.id,
+                        kind: PatKind::Or(nas),
+                    })
+                }
+            }
+            _ => p,
+        }
+    }
+
+    fn expand_opt_expr(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        x: Option<Ref<Expr>>,
+    ) -> (Option<Ref<Expr>>, bool) {
+        match x {
+            Some(e) => {
+                let ne = self.expand_expr(m, file, e);
+                (Some(ne), !ne.is_same(e))
+            }
+            None => (None, false),
+        }
+    }
+
+    fn expand_block(&mut self, m: Mut<Module>, file: Ref<File>, mut b: Mut<Block>) {
+        self.locals.push(HashMap::new());
+        let old_stmts = b.stmts.clone();
+        let mut new_stmts: Vec<Ref<Stmt>> = Vec::with_capacity(old_stmts.len());
+        self.expand_stmt_list(m, file, &old_stmts, &mut new_stmts);
+        b.stmts = new_stmts;
+        if let Some(tail) = b.tail {
+            b.tail = Some(self.expand_expr(m, file, tail));
+        }
+        self.locals.pop();
+    }
+
+    fn expand_stmt_list(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        stmts: &Vec<Ref<Stmt>>,
+        out: &mut Vec<Ref<Stmt>>,
+    ) {
+        for s in stmts.iter() {
+            match s.r() {
+                Stmt::Item(Item::MacroDef(md)) => {
+                    let idx = self.locals.len() - 1;
+                    self.locals[idx].insert(md.name.value.clone(), (*md, m.krate.name.clone()));
+                }
+                Stmt::Item(Item::Use(u)) => {
+                    self.bind_local_use(m, u.tree, &Vec::new());
+                    out.push(*s);
+                }
+                Stmt::Item(Item::MacroCall(mci)) => {
+                    self.expand_stmt_macro(m, file, mci.call, true, out);
+                }
+                Stmt::Expr { x, semi } => {
+                    if let ExprKind::MacroCall(mc) = &x.r().kind {
+                        self.expand_stmt_macro(m, file, *mc, *semi, out);
+                    } else {
+                        let nx = self.expand_expr(m, file, *x);
+                        if nx.is_same(*x) {
+                            out.push(*s);
+                        } else {
+                            out.push(alloc(Stmt::Expr { x: nx, semi: *semi }));
+                        }
+                    }
+                }
+                Stmt::Let(l) => {
+                    let npat = self.expand_pat(m, file, l.pat);
+                    let nty = match l.ty {
+                        Some(t) => Some(self.expand_type(m, file, t)),
+                        None => None,
+                    };
+                    let tchg = match (l.ty, nty) {
+                        (Some(a), Some(b)) => !a.is_same(b),
+                        _ => false,
+                    };
+                    let (ninit, ichg) = self.expand_opt_expr(m, file, l.init);
+                    let (nels, echg) = self.expand_opt_expr(m, file, l.els);
+                    if !npat.is_same(l.pat) || tchg || ichg || echg {
+                        out.push(alloc(Stmt::Let(alloc(LetStmt {
+                            pos: l.pos,
+                            pat: npat,
+                            ty: nty,
+                            init: ninit,
+                            els: nels,
+                        }))));
+                    } else {
+                        out.push(*s);
+                    }
+                }
+                Stmt::Item(it) => {
+                    self.expand_item(m, file, it);
+                    out.push(*s);
+                }
+                Stmt::Empty(_) => out.push(*s),
+            }
+        }
+    }
+
+    fn bind_local_use(&mut self, m: Mut<Module>, tree: Ref<UseTree>, prefix: &Vec<Ref<Name>>) {
+        let mut cur = prefix.clone();
+        if let Some(p) = tree.prefix {
+            for s in p.segments.iter() {
+                cur.push(s.name);
+            }
+        }
+        if tree.group {
+            for ch in tree.children.iter() {
+                self.bind_local_use(m, *ch, &cur);
+            }
+            return;
+        }
+        if tree.glob {
+            if let Ok(src) = self.r.module_path(m, &cur) {
+                let idx = self.locals.len() - 1;
+                for (name, b) in src.bindings[resolve::MACRO_NS].iter() {
+                    if b.vis.accessible_from(m) {
+                        if let Some(d) = b.res.def {
+                            if d.kind == resolve::DEF_MACRO {
+                                resolve::ensure_loaded(self.r.info, d);
+                                if let Node::Item(Item::MacroDef(md)) = d.node {
+                                    self.locals[idx]
+                                        .insert(name.clone(), (md, d.krate.name.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (name, bs) in src.globs[resolve::MACRO_NS].iter() {
+                    if bs.len() == 1 && bs[0].vis.accessible_from(m) {
+                        if let Some(d) = bs[0].res.def {
+                            if d.kind == resolve::DEF_MACRO {
+                                resolve::ensure_loaded(self.r.info, d);
+                                if let Node::Item(Item::MacroDef(md)) = d.node {
+                                    self.locals[idx]
+                                        .insert(name.clone(), (md, d.krate.name.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if cur.len() == 0 {
+            return;
+        }
+        let bind_name = match tree.alias {
+            Some(a) => a.value.clone(),
+            None => cur[cur.len() - 1].value.clone(),
+        };
+        let mut segs: Vec<Ref<PathSegment>> = Vec::with_capacity(cur.len());
+        for nm in cur.iter() {
+            segs.push(alloc(PathSegment {
+                name: *nm,
+                args: None,
+            }));
+        }
+        let path = alloc(Path {
+            id: new_id(),
+            segments: segs,
+            qself: None,
+        });
+        if let LookupResult::Found(md, def_crate) = lookup_macro(self.r, m, &self.locals, path) {
+            let idx = self.locals.len() - 1;
+            self.locals[idx].insert(bind_name, (md, def_crate));
+        }
+    }
+
+    fn expand_stmt_macro(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        mc: Ref<MacroCall>,
+        semi: bool,
+        out: &mut Vec<Ref<Stmt>>,
+    ) {
+        if self.depth >= MAX_MACRO_DEPTH {
+            self.r.errorf(
+                Some(file),
+                mc.path.pos(),
+                "macro expansion recursion limit reached".to_string(),
+            );
+            return;
+        }
+        match lookup_macro(self.r, m, &self.locals, mc.path) {
+            LookupResult::Found(md, def_crate) => {
+                if is_builtin_macro(md, def_crate.as_str()) {
+                    match expand_builtin_macro(file, md, mc) {
+                        Ok(nx) => {
+                            self.depth += 1;
+                            let ex = self.expand_expr(m, file, nx);
+                            self.depth -= 1;
+                            out.push(alloc(Stmt::Expr { x: ex, semi }));
+                        }
+                        Err(msg) => {
+                            self.r.errorf(Some(file), mc.path.pos(), msg);
+                        }
+                    }
+                    return;
+                }
+                match expand_call_tokens(file, md, def_crate.as_str(), mc) {
+                    Ok(toks) => {
+                        let (mut ss, tail, errs) =
+                            parser::parse_tokens_stmts(file, &toks, mc.path.pos());
+                        for d in errs.diags.iter() {
+                            self.r.errorf(Some(file), mc.path.pos(), d.msg.clone());
+                        }
+                        if let Some(tx) = tail {
+                            ss.push(alloc(Stmt::Expr { x: tx, semi }));
+                        }
+                        self.depth += 1;
+                        self.expand_stmt_list(m, file, &ss, out);
+                        self.depth -= 1;
+                    }
+                    Err(msg) => {
+                        self.r.errorf(Some(file), mc.path.pos(), msg);
+                    }
+                }
+            }
+            LookupResult::Error(msg) => {
+                self.r.errorf(Some(file), mc.path.pos(), msg);
+            }
+            LookupResult::NotFound => {
+                let pn = crate::syntax::print::path(mc.path);
+                self.r.errorf(
+                    Some(file),
+                    mc.path.pos(),
+                    format!("cannot find macro {}! in this scope", pn),
+                );
+            }
+        }
+    }
+
+    fn expand_expr(&mut self, m: Mut<Module>, file: Ref<File>, x: Ref<Expr>) -> Ref<Expr> {
+        match &x.r().kind {
+            ExprKind::MacroCall(mc) => {
+                if self.depth >= MAX_MACRO_DEPTH {
+                    self.r.errorf(
+                        Some(file),
+                        mc.path.pos(),
+                        "macro expansion recursion limit reached".to_string(),
+                    );
+                    return alloc(Expr {
+                        id: new_id(),
+                        kind: ExprKind::Bad(mc.path.pos()),
+                    });
+                }
+                match lookup_macro(self.r, m, &self.locals, mc.path) {
+                    LookupResult::Found(md, def_crate) => {
+                        if is_builtin_macro(md, def_crate.as_str()) {
+                            return match expand_builtin_macro(file, md, *mc) {
+                                Ok(nx) => {
+                                    self.depth += 1;
+                                    let out = self.expand_expr(m, file, nx);
+                                    self.depth -= 1;
+                                    out
+                                }
+                                Err(msg) => {
+                                    self.r.errorf(Some(file), mc.path.pos(), msg);
+                                    alloc(Expr {
+                                        id: new_id(),
+                                        kind: ExprKind::Bad(mc.path.pos()),
+                                    })
+                                }
+                            };
+                        }
+                        match expand_call_tokens(file, md, def_crate.as_str(), *mc) {
+                            Ok(toks) => {
+                                let (nx, errs) =
+                                    parser::parse_tokens_expr(file, &toks, mc.path.pos());
+                                for d in errs.diags.iter() {
+                                    self.r.errorf(Some(file), mc.path.pos(), d.msg.clone());
+                                }
+                                self.depth += 1;
+                                let out = self.expand_expr(m, file, nx);
+                                self.depth -= 1;
+                                out
+                            }
+                            Err(msg) => {
+                                self.r.errorf(Some(file), mc.path.pos(), msg);
+                                alloc(Expr {
+                                    id: new_id(),
+                                    kind: ExprKind::Bad(mc.path.pos()),
+                                })
+                            }
+                        }
+                    }
+                    LookupResult::Error(msg) => {
+                        self.r.errorf(Some(file), mc.path.pos(), msg);
+                        alloc(Expr {
+                            id: new_id(),
+                            kind: ExprKind::Bad(mc.path.pos()),
+                        })
+                    }
+                    LookupResult::NotFound => {
+                        let pn = crate::syntax::print::path(mc.path);
+                        self.r.errorf(
+                            Some(file),
+                            mc.path.pos(),
+                            format!("cannot find macro {}! in this scope", pn),
+                        );
+                        alloc(Expr {
+                            id: new_id(),
+                            kind: ExprKind::Bad(mc.path.pos()),
+                        })
+                    }
+                }
+            }
+            ExprKind::Block(b) => {
+                self.expand_block(m, file, *b);
+                x
+            }
+            ExprKind::FormatArgs { pos, args, pieces } => {
+                let mut chg = false;
+                let mut nargs: Vec<Ref<Expr>> = Vec::with_capacity(args.len());
+                for a in args.iter() {
+                    let na = self.expand_expr(m, file, *a);
+                    if !na.is_same(*a) {
+                        chg = true;
+                    }
+                    nargs.push(na);
+                }
+                if !chg {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::FormatArgs {
+                            pos: *pos,
+                            args: nargs,
+                            pieces: pieces.clone(),
+                        },
+                    })
+                }
+            }
+            ExprKind::Path(p) => {
+                let np = self.expand_path(m, file, *p);
+                if np.is_same(*p) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Path(np),
+                    })
+                }
+            }
+            ExprKind::Unary { op_pos, op, x: a } => {
+                let na = self.expand_expr(m, file, *a);
+                if na.is_same(*a) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Unary {
+                            op_pos: *op_pos,
+                            op: *op,
+                            x: na,
+                        },
+                    })
+                }
+            }
+            ExprKind::Ref { amp, is_mut, x: a } => {
+                let na = self.expand_expr(m, file, *a);
+                if na.is_same(*a) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Ref {
+                            amp: *amp,
+                            is_mut: *is_mut,
+                            x: na,
+                        },
+                    })
+                }
+            }
+            ExprKind::Binary {
+                op,
+                op_pos,
+                x: a,
+                y: b,
+            } => {
+                let na = self.expand_expr(m, file, *a);
+                let nb = self.expand_expr(m, file, *b);
+                if na.is_same(*a) && nb.is_same(*b) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Binary {
+                            op: *op,
+                            op_pos: *op_pos,
+                            x: na,
+                            y: nb,
+                        },
+                    })
+                }
+            }
+            ExprKind::Assign {
+                op,
+                op_pos,
+                x: a,
+                y: b,
+            } => {
+                let na = self.expand_expr(m, file, *a);
+                let nb = self.expand_expr(m, file, *b);
+                if na.is_same(*a) && nb.is_same(*b) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Assign {
+                            op: *op,
+                            op_pos: *op_pos,
+                            x: na,
+                            y: nb,
+                        },
+                    })
+                }
+            }
+            ExprKind::Cast { x: a, ty } => {
+                let na = self.expand_expr(m, file, *a);
+                let nt = self.expand_type(m, file, *ty);
+                if na.is_same(*a) && nt.is_same(*ty) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Cast { x: na, ty: nt },
+                    })
+                }
+            }
+            ExprKind::Range {
+                op_pos,
+                lo,
+                hi,
+                inclusive,
+            } => {
+                let (nlo, c1) = self.expand_opt_expr(m, file, *lo);
+                let (nhi, c2) = self.expand_opt_expr(m, file, *hi);
+                if !c1 && !c2 {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Range {
+                            op_pos: *op_pos,
+                            lo: nlo,
+                            hi: nhi,
+                            inclusive: *inclusive,
+                        },
+                    })
+                }
+            }
+            ExprKind::Call { fun, lparen, args } => {
+                let nf = self.expand_expr(m, file, *fun);
+                let mut chg = !nf.is_same(*fun);
+                let mut nas: Vec<Ref<Expr>> = Vec::with_capacity(args.len());
+                for a in args.iter() {
+                    let na = self.expand_expr(m, file, *a);
+                    if !na.is_same(*a) {
+                        chg = true;
+                    }
+                    nas.push(na);
+                }
+                if !chg {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Call {
+                            fun: nf,
+                            lparen: *lparen,
+                            args: nas,
+                        },
+                    })
+                }
+            }
+            ExprKind::MethodCall {
+                recv,
+                name,
+                type_args,
+                args,
+            } => {
+                let nr = self.expand_expr(m, file, *recv);
+                let mut chg = !nr.is_same(*recv);
+                let nta = match type_args {
+                    Some(ta) => {
+                        let n = self.expand_generic_args(m, file, *ta);
+                        if !n.is_same(*ta) {
+                            chg = true;
+                        }
+                        Some(n)
+                    }
+                    None => None,
+                };
+                let mut nas: Vec<Ref<Expr>> = Vec::with_capacity(args.len());
+                for a in args.iter() {
+                    let na = self.expand_expr(m, file, *a);
+                    if !na.is_same(*a) {
+                        chg = true;
+                    }
+                    nas.push(na);
+                }
+                if !chg {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::MethodCall {
+                            recv: nr,
+                            name: *name,
+                            type_args: nta,
+                            args: nas,
+                        },
+                    })
+                }
+            }
+            ExprKind::Field { x: a, name } => {
+                let na = self.expand_expr(m, file, *a);
+                if na.is_same(*a) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Field { x: na, name: *name },
+                    })
+                }
+            }
+            ExprKind::Index {
+                x: a,
+                lbrack,
+                index,
+            } => {
+                let na = self.expand_expr(m, file, *a);
+                let ni = self.expand_expr(m, file, *index);
+                if na.is_same(*a) && ni.is_same(*index) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Index {
+                            x: na,
+                            lbrack: *lbrack,
+                            index: ni,
+                        },
+                    })
+                }
+            }
+            ExprKind::Try { x: a, question } => {
+                let na = self.expand_expr(m, file, *a);
+                if na.is_same(*a) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Try {
+                            x: na,
+                            question: *question,
+                        },
+                    })
+                }
+            }
+            ExprKind::StructLit { path, fields, base } => {
+                let np = self.expand_path(m, file, *path);
+                let mut chg = !np.is_same(*path);
+                let mut nfs: Vec<Ref<FieldInit>> = Vec::with_capacity(fields.len());
+                for f in fields.iter() {
+                    let nv = self.expand_expr(m, file, f.value);
+                    if !nv.is_same(f.value) {
+                        chg = true;
+                        nfs.push(alloc(FieldInit {
+                            name: f.name,
+                            value: nv,
+                        }));
+                    } else {
+                        nfs.push(*f);
+                    }
+                }
+                let (nb, bc) = self.expand_opt_expr(m, file, *base);
+                if bc {
+                    chg = true;
+                }
+                if !chg {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::StructLit {
+                            path: np,
+                            fields: nfs,
+                            base: nb,
+                        },
+                    })
+                }
+            }
+            ExprKind::Tuple { lparen, elems } => {
+                let mut chg = false;
+                let mut nes: Vec<Ref<Expr>> = Vec::with_capacity(elems.len());
+                for e in elems.iter() {
+                    let ne = self.expand_expr(m, file, *e);
+                    if !ne.is_same(*e) {
+                        chg = true;
+                    }
+                    nes.push(ne);
+                }
+                if !chg {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Tuple {
+                            lparen: *lparen,
+                            elems: nes,
+                        },
+                    })
+                }
+            }
+            ExprKind::Paren { lparen, x: a } => {
+                let na = self.expand_expr(m, file, *a);
+                if na.is_same(*a) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Paren {
+                            lparen: *lparen,
+                            x: na,
+                        },
+                    })
+                }
+            }
+            ExprKind::Array { lbrack, elems } => {
+                let mut chg = false;
+                let mut nes: Vec<Ref<Expr>> = Vec::with_capacity(elems.len());
+                for e in elems.iter() {
+                    let ne = self.expand_expr(m, file, *e);
+                    if !ne.is_same(*e) {
+                        chg = true;
+                    }
+                    nes.push(ne);
+                }
+                if !chg {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Array {
+                            lbrack: *lbrack,
+                            elems: nes,
+                        },
+                    })
+                }
+            }
+            ExprKind::ArrayRepeat {
+                lbrack,
+                value,
+                count,
+            } => {
+                let nv = self.expand_expr(m, file, *value);
+                let nc = self.expand_expr(m, file, *count);
+                if nv.is_same(*value) && nc.is_same(*count) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::ArrayRepeat {
+                            lbrack: *lbrack,
+                            value: nv,
+                            count: nc,
+                        },
+                    })
+                }
+            }
+            ExprKind::If {
+                pos,
+                cond,
+                then,
+                els,
+            } => {
+                let nc = self.expand_expr(m, file, *cond);
+                let nt = self.expand_expr(m, file, *then);
+                let (ne, ec) = self.expand_opt_expr(m, file, *els);
+                if nc.is_same(*cond) && nt.is_same(*then) && !ec {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::If {
+                            pos: *pos,
+                            cond: nc,
+                            then: nt,
+                            els: ne,
+                        },
+                    })
+                }
+            }
+            ExprKind::Let { pos, pat, x: a } => {
+                let np = self.expand_pat(m, file, *pat);
+                let na = self.expand_expr(m, file, *a);
+                if np.is_same(*pat) && na.is_same(*a) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Let {
+                            pos: *pos,
+                            pat: np,
+                            x: na,
+                        },
+                    })
+                }
+            }
+            ExprKind::Match { pos, x: a, arms } => {
+                let na = self.expand_expr(m, file, *a);
+                let mut chg = !na.is_same(*a);
+                let mut nas: Vec<Ref<MatchArm>> = Vec::with_capacity(arms.len());
+                for arm in arms.iter() {
+                    let np = self.expand_pat(m, file, arm.pat);
+                    let (ng, gc) = self.expand_opt_expr(m, file, arm.guard);
+                    let nb = self.expand_expr(m, file, arm.body);
+                    if !np.is_same(arm.pat) || gc || !nb.is_same(arm.body) {
+                        chg = true;
+                        nas.push(alloc(MatchArm {
+                            pat: np,
+                            guard: ng,
+                            body: nb,
+                        }));
+                    } else {
+                        nas.push(*arm);
+                    }
+                }
+                if !chg {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Match {
+                            pos: *pos,
+                            x: na,
+                            arms: nas,
+                        },
+                    })
+                }
+            }
+            ExprKind::Select {
+                pos,
+                arms,
+                else_pos,
+                else_body,
+            } => {
+                let mut chg = false;
+                let mut nas: Vec<Ref<SelectArm>> = Vec::with_capacity(arms.len());
+                for arm in arms.iter() {
+                    let np = match arm.pat {
+                        Some(p) => {
+                            let n = self.expand_pat(m, file, p);
+                            if !n.is_same(p) {
+                                chg = true;
+                            }
+                            Some(n)
+                        }
+                        None => None,
+                    };
+                    let nf = self.expand_expr(m, file, arm.fut);
+                    let (ng, gc) = self.expand_opt_expr(m, file, arm.guard);
+                    let nb = self.expand_expr(m, file, arm.body);
+                    if !nf.is_same(arm.fut) || gc || !nb.is_same(arm.body) || np.is_some() {
+                        if !nf.is_same(arm.fut) || gc || !nb.is_same(arm.body) {
+                            chg = true;
+                        }
+                        nas.push(alloc(SelectArm {
+                            pos: arm.pos,
+                            pat: np,
+                            fut: nf,
+                            guard: ng,
+                            body: nb,
+                        }));
+                    } else {
+                        nas.push(*arm);
+                    }
+                }
+                let (ne, ec) = self.expand_opt_expr(m, file, *else_body);
+                if ec {
+                    chg = true;
+                }
+                if !chg {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Select {
+                            pos: *pos,
+                            arms: nas,
+                            else_pos: *else_pos,
+                            else_body: ne,
+                        },
+                    })
+                }
+            }
+            ExprKind::Loop { label, pos, body } => {
+                let nb = self.expand_expr(m, file, *body);
+                if nb.is_same(*body) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Loop {
+                            label: *label,
+                            pos: *pos,
+                            body: nb,
+                        },
+                    })
+                }
+            }
+            ExprKind::While {
+                label,
+                pos,
+                cond,
+                body,
+            } => {
+                let nc = self.expand_expr(m, file, *cond);
+                let nb = self.expand_expr(m, file, *body);
+                if nc.is_same(*cond) && nb.is_same(*body) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::While {
+                            label: *label,
+                            pos: *pos,
+                            cond: nc,
+                            body: nb,
+                        },
+                    })
+                }
+            }
+            ExprKind::For {
+                label,
+                pos,
+                pat,
+                iter,
+                body,
+            } => {
+                let np = self.expand_pat(m, file, *pat);
+                let ni = self.expand_expr(m, file, *iter);
+                let nb = self.expand_expr(m, file, *body);
+                if np.is_same(*pat) && ni.is_same(*iter) && nb.is_same(*body) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::For {
+                            label: *label,
+                            pos: *pos,
+                            pat: np,
+                            iter: ni,
+                            body: nb,
+                        },
+                    })
+                }
+            }
+            ExprKind::Break { pos, label, value } => {
+                let (nv, vc) = self.expand_opt_expr(m, file, *value);
+                if !vc {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Break {
+                            pos: *pos,
+                            label: *label,
+                            value: nv,
+                        },
+                    })
+                }
+            }
+            ExprKind::Return { pos, value } => {
+                let (nv, vc) = self.expand_opt_expr(m, file, *value);
+                if !vc {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Return {
+                            pos: *pos,
+                            value: nv,
+                        },
+                    })
+                }
+            }
+            ExprKind::Closure {
+                pos,
+                is_move,
+                is_async,
+                params,
+                result,
+                body,
+            } => {
+                let mut chg = false;
+                let mut nps: Vec<Ref<Param>> = Vec::with_capacity(params.len());
+                for p in params.iter() {
+                    let npat = self.expand_pat(m, file, p.pat);
+                    let nty = match p.ty {
+                        Some(t) => Some(self.expand_type(m, file, t)),
+                        None => None,
+                    };
+                    let tchg = match (p.ty, nty) {
+                        (Some(a), Some(b)) => !a.is_same(b),
+                        _ => false,
+                    };
+                    if !npat.is_same(p.pat) || tchg {
+                        chg = true;
+                        nps.push(alloc(Param { pat: npat, ty: nty }));
+                    } else {
+                        nps.push(*p);
+                    }
+                }
+                let nres = match result {
+                    Some(r) => {
+                        let nr = self.expand_type(m, file, *r);
+                        if !nr.is_same(*r) {
+                            chg = true;
+                        }
+                        Some(nr)
+                    }
+                    None => None,
+                };
+                let nb = self.expand_expr(m, file, *body);
+                if !nb.is_same(*body) {
+                    chg = true;
+                }
+                if !chg {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Closure {
+                            pos: *pos,
+                            is_move: *is_move,
+                            is_async: *is_async,
+                            params: nps,
+                            result: nres,
+                            body: nb,
+                        },
+                    })
+                }
+            }
+            ExprKind::Async { pos, is_move, body } => {
+                let nb = self.expand_expr(m, file, *body);
+                if nb.is_same(*body) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Async {
+                            pos: *pos,
+                            is_move: *is_move,
+                            body: nb,
+                        },
+                    })
+                }
+            }
+            ExprKind::Await { x: a, pos } => {
+                let na = self.expand_expr(m, file, *a);
+                if na.is_same(*a) {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::Await { x: na, pos: *pos },
+                    })
+                }
+            }
+            _ => x,
+        }
+    }
+}
+
+// --- Built-in macros (`format_args!`, `format_args_nl!`, `quote!`) -----------
+
+fn is_builtin_macro(md: Mut<MacroDef>, def_crate: &str) -> bool {
+    def_crate == "std" && crate::types::collect::has_attr(&md.base.attrs, "builtin_macro")
+}
+
+fn expand_builtin_macro(
+    file: Ref<File>,
+    md: Mut<MacroDef>,
+    mc: Ref<MacroCall>,
+) -> Result<Ref<Expr>, String> {
+    match md.name.value.as_str() {
+        "format_args" => expand_format_args(file, mc, false),
+        "format_args_nl" => expand_format_args(file, mc, true),
+        "quote" => expand_quote_macro(file, mc),
+        "stringify" => expand_stringify_macro(file, mc),
+        n => Err(format!("unknown builtin macro {}!", n)),
+    }
+}
+
+fn decode_str_literal(tk: Token) -> Result<String, String> {
+    let text = tk.text;
+    if tk.kind == RAW_STRING {
+        let b = text.as_bytes();
+        let mut i = 1usize; // skip 'r'
+        while i < b.len() && b[i] == b'#' {
+            i += 1;
+        }
+        let hashes = i - 1;
+        if i >= b.len() || b[i] != b'"' || text.len() < i + 1 + 1 + hashes {
+            return Err("invalid raw string literal".to_string());
+        }
+        return Ok(text[i + 1..text.len() - 1 - hashes].to_string());
+    }
+    if tk.kind != STRING || text.len() < 2 {
+        return Err("format argument must be a string literal".to_string());
+    }
+    let inner = &text[1..text.len() - 1];
+    let b = inner.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let e = b[i + 1];
+            if e == b'\n' || e == b'\r' {
+                i += 2;
+                if e == b'\r' && i < b.len() && b[i] == b'\n' {
+                    i += 1;
+                }
+                while i < b.len()
+                    && (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\n' || b[i] == b'\r')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if e == b'n' {
+                out.push(b'\n');
+                i += 2;
+                continue;
+            }
+            if e == b'r' {
+                out.push(b'\r');
+                i += 2;
+                continue;
+            }
+            if e == b't' {
+                out.push(b'\t');
+                i += 2;
+                continue;
+            }
+            if e == b'0' {
+                out.push(0);
+                i += 2;
+                continue;
+            }
+            if e == b'\\' || e == b'\'' || e == b'"' {
+                out.push(e);
+                i += 2;
+                continue;
+            }
+            if e == b'x' && i + 3 < b.len() {
+                let hi = hex_digit(b[i + 2]);
+                let lo = hex_digit(b[i + 3]);
+                out.push((hi * 16 + lo) as u8);
+                i += 4;
+                continue;
+            }
+            if e == b'u' && i + 3 < b.len() && b[i + 2] == b'{' {
+                let mut end = i + 3;
+                let mut v = 0u32;
+                while end < b.len() && b[end] != b'}' {
+                    if b[end] != b'_' {
+                        v = v * 16 + hex_digit(b[end]);
+                    }
+                    end += 1;
+                }
+                let ch = match char::from_u32(v) {
+                    Some(c) => c,
+                    None => '\u{FFFD}',
+                };
+                let mut tmp = String::new();
+                tmp.push(ch);
+                for x in tmp.bytes() {
+                    out.push(x);
+                }
+                i = if end < b.len() { end + 1 } else { end };
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err("invalid UTF-8 in format string literal".to_string()),
+    }
+}
+
+fn hex_digit(c: u8) -> u32 {
+    if c >= b'0' && c <= b'9' {
+        return (c - b'0') as u32;
+    }
+    if c >= b'a' && c <= b'f' {
+        return (c - b'a' + 10) as u32;
+    }
+    if c >= b'A' && c <= b'F' {
+        return (c - b'A' + 10) as u32;
+    }
+    0
+}
+
+fn fmt_align_of(c: char) -> u8 {
+    if c == '<' {
+        return 1;
+    }
+    if c == '>' {
+        return 2;
+    }
+    if c == '^' {
+        return 3;
+    }
+    0
+}
+
+fn fmt_is_ident_start(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c as u32) >= 0x80
+}
+
+fn fmt_is_ident_cont(c: char) -> bool {
+    fmt_is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+fn fmt_is_digit(c: char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn fmt_lit_piece(text: String) -> Ref<FormatPiece> {
+    alloc(FormatPiece {
+        is_lit: true,
+        text,
+        arg_idx: 0,
+        fill: ' ' as u32,
+        align: 0,
+        flags: 0,
+        debug_hex: 0,
+        trait_kind: 0,
+        width: 0,
+        prec: 0,
+        width_arg: -1,
+        prec_arg: -1,
+    })
+}
+
+struct FmtArgTable {
+    fmt_pos: Pos,
+    args: Vec<Ref<Expr>>,
+    pos_args: Vec<usize>,
+    named_map: HashMap<String, usize>,
+    implicit_map: HashMap<String, usize>,
+    used: Vec<bool>,
+    next_pos: usize,
+}
+
+impl FmtArgTable {
+    fn resolve_num(&mut self, n: usize) -> Result<usize, String> {
+        if n >= self.pos_args.len() {
+            return Err(
+                format!("invalid reference to positional argument {} (there are {} positional arguments)", n, self.pos_args.len()),
+            );
+        }
+        let idx = self.pos_args[n];
+        self.used[idx] = true;
+        Ok(idx)
+    }
+
+    fn next_positional(&mut self) -> Result<usize, String> {
+        let n = self.next_pos;
+        self.next_pos += 1;
+        self.resolve_num(n)
+    }
+
+    fn resolve_ident(&mut self, ident: &str) -> Result<usize, String> {
+        let key = ident.to_string();
+        if let Some(idx) = self.named_map.get(&key) {
+            let i = *idx;
+            self.used[i] = true;
+            return Ok(i);
+        }
+        if let Some(idx) = self.implicit_map.get(&key) {
+            return Ok(*idx);
+        }
+        // Implicitly capture local variable `ident` (Rust 2021+).
+        let seg = alloc(PathSegment {
+            name: alloc(Name {
+                pos: self.fmt_pos,
+                value: key.clone(),
+            }),
+            args: None,
+        });
+        let mut segs = Vec::new();
+        segs.push(seg);
+        let p = alloc(Path {
+            id: new_id(),
+            segments: segs,
+            qself: None,
+        });
+        let e = alloc(Expr {
+            id: new_id(),
+            kind: ExprKind::Path(p),
+        });
+        let idx = self.args.len();
+        self.args.push(e);
+        self.used.push(true);
+        self.implicit_map.insert(key, idx);
+        Ok(idx)
+    }
+}
+
+fn expand_format_args(
+    file: Ref<File>,
+    mc: Ref<MacroCall>,
+    append_nl: bool,
+) -> Result<Ref<Expr>, String> {
+    if mc.tokens.len() == 0 {
+        return Err("requires at least a format string argument".to_string());
+    }
+    let (fmt_opt, parsed_args, errs) =
+        parser::parse_format_args_tokens(file, &mc.tokens, mc.path.pos());
+    let fmt_tok = match fmt_opt {
+        Some(tk) => tk,
+        None => return Err("format argument must be a string literal".to_string()),
+    };
+    if errs.diags.len() > 0 {
+        return Err(errs.diags[0].msg.clone());
+    }
+    let fmt_str = decode_str_literal(fmt_tok)?;
+    let mut tab = FmtArgTable {
+        fmt_pos: fmt_tok.pos,
+        args: Vec::new(),
+        pos_args: Vec::new(),
+        named_map: HashMap::new(),
+        implicit_map: HashMap::new(),
+        used: Vec::new(),
+        next_pos: 0,
+    };
+    let mut seen_named = false;
+    for (nm_opt, ex) in parsed_args.into_iter() {
+        match nm_opt {
+            Some(name) => {
+                seen_named = true;
+                if tab.named_map.contains_key(&name) {
+                    return Err(format!("duplicate argument named `{}`", name));
+                }
+                let idx = tab.args.len();
+                tab.args.push(ex);
+                tab.used.push(false);
+                tab.named_map.insert(name, idx);
+            }
+            None => {
+                if seen_named {
+                    return Err("positional arguments cannot follow named arguments".to_string());
+                }
+                let idx = tab.args.len();
+                tab.args.push(ex);
+                tab.used.push(false);
+                tab.pos_args.push(idx);
+            }
+        }
+    }
+
+    let cs: Vec<char> = fmt_str.chars().collect();
+    let n = cs.len();
+    let mut pieces: Vec<Ref<FormatPiece>> = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0usize;
+    while i < n {
+        if cs[i] == '{' {
+            if i + 1 < n && cs[i + 1] == '{' {
+                lit.push('{');
+                i += 2;
+                continue;
+            }
+            if lit.len() > 0 {
+                pieces.push(fmt_lit_piece(lit));
+                lit = String::new();
+            }
+            i += 1; // skip '{'
+            // Parse optional argument selector before ':' or '}'.
+            let arg_start = i;
+            while i < n && cs[i] != ':' && cs[i] != '}' {
+                if cs[i] == '{' {
+                    return Err("invalid format string: expected `}` but found `{`".to_string());
+                }
+                i += 1;
+            }
+            if i >= n {
+                return Err(
+                    "invalid format string: expected `}` but string was terminated".to_string(),
+                );
+            }
+            // 0 = implicit, 1 = positional num, 2 = ident
+            let mut arg_mode: u8 = 0;
+            let mut arg_num: usize = 0;
+            let mut arg_ident = String::new();
+            if i > arg_start {
+                if fmt_is_digit(cs[arg_start]) {
+                    let mut j = arg_start;
+                    let mut v = 0usize;
+                    while j < i {
+                        if !fmt_is_digit(cs[j]) {
+                            return Err(
+                                "invalid format string: invalid positional argument".to_string()
+                            );
+                        }
+                        v = v * 10 + (cs[j] as usize - '0' as usize);
+                        j += 1;
+                    }
+                    arg_mode = 1;
+                    arg_num = v;
+                } else if fmt_is_ident_start(cs[arg_start]) {
+                    for j in arg_start..i {
+                        if !fmt_is_ident_cont(cs[j]) {
+                            return Err("invalid format string: invalid argument name".to_string());
+                        }
+                        arg_ident.push(cs[j]);
+                    }
+                    if arg_ident == "_" {
+                        return Err("invalid format string: invalid argument name `_`".to_string());
+                    }
+                    arg_mode = 2;
+                } else {
+                    return Err("invalid format string: expected `}` or `:`".to_string());
+                }
+            }
+
+            let mut fill: u32 = ' ' as u32;
+            let mut align: u8 = 0;
+            let mut flags: u8 = 0;
+            let mut debug_hex: u8 = 0;
+            let mut trait_kind: u8 = 0;
+            let mut width: u32 = 0;
+            let mut prec: u32 = 0;
+            let mut width_arg: i32 = -1;
+            let mut prec_arg: i32 = -1;
+
+            if cs[i] == ':' {
+                i += 1; // skip ':'
+                let spec_start = i;
+                while i < n && cs[i] != '}' {
+                    if cs[i] == '{' {
+                        return Err("invalid format string: expected `}` but found `{`".to_string());
+                    }
+                    i += 1;
+                }
+                if i >= n {
+                    return Err(
+                        "invalid format string: expected `}` but string was terminated".to_string(),
+                    );
+                }
+                let end = i;
+                let mut k = spec_start;
+                // [[fill]align]
+                if k + 1 < end && fmt_align_of(cs[k + 1]) != 0 {
+                    fill = cs[k] as u32;
+                    align = fmt_align_of(cs[k + 1]);
+                    k += 2;
+                } else if k < end && fmt_align_of(cs[k]) != 0 {
+                    align = fmt_align_of(cs[k]);
+                    k += 1;
+                }
+                // [sign]
+                if k < end && cs[k] == '+' {
+                    flags = flags | 1;
+                    k += 1;
+                } else if k < end && cs[k] == '-' {
+                    flags = flags | 2;
+                    k += 1;
+                }
+                // ['#']
+                if k < end && cs[k] == '#' {
+                    flags = flags | 4;
+                    k += 1;
+                }
+                // ['0'] (unless '0$' dynamic width from arg 0!)
+                if k < end && cs[k] == '0' && !(k + 1 < end && cs[k + 1] == '$') {
+                    flags = flags | 8;
+                    k += 1;
+                }
+                // [width]: digits | digits '$' | ident '$'
+                if k < end && fmt_is_digit(cs[k]) {
+                    let mut v = 0usize;
+                    while k < end && fmt_is_digit(cs[k]) {
+                        v = v * 10 + (cs[k] as usize - '0' as usize);
+                        k += 1;
+                    }
+                    if k < end && cs[k] == '$' {
+                        k += 1;
+                        width_arg = tab.resolve_num(v)? as i32;
+                        flags = flags | 16;
+                    } else {
+                        width = v as u32;
+                        flags = flags | 16;
+                    }
+                } else if k < end && fmt_is_ident_start(cs[k]) {
+                    // Only treat as width param if followed by '$'.
+                    let mut j = k;
+                    let mut nm = String::new();
+                    while j < end && fmt_is_ident_cont(cs[j]) {
+                        nm.push(cs[j]);
+                        j += 1;
+                    }
+                    if j < end && cs[j] == '$' {
+                        if nm == "_" {
+                            return Err(
+                                "invalid format string: invalid width parameter `_`".to_string()
+                            );
+                        }
+                        width_arg = tab.resolve_ident(nm.as_str())? as i32;
+                        flags = flags | 16;
+                        k = j + 1;
+                    }
+                }
+                // ['.' precision]
+                if k < end && cs[k] == '.' {
+                    k += 1;
+                    if k < end && cs[k] == '*' {
+                        k += 1;
+                        prec_arg = tab.next_positional()? as i32;
+                        flags = flags | 32;
+                    } else if k < end && fmt_is_digit(cs[k]) {
+                        let mut v = 0usize;
+                        while k < end && fmt_is_digit(cs[k]) {
+                            v = v * 10 + (cs[k] as usize - '0' as usize);
+                            k += 1;
+                        }
+                        if k < end && cs[k] == '$' {
+                            k += 1;
+                            prec_arg = tab.resolve_num(v)? as i32;
+                            flags = flags | 32;
+                        } else {
+                            prec = v as u32;
+                            flags = flags | 32;
+                        }
+                    } else if k < end && fmt_is_ident_start(cs[k]) {
+                        let mut j = k;
+                        let mut nm = String::new();
+                        while j < end && fmt_is_ident_cont(cs[j]) {
+                            nm.push(cs[j]);
+                            j += 1;
+                        }
+                        if j < end && cs[j] == '$' {
+                            if nm == "_" {
+                                return Err(
+                                    "invalid format string: invalid precision parameter `_`"
+                                        .to_string(),
+                                );
+                            }
+                            prec_arg = tab.resolve_ident(nm.as_str())? as i32;
+                            flags = flags | 32;
+                            k = j + 1;
+                        } else {
+                            return Err(
+                                "invalid format string: expected precision after `.`".to_string()
+                            );
+                        }
+                    } else {
+                        return Err(
+                            "invalid format string: expected precision after `.`".to_string()
+                        );
+                    }
+                }
+                // [type]
+                let mut ty_str = String::new();
+                while k < end {
+                    ty_str.push(cs[k]);
+                    k += 1;
+                }
+                match ty_str.as_str() {
+                    "" => trait_kind = 0,
+                    "?" => trait_kind = 1,
+                    "x?" => {
+                        trait_kind = 1;
+                        debug_hex = 1;
+                    }
+                    "X?" => {
+                        trait_kind = 1;
+                        debug_hex = 2;
+                    }
+                    "x" => trait_kind = 2,
+                    "X" => trait_kind = 3,
+                    "o" => trait_kind = 4,
+                    "b" => trait_kind = 5,
+                    "p" => trait_kind = 6,
+                    "e" => trait_kind = 7,
+                    "E" => trait_kind = 8,
+                    other => {
+                        return Err(format!("unknown format trait `{}`", other));
+                    }
+                }
+            }
+            i += 1; // skip '}'
+
+            // Resolve value argument AFTER precision `.*` (matches Rust
+            // order!).
+            let arg_idx = match arg_mode {
+                0 => tab.next_positional()?,
+                1 => tab.resolve_num(arg_num)?,
+                _ => tab.resolve_ident(arg_ident.as_str())?,
+            };
+            pieces.push(alloc(FormatPiece {
+                is_lit: false,
+                text: String::new(),
+                arg_idx: arg_idx as u32,
+                fill,
+                align,
+                flags,
+                debug_hex,
+                trait_kind,
+                width,
+                prec,
+                width_arg,
+                prec_arg,
+            }));
+        } else if cs[i] == '}' {
+            if i + 1 < n && cs[i + 1] == '}' {
+                lit.push('}');
+                i += 2;
+                continue;
+            }
+            return Err("invalid format string: unmatched `}` found".to_string());
+        } else {
+            lit.push(cs[i]);
+            i += 1;
+        }
+    }
+    if append_nl {
+        lit.push('\n');
+    }
+    if lit.len() > 0 {
+        pieces.push(fmt_lit_piece(lit));
+    }
+    for u in tab.used.iter() {
+        if !*u {
+            return Err("argument never used".to_string());
+        }
+    }
+    Ok(alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::FormatArgs {
+            pos: mc.path.pos(),
+            args: tab.args,
+            pieces,
+        },
+    }))
+}
+
+fn quote_tok_str(tk: Token) -> String {
+    if tk.text.len() > 0 {
+        return tk.text.to_string();
+    }
+    crate::syntax::token::kind_name(tk.kind).to_string()
+}
+
+fn expand_quote_macro(file: Ref<File>, mc: Ref<MacroCall>) -> Result<Ref<Expr>, String> {
+    let toks = &mc.tokens;
+    let src = file.r().src.as_str();
+    let src_len = src.len();
+    let mut use_src = src_len > 0 && toks.len() > 0;
+    if use_src {
+        let mut prev_end = 0usize;
+        for tk in toks.iter() {
+            let p = tk.pos as usize;
+            let e = tk.end as usize;
+            if p < prev_end || e < p || e > src_len {
+                use_src = false;
+                break;
+            }
+            prev_end = e;
+        }
+    }
+    let mut texts: Vec<String> = Vec::new();
+    let mut values: Vec<Ref<Expr>> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    let mut seg_start: usize = if use_src && toks.len() > 0 {
+        toks[0].pos as usize
+    } else {
+        0
+    };
+    let mut seg_has = false;
+    while i < toks.len() {
+        let tk = toks[i];
+        if tk.kind == POUND
+            && i + 1 < toks.len()
+            && toks[i + 1].kind == IDENT
+            && (!use_src || tk.end == toks[i + 1].pos)
+        {
+            if use_src && seg_has {
+                cur.push_str(&src[seg_start..tk.pos as usize]);
+            }
+            texts.push(cur);
+            cur = String::new();
+            let itk = toks[i + 1];
+            let seg = alloc(PathSegment {
+                name: alloc(Name {
+                    pos: itk.pos,
+                    value: itk.text.to_string(),
+                }),
+                args: None,
+            });
+            let mut segs = Vec::new();
+            segs.push(seg);
+            values.push(alloc(Expr {
+                id: new_id(),
+                kind: ExprKind::Path(alloc(Path {
+                    id: new_id(),
+                    segments: segs,
+                    qself: None,
+                })),
+            }));
+            i += 2;
+            if use_src && i < toks.len() {
+                seg_start = itk.end as usize;
+                seg_has = true;
+            } else {
+                seg_has = false;
+            }
+            continue;
+        }
+        if tk.kind == POUND && i + 1 < toks.len() && toks[i + 1].kind == POUND {
+            if use_src && seg_has {
+                cur.push_str(&src[seg_start..tk.pos as usize]);
+            }
+            cur.push('#');
+            let end_p = toks[i + 1].end as usize;
+            i += 2;
+            if use_src && i < toks.len() {
+                seg_start = end_p;
+                seg_has = true;
+            } else {
+                seg_has = false;
+            }
+            continue;
+        }
+        if use_src {
+            if !seg_has {
+                seg_start = tk.pos as usize;
+                seg_has = true;
+            }
+        } else {
+            if cur.len() > 0 {
+                cur.push(' ');
+            }
+            cur.push_str(quote_tok_str(tk).as_str());
+        }
+        i += 1;
+    }
+    if use_src && seg_has && toks.len() > 0 {
+        let last_end = toks[toks.len() - 1].end as usize;
+        if seg_start <= last_end && last_end <= src_len {
+            cur.push_str(&src[seg_start..last_end]);
+        }
+    }
+    texts.push(cur);
+
+    let pos = mc.path.pos();
+    let mut lits: Vec<Ref<Expr>> = Vec::with_capacity(texts.len());
+    for x in texts.iter() {
+        lits.push(alloc(Expr {
+            id: new_id(),
+            kind: ExprKind::Lit {
+                pos,
+                kind: LitKind::Str,
+                value: crate::util::quote(x.as_str()),
+            },
+        }));
+    }
+    let mut codes: Vec<Ref<Expr>> = Vec::with_capacity(values.len());
+    for x in values.iter() {
+        let mut segs: Vec<Ref<PathSegment>> = Vec::new();
+        for n in ["std", "macros", "ToCode", "to_code"].iter() {
+            segs.push(alloc(PathSegment {
+                name: alloc(Name {
+                    pos: x.pos(),
+                    value: (*n).to_string(),
+                }),
+                args: None,
+            }));
+        }
+        let f = alloc(Expr {
+            id: new_id(),
+            kind: ExprKind::Path(alloc(Path {
+                id: new_id(),
+                segments: segs,
+                qself: None,
+            })),
+        });
+        let r = alloc(Expr {
+            id: new_id(),
+            kind: ExprKind::Ref {
+                amp: x.pos(),
+                is_mut: false,
+                x: *x,
+            },
+        });
+        let mut cargs = Vec::new();
+        cargs.push(r);
+        codes.push(alloc(Expr {
+            id: new_id(),
+            kind: ExprKind::Call {
+                fun: f,
+                lparen: x.pos(),
+                args: cargs,
+            },
+        }));
+    }
+    let a = alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Array {
+            lbrack: pos,
+            elems: lits,
+        },
+    });
+    let b = alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Array {
+            lbrack: pos,
+            elems: codes,
+        },
+    });
+    let mut qargs = Vec::new();
+    qargs.push(alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Ref {
+            amp: pos,
+            is_mut: false,
+            x: a,
+        },
+    }));
+    qargs.push(alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Ref {
+            amp: pos,
+            is_mut: false,
+            x: b,
+        },
+    }));
+    let mut qsegs: Vec<Ref<PathSegment>> = Vec::new();
+    for n in ["std", "macros", "_quote"].iter() {
+        qsegs.push(alloc(PathSegment {
+            name: alloc(Name {
+                pos,
+                value: (*n).to_string(),
+            }),
+            args: None,
+        }));
+    }
+    let fun = alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Path(alloc(Path {
+            id: new_id(),
+            segments: qsegs,
+            qself: None,
+        })),
+    });
+    Ok(alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Call {
+            fun,
+            lparen: pos,
+            args: qargs,
+        },
+    }))
+}
+
+fn expand_stringify_macro(file: Ref<File>, mc: Ref<MacroCall>) -> Result<Ref<Expr>, String> {
+    let toks = &mc.tokens;
+    let src = file.r().src.as_str();
+    let src_len = src.len();
+    let mut use_src = src_len > 0 && toks.len() > 0;
+    if use_src {
+        let mut prev_end = 0usize;
+        for tk in toks.iter() {
+            let p = tk.pos as usize;
+            let e = tk.end as usize;
+            if p < prev_end || e < p || e > src_len {
+                use_src = false;
+                break;
+            }
+            prev_end = e;
+        }
+    }
+    let text = if toks.len() == 0 {
+        String::new()
+    } else if use_src {
+        let lo = toks[0].pos as usize;
+        let hi = toks[toks.len() - 1].end as usize;
+        let raw = &src[lo..hi];
+        let mut out = String::new();
+        let mut in_ws = false;
+        for c in raw.chars() {
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                if !in_ws && out.len() > 0 {
+                    out.push(' ');
+                    in_ws = true;
+                }
+            } else {
+                out.push(c);
+                in_ws = false;
+            }
+        }
+        out
+    } else {
+        let mut out = String::new();
+        for tk in toks.iter() {
+            if out.len() > 0 {
+                out.push(' ');
+            }
+            out.push_str(quote_tok_str(*tk).as_str());
+        }
+        out
+    };
+    let pos = mc.path.pos();
+    Ok(alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Lit {
+            pos,
+            kind: LitKind::Str,
+            value: crate::util::quote(text.as_str()),
+        },
+    }))
+}

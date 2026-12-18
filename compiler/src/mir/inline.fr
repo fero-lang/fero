@@ -1,0 +1,1194 @@
+//! Inlines calls of small functions (before escape analysis, as Go's):
+//! the callee's blocks are copied into the caller with its locals renamed,
+//! its types instantiated with the call's generic arguments and its
+//! positions kept (a panic in it reports its line, as Rust's; positions in
+//! another file go in the caller's Func::ext), but a #[track_caller]
+//! function's, which are the call's. A trait method called on a concrete
+//! type is its impl's method or the trait's default method (with Self
+//! substituted). Its defers become the caller's frame records (each of its
+//! returns runs those registered there), the closures it makes the
+//! caller's (a generic callee making closures is not copied). Calls through
+//! dyn, closures and function values are left alone (but closures known
+//! where they are called: inline_closures), and so are callees that use
+//! #[inline(never)], or belong to the runtime (which relies on its frames),
+//! but for its leaves (functions that call nothing) and #[inline(always)].
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
+    mir::{
+        visit::{Rewriter, Visitor},
+        *,
+    },
+    resolve::{self, Def, Node},
+    syntax::{
+        ast::Item,
+        source::{File, Pos},
+    },
+    types::{
+        self, Type,
+        collect::{Info, has_attr},
+        lower::{ParamMap, subst},
+    },
+};
+
+/// Callees larger than this (statements plus terminators, plain copies
+/// free) are not inlined. (6 and 3 kept a rotation or a carry add out of
+/// loops; 16 and 5 made X25519 4.5 times and RSA 2.2 times faster and
+/// feroc itself 9%, for 7% more code; more gained nothing.)
+const MAX_SIZE: usize = 48;
+const MAX_BLOCKS: usize = 12;
+/// The limits for functions marked #[inline] (std's iterator adapters).
+const HINT_SIZE: usize = 96;
+const HINT_BLOCKS: usize = 24;
+
+fn size(f: Mut<Func>) -> usize {
+    let mut n = 0;
+    for b in f.blocks.iter() {
+        for s in b.stmts.iter() {
+            // Plain copies between locals (parameters into their named
+            // locals, results out) are gone after copy propagation: free.
+            if let Stmt::Assign { place, rv } = s {
+                if place.proj.len() == 0 {
+                    if let Rvalue::Use(x) = rv {
+                        if x.is_place() && x.place().proj.len() == 0 {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Stmt::StorageLive(_) = s {
+                continue;
+            }
+            n += 1;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Whether d is the runtime's: in std::rt or a module of it (not another
+/// module named rt, as std::fmt::rt).
+pub fn in_runtime(d: Mut<Def>) -> bool {
+    if !d.krate.is_std {
+        return false;
+    }
+    let mut p = d.parent;
+    while let Some(x) = p {
+        if x.kind == resolve::DEF_MOD && x.name == "rt" {
+            if let Some(r) = x.parent {
+                if r.parent.is_none() {
+                    return true;
+                }
+            }
+        }
+        p = x.parent;
+    }
+    false
+}
+
+/// Whether f is the runtime's: its definition, or for a closure or shim
+/// its owner; for code with neither (generated entry points and the
+/// like), unknown.
+pub fn func_in_runtime(f: Mut<Func>, unknown: bool) -> bool {
+    match f.def {
+        Some(d) => in_runtime(d),
+        None => match f.owner {
+            Some(d) => in_runtime(d),
+            None => unknown,
+        },
+    }
+}
+
+// Whether d is marked #[inline(always)]: inlined whatever its size (small
+// generic code that is large before its calls become operations, like
+// Range::next).
+fn inline_always(d: Mut<Def>) -> bool {
+    d.is_inline_always()
+}
+
+/// Whether d is marked #[inline] (not #[inline(never)]): also what makes a
+/// function's body cross crates (as Rust).
+pub fn inline_hint(d: Mut<Def>) -> bool {
+    d.is_inline_hint()
+}
+
+fn is_track_caller(d: Mut<Def>) -> bool {
+    d.is_track_caller()
+}
+
+fn never_inline(d: Mut<Def>) -> bool {
+    if !d.has_body_flag() {
+        return true;
+    }
+    d.is_intrinsic() || d.is_inline_never()
+}
+
+// Whether f calls nothing.
+fn leaf(f: Mut<Func>) -> bool {
+    for b in f.blocks.iter() {
+        if let Term::Call { fn_op, .. } = &b.term {
+            if !plain_intrinsic(fn_op) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether a call is to an intrinsic the backend makes an operation of
+// (arithmetic, pointers, the G register, atomics): no call, no stopping
+// point, so a runtime function using only these is still a leaf.
+fn plain_intrinsic(fn_op: &Operand) -> bool {
+    if fn_op.is_place() {
+        return false;
+    }
+    let c = fn_op.constant();
+    if c.kind != C_FN {
+        return false;
+    }
+    let d = match c.fn_ref.unwrap().def {
+        Some(d) => d,
+        None => return false,
+    };
+    if !d.is_intrinsic() {
+        return false;
+    }
+    crate::mir::intrinsic::has(d.name.as_str(), crate::mir::intrinsic::PLAIN)
+}
+
+// Whether callee may be copied into a runtime function: a leaf, or marked
+// #[inline(always)].
+fn rt_inlinable(callee: Mut<Func>) -> bool {
+    leaf(callee)
+        || match callee.def {
+            Some(d) => inline_always(d),
+            None => false,
+        }
+}
+
+/// Whether f may be copied into its callers.
+fn inlinable(mut info: Mut<Info>, f: Mut<Func>) -> bool {
+    let d = match f.def {
+        Some(d) => d,
+        None => return false,
+    };
+    let (max_size, max_blocks) = if inline_always(d) {
+        (1000, 1000)
+    } else if inline_hint(d) {
+        (HINT_SIZE, HINT_BLOCKS)
+    } else {
+        (MAX_SIZE, MAX_BLOCKS)
+    };
+    if f.closure || f.shim || f.blocks.len() > max_blocks || size(f) > max_size {
+        return false;
+    }
+    if d.kind != resolve::DEF_FN && d.kind != resolve::DEF_ASSOC_FN {
+        return false;
+    }
+    if never_inline(d) {
+        return false;
+    }
+    // The runtime relies on its frames, but not in leaves (no call at all:
+    // its word accessors and the like) and where it says so
+    // (#[inline(always)]).
+    if in_runtime(d) && !leaf(f) && !inline_always(d) {
+        return false;
+    }
+    // A closure it makes is not copied with it: the copy shares it, and
+    // its body is planned with the caller's instance, so nothing in it may
+    // need substituting (no type parameters, no Self of a trait). (Its
+    // environment is a local of the caller's then: docs/closures.md C3.)
+    // (An instance's types are concrete already.)
+    let generic = !f.mono && info.generics_of(d).all().len() > 0
+        || match d.parent {
+            Some(p) => !f.mono && p.kind == resolve::DEF_TRAIT,
+            None => false,
+        };
+    if generic {
+        for b in f.blocks.iter() {
+            for s in b.stmts.iter() {
+                if let Stmt::Assign { rv, .. } = s {
+                    if let Rvalue::Aggregate { closure, .. } = rv {
+                        if closure.is_some() {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// State shared across recursive closure instantiations (crate::mir::mono).
+struct InstState {
+    copies: HashMap<u32, Mut<Func>>,
+    made: Vec<Mut<Func>>,
+}
+
+fn subst_type(
+    ctx: Mut<types::Ctx>,
+    info: Option<Mut<Info>>,
+    m: &ParamMap,
+    self_ty: Option<Ref<Type>>,
+    t: Ref<Type>,
+) -> Ref<Type> {
+    if (m.len() == 0 && self_ty.is_none()) || concrete(t) {
+        return t;
+    }
+    let s = subst(ctx, t, m, self_ty);
+    match info {
+        Some(mut info) => {
+            let n = info.normalize(None, s);
+            info.reveal_all(n)
+        }
+        None => s,
+    }
+}
+
+/// Copies a callee's MIR into a caller.
+struct Copier<'a> {
+    ctx: Mut<types::Ctx>,
+    m: ParamMap,
+    /// Self, for a trait's default method.
+    self_ty: Option<Ref<Type>>,
+    /// Per-Copier memo of substituted types (by original type id).
+    ty_cache: HashMap<u32, Ref<Type>>,
+    /// For a closure: where its captures are in the caller ((*env).k).
+    env: Option<Vec<Place>>,
+    base: usize,
+    block_base: usize,
+    pos: Pos,
+    /// The callee is #[track_caller]: its positions are the call's.
+    track: bool,
+    callee: Mut<Func>,
+    caller_file: Option<Ref<File>>,
+    /// The caller's positions in other files or of inlined code (shared
+    /// with its Body or instantiated Func).
+    ext: &'a mut Vec<(Ref<File>, Pos, i64)>,
+    /// Inlining: the inlined call the callee's own code is in (an index
+    /// into the caller's inl) and where the callee's inlined calls start
+    /// there. -2: copying (instantiating), positions keep theirs.
+    node: i64,
+    node_base: i64,
+    /// Instantiating (crate::mir::mono): types are made concrete
+    /// (projections normalized, opaque types revealed) and the closures the
+    /// function makes are copied (by the original's id; the copies go to
+    /// state.made).
+    info: Option<Mut<Info>>,
+    inst: Option<&'a mut InstState>,
+}
+
+// Fills nf with f's body (its own positions and returns), types
+// substituted.
+fn copy_into(
+    info: Mut<Info>,
+    m: &ParamMap,
+    self_ty: Option<Ref<Type>>,
+    f: Mut<Func>,
+    mut nf: Mut<Func>,
+    state: &mut InstState,
+) {
+    nf.nargs = f.nargs;
+    nf.shim = f.shim;
+    nf.mono = true;
+    let mut ext = f.ext.clone();
+    nf.inl = f.inl.clone();
+    nf.arg_texts = f.arg_texts.clone();
+    for t in f.captures.iter() {
+        nf.captures
+            .push(subst_type(info.ctx, Some(info), m, self_ty, *t));
+    }
+    let mut cp = Copier {
+        ctx: info.ctx,
+        m: m.clone(),
+        self_ty,
+        ty_cache: HashMap::new(),
+        env: None,
+        base: 0,
+        block_base: 0,
+        pos: 0,
+        track: false,
+        callee: f,
+        caller_file: f.file,
+        ext: &mut ext,
+        node: -2,
+        node_base: 0,
+        info: Some(info),
+        inst: Some(state),
+    };
+    for l in f.locals.iter() {
+        nf.locals.push(alloc_mut(Local {
+            ty: cp.sty(l.ty),
+            name: l.name.clone(),
+            depth: l.depth,
+            mutable: l.mutable,
+        }));
+    }
+    for b in f.blocks.iter() {
+        let mut stmts = Vec::new();
+        for st in b.stmts.iter() {
+            stmts.push(visit::rewrite_stmt(&mut cp, st));
+        }
+        let term = match &b.term {
+            Term::Return => Term::Return,
+            t => cp.term(t, 0),
+        };
+        nf.add_block(stmts, term, b.depth);
+    }
+    // (Landing pads planned before: an async block's,
+    // crate::mir::coroutine.)
+    for u in f.unwinds.iter() {
+        let mut drops: Vec<UnwindDrop> = Vec::new();
+        for d in u.drops.iter() {
+            drops.push(UnwindDrop {
+                place: cp.place(&d.place),
+                flag: d.flag,
+                glue: None,
+            });
+        }
+        nf.unwinds.push(alloc_mut(Unwind {
+            block: u.block,
+            drops,
+        }));
+    }
+    nf.ext = ext;
+}
+
+impl<'a> Copier<'a> {
+    fn sty(&mut self, t: Ref<Type>) -> Ref<Type> {
+        if (self.m.len() == 0 && self.self_ty.is_none()) || concrete(t) {
+            return t;
+        }
+        if let Some(c) = self.ty_cache.get(&t.id) {
+            return *c;
+        }
+        let r = subst_type(self.ctx, self.info, &self.m, self.self_ty, t);
+        self.ty_cache.insert(t.id, r);
+        r
+    }
+
+    // A closure the function being instantiated makes: a copy, types
+    // substituted (shared by the copies of the closures nested in it).
+    fn closure_for(&mut self, cf: Mut<Func>) -> Mut<Func> {
+        let info = match self.info {
+            Some(info) => info,
+            None => return cf,
+        };
+        let mut nf = {
+            let state = match &mut self.inst {
+                Some(s) => &mut **s,
+                None => return cf,
+            };
+            if let Some(c) = state.copies.get(&cf.id) {
+                return *c;
+            }
+            // (Ownership semantics: a closure is an instance of its own, named
+            // by what its function's instance substitutes: two instances'
+            // copies are two functions.)
+            let mut name = cf.name.clone();
+            if self.m.len() > 0 {
+                let mut keys: Vec<u32> = self.m.keys().map(|k| *k).collect();
+                keys.sort();
+                let mut canon = crate::symbols::new_canon();
+                name.push('<');
+                let mut first = true;
+                for k in keys.iter() {
+                    if !first {
+                        name.push_str(", ");
+                    }
+                    first = false;
+                    name.push_str(canon.ty(self.m[k]).as_str());
+                }
+                name.push('>');
+            }
+            let mut nf = new_func(name, None, cf.owner, cf.file);
+            state.copies.insert(cf.id, nf);
+            nf.closure = true;
+            nf.closure_id = cf.closure_id;
+            if let Some((t, at, is_fn)) = cf.coroutine {
+                nf.coroutine = Some((
+                    subst_type(self.ctx, Some(info), &self.m, self.self_ty, t),
+                    at,
+                    is_fn,
+                ));
+            }
+            state.made.push(nf);
+            copy_into(info, &self.m, self.self_ty, cf, nf, state);
+            nf
+        };
+        if let Some(d) = cf.coroutine_drop {
+            nf.coroutine_drop = Some(self.closure_for(d));
+        }
+        if let Some(o) = cf.async_once {
+            nf.async_once = Some(self.closure_for(o));
+        }
+        nf
+    }
+
+    fn map_place(&self, p: &Place) -> Place {
+        let mut ps = Vec::new();
+        let mut local = p.local + self.base;
+        let mut i = 0;
+        if let Some(env) = &self.env {
+            if p.local == 1 {
+                // (devirt::known_calls checked that the environment is
+                // only used so.)
+                let e = &env[p.proj[1].field];
+                local = e.local;
+                for x in e.proj.iter() {
+                    ps.push(x.clone());
+                }
+                i = 2;
+            }
+        }
+        while i < p.proj.len() {
+            let mut y = p.proj[i].clone();
+            if y.kind == P_INDEX {
+                y.index = y.index + self.base;
+            }
+            ps.push(y);
+            i += 1;
+        }
+        Place { local, proj: ps }
+    }
+
+    fn cnst(&mut self, c: Ref<Const>) -> Ref<Const> {
+        if self.m.len() == 0 && self.self_ty.is_none() {
+            return c;
+        }
+        let mut n = cnst(
+            c.kind,
+            match c.ty {
+                Some(t) => Some(self.sty(t)),
+                None => None,
+            },
+        );
+        n.int = c.int;
+        n.float = c.float;
+        n.bytes = c.bytes.clone();
+        n.static_def = c.static_def;
+        n.param = match c.param {
+            Some(t) => Some(self.sty(t)),
+            None => None,
+        };
+        n.fn_ref = match c.fn_ref {
+            Some(r) => {
+                let mut args = Vec::new();
+                for a in r.args.iter() {
+                    args.push(self.sty(*a));
+                }
+                let st = match r.self_ty {
+                    Some(t) => Some(self.sty(t)),
+                    None => None,
+                };
+                Some(alloc(FnRef {
+                    def: r.def,
+                    args,
+                    self_ty: st,
+                    closure: match r.closure {
+                        Some(cf) => Some(self.closure_for(cf)),
+                        None => None,
+                    },
+                    ctor: r.ctor,
+                    inst: r.inst,
+                }))
+            }
+            None => None,
+        };
+        n.as_ref()
+    }
+
+    // A position of the callee in the caller: inlined, in the inlined
+    // call it is (docs/traceback.md).
+    fn at(&mut self, pos: Pos) -> Pos {
+        if self.track || pos <= 0 {
+            return self.pos;
+        }
+        let (f, p) = self.callee.file_pos(pos);
+        let f = match f {
+            Some(f) => f,
+            None => return self.pos,
+        };
+        let own = self.callee.inl_of(pos);
+        let node = if self.node == -2 {
+            own
+        } else if own < 0 {
+            self.node
+        } else {
+            self.node_base + own
+        };
+        if node < 0 {
+            if let Some(cf) = self.caller_file {
+                if cf.is_same(f) {
+                    return p;
+                }
+            }
+        }
+        let mut i = 0;
+        while i < self.ext.len() {
+            if self.ext[i].1 == p && self.ext[i].2 == node && self.ext[i].0.is_same(f) {
+                return EXT_POS + i as Pos;
+            }
+            i += 1;
+        }
+        self.ext.push((f, p, node));
+        EXT_POS + i as Pos
+    }
+
+    /// The callee's terminator t; Return goes to ret.
+    fn term(&mut self, t: &Term, ret: usize) -> Term {
+        if let Term::Return = t {
+            return Term::Goto(ret);
+        }
+        visit::rewrite_term(self, t)
+    }
+}
+
+impl<'a> visit::Rewriter for Copier<'a> {
+    fn place(&mut self, p: &Place) -> Place {
+        self.map_place(p)
+    }
+
+    fn operand(&mut self, o: &Operand) -> Operand {
+        if o.is_place() {
+            // (A move stays one: ownership semantics' landing pads read
+            // instances' moves.)
+            return o.with_place(self.map_place(o.place()));
+        }
+        const_op(self.cnst(o.constant()))
+    }
+
+    fn local(&mut self, l: usize) -> usize {
+        l + self.base
+    }
+
+    fn ty(&mut self, t: Ref<Type>) -> Ref<Type> {
+        self.sty(t)
+    }
+
+    fn pos(&mut self, p: Pos) -> Pos {
+        self.at(p)
+    }
+
+    fn block(&mut self, b: usize) -> usize {
+        b + self.block_base
+    }
+
+    fn closure(&mut self, f: Mut<Func>) -> Mut<Func> {
+        self.closure_for(f)
+    }
+}
+
+/// An instance of f (a generic function's body): a copy with m and Self
+/// substituted, its types concrete; the closures it makes are copied too
+/// (added to made).
+pub fn instantiate(
+    info: Mut<Info>,
+    f: Mut<Func>,
+    m: ParamMap,
+    self_ty: Option<Ref<Type>>,
+    made: &mut Vec<Mut<Func>>,
+) -> Mut<Func> {
+    let mut nf = new_func(f.name.clone(), f.def, f.owner, f.file);
+    nf.closure = f.closure;
+    instantiate_into(info, f, nf, &m, self_ty, made);
+    nf
+}
+
+/// Fills a pre-allocated instance shell nf from template f (safe to call in
+/// parallel across distinct nf shells under ctx.enter_threads()).
+pub fn instantiate_into(
+    info: Mut<Info>,
+    f: Mut<Func>,
+    nf: Mut<Func>,
+    m: &ParamMap,
+    self_ty: Option<Ref<Type>>,
+    made: &mut Vec<Mut<Func>>,
+) {
+    let mut state = InstState {
+        copies: HashMap::new(),
+        made: Vec::new(),
+    };
+    copy_into(info, m, self_ty, f, nf, &mut state);
+    made.extend(state.made);
+}
+
+/// Whether t has no type parameters, inference variables, projections or
+/// opaque types left.
+pub fn concrete(t: Ref<Type>) -> bool {
+    match t.kind {
+        types::K_INFER | types::K_PARAM | types::K_PROJ | types::K_OPAQUE | types::K_ERROR => false,
+        types::K_REF | types::K_PTR | types::K_SLICE => concrete(t.el()),
+        types::K_ARRAY => {
+            if !concrete(t.el()) {
+                return false;
+            }
+            match t.ret {
+                Some(l) => concrete(l),
+                None => true,
+            }
+        }
+        types::K_TUPLE => concrete_all(&t.elems),
+        types::K_CLOSURE => concrete(t.el()) && concrete_all(&t.args),
+        types::K_FN => {
+            if !concrete_all(&t.elems) {
+                return false;
+            }
+            match t.ret {
+                Some(r) => concrete(r),
+                None => true,
+            }
+        }
+        types::K_ADT => concrete_all(&t.args),
+        types::K_DYN => {
+            for b in t.bounds.iter() {
+                if !concrete_all(&b.args) {
+                    return false;
+                }
+                for bd in b.bindings.iter() {
+                    if !concrete_all(&bd.args) || !concrete(bd.ty) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+fn concrete_all(ts: &Vec<Ref<Type>>) -> bool {
+    for t in ts.iter() {
+        if !concrete(*t) {
+            return false;
+        }
+    }
+    true
+}
+
+// The function a call runs, its generic arguments and Self (a trait's
+// default method): a trait method on a concrete type is its impl's method
+// (v[i] is <Vec<T> as Index>::index) or the trait's default.
+fn callee_of(
+    mut info: Mut<Info>,
+    t: &Term,
+) -> Option<(Mut<Def>, Vec<Ref<Type>>, Option<Ref<Type>>)> {
+    let fn_op = match t {
+        Term::Call { fn_op, .. } => fn_op,
+        _ => return None,
+    };
+    if fn_op.is_place() {
+        return None;
+    }
+    let c = fn_op.constant();
+    if c.kind != C_FN {
+        return None;
+    }
+    let r = c.fn_ref.unwrap();
+    if r.closure.is_some() || r.ctor {
+        return None;
+    }
+    let d = r.def?;
+    let p = match d.parent {
+        Some(p) => p,
+        None => return Some((d, r.args.clone(), None)),
+    };
+    if p.kind != resolve::DEF_TRAIT {
+        return Some((d, r.args.clone(), None));
+    }
+    // (Inlined generic code has projections and opaque types of concrete
+    // types: <Skip<Iter<bool>> as Iterator>::Item.)
+    let norm_st = info.normalize(None, r.self_ty?);
+    let st = info.reveal_all(norm_st);
+    if !concrete(st) {
+        return None;
+    }
+    let mut args: Vec<Ref<Type>> = Vec::new();
+    for a in r.args.iter() {
+        let norm_a = info.normalize(None, *a);
+        let x = info.reveal_all(norm_a);
+        if !concrete(x) {
+            return None;
+        }
+        args.push(x);
+    }
+    let inst = info.resolve_method(d, st, &args)?;
+    if inst.is_virtual || inst.builtin.len() > 0 {
+        return None;
+    }
+    Some((inst.def, inst.args.clone(), inst.self_ty))
+}
+
+// The resolved callees of the calls ending each block of each function
+// (by function index and block), when they may be inlined: an instance
+// (crate::mir::mono) with nothing to substitute, or a definition's body with
+// the call's generic arguments.
+fn plan_calls(
+    info: Mut<Info>,
+    funcs: &Vec<Mut<Func>>,
+    by_def: &HashMap<u32, Mut<Func>>,
+    ok: &HashMap<u32, bool>,
+    only: Option<&Vec<bool>>,
+) -> HashMap<u64, (Mut<Func>, Vec<Ref<Type>>, Option<Ref<Type>>)> {
+    let mut out: HashMap<u64, (Mut<Func>, Vec<Ref<Type>>, Option<Ref<Type>>)> = HashMap::new();
+    let mut i = 0;
+    while i < funcs.len() {
+        if let Some(o) = only {
+            if !o[i] {
+                i += 1;
+                continue;
+            }
+        }
+        let f = funcs[i];
+        for bi in 0..f.blocks.len() {
+            let key = (i as u64) << 32 | bi as u64;
+            match instance_called(&f.blocks[bi].term) {
+                Some(g) => {
+                    if ok.contains_key(&g.id) {
+                        out.insert(key, (g, Vec::new(), None));
+                    }
+                }
+                None => {
+                    if let Some((d, args, st)) = callee_of(info, &f.blocks[bi].term) {
+                        if let Some(g) = by_def.get(&d.id) {
+                            if ok.contains_key(&g.id) {
+                                out.insert(key, (*g, args, st));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+// The instance a call runs (crate::mir::mono), if it is one.
+fn instance_called(t: &Term) -> Option<Mut<Func>> {
+    let fn_op = match t {
+        Term::Call { fn_op, .. } => fn_op,
+        _ => return None,
+    };
+    if fn_op.is_place() {
+        return None;
+    }
+    let c = fn_op.constant();
+    if c.kind != C_FN {
+        return None;
+    }
+    c.fn_ref.unwrap().inst
+}
+
+/// Inlines the small direct callees of every function in funcs, callees
+/// before their callers (as Go does): a callee is copied with its own
+/// callees already inlined. The functions of a level (whose callees are all
+/// on lower ones) are done on several threads, each making its new blocks
+/// and locals from the bodies as they were before the level; then they are
+/// installed. Within a cycle of calls the copies are of bodies not inlined
+/// into yet (so mutually recursive callees end).
+/// only: the callers to look at (all if none). Returns the callers that
+/// got code inlined (for another round: calls in that code may have become
+/// concrete).
+pub fn inline_program(
+    info: Mut<Info>,
+    funcs: &Vec<Mut<Func>>,
+    only: Option<&Vec<bool>>,
+) -> Vec<bool> {
+    let mut by_def: HashMap<u32, Mut<Func>> = HashMap::new();
+    let mut index: HashMap<u32, usize> = HashMap::new();
+    let mut ok: HashMap<u32, bool> = HashMap::new();
+    for i in 0..funcs.len() {
+        let f = funcs[i];
+        if let Some(d) = f.def {
+            // (Instances are called as such: FnRef::inst.)
+            if !f.mono {
+                by_def.insert(d.id, f);
+            }
+            index.insert(f.id, i);
+            if inlinable(info, f) {
+                ok.insert(f.id, true);
+            }
+        }
+    }
+    // The calls to inline, and the levels: a cycle of calls (a component)
+    // is one above the highest of the components it calls.
+    let calls = plan_calls(info, funcs, &by_def, &ok, only);
+    let mut changed: Vec<bool> = Vec::new();
+    changed.resize(funcs.len(), false);
+    for k in calls.keys() {
+        changed[(*k >> 32) as usize] = true;
+    }
+    let mut skip: Vec<bool> = Vec::new();
+    let mut deps: Vec<Vec<usize>> = Vec::new();
+    let mut fi = 0;
+    for f in funcs.iter() {
+        let caller = *f;
+        let mut ds: Vec<usize> = Vec::new();
+        // Runtime functions only get leaves.
+        let rt = func_in_runtime(caller, false);
+        skip.push(false);
+        for bi in 0..caller.blocks.len() {
+            if let Some((callee, _, _)) = calls.get(&((fi as u64) << 32 | bi as u64)) {
+                if callee.id != caller.id && (!rt || rt_inlinable(*callee)) {
+                    if let Some(j) = index.get(&callee.id) {
+                        ds.push(*j);
+                    }
+                }
+            }
+        }
+        deps.push(ds);
+        fi += 1;
+    }
+    let comps = crate::mir::cfg::components(&deps);
+    let mut comp_of: Vec<usize> = Vec::new();
+    let mut level: Vec<usize> = Vec::new();
+    for _ in funcs.iter() {
+        comp_of.push(0);
+    }
+    let mut ci = 0;
+    while ci < comps.len() {
+        for v in comps[ci].iter() {
+            comp_of[*v] = ci;
+        }
+        ci += 1;
+    }
+    let mut levels: Vec<Vec<usize>> = Vec::new();
+    // Components come callees first.
+    ci = 0;
+    while ci < comps.len() {
+        let mut h = 0;
+        for v in comps[ci].iter() {
+            for w in deps[*v].iter() {
+                if comp_of[*w] != ci && level[comp_of[*w]] + 1 > h {
+                    h = level[comp_of[*w]] + 1;
+                }
+            }
+        }
+        level.push(h);
+        while levels.len() <= h {
+            levels.push(Vec::new());
+        }
+        for v in comps[ci].iter() {
+            if !skip[*v] && deps[*v].len() > 0 {
+                levels[h].push(*v);
+            }
+        }
+        ci += 1;
+    }
+    let mut ctx = info.ctx;
+    ctx.enter_threads();
+    for lv in levels.iter() {
+        let mut outs: Vec<Option<Body>> = Vec::new();
+        for _ in lv.iter() {
+            outs.push(None);
+        }
+        // Whether each callee may still be copied, measured now: the
+        // levels below have inlined into it (docs/refactor.md D7; measured
+        // before that, a callee grown past the limit was copied whole: the
+        // compiler was 18% larger and took twice the CPU time to build).
+        let mut now: HashMap<u32, bool> = HashMap::new();
+        for c in lv.iter() {
+            let caller = funcs[*c];
+            for bi in 0..caller.blocks.len() {
+                if let Some((callee, _, _)) = calls.get(&((*c as u64) << 32 | bi as u64)) {
+                    if !now.contains_key(&callee.id) {
+                        // (Functions marked #[inline] keep their first
+                        // measure: iterator adapters, and the methods that
+                        // drive them, are meant to inline into each other a
+                        // level at a time; std marks them as Rust's does.)
+                        let hinted = match callee.def {
+                            Some(d) => inline_hint(d) || inline_always(d),
+                            None => false,
+                        };
+                        now.insert(callee.id, hinted || inlinable(info, *callee));
+                    }
+                }
+            }
+        }
+        crate::util::par_for(lv.len(), 16, |k| {
+            let caller = funcs[lv[k]];
+            let rt = func_in_runtime(caller, false);
+            let mut body = Body {
+                blocks: caller.blocks.clone(),
+                locals: caller.locals.clone(),
+                ext: caller.ext.clone(),
+                inl: caller.inl.clone(),
+                arg_texts: caller.arg_texts.clone(),
+            };
+            let n = body.blocks.len();
+            for bi in 0..n {
+                if let Some((callee, args, st)) = calls.get(&((lv[k] as u64) << 32 | bi as u64)) {
+                    if callee.id != caller.id && now[&callee.id] && (!rt || rt_inlinable(*callee)) {
+                        inline_call(info, &mut body, bi, caller, *callee, args, *st, None);
+                    }
+                }
+            }
+            outs[k] = Some(body);
+        });
+        for k in 0..lv.len() {
+            let b = outs[k].take().unwrap();
+            let mut f = funcs[lv[k]];
+            f.blocks = b.blocks;
+            f.locals = b.locals;
+            f.ext = b.ext;
+            f.inl = b.inl;
+            f.arg_texts = b.arg_texts;
+        }
+    }
+    ctx.leave_threads();
+    changed
+}
+
+// Whether a closure's body may be copied into a function calling it
+// (devirt): as small as an #[inline] function's, no closures.
+pub(crate) fn closure_inlinable(cf: Mut<Func>) -> bool {
+    if cf.blocks.len() > HINT_BLOCKS || size(cf) > HINT_SIZE {
+        return false;
+    }
+    for b in cf.blocks.iter() {
+        for s in b.stmts.iter() {
+            if let Stmt::Assign { rv, .. } = s {
+                if let Rvalue::Aggregate { closure, .. } = rv {
+                    if closure.is_some() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Inlines the calls through closure values whose closure each function
+/// knows (crate::mir::devirt): the closures that inlining brought to where
+/// they are called (Iterator::filter's predicate in count's loop). only:
+/// the functions to look at (all if none). Returns those changed.
+pub fn inline_closures(
+    info: Mut<Info>,
+    funcs: &Vec<Mut<Func>>,
+    only: Option<&Vec<bool>>,
+) -> Vec<bool> {
+    let mut outs: Vec<Option<Body>> = Vec::new();
+    let mut changed: Vec<bool> = Vec::new();
+    for _ in funcs.iter() {
+        outs.push(None);
+        changed.push(false);
+    }
+    let mut ctx = info.ctx;
+    ctx.enter_threads();
+    crate::util::par_for(funcs.len(), 16, |i| {
+        if let Some(o) = only {
+            if !o[i] {
+                return;
+            }
+        }
+        let caller = funcs[i];
+        // The runtime relies on its frames (code of no owner: assumed the
+        // runtime's).
+        let rt = func_in_runtime(caller, true);
+        if rt {
+            return;
+        }
+        let ks = crate::mir::devirt::known_calls(caller, closure_inlinable);
+        if ks.len() == 0 {
+            return;
+        }
+        let mut body = Body {
+            blocks: caller.blocks.clone(),
+            locals: caller.locals.clone(),
+            ext: caller.ext.clone(),
+            inl: caller.inl.clone(),
+            arg_texts: caller.arg_texts.clone(),
+        };
+        let none: Vec<Ref<Type>> = Vec::new();
+        for k in ks.iter() {
+            inline_call(
+                info,
+                &mut body,
+                k.block,
+                caller,
+                k.closure,
+                &none,
+                None,
+                Some(k.env.clone()),
+            );
+        }
+        outs[i] = Some(body);
+    });
+    ctx.leave_threads();
+    for i in 0..funcs.len() {
+        if let Some(b) = outs[i].take() {
+            let mut f = funcs[i];
+            f.blocks = b.blocks;
+            f.locals = b.locals;
+            f.ext = b.ext;
+            f.inl = b.inl;
+            f.arg_texts = b.arg_texts;
+            changed[i] = true;
+        }
+    }
+    changed
+}
+
+// A caller's blocks and locals while calls are inlined (the function
+// itself is left as it is: others copy it meanwhile).
+struct Body {
+    blocks: Vec<Mut<Block>>,
+    locals: Vec<Mut<Local>>,
+    ext: Vec<(Ref<File>, Pos, i64)>,
+    inl: Vec<InlCall>,
+    arg_texts: Vec<(Ref<File>, Pos, String)>,
+}
+
+/// Replaces the call ending block bi of the body with a copy of callee.
+fn inline_call(
+    mut info: Mut<Info>,
+    body: &mut Body,
+    bi: usize,
+    caller: Mut<Func>,
+    callee: Mut<Func>,
+    targs: &Vec<Ref<Type>>,
+    self_ty: Option<Ref<Type>>,
+    env: Option<Vec<Place>>,
+) {
+    let call = body.blocks[bi];
+    let (args, dest, target, pos) = match &call.term {
+        Term::Call {
+            args,
+            dest,
+            target,
+            pos,
+            ..
+        } => (args.clone(), dest.clone(), *target, *pos),
+        _ => return,
+    };
+    // The callee's calls to #[caller_args] functions keep their argument
+    // source (their positions stay theirs).
+    for t in callee.arg_texts.iter() {
+        body.arg_texts.push(t.clone());
+    }
+    let mut m: ParamMap = HashMap::new();
+    let mut track = false;
+    if let Some(d) = callee.def {
+        let all = info.generics_of(d).all();
+        let mut i = 0;
+        while i < all.len() && i < targs.len() {
+            m.insert(all[i].def.id, targs[i]);
+            i += 1;
+        }
+        track = is_track_caller(d);
+    }
+    // The call's node in the caller's inline tree (docs/traceback.md),
+    // in the inlined call the call itself is in; the callee's own inlined
+    // calls follow it.
+    let call_node = if pos >= EXT_POS && ((pos - EXT_POS) as usize) < body.ext.len() {
+        body.ext[(pos - EXT_POS) as usize].2
+    } else {
+        -1
+    };
+    let node = body.inl.len() as i64;
+    if !track {
+        body.inl.push(InlCall {
+            name: callee.name.clone(),
+            parent: call_node,
+            pos,
+        });
+    }
+    let mut cp = Copier {
+        ctx: info.ctx,
+        m,
+        self_ty,
+        ty_cache: HashMap::new(),
+        env,
+        base: body.locals.len(),
+        block_base: body.blocks.len(),
+        pos,
+        track,
+        callee,
+        caller_file: caller.file,
+        ext: &mut body.ext,
+        node: if track { call_node } else { node },
+        node_base: node + 1,
+        info: None,
+        inst: None,
+    };
+    // (Their positions are the caller's now: where each call is.)
+    if !track {
+        for c in callee.inl.iter() {
+            let parent = if c.parent < 0 {
+                node
+            } else {
+                node + 1 + c.parent
+            };
+            let at = cp.at(c.pos);
+            body.inl.push(InlCall {
+                name: c.name.clone(),
+                parent,
+                pos: at,
+            });
+        }
+    }
+    for l in callee.locals.iter() {
+        body.locals.push(alloc_mut(Local {
+            ty: cp.sty(l.ty),
+            name: l.name.clone(),
+            // (Within the call: as deep as the call is, and its own loops.)
+            depth: call.depth + l.depth,
+            mutable: l.mutable,
+        }));
+    }
+    // The continuation: the callee's result goes to dest.
+    let ret_blk = body.blocks.len() + callee.blocks.len();
+    for b in callee.blocks.iter() {
+        let mut stmts = Vec::new();
+        for s in b.stmts.iter() {
+            stmts.push(visit::rewrite_stmt(&mut cp, s));
+        }
+        body.blocks.push(alloc_mut(Block {
+            stmts,
+            term: cp.term(&b.term, ret_blk),
+            depth: call.depth + b.depth,
+        }));
+    }
+    let mut rstmts = Vec::new();
+    rstmts.push(Stmt::Assign {
+        place: dest,
+        rv: Rvalue::Use(copy(local_place(cp.base))),
+    });
+    let rterm = if target < 0 {
+        Term::Unreachable
+    } else {
+        Term::Goto(target as usize)
+    };
+    body.blocks.push(alloc_mut(Block {
+        stmts: rstmts,
+        term: rterm,
+        depth: call.depth,
+    }));
+    // The call becomes the argument moves and a jump to the callee's entry
+    // (a new block: the old one may be read as a callee's).
+    let mut stmts = call.stmts.clone();
+    let first = if callee.closure { 2 } else { 1 };
+    // The callee's result and parameters start their lives here, in every
+    // call (escape analysis and boxing see them so).
+    let mut l = 0;
+    while l <= callee.nargs && l < callee.locals.len() {
+        stmts.push(Stmt::StorageLive(cp.base + l));
+        l += 1;
+    }
+    for k in 0..args.len() {
+        stmts.push(Stmt::Assign {
+            place: local_place(cp.base + first + k),
+            rv: Rvalue::Use(args[k].clone()),
+        });
+    }
+    body.blocks[bi] = alloc_mut(Block {
+        stmts,
+        term: Term::Goto(cp.block_base),
+        depth: call.depth,
+    });
+}

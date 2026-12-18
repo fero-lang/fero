@@ -1,0 +1,419 @@
+//! Scalar replacement of aggregates (as Go's decompose, at the MIR level):
+//! a struct or tuple local whose address is never taken and that no call
+//! writes whole becomes one local per field. r.f... is f's local; a whole
+//! assignment writes each field's; a use of the whole value reassembles it
+//! in a temporary. Repeated, nested aggregates (an iterator adapter holding
+//! another) come apart into scalars, which the SSA construction keeps in
+//! registers.
+
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    mir::{visit::Rewriter, *},
+    types::{
+        self, Type,
+        collect::Info,
+        lower::{param_map, subst},
+    },
+};
+
+// The field types of a struct or tuple type, none for others.
+fn fields(info: Mut<Info>, t: Ref<Type>) -> Option<Vec<Ref<Type>>> {
+    if t.kind == types::K_TUPLE {
+        if t.elems.len() == 0 {
+            return None;
+        }
+        return Some(t.elems.clone());
+    }
+    if t.kind != types::K_ADT {
+        return None;
+    }
+    let ai = match info.get_adt(t.d()) {
+        Some(a) => a,
+        None => return None,
+    };
+    if ai.is_enum || ai.fields.len() == 0 {
+        return None;
+    }
+    let sub = param_map(Some(ai.generics), &t.args);
+    let mut out: Vec<Ref<Type>> = Vec::new();
+    for f in ai.fields.iter() {
+        // (Not normalized: generic code's projections are resolved when it
+        // is instantiated.)
+        out.push(subst(info.ctx, f.ty, &sub, None));
+    }
+    Some(out)
+}
+
+// Whether a place reaches through a pointer (so not into the local itself).
+fn through_ptr(p: &Place) -> bool {
+    !p.is_own_storage()
+}
+
+struct Split {
+    // By local: its fields' locals (empty: not split).
+    fl: Vec<Vec<usize>>,
+    kinds: Vec<AggKind>,
+}
+
+impl Split {
+    fn place(&self, p: &Place) -> Place {
+        if self.fl[p.local].len() > 0 && p.proj.len() > 0 && p.proj[0].kind == P_FIELD {
+            return Place {
+                local: self.fl[p.local][p.proj[0].field],
+                proj: p.proj[1..].to_vec(),
+            };
+        }
+        p.clone()
+    }
+
+    // An operand; a split local used whole is reassembled first.
+    fn op(&self, mut f: Mut<Func>, o: &Operand, pre: &mut Vec<Stmt>) -> Operand {
+        if !o.is_place() {
+            return o.clone();
+        }
+        let p = o.place();
+        if self.fl[p.local].len() > 0 && p.proj.len() == 0 {
+            let t = f.locals[p.local].ty;
+            let dp = f.locals[p.local].depth;
+            let tmp = f.add_local(t, "", dp);
+            let mut ops: Vec<Operand> = Vec::new();
+            for x in self.fl[p.local].iter() {
+                ops.push(copy(local_place(*x)));
+            }
+            pre.push(Stmt::Assign {
+                place: local_place(tmp),
+                rv: aggregate(self.kinds[p.local], t, 0, ops),
+            });
+            return copy(local_place(tmp));
+        }
+        copy(self.place(p))
+    }
+}
+
+// The rewriting of one statement or terminator: what reassembles split
+// locals used whole goes to pre, before it.
+struct SplitRw<'a> {
+    sp: &'a Split,
+    f: Mut<Func>,
+    pre: Vec<Stmt>,
+}
+
+impl<'a> visit::Rewriter for SplitRw<'a> {
+    fn place(&mut self, p: &Place) -> Place {
+        self.sp.place(p)
+    }
+
+    fn operand(&mut self, o: &Operand) -> Operand {
+        self.sp.op(self.f, o, &mut self.pre)
+    }
+}
+
+// An operand: a split candidate used whole keeps whole unless it flows
+// into one (into: the split candidate assigned, else -1).
+fn whole_use(cand: &mut Vec<bool>, flows: &mut Vec<(usize, usize)>, o: &Operand, into: i64) {
+    if !o.is_place() || o.place().proj.len() != 0 || !cand[o.place().local] {
+        return;
+    }
+    if into < 0 {
+        cand[o.place().local] = false;
+    } else {
+        flows.push((into as usize, o.place().local));
+    }
+}
+
+/// Splits f's aggregate locals (rounds until none is left); whether any was.
+pub fn split(info: Mut<Info>, f: Mut<Func>) -> bool {
+    split_some(info, f, false)
+}
+
+/// Splits only the aggregates holding a closure's own value (an iterator
+/// adapter with its closure): before escape analysis, which does not tell
+/// fields apart, so a closure kept with a pointer to the caller's memory
+/// would make what it captures escape (docs/refactor.md D5).
+pub fn split_closure_holders(info: Mut<Info>, f: Mut<Func>) -> bool {
+    split_some(info, f, true)
+}
+
+fn split_some(info: Mut<Info>, f: Mut<Func>, closures: bool) -> bool {
+    let mut any = false;
+    let mut round = 0;
+    while round < 6 && split_round(info, f, closures) {
+        any = true;
+        round += 1;
+    }
+    any
+}
+
+// Whether t is or holds (in its fields, recursively) a closure's own type.
+fn holds_closure(info: Mut<Info>, t: Ref<Type>, depth: usize) -> bool {
+    if t.kind == types::K_CLOSURE {
+        return true;
+    }
+    if depth > 4 {
+        return false;
+    }
+    match fields(info, t) {
+        Some(fs) => {
+            for x in fs.iter() {
+                if holds_closure(info, *x, depth + 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+fn split_round(info: Mut<Info>, mut f: Mut<Func>, closures: bool) -> bool {
+    let n = f.locals.len();
+    let mut ftys: Vec<Option<Vec<Ref<Type>>>> = Vec::new();
+    let mut cand: Vec<bool> = Vec::new();
+    let mut l = 0;
+    while l < n {
+        let lc = f.locals[l];
+        let ft = if l == 0 || l <= f.nargs {
+            None
+        } else if closures && !holds_closure(info, lc.ty, 0) {
+            None
+        } else {
+            fields(info, lc.ty)
+        };
+        cand.push(ft.is_some());
+        ftys.push(ft);
+        l += 1;
+    }
+    // What keeps a local whole: its address, a whole write other than an
+    // aggregate, a copy or zero, a call's result.
+    for b in f.blocks.iter() {
+        for s in b.stmts.iter() {
+            match s {
+                Stmt::Assign { place, rv } => {
+                    if cand[place.local] && place.proj.len() == 0 {
+                        let ok = match rv {
+                            Rvalue::Aggregate {
+                                kind,
+                                variant,
+                                closure,
+                                ..
+                            } => {
+                                (*kind == AGG_ADT || *kind == AGG_TUPLE)
+                                    && *variant == 0
+                                    && closure.is_none()
+                            }
+                            Rvalue::Use(x) => x.is_place() || x.constant().kind == C_ZERO,
+                            _ => false,
+                        };
+                        if !ok {
+                            cand[place.local] = false;
+                        }
+                    }
+                    match rv {
+                        Rvalue::Ref { place: p, .. } => {
+                            if !through_ptr(p) {
+                                cand[p.local] = false;
+                            }
+                        }
+                        Rvalue::Discr(p) | Rvalue::Len(p) => {
+                            if p.proj.len() == 0 {
+                                cand[p.local] = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Stmt::SetDiscr { place, .. } => {
+                    if place.proj.len() == 0 {
+                        cand[place.local] = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Term::Call { dest, .. } = &b.term {
+            if dest.proj.len() == 0 {
+                cand[dest.local] = false;
+            }
+        }
+    }
+    // A whole value must not need reassembling: used whole only as the
+    // source of a whole copy, or a field of a whole aggregate, into another
+    // split local (flows: (into, from)).
+    let mut flows: Vec<(usize, usize)> = Vec::new();
+    for b in f.blocks.iter() {
+        for s in b.stmts.iter() {
+            match s {
+                Stmt::Assign { place, rv } => {
+                    let into = if place.proj.len() == 0 && cand[place.local] {
+                        place.local as i64
+                    } else {
+                        -1
+                    };
+                    match rv {
+                        Rvalue::Use(x) => whole_use(&mut cand, &mut flows, x, into),
+                        Rvalue::Aggregate { ops, .. } => {
+                            for o in ops.iter() {
+                                whole_use(&mut cand, &mut flows, o, into);
+                            }
+                        }
+                        Rvalue::Bin { x, y, .. } => {
+                            whole_use(&mut cand, &mut flows, x, -1);
+                            whole_use(&mut cand, &mut flows, y, -1);
+                        }
+                        Rvalue::Un { x, .. }
+                        | Rvalue::Cast { x, .. }
+                        | Rvalue::Unsize { x, .. }
+                        | Rvalue::MakeDyn { x, .. } => whole_use(&mut cand, &mut flows, x, -1),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &b.term {
+            Term::Call { fn_op, args, .. } => {
+                whole_use(&mut cand, &mut flows, fn_op, -1);
+                for o in args.iter() {
+                    whole_use(&mut cand, &mut flows, o, -1);
+                }
+            }
+            Term::Switch { x, .. } => whole_use(&mut cand, &mut flows, x, -1),
+            Term::Assert { cond, bounds, .. } => {
+                whole_use(&mut cand, &mut flows, cond, -1);
+                if let Some((len, index)) = bounds {
+                    whole_use(&mut cand, &mut flows, len, -1);
+                    whole_use(&mut cand, &mut flows, index, -1);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut again = true;
+    while again {
+        again = false;
+        for fl in flows.iter() {
+            let (into, from) = *fl;
+            if !cand[into] && cand[from] {
+                cand[from] = false;
+                again = true;
+            }
+        }
+    }
+    let mut sp = Split {
+        fl: Vec::new(),
+        kinds: Vec::new(),
+    };
+    let mut changed = false;
+    l = 0;
+    while l < n {
+        let mut v: Vec<usize> = Vec::new();
+        let mut kind = AGG_ADT;
+        if cand[l] {
+            let t = f.locals[l].ty;
+            if t.kind == types::K_TUPLE {
+                kind = AGG_TUPLE;
+            }
+            let name = f.locals[l].name.clone();
+            let dl = f.locals[l].depth;
+            let mut i = 0;
+            for ft in ftys[l].as_ref().unwrap().iter() {
+                v.push(f.locals.len());
+                f.locals.push(alloc_mut(Local {
+                    ty: *ft,
+                    name: if name.len() > 0 {
+                        format!("{}.{}", name, i)
+                    } else {
+                        String::new()
+                    },
+                    depth: dl,
+                    mutable: true,
+                }));
+                i += 1;
+            }
+            changed = true;
+        }
+        sp.fl.push(v);
+        sp.kinds.push(kind);
+        l += 1;
+    }
+    if !changed {
+        return false;
+    }
+    while sp.fl.len() < f.locals.len() {
+        sp.fl.push(Vec::new());
+        sp.kinds.push(AGG_ADT);
+    }
+    let mut bi = 0;
+    while bi < f.blocks.len() {
+        let mut b = f.blocks[bi];
+        bi += 1;
+        let mut out: Vec<Stmt> = Vec::new();
+        for s in b.stmts.iter() {
+            let mut rw = SplitRw {
+                sp: &sp,
+                f,
+                pre: Vec::new(),
+            };
+            match s {
+                Stmt::Assign { place, rv } => {
+                    if sp.fl[place.local].len() > 0 && place.proj.len() == 0 {
+                        // A whole write: each field's.
+                        let fs = sp.fl[place.local].clone();
+                        let ftv = ftys[place.local].as_ref().unwrap();
+                        for i in 0..fs.len() {
+                            let r = match rv {
+                                Rvalue::Aggregate { ops, .. } => {
+                                    Rvalue::Use(sp.op(f, &ops[i], &mut rw.pre))
+                                }
+                                Rvalue::Use(x) => {
+                                    if x.is_place() {
+                                        Rvalue::Use(copy(sp.place(&x.place().field(i))))
+                                    } else {
+                                        Rvalue::Use(const_op(cnst(C_ZERO, Some(ftv[i])).as_ref()))
+                                    }
+                                }
+                                _ => Rvalue::Use(const_op(cnst(C_ZERO, Some(ftv[i])).as_ref())),
+                            };
+                            rw.pre.push(Stmt::Assign {
+                                place: local_place(fs[i]),
+                                rv: r,
+                            });
+                        }
+                    } else {
+                        let ns = visit::rewrite_stmt(&mut rw, s);
+                        rw.pre.push(ns);
+                    }
+                }
+                Stmt::StorageLive(x) => {
+                    if sp.fl[*x].len() > 0 {
+                        for y in sp.fl[*x].iter() {
+                            rw.pre.push(Stmt::StorageLive(*y));
+                        }
+                    } else {
+                        rw.pre.push(Stmt::StorageLive(*x));
+                    }
+                }
+                _ => {
+                    let ns = visit::rewrite_stmt(&mut rw, s);
+                    rw.pre.push(ns);
+                }
+            }
+            for p in rw.pre.iter() {
+                out.push(p.clone());
+            }
+        }
+        // The terminator's operands (reassembled before it).
+        let mut rw = SplitRw {
+            sp: &sp,
+            f,
+            pre: Vec::new(),
+        };
+        let t = visit::rewrite_term(&mut rw, &b.term);
+        for p in rw.pre.iter() {
+            out.push(p.clone());
+        }
+        b.stmts = out;
+        b.term = t;
+    }
+    true
+}

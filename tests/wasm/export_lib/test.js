@@ -1,5 +1,5 @@
-// Calls the exports of the module navi build made of this library
-// (tools/wasm_test.sh runs it with navi wasm-page): results, conversions
+// Calls the exports of the module fero build made of this library
+// (tools/wasm_test.sh runs it with fero wasm-page): results, conversions
 // and errors. Its output goes to __out, its status to __exit.
 import init, * as m from "./export_lib.js";
 
@@ -27,7 +27,7 @@ try {
   await init();
   await init();
   eq(m.started(), 42, "the start function ran");
-  eq(m.greet("navi"), "hello, navi", "greet");
+  eq(m.greet("fero"), "hello, fero", "greet");
   eq(m.add(2, 0.5), 2.5, "add");
   eq(m.sum([1, 2, 3.5]), 6.5, "sum");
   eq(m.sum(new Float64Array([1, 2])), 3, "sum of a typed array");

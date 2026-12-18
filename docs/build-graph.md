@@ -1,104 +1,84 @@
-# 构建图：一个进程统筹，每个 crate 一个编译子进程（设计）
+# Build Graph: Single Coordinator, Per-Crate Child Processes (Design)
 
-## 问题
+## Problem Statement
 
-- `navi test a.navi b.navi ...` 给每个路径起一个子进程 `navi test <路径>`，由它自己编依赖、编测试程序、运行。依赖没人统筹：std（或某个目标平台的 std）不在缓存里时，同时跑的几个子进程各编一份。CI 上原生的 std 自举时已进缓存，撞上的是 `tests/run/link_section.navi`：它的几个用例同时编 js-wasm32 的程序，wasm 的 std 被编了三份，这个文件要 18～25 秒。本机清掉缓存后跑 `tools/test.sh`，并行的子进程都各编一份 std。
-- `navi build` 在一个进程里做，不会重复编，但缓存里没有的依赖 crate 是按依赖顺序一个接一个编的（`driver::code_split`），互不依赖的也不并行。依赖多的项目第一次编会慢。
-- 一个项目的 `navi test`（单元测试、`tests/` 下的每个文件、文档测试）在一个子进程里依次编、依次跑。
+Before introducing a build graph:
 
-## Go 的做法
+- `fero test a.fr b.fr ...` spawned an independent `fero test <path>` child process per path, each compiling its own dependencies, building its test binary, and running it. Without cross-process coordination, whenever `std` (or a cross-target `std`) was missing from the cache, concurrent child processes each compiled `std` redundantly. On CI, native `std` was pre-warmed during bootstrap, but `tests/run/link_section.fr` built several `js-wasm32` programs in parallel, compiling wasm `std` three times and taking 18–25 seconds. Locally, running `tools/test.sh` on a cold cache caused every parallel test process to compile its own copy of `std`.
+- `fero build` ran in a single process so it did not duplicate work, but missing dependency crates were compiled sequentially in topological order, leaving independent crates unparallelized on cold builds.
+- `fero test` for a package compiled and ran unit tests, `tests/*.fr` integration tests, and doc tests sequentially inside one process.
 
-`go build`、`go test` 都是 go 命令一个进程统筹：
+## Inspiration from Go's Action Graph
 
-- 先把要做的事排成一张图（action graph）：编每个包、链接每个程序、运行每个测试。同一个包只出现一次。
-- 最多同时做 `-p` 件（默认 GOMAXPROCS，即 CPU 数）。一个包编完，依赖它的才开始；互不依赖的并行。
-- 每个包的编译是一个 `compile` 子进程，读依赖的导出数据；链接是 `link` 子进程；测试程序也是子进程。
-- `compile` 的后端并行度（`-c`）：`-p 1` 时用满 GOMAXPROCS，否则最多 4。
-- 两个 go 命令同时跑时互不协调，缓存只保证写入是原子的。
+`go build` and `go test` coordinate work from a single driver process:
 
-## 设计
+- Build an action graph up front (compile each package, link each binary, run each test), deduplicating packages across targets.
+- Execute up to `-p` actions concurrently (defaulting to the CPU count), launching an action as soon as its dependencies finish and running independent packages in parallel.
+- Run each package compilation in a dedicated child process reading dependency export data; run linking and tests as child processes as well.
+- Leave independent invocations uncoordinated at the driver level while ensuring atomic cache writes.
 
-### 图
+## Design
 
-`navi build`、`navi run`、`navi test`、`navi bench` 都先建图再执行：
+### Graph Structure
 
-- **编 crate**：程序依赖的每个 crate（std、path 依赖、git 依赖），按缓存键（`libcache::key`，读 crate 之前就能算出，见 docs/crates.md）去重。缓存里已有的不进图。不同目标平台的同一个 crate 键不同，是不同的节点。
-- **编程序**：一个程序（`main` 的二进制、测试程序、文档测试程序、js-wasm32 的库），依赖它用到的各个"编 crate"。
-- **运行**（只有 test、bench、run）：依赖它的"编程序"。
+`fero build`, `fero run`, `fero test`, and `fero bench` construct a dependency graph before executing:
 
-建图只需要各个单元的 crate 列表和缓存键（现在的 `units` 和 `split_prepare` 已经算出这些），不用读源码。
+- **Compile crate**: Every dependency crate (`std`, path dependencies, git dependencies), deduplicated by its cache key (`libcache::key`, computable before reading source files; see `docs/crates.md`). Crates already present in the cache are omitted. The same crate for different targets has distinct cache keys and therefore distinct nodes.
+- **Build binary / library**: A final build unit (`main` executable, test binary, doc-test binary, or `js-wasm32` library) depending on its crate-compilation nodes.
+- **Run** (`test`, `bench`, `run` only): Depends on its corresponding build node.
 
-### 执行
+Graph construction only needs the crate list and cache keys for each unit (`driver::split_keys`), without parsing source files.
 
-- 同时做的事最多 `-j N` 件，编 crate、编程序、运行都算。`-j` 的默认值是编译器自己能用的并行数，即 `NAVI_MAXPROCS`（没设时是 CPU 数），同 Go 的 `-p` 默认是 GOMAXPROCS。`navi test` 已有 `-j`（现在的默认值特意不看 `NAVI_MAXPROCS`，见下），`navi build`、`navi run` 加上同一个参数（同 Go 的 `-p` 在 build 和 test 都有）。
-- 一个节点的依赖都完成了才开始，就绪的节点按建图的顺序先到先做（输出的顺序和现在一样，按路径的顺序打印）。
-- 一个节点失败，依赖它的节点不做，报"依赖失败"；其余的照常做完（同 Go）。
+### Execution
 
-### 子进程
+- Up to `-j N` actions run concurrently across crate compilations, binary builds, and test executions. `-j` defaults to `std::thread::available_parallelism()` and is supported uniformly by `fero build`, `fero run`, `fero test`, and `fero bench`.
+- A node becomes runnable once all of its dependencies succeed. Ready nodes are dispatched in graph order, and output is buffered and printed in deterministic input-path order.
+- If a crate compilation node fails, dependent nodes do not proceed via the graph; instead, the coordinator falls back to compiling that crate from source in-process so error formatting and ordering remain identical to single-process builds. Independent nodes continue normally.
 
-- **编 crate**：新的内部命令 `navi compile-crate <specs>`。specs 文件的格式同 `navi macro-build`（每行一个 crate：名字、fs_root、root、dir、依赖；最后一行是要编的），另加目标平台和影响代码生成的开关。子进程从导出数据读依赖（都已在缓存里），只编这一个 crate，存进缓存（`.lib`、`.navih`），出错时报错退出。和 `macro-build` 一样，用子进程是因为编译器有全局状态（目标平台、`SPLIT_KEYS`、读进来的导出数据等），一个进程同一时间只能编一个。
-- **编程序**：`navi build` 只有一个程序时，在统筹的进程里直接编（依赖都已在缓存，和现在热缓存时一样），不多起进程。多个程序时（工作区、`navi test` 的多个路径和测试程序），每个程序一个子进程。
-- **运行**：测试程序照现在的样子运行（`--timeout`、输出捕获、超时杀掉）。
+### Child Processes
 
-### 线程数
+- **Compile crate**: Internal subcommand `fero compile-crate <specs>`. The specs file lists one crate per line (name, `fs_root`, root file, directory, dependencies, with the target crate last) plus target platform, `--var`, package metadata, and source-path display state (`util::display_state`). The child process reads already-cached dependencies from `.feroh`, compiles only the target crate, writes `<key>.lib` and `<key>.feroh` atomically into the cache, and exits. Child processes are used because the compiler maintains per-build global state (target configuration, preloaded export data, cache keys).
+- **Build program**: When `fero build` has a single target, it compiles directly in the coordinator process (all dependencies are already cached), avoiding extra process spawn overhead. For multi-target builds (workspaces, packages with multiple binaries, or `fero test` across multiple paths/targets), each unit runs in its own child process (`fero build <path> --part K` or `fero test <path> --part N`).
+- **Run**: Test binaries execute with existing `--timeout`, output capture, and timeout termination behavior.
 
-两个数：
+### Concurrency Budget and Jobserver
 
-- `NAVI_MAXPROCS` 不是编译器的参数，是每个 navi 程序的运行时都读的环境变量（同 GOMAXPROCS），编译器也是 navi 程序。它决定 `-j` 的默认值和统筹的进程自己的线程数（记作 P，没设时是 CPU 数）。
-- `-j` 是编译器的参数，决定同时做几件事（写了就以它为准）。
-- 编译子进程的线程数（编译器内部按函数并行，通过子进程的 `NAVI_MAXPROCS` 传下去）：开始时同时编的有 k 个（已在编的加上可以开始的，不超过 `-j`），就分到 P / k（至少 1）；`-j 1` 或只有它一个时是 P。和 Go 的 `compile -c`（最多 4）不同：实测 std 冷编译时总是单独先编，限成 4 个线程，hello world 的冷编译从 1.5 秒变成 2.4 秒（10 个 CPU）。
-- `navi test` 默认值不看 `NAVI_MAXPROCS` 的特例去掉：当初是因为 4 个 CPU 上 `NAVI_MAXPROCS=16` 起了 16 个各 16 线程的进程；现在同时编 16 个时各分到 1 个。
-- 测试程序：编译器不替它定线程数。它的运行时照常读 `NAVI_MAXPROCS`（继承自环境），`--test-threads` 原样传给它。
+Fero uses a global cross-process jobserver (`compiler/src/jobserver.fr`, compatible with GNU Make and Cargo via `CARGO_MAKEFLAGS` / `MAKEFLAGS` / `MFLAGS`) so a single `-j N` budget governs **both** concurrent child `fero` processes (`compile-crate`, parallel `fero test`, multi-target `fero build`, build scripts, proc-macro builds) **and** intra-process worker threads (parsing, body type-checking, MIR lowering, parallel codegen, Mach-O signing):
 
-10 个 CPU 时：
+- Every running process/thread owns 1 implicit token and can always make progress without blocking on the pool.
+- Acquiring extra tokens is strictly non-blocking (`try_acquire`), so arbitrary nesting (`fero test` -> `compile-crate` -> build script -> parallel worker pool) can never deadlock.
+- When only one compilation is active (for example, cold-compiling `std` before anything else can proceed), it can utilize the full `-j` worker budget; when multiple crates compile concurrently, they share the pool dynamically without oversubscribing CPUs.
+- Test binaries themselves are not constrained by the compiler's internal worker pool; `--test-threads` is forwarded directly to the test harness.
 
-| 设置 | 同时几件 | 编译子进程的线程 | 测试程序的线程 |
-|---|---|---|---|
-| 都不设 | 10 | 10 / 同时编的个数 | 10 |
-| `-j 2` | 2 | 10 / 同时编的个数（1 或 2） | 10 |
-| `NAVI_MAXPROCS=2` | 2 | 2 / 同时编的个数 | 2 |
-| `NAVI_MAXPROCS=2 -j 8` | 8 | 2 / 同时编的个数（至少 1） | 2 |
-| `NAVI_MAXPROCS=16 -j 1` | 1 | 16 | 16 |
+### Multi-Target `fero build`
 
-### 多个目标的 navi build
+Running `fero build` in a workspace root (or a package with multiple binaries) follows the same graph pattern as `fero test`: compile all missing dependency crates once via the build graph, then spawn up to `-j` child processes (`fero build <path> --part K`) for the target binaries and emit output in deterministic order (see `docs/packages.md`).
 
-工作区根目录（或一个有多个程序的包）的 `navi build` 也照 `navi test` 的做法：先用图把各目标的程序要的 crate 编一次，再给每个目标开一个子进程（`navi build 路径 --part K`），最多同时 `-j` 个，按顺序打印输出（docs/packages.md 第 6 步）。
+### Proc-Macro Crates
 
-### 宏程序
+Derive and attribute proc-macro crates are discovered during macro expansion (`resolve::expand` invoking `fero macro-build`), so they are still launched on demand by the compilation that expands them and participate in the shared jobserver budget.
 
-派生宏和属性宏的程序要在展开时才知道要不要编（`resolve::expand` 调 `navi macro-build`），仍由用到它的那次编译去起子进程。它不算在 `-j` 里，同 Go 的 `compile` 自己调的工具。
+### Disabled Cache
 
-### 没有缓存时
+When `FERO_CACHE=off` (or when the cache directory cannot be created), child processes have nowhere to deposit compiled crate artifacts, so the compiler falls back to compiling crates sequentially in a single process.
 
-`NAVI_CACHE=off`（或缓存目录建不起来）时，子进程编出的 crate 没处可放：照现在的做法，在一个进程里依次编。
+### Nested Builds Inside Tests
 
-### 测试里自己编程序的
+Tests that invoke `fero build` directly (such as `tests/run/link_section.fr` building a wasm target) are outside the outer test runner's build graph. To avoid redundant wasm `std` builds during `tests/run`, `tools/test.sh` pre-builds an empty `js-wasm32` library first to populate the cache with wasm `std`.
 
-测试里调 `navi build` 的（如 `link_section` 编 wasm），图管不到（Go 也一样）。`tools/test.sh` 跑 `tests/run` 之前先编一个空的 js-wasm32 库，把 wasm 的 std 编进缓存。
+## Invariants
 
-## 不变的
+- **Byte-for-byte determinism**: Compiled crate objects are identical regardless of which process compiles them; `stage2 == stage3` bootstrap fixpoint checks and thread-count determinism checks remain strictly enforced.
+- **Diagnostics and CLI behavior**: Error formatting, error order, `--timeout` semantics, and `fero test` output formatting are unchanged.
+- **`fero lsp`**: Does not use the build graph because it does not compile object code.
 
-- 产物和现在逐字节相同：crate 的目标文件不管在哪个进程编都一样；stage2 == stage3，任意 `NAVI_MAXPROCS` 下逐字节相同的检查照旧。
-- 报错的格式和顺序、`--timeout` 的行为、`navi test` 的输出格式不变。
-- `navi lsp` 不用这一套（它不编译）。
+## Implementation Status
 
-## 分步计划
+All planned milestones are complete (`compiler/src/graph.fr`, `compiler/src/jobserver.fr`):
 
-1. **`navi compile-crate` 和建图**：子进程命令；`navi build` 改为先建图，缓存里没有的依赖 crate 由子进程按图并行编，再在本进程编程序；`navi build -j`。测试：一个有两个互不依赖的 path 依赖的项目，冷缓存编出的程序和原来的做法逐字节相同；`-j 1` 和默认的结果相同；依赖出错时报错的格式；`NAVI_CACHE=off` 照旧。自举定点。
-2. **`navi test` 用同一张图**：多个路径的依赖统一编一次，再并行编和运行各个测试程序；一个项目的单元测试、`tests/` 下的文件、文档测试各是一个程序，也并行。测试：冷缓存跑 `tests/run`，std 只编一次（数缓存里的 `.lib`）；输出的顺序和现在相同。
-3. **`tools/test.sh` 预先编 wasm 的 std；量收益**：冷、热缓存下 `tests/run` 的耗时（本机和 CI），一个有多个依赖的项目冷编译的耗时，记进 docs/bench.md。
-
-## 现状（2026-12-02）
-
-- **第 1 步（完成）**：`crate::graph`。`check_specs` 先算缓存键（`driver::split_keys`），缓存里缺的依赖交给 `navi compile-crate`（`driver::compile_crate_command`），再从导出数据读入。和上面不同或补充的地方：
-  - 线程数改成"开始时按同时编的个数平分"（见"线程数"），不是 Go 的最多 4 个。
-  - 一个 crate 编失败时，统筹的进程不报它的错，而是照原来的做法在本进程从源码编，由它报错：报错的格式和顺序和原来完全一样（子进程的输出只在成功时打印，即它的警告）。
-  - 除了目标平台、`--var`、包信息，子进程还要知道程序里源文件路径的写法（`util::display_state`，否则目标文件里的路径不同）。子进程先自己算一遍缓存键，和统筹的进程算的对不上就报内部错误：漏传的状态会马上暴露，而不是悄悄编出另一份。
-  - 每个子进程都要重读一遍 std 的导出数据，冷缓存时 std 之后每多一层依赖慢约 0.25 秒：见 docs/navih2.md。
-- **第 2 步（完成）**：`navi test` 给多个路径时，统筹的进程先读各路径的单元，统一编它们缺的依赖（`graph::prepare_tests`），再开各路径的进程。一个项目的多个测试程序（单元测试、`tests/` 下的每个文件、文档测试）各开一个进程同时编和运行（`navi test 路径 --part N`，隐藏参数），输出按原来的顺序原样打印；开之前先编好集成测试要运行的程序（`NAVI_BIN_EXE_name`）和被测的库。
-- **第 3 步**：`tools/test.sh` 跑 `tests/run` 之前先编一个空的 js-wasm32 库。实测：冷缓存的 `tests/run` 80 秒 → 54 秒（本机）；`tools/test.sh` 里那个工作区的 `navi test` 4.7 秒 → 1.9 秒。
-
-## 基线（2026-12-02）
-
-- CI linux-x64：`tests/run` 约 2 分 11 秒（std 已在缓存），`link_section` 18～25 秒。
-- 本机（macOS arm64，`navi test tests/run/*.navi`，144 个文件）：冷缓存 80 秒，热缓存 19 秒。冷缓存时第一批同时开跑的文件每个都要 26～29 秒（热缓存时 1～3 秒）：它们各自编了一份 std，最后缓存里仍只有一份（原生的和 wasm 的各一个 `.lib`），其余的白编了。
+1. **`fero compile-crate` and dependency graph**: `check_specs` computes cache keys (`driver::split_keys`), dispatches missing dependencies to `fero compile-crate` (`driver::compile_crate_command`), and loads their `.feroh` export data. Each child recomputes its own cache key and raises an internal error on mismatch to immediately catch any missing forwarded state. Warnings from child processes are printed only on success; failures fall back to in-process compilation for identical diagnostics.
+2. **`fero test` unified graph**: When given multiple paths, the coordinator collects all units, compiles missing dependencies once (`graph::prepare_tests`), pre-builds integration-test binaries (`FERO_BIN_EXE_<name>`) and the library under test, and then dispatches unit tests, `tests/*.fr` integration tests, and doc tests concurrently via `--part N`, printing results in original order.
+3. **Pre-warming wasm `std` and measurements**: `tools/test.sh` pre-builds an empty `js-wasm32` library before `tests/run`.
+   - Cold-cache `tests/run` (local macOS arm64, 144 files): **80s -> 54s** (previously the first parallel batch each spent 26–29s compiling duplicate copies of `std`; warm cache: ~19s).
+   - Workspace `fero test` in `tools/test.sh`: **4.7s -> 1.9s**.
+   - Further cold/warm per-process overhead from reading `std` export data was addressed in export data v2 (see `docs/feroh.md`).

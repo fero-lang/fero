@@ -1,0 +1,561 @@
+//! The memory layout of fero types: size, alignment, field offsets, enum
+//! tags and pointer maps for the GC.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    types::{
+        self, Type,
+        collect::Info,
+        lower::{param_map, subst},
+    },
+};
+
+/// The size of a pointer on all supported targets (64-bit).
+pub const PTR_SIZE: i64 = 8;
+
+pub type TagKind = u8;
+/// Structs, single-variant enums.
+pub const NO_TAG: TagKind = 0;
+/// An integer tag.
+pub const TAG_INT: TagKind = 1;
+/// A pointer that is null for niche_variant.
+pub const TAG_NICHE: TagKind = 2;
+
+/// How values of a type are stored.
+pub struct Layout {
+    pub size: i64,
+    pub align: i64,
+    /// Field offsets for tuples, structs and the payload of each enum
+    /// variant.
+    pub fields: Vec<i64>,
+    pub tag: TagKind,
+    pub tag_off: i64,
+    pub tag_size: i64,
+    /// Field offsets per variant.
+    pub variants: Vec<Vec<i64>>,
+    /// For Option-like enums represented by a null pointer: the variant
+    /// encoded as null (the other variant holds the pointer at offset 0).
+    pub niche_variant: usize,
+    /// Offsets of words that may hold GC pointers (for enums the union over
+    /// variants).
+    pub ptrs: Vec<i64>,
+    /// [T], str and dyn have no layout of their own.
+    pub unsized: bool,
+}
+
+fn lay(size: i64, align: i64) -> Mut<Layout> {
+    alloc_mut(Layout {
+        size,
+        align,
+        fields: Vec::new(),
+        tag: NO_TAG,
+        tag_off: 0,
+        tag_size: 0,
+        variants: Vec::new(),
+        niche_variant: 0,
+        ptrs: Vec::new(),
+        unsized: false,
+    })
+}
+
+fn ints(xs: &[i64]) -> Vec<i64> {
+    let mut v = Vec::new();
+    for x in xs.iter() {
+        v.push(*x);
+    }
+    v
+}
+
+/// Computes and caches layouts.
+pub struct Computer {
+    pub info: Mut<Info>,
+    cache: HashMap<u32, Mut<Layout>>,
+    fields: HashMap<u64, Vec<Ref<Type>>>,
+}
+
+pub fn new_computer(info: Mut<Info>) -> Mut<Computer> {
+    alloc_mut(Computer {
+        info,
+        cache: HashMap::new(),
+        fields: HashMap::new(),
+    })
+}
+
+impl Computer {
+    pub fn snapshot_cache(&self) -> HashMap<u32, Mut<Layout>> {
+        self.cache.clone()
+    }
+}
+
+fn align_to(x: i64, a: i64) -> i64 {
+    if a <= 1 {
+        return x;
+    }
+    (x + a - 1) / a * a
+}
+
+/// Whether a pointer to t is a fat pointer (pointer plus length or vtable).
+pub fn is_fat(t: Ref<Type>) -> bool {
+    t.kind == types::K_STR
+        || t.kind == types::K_SLICE
+        || t.kind == types::K_DYN
+        || t.kind == types::K_ADT && dst_newtype(t.d().id)
+}
+
+// The structs whose only field is unsized ([T], str, dyn Trait or one of
+// these: Rust's OsStr { inner: [u8] }, Path { inner: OsStr }): a
+// reference to one is a fat pointer, its field's (types::collect sets
+// them).
+static mut DST_NEWTYPES: Vec<u32> = Vec::new();
+
+/// Notes struct id as a newtype of an unsized type.
+pub fn set_dst_newtype(id: u32) {
+    unsafe {
+        if !DST_NEWTYPES.contains(&id) {
+            DST_NEWTYPES.push(id);
+        }
+    }
+}
+
+/// Whether struct id is a newtype of an unsized type.
+pub fn dst_newtype(id: u32) -> bool {
+    unsafe { DST_NEWTYPES.contains(&id) }
+}
+
+/// The size in bytes of an integer kind.
+pub fn int_size(k: types::IntKind) -> i64 {
+    match k {
+        types::I8 | types::U8 => 1,
+        types::I16 | types::U16 => 2,
+        types::I32 | types::U32 => 4,
+        types::I128 | types::U128 => 16,
+        _ => 8,
+    }
+}
+
+impl Computer {
+    /// The layout of a fully concrete type.
+    pub fn of(&mut self, t: Ref<Type>) -> Mut<Layout> {
+        if let Some(l) = self.cache.get(&t.id) {
+            return *l;
+        }
+        let l = self.compute(t);
+        self.cache.insert(t.id, l);
+        l
+    }
+
+    fn compute(&mut self, t: Ref<Type>) -> Mut<Layout> {
+        match t.kind {
+            types::K_BOOL => lay(1, 1),
+            types::K_CHAR => lay(4, 4),
+            types::K_INT => {
+                let s = int_size(t.int);
+                // 128-bit integers are aligned like u64 (they are never passed
+                // to C).
+                if s == 16 { lay(16, 8) } else { lay(s, s) }
+            }
+            types::K_FLOAT => {
+                if t.f64 {
+                    lay(8, 8)
+                } else {
+                    lay(4, 4)
+                }
+            }
+            types::K_NEVER => lay(0, 1),
+            types::K_STR | types::K_SLICE | types::K_DYN => {
+                let mut l = lay(0, 1);
+                l.unsized = true;
+                l
+            }
+            types::K_REF | types::K_PTR => {
+                if is_fat(t.el()) {
+                    let mut l = lay(16, 8);
+                    l.fields = ints(&[0, 8]);
+                    l.ptrs = if t.el().kind == types::K_DYN {
+                        ints(&[0, 8])
+                    } else {
+                        ints(&[0])
+                    };
+                    return l;
+                }
+                let mut l = lay(8, 8);
+                l.ptrs = ints(&[0]);
+                l
+            }
+            types::K_CLOSURE => {
+                if !t.is_self {
+                    match self.info.closure_env(t) {
+                        Some(e) => return self.of(e),
+                        None => {
+                            panic!("layout of closure {} (of {}, expression {}) before its body is built", t, t.d().name, t.len)
+                        }
+                    }
+                }
+                return self.of(t.el());
+            }
+            types::K_FN => lay(8, 8),
+            types::K_TUPLE if t.len > 0 => self.overlapping(&t.elems, t.len as usize),
+            types::K_TUPLE => self.record(&t.elems),
+            types::K_ARRAY if t.ret.is_none() => {
+                let el = self.of(t.el());
+                let stride = align_to(el.size, el.align);
+                let mut l = lay(stride * t.len, el.align);
+                let mut i = 0i64;
+                while i < t.len && el.ptrs.len() > 0 {
+                    for p in el.ptrs.iter() {
+                        l.ptrs.push(i * stride + *p);
+                    }
+                    i += 1;
+                }
+                l
+            }
+            types::K_ADT => self.adt(t),
+            types::K_OPAQUE if self.info.hidden_of(t).is_some() => {
+                let h = self.info.hidden_of(t).unwrap();
+                self.of(h)
+            }
+            _ => panic!("layout of non-concrete type {}", t),
+        }
+    }
+
+    /// Lays out fields in declaration order with natural alignment.
+    fn record(&mut self, fields: &Vec<Ref<Type>>) -> Mut<Layout> {
+        self.record_repr(fields, 0, 0)
+    }
+
+    fn record_repr(&mut self, fields: &Vec<Ref<Type>>, packed: i64, min_align: i64) -> Mut<Layout> {
+        let mut l = lay(0, 1);
+        let mut off = 0i64;
+        for f in fields.iter() {
+            let fl = self.of(*f);
+            let fa = if packed > 0 && packed < fl.align {
+                packed
+            } else {
+                fl.align
+            };
+            off = align_to(off, fa);
+            l.fields.push(off);
+            for p in fl.ptrs.iter() {
+                l.ptrs.push(off + *p);
+            }
+            off += fl.size;
+            if fa > l.align {
+                l.align = fa;
+            }
+        }
+        if min_align > l.align {
+            l.align = min_align;
+        }
+        l.size = align_to(off, l.align);
+        l
+    }
+
+    // A tuple whose last n fields share their storage (Ctx::tuple_overlap):
+    // the others first, the more aligned first (as rustc orders fields),
+    // then those at one offset.
+    fn overlapping(&mut self, fields: &Vec<Ref<Type>>, n: usize) -> Mut<Layout> {
+        let m = fields.len() - n;
+        let mut l = lay(0, 1);
+        let mut offs: Vec<i64> = Vec::new();
+        offs.resize(m, 0);
+        let mut order: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < m {
+            order.push(i);
+            i += 1;
+        }
+        let mut aligns: Vec<i64> = Vec::new();
+        for f in fields.iter() {
+            aligns.push(self.of(*f).align);
+        }
+        order.sort_by(|a, b| aligns[*b].cmp(&aligns[*a]));
+        let mut off = 0i64;
+        for k in order.iter() {
+            let fl = self.of(fields[*k]);
+            off = align_to(off, fl.align);
+            offs[*k] = off;
+            for p in fl.ptrs.iter() {
+                l.ptrs.push(off + *p);
+            }
+            off += fl.size;
+            if fl.align > l.align {
+                l.align = fl.align;
+            }
+        }
+        for o in offs.iter() {
+            l.fields.push(*o);
+        }
+        let mut al = 1;
+        i = m;
+        while i < fields.len() {
+            if aligns[i] > al {
+                al = aligns[i];
+            }
+            i += 1;
+        }
+        let at = align_to(off, al);
+        let mut end = at;
+        i = m;
+        while i < fields.len() {
+            let fl = self.of(fields[i]);
+            l.fields.push(at);
+            for p in fl.ptrs.iter() {
+                l.ptrs.push(at + *p);
+            }
+            if at + fl.size > end {
+                end = at + fl.size;
+            }
+            i += 1;
+        }
+        if al > l.align {
+            l.align = al;
+        }
+        l.size = align_to(end, l.align);
+        l
+    }
+
+    /// The field types of an ADT variant (-1 for structs) with the ADT's
+    /// arguments substituted.
+    pub fn field_types(&mut self, t: Ref<Type>, variant: i64) -> Vec<Ref<Type>> {
+        let key = (t.id as u64) << 32 | (variant + 1) as u64;
+        if let Some(v) = self.fields.get(&key) {
+            return v.clone();
+        }
+        let v = self.field_types_uncached(t, variant);
+        self.fields.insert(key, v.clone());
+        v
+    }
+
+    fn field_types_uncached(&mut self, t: Ref<Type>, variant: i64) -> Vec<Ref<Type>> {
+        let ai = self.info.adt_of(t.d());
+        let fields = if variant >= 0 {
+            &ai.r().variants[variant as usize].fields
+        } else {
+            &ai.r().fields
+        };
+        let sub = param_map(Some(ai.generics), &t.args);
+        let mut out = Vec::new();
+        for f in fields.iter() {
+            let ft = subst(self.info.ctx, f.ty, &sub, None);
+            out.push(self.info.normalize(None, ft));
+        }
+        out
+    }
+
+    fn adt(&mut self, t: Ref<Type>) -> Mut<Layout> {
+        let ai = self.info.adt_of(t.d());
+        let repr = ai.repr;
+        if !ai.is_enum {
+            let fts = self.field_types(t, -1);
+            if ai.is_union {
+                let mut l = lay(0, 1);
+                let mut max_size = 0i64;
+                for f in fts.iter() {
+                    let fl = self.of(*f);
+                    l.fields.push(0);
+                    let fa = if repr.packed > 0 && repr.packed < fl.align {
+                        repr.packed
+                    } else {
+                        fl.align
+                    };
+                    if fa > l.align {
+                        l.align = fa;
+                    }
+                    if fl.size > max_size {
+                        max_size = fl.size;
+                    }
+                    for p in fl.ptrs.iter() {
+                        if !l.ptrs.contains(p) {
+                            l.ptrs.push(*p);
+                        }
+                    }
+                }
+                if repr.align > l.align {
+                    l.align = repr.align;
+                }
+                l.size = align_to(max_size, l.align);
+                return l;
+            }
+            return self.record_repr(&fts, repr.packed, repr.align);
+        }
+        let n = ai.variants.len();
+        if n == 0 {
+            return lay(0, if repr.align > 1 { repr.align } else { 1 });
+        }
+        // Single-variant #[repr(transparent)] enum: layout of its fields (no
+        // tag).
+        if repr.transparent && n == 1 {
+            let fts = self.field_types(t, 0);
+            let mut rl = self.record(&fts);
+            let fs = rl.fields.clone();
+            rl.variants.push(fs);
+            rl.fields = Vec::new();
+            return rl;
+        }
+        // Option-like enums: one unit variant and one variant holding a single
+        // non-null pointer use the null pointer for the unit variant (disabled
+        // under #[repr(C)] or #[repr(int)]).
+        if n == 2 && !repr.c && repr.int < 0 {
+            for unit in 0..2 {
+                let other = 1 - unit;
+                if ai.variants[unit].fields.len() == 0 && ai.variants[other].fields.len() == 1 {
+                    let ft = self.field_types(t, other as i64)[0];
+                    if ft.kind == types::K_REF
+                        || ft.kind == types::K_CLOSURE && ft.is_self
+                        || ft.kind == types::K_FN && ft.abi.len() == 0
+                    {
+                        let fl = self.of(ft);
+                        let al = if repr.align > fl.align {
+                            repr.align
+                        } else {
+                            fl.align
+                        };
+                        let mut l = lay(align_to(fl.size, al), al);
+                        l.tag = TAG_NICHE;
+                        l.niche_variant = unit;
+                        l.variants.push(Vec::new());
+                        l.variants.push(Vec::new());
+                        l.ptrs = fl.ptrs.clone();
+                        l.variants[other] = ints(&[0]);
+                        return l;
+                    }
+                }
+            }
+        }
+        // Tag: explicit #[repr(int)] / #[repr(C)], or the smallest integer
+        // that holds every discriminant.
+        let mut min_d = ai.variants[0].discr;
+        let mut max_d = ai.variants[0].discr;
+        for v in ai.variants.iter() {
+            if v.discr < min_d {
+                min_d = v.discr;
+            }
+            if v.discr > max_d {
+                max_d = v.discr;
+            }
+        }
+        let tag_size = if repr.int >= 0 {
+            int_size(repr.int as types::IntKind)
+        } else if repr.c {
+            if min_d >= -2147483648 && max_d <= 0xffffffff {
+                4
+            } else {
+                8
+            }
+        } else if min_d >= 0 && max_d <= 0xff || min_d >= -128 && max_d <= 127 {
+            1
+        } else if min_d >= -32768 && max_d <= 0xffff {
+            2
+        } else if min_d >= -2147483648 && max_d <= 0xffffffff {
+            4
+        } else {
+            8
+        };
+        let tag_align = if tag_size == 16 { 8 } else { tag_size };
+        let mut l = lay(0, tag_align);
+        l.tag = TAG_INT;
+        l.tag_size = tag_size;
+        let mut max_end = tag_size;
+        // What each word of the value is in the variants laid out so far
+        // (W_FREE, W_DATA, W_PTR): a word is a whole pointer in every variant
+        // that uses it, or a pointer in none, so that the maps can say which
+        // words are pointers without knowing the variant (as Go has no
+        // unions). A stack move adjusts the words the maps mark; a variant
+        // keeping a small field and padding where another keeps a pointer
+        // would have the field changed when the padding still holds the
+        // bytes of an address once stored there.
+        let mut words: Vec<u8> = Vec::new();
+        words.push(W_DATA);
+        for i in 0..n {
+            let fields = self.field_types(t, i as i64);
+            let mut off = tag_size;
+            let mut offs = Vec::new();
+            for f in fields.iter() {
+                let fl = self.of(*f);
+                off = align_to(off, fl.align);
+                // Past the words this field would share with another
+                // variant's words of the other kind.
+                while !fits(&words, off, fl) {
+                    off = align_to(off + 1, fl.align);
+                }
+                offs.push(off);
+                mark(&mut words, off, fl);
+                for p in fl.ptrs.iter() {
+                    if !l.ptrs.contains(&(off + *p)) {
+                        l.ptrs.push(off + *p);
+                    }
+                }
+                off += fl.size;
+                if fl.align > l.align {
+                    l.align = fl.align;
+                }
+            }
+            l.variants.push(offs);
+            if off > max_end {
+                max_end = off;
+            }
+        }
+        if repr.align > l.align {
+            l.align = repr.align;
+        }
+        l.size = align_to(max_end, l.align);
+        l
+    }
+}
+
+// The words of an enum's storage, by what the variants keep there.
+const W_FREE: u8 = 0;
+const W_DATA: u8 = 1;
+const W_PTR: u8 = 2;
+
+// What the field with layout fl at byte off keeps in word w (W_FREE: none of
+// it).
+fn field_word(off: i64, fl: Mut<Layout>, w: i64) -> u8 {
+    let lo = w * 8;
+    if off + fl.size <= lo || off >= lo + 8 {
+        return W_FREE;
+    }
+    if off <= lo && off + fl.size >= lo + 8 && fl.ptrs.contains(&(lo - off)) {
+        return W_PTR;
+    }
+    W_DATA
+}
+
+// Whether a field with layout fl can be at byte off: no word of it a pointer
+// where another variant keeps data, or data where another keeps a pointer.
+fn fits(words: &Vec<u8>, off: i64, fl: Mut<Layout>) -> bool {
+    if fl.size == 0 {
+        return true;
+    }
+    let mut w = off / 8;
+    while w * 8 < off + fl.size {
+        if (w as usize) < words.len() {
+            let have = words[w as usize];
+            let want = field_word(off, fl, w);
+            if have != W_FREE && want != W_FREE && have != want {
+                return false;
+            }
+        }
+        w += 1;
+    }
+    true
+}
+
+fn mark(words: &mut Vec<u8>, off: i64, fl: Mut<Layout>) {
+    if fl.size == 0 {
+        return;
+    }
+    let mut w = off / 8;
+    while w * 8 < off + fl.size {
+        while words.len() <= w as usize {
+            words.push(W_FREE);
+        }
+        let want = field_word(off, fl, w);
+        if want != W_FREE {
+            words[w as usize] = want;
+        }
+        w += 1;
+    }
+}

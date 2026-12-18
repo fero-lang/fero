@@ -1,0 +1,864 @@
+//! Closures of ownership semantics (docs/borrowck.md, C5), as Rust 2021's:
+//! a closure captures each path of the enclosing function's locals it uses
+//! (a.b, not all of a), by shared reference when it only reads it, by
+//! mutable reference when it changes it, by value when it moves it (all by
+//! value in a move closure); its environment is a tuple of them, which a
+//! Fn closure's body gets as &Env, a FnMut one's as &mut Env, a FnOnce
+//! one's by value. The closure value is that tuple (an Aggregate of the
+//! captures): what it borrows lives as long as it does.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref},
+    mir::{build::*, *},
+    resolve,
+    syntax::{
+        ast::{self, Expr, ExprKind, Stmt as AStmt},
+        token,
+    },
+    types::{self, Type},
+};
+
+/// How a path is captured.
+pub type CapMode = u8;
+pub const CAP_REF: CapMode = 0;
+pub const CAP_MUT: CapMode = 1;
+pub const CAP_VALUE: CapMode = 2;
+
+/// A captured path: a local of the enclosing function and the fields
+/// under it, how it is captured, its type and its place in the environment.
+#[derive(Clone)]
+pub struct CapPath {
+    pub local: u32,
+    pub fields: Vec<usize>,
+    pub mode: CapMode,
+    pub ty: Ref<Type>,
+    pub index: usize,
+}
+
+fn is_prefix(a: &Vec<usize>, b: &Vec<usize>) -> bool {
+    if a.len() > b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+impl Builder {
+    /// The local (resolver id) and fields x names, if it is a path of a
+    /// local through struct or tuple fields (no deref).
+    pub fn expr_path(&self, x: Ref<Expr>) -> Option<(u32, Vec<usize>)> {
+        match &x.kind {
+            ExprKind::Paren { x: inner, .. } => self.expr_path(*inner),
+            ExprKind::Path(p) => {
+                let r = self.info.res.get_path(p.id)?;
+                if r.kind == resolve::RES_LOCAL {
+                    return Some((r.local.unwrap().id, Vec::new()));
+                }
+                None
+            }
+            ExprKind::Field { x: base, .. } => {
+                if let Some(a) = self.body.adjust.get(&base.id) {
+                    if a.derefs > 0 || a.autoref > 0 {
+                        return None;
+                    }
+                }
+                let (l, mut fs) = self.expr_path(*base)?;
+                let i = *self.body.fields.get(&x.id)?;
+                fs.push(i as usize);
+                Some((l, fs))
+            }
+            _ => None,
+        }
+    }
+
+    /// In a closure body: the place of a path under one it captured.
+    pub fn capture_place(&mut self, l: u32, fs: &Vec<usize>) -> Option<Place> {
+        let env = self.cap_env.clone()?;
+        let mut hit: Option<CapPath> = None;
+        for c in self.cap_paths.iter() {
+            if c.local == l && is_prefix(&c.fields, fs) {
+                hit = Some(c.clone());
+            }
+        }
+        let c = hit?;
+        let mut p = env.field(c.index);
+        if c.mode != CAP_VALUE {
+            p = p.deref();
+        }
+        let mut i = c.fields.len();
+        while i < fs.len() {
+            p = p.field(fs[i]);
+            i += 1;
+        }
+        Some(p)
+    }
+
+    // The place of local l's path fs here (through this closure's own
+    // environment if it captured it).
+    fn path_place(&mut self, l: Mut<resolve::Local>, fs: &Vec<usize>) -> Place {
+        if self.cap_env.is_some() {
+            if let Some(p) = self.capture_place(l.id, fs) {
+                return p;
+            }
+        }
+        let mut p = self.local_place_of(l);
+        for i in fs.iter() {
+            p = p.field(*i);
+        }
+        p
+    }
+
+    // --- What a closure captures ---------------------------------------------
+
+    /// The paths closure x captures, merged (a path under another captured
+    /// one is that one, captured the strongest way either is).
+    pub fn own_captures(&mut self, x: Ref<Expr>) -> Vec<CapPath> {
+        let (body, is_move) = match &x.kind {
+            ExprKind::Closure { body, is_move, .. } => (*body, *is_move),
+            ExprKind::Async { body, is_move, .. } => (*body, *is_move),
+            _ => return Vec::new(),
+        };
+        // The closures inside it: their locals are not captured.
+        let mut inside: HashMap<u32, bool> = HashMap::new();
+        inside.insert(x.id, true);
+        crate::syntax::walk::inspect_expr(body, |v: crate::syntax::walk::Visit| -> bool {
+            if let crate::syntax::walk::Visit::Expr(e) = v {
+                match &e.kind {
+                    ExprKind::Closure { .. } | ExprKind::Async { .. } => {
+                        inside.insert(e.id, true);
+                    }
+                    _ => {}
+                }
+            }
+            true
+        });
+        // (An async block's body owns its environment, as a FnOnce's.)
+        let once = {
+            let t = self.type_of(x);
+            t.kind == types::K_CLOSURE && (t.int == 1 || t.int == 2 || t.int == 5)
+        };
+        let mut found: Vec<CapPath> = Vec::new();
+        self.cap_walk(body, CAP_VALUE, &inside, once, &mut found);
+        if is_move {
+            for c in found.iter_mut() {
+                c.mode = CAP_VALUE;
+            }
+        }
+        // Merged: shortest paths first.
+        found.sort_by(|a, b| a.fields.len().cmp(&b.fields.len()));
+        let mut out: Vec<CapPath> = Vec::new();
+        for c in found.iter() {
+            let mut merged = false;
+            for o in out.iter_mut() {
+                if o.local == c.local && is_prefix(&o.fields, &c.fields) {
+                    if c.mode > o.mode {
+                        o.mode = c.mode;
+                    }
+                    merged = true;
+                }
+            }
+            if !merged {
+                out.push(c.clone());
+            }
+        }
+        for i in 0..out.len() {
+            out[i].index = i;
+        }
+        out
+    }
+
+    // Whether resolver local l is one the closure (inside: it and the
+    // closures in it) captures.
+    fn outer_local(&self, x: Ref<Expr>, inside: &HashMap<u32, bool>) -> Option<(u32, Vec<usize>)> {
+        let (l, fs) = self.expr_path(x)?;
+        let p = match &self.path_root(x).kind {
+            ExprKind::Path(p) => *p,
+            _ => return None,
+        };
+        let r = self.info.res.get_path(p.id)?;
+        let local = r.local?;
+        if inside.contains_key(&local.fn_node.id()) {
+            return None;
+        }
+        Some((l, fs))
+    }
+
+    fn path_root(&self, x: Ref<Expr>) -> Ref<Expr> {
+        match &x.kind {
+            ExprKind::Paren { x: inner, .. } | ExprKind::Field { x: inner, .. } => {
+                self.path_root(*inner)
+            }
+            _ => x,
+        }
+    }
+
+    fn note_capture(
+        &mut self,
+        x: Ref<Expr>,
+        mode: CapMode,
+        inside: &HashMap<u32, bool>,
+        found: &mut Vec<CapPath>,
+    ) -> bool {
+        let (l, fs) = match self.outer_local(x, inside) {
+            Some(p) => p,
+            None => return false,
+        };
+        let t = self.type_of(x);
+        let mut m = mode;
+        // (A Copy value read is copied through a shared reference.)
+        if m == CAP_VALUE && self.info.is_copy(Some(self.body.owner), t) {
+            m = CAP_REF;
+        }
+        found.push(CapPath {
+            local: l,
+            fields: fs,
+            mode: m,
+            ty: t,
+            index: 0,
+        });
+        true
+    }
+
+    // The captures of x used as mode says (by value: consumed; by
+    // reference: read or borrowed; mutably: changed).
+    fn cap_walk(
+        &mut self,
+        x: Ref<Expr>,
+        mode: CapMode,
+        inside: &HashMap<u32, bool>,
+        once: bool,
+        found: &mut Vec<CapPath>,
+    ) {
+        match &x.kind {
+            ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Paren { .. } => {
+                if self.note_capture(x, mode, inside, found) {
+                    return;
+                }
+                match &x.kind {
+                    // Through a deref (autoderef): the reference is read, or
+                    // used mutably.
+                    ExprKind::Field { x: base, .. } => {
+                        let m = if mode == CAP_MUT { CAP_MUT } else { CAP_REF };
+                        self.cap_walk(*base, m, inside, once, found);
+                    }
+                    ExprKind::Paren { x: inner, .. } => {
+                        self.cap_walk(*inner, mode, inside, once, found)
+                    }
+                    _ => {}
+                }
+            }
+            ExprKind::Unary { op, x: inner, .. } => {
+                if *op == token::STAR {
+                    let m = if mode == CAP_MUT { CAP_MUT } else { CAP_REF };
+                    self.cap_walk(*inner, m, inside, once, found);
+                } else {
+                    self.cap_walk(*inner, CAP_VALUE, inside, once, found);
+                }
+            }
+            ExprKind::Ref {
+                is_mut, x: inner, ..
+            } => {
+                let m = if *is_mut { CAP_MUT } else { CAP_REF };
+                self.cap_walk(*inner, m, inside, once, found);
+            }
+            ExprKind::Assign { x: l, y: r, .. } => {
+                self.cap_walk(*l, CAP_MUT, inside, once, found);
+                self.cap_walk(*r, CAP_VALUE, inside, once, found);
+            }
+            ExprKind::Index { x: base, index, .. } => {
+                let m = if mode == CAP_MUT { CAP_MUT } else { CAP_REF };
+                self.cap_walk(*base, m, inside, once, found);
+                self.cap_walk(*index, CAP_VALUE, inside, once, found);
+            }
+            ExprKind::MethodCall { recv, args, .. } => {
+                // (The receiver's adjustment is the call's: Callee::recv.)
+                let adj = match self.body.callees.get(&x.id) {
+                    Some(cl) => cl.recv,
+                    None => None,
+                };
+                let m = match adj {
+                    Some(a) => {
+                        if a.autoref == 2 {
+                            CAP_MUT
+                        } else if a.autoref == 1 || a.derefs > 0 {
+                            CAP_REF
+                        } else {
+                            CAP_VALUE
+                        }
+                    }
+                    None => CAP_VALUE,
+                };
+                // (A &mut receiver is reborrowed, not moved, as Rust's.)
+                let rt = self.type_of(*recv);
+                let m = if m == CAP_VALUE && rt.kind == types::K_REF && rt.is_mut {
+                    CAP_MUT
+                } else {
+                    m
+                };
+                self.cap_walk(*recv, m, inside, once, found);
+                // (A &mut passed for a &mut parameter is reborrowed.)
+                let mut params: Vec<Ref<Type>> = Vec::new();
+                if let Some(clr) = self.body.callees.get(&x.id) {
+                    let cl = *clr;
+                    params = self.info.fn_sig_of(cl.def).params.clone();
+                }
+                for i in 0..args.len() {
+                    let a = args[i];
+                    let at = self.type_of(a);
+                    let reborrow = i < params.len()
+                        && params[i].kind == types::K_REF
+                        && params[i].is_mut
+                        && at.kind == types::K_REF
+                        && at.is_mut;
+                    self.cap_walk(
+                        a,
+                        if reborrow { CAP_MUT } else { CAP_VALUE },
+                        inside,
+                        once,
+                        found,
+                    );
+                }
+            }
+            ExprKind::Call { fun, args, .. } => {
+                // A closure value called: as its kind takes it.
+                let ft = self.type_of(*fun);
+                let m = if ft.kind == types::K_CLOSURE && !ft.is_self {
+                    if ft.int == 1 {
+                        CAP_VALUE
+                    } else if ft.is_mut {
+                        CAP_MUT
+                    } else {
+                        CAP_REF
+                    }
+                } else {
+                    CAP_VALUE
+                };
+                self.cap_walk(*fun, m, inside, once, found);
+                // (A &mut passed for a &mut parameter is reborrowed.)
+                let sig = if ft.kind == types::K_CLOSURE || ft.kind == types::K_FN {
+                    if ft.kind == types::K_FN {
+                        Some(ft)
+                    } else {
+                        ft.elem
+                    }
+                } else {
+                    None
+                };
+                for i in 0..args.len() {
+                    let a = args[i];
+                    let at = self.type_of(a);
+                    let reborrow = match sig {
+                        Some(sg) => {
+                            i < sg.elems.len()
+                                && sg.elems[i].kind == types::K_REF
+                                && sg.elems[i].is_mut
+                                && at.kind == types::K_REF
+                                && at.is_mut
+                        }
+                        None => false,
+                    };
+                    self.cap_walk(
+                        a,
+                        if reborrow { CAP_MUT } else { CAP_VALUE },
+                        inside,
+                        once,
+                        found,
+                    );
+                }
+            }
+            ExprKind::Binary { op, x: a, y: b, .. } => {
+                let m = if token::is_comparison(*op) {
+                    CAP_REF
+                } else {
+                    CAP_VALUE
+                };
+                self.cap_walk(*a, m, inside, once, found);
+                self.cap_walk(*b, m, inside, once, found);
+            }
+            ExprKind::Match { x: scrut, arms, .. } => {
+                // (Taken apart by value when the closure is FnOnce.)
+                let m = if once { CAP_VALUE } else { CAP_REF };
+                self.cap_walk(*scrut, m, inside, once, found);
+                for a in arms.iter() {
+                    if let Some(g) = a.guard {
+                        self.cap_walk(g, CAP_VALUE, inside, once, found);
+                    }
+                    self.cap_walk(a.body, mode, inside, once, found);
+                }
+            }
+            ExprKind::Select {
+                arms, else_body, ..
+            } => {
+                for a in arms.iter() {
+                    if let Some(g) = a.guard {
+                        self.cap_walk(g, CAP_VALUE, inside, once, found);
+                    }
+                    self.cap_walk(a.fut, CAP_VALUE, inside, once, found);
+                    self.cap_walk(a.body, mode, inside, once, found);
+                }
+                if let Some(b) = else_body {
+                    self.cap_walk(*b, mode, inside, once, found);
+                }
+            }
+            ExprKind::Let { x: scrut, .. } => {
+                let m = if once { CAP_VALUE } else { CAP_REF };
+                self.cap_walk(*scrut, m, inside, once, found);
+            }
+            ExprKind::Block(b) => {
+                for s in b.stmts.iter() {
+                    match s.r() {
+                        AStmt::Let(l) => {
+                            if let Some(i) = l.init {
+                                let m = match &l.pat.kind {
+                                    ast::PatKind::Wild(_) => CAP_REF,
+                                    _ => CAP_VALUE,
+                                };
+                                self.cap_walk(i, m, inside, once, found);
+                            }
+                            if let Some(e) = l.els {
+                                self.cap_walk(e, CAP_VALUE, inside, once, found);
+                            }
+                        }
+                        AStmt::Expr { x: e, .. } => {
+                            self.cap_walk(*e, CAP_VALUE, inside, once, found)
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(t) = b.tail {
+                    self.cap_walk(t, mode, inside, once, found);
+                }
+            }
+            ExprKind::Closure { is_move, .. } | ExprKind::Async { is_move, .. } => {
+                // A closure (or async block) in it: what that one captures
+                // from outside is used here as it uses it (a move closure
+                // takes it).
+                let inner = self.own_captures(x);
+                for c in inner.iter() {
+                    let l = match self.local_by_id(x, c.local) {
+                        Some(l) => l,
+                        None => continue,
+                    };
+                    if inside.contains_key(&l.fn_node.id()) {
+                        continue;
+                    }
+                    found.push(CapPath {
+                        local: c.local,
+                        fields: c.fields.clone(),
+                        mode: if *is_move { CAP_VALUE } else { c.mode },
+                        ty: c.ty,
+                        index: 0,
+                    });
+                }
+            }
+            _ => {
+                let mut kids: Vec<Ref<Expr>> = Vec::new();
+                children(x, &mut kids);
+                for k in kids.iter() {
+                    self.cap_walk(*k, CAP_VALUE, inside, once, found);
+                }
+            }
+        }
+    }
+
+    // The resolver local with id among the paths in x.
+    fn local_by_id(&self, x: Ref<Expr>, id: u32) -> Option<Mut<resolve::Local>> {
+        let paths = &self.info.res.r().paths;
+        let mut out: Option<Mut<resolve::Local>> = None;
+        crate::syntax::walk::inspect_expr(x, |v: crate::syntax::walk::Visit| -> bool {
+            if let crate::syntax::walk::Visit::Expr(e) = v {
+                if let ExprKind::Path(p) = &e.kind {
+                    if let Some(r) = paths.get(&p.id) {
+                        if r.kind == resolve::RES_LOCAL && r.local.unwrap().id == id {
+                            out = r.local;
+                        }
+                    }
+                }
+            }
+            out.is_none()
+        });
+        out
+    }
+
+    // --- Lowering ------------------------------------------------------------
+
+    /// Lowers closure x of ownership semantics into its own Func and stores
+    /// the closure value (its environment: the captures) in dest.
+    pub fn own_closure(&mut self, x: Ref<Expr>, dest: Place) {
+        let (is_async, params, body) = match &x.kind {
+            ExprKind::Closure {
+                is_async,
+                params,
+                body,
+                ..
+            } => (*is_async, params.clone(), *body),
+            _ => panic!("not a closure"),
+        };
+        if is_async {
+            self.own_async_closure(x, params, body, dest);
+            return;
+        }
+        let vt = self.type_of(x);
+        let ft = if vt.kind == types::K_CLOSURE {
+            vt.el()
+        } else {
+            vt
+        };
+        let caps = self.own_captures(x);
+        let mut env_tys: Vec<Ref<Type>> = Vec::new();
+        for c in caps.iter() {
+            env_tys.push(match c.mode {
+                CAP_VALUE => c.ty,
+                CAP_MUT => self.ctx().reference(true, c.ty),
+                _ => self.ctx().reference(false, c.ty),
+            });
+        }
+        let env_ty = self.ctx().tuple(env_tys.clone());
+        let par = self.ctx().shared();
+        self.info.closure_envs.m().insert(x.id, env_ty, par);
+        let name = format!("{}::{{closure#{}}}", self.fn_.name, self.p.closure_base + self.p.closures.len());
+        let mut f = new_func(name, None, self.fn_.owner, self.fn_.file);
+        f.closure = true;
+        f.closure_id = x.id;
+        f.captures = env_tys.clone();
+        self.p.closures.push(f);
+        let mut child = Builder {
+            p: self.p,
+            info: self.info,
+            body: self.body,
+            fn_: f,
+            cur: -1,
+            locals: HashMap::new(),
+            env_local: 0,
+            loops: Vec::new(),
+            ldepth: 0,
+            closure_node: Some(x),
+            or_bound: None,
+            drops: Vec::new(),
+            extend: false,
+            extend_refs: Vec::new(),
+            extend_scope: 0,
+            pos: x.pos(),
+            guard_alias: None,
+            pat_test_only: false,
+            cap_paths: caps.clone(),
+            cap_env: None,
+            async_cx: None,
+        };
+        child.new_local(ft.ret.unwrap(), "");
+        // The environment: Fn's by &, FnMut's by &mut, FnOnce's by value.
+        let once = vt.kind == types::K_CLOSURE && vt.int == 1;
+        let fn_mut = vt.kind == types::K_CLOSURE && vt.is_mut;
+        let et = if once {
+            env_ty
+        } else {
+            self.ctx().reference(fn_mut, env_ty)
+        };
+        child.env_local = child.new_local(et, "env");
+        child.cap_env = Some(if once {
+            local_place(child.env_local)
+        } else {
+            local_place(child.env_local).deref()
+        });
+        let mut plocals: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < params.len() {
+            plocals.push(child.new_local(ft.elems[i], format!("arg{}", i).as_str()));
+            i += 1;
+        }
+        f.nargs = 1 + plocals.len();
+        child.cur = child.new_block() as i64;
+        child.push_scope(true);
+        if once {
+            child.scope_local(child.env_local, true);
+        }
+        for l in plocals.iter() {
+            child.scope_local(*l, true);
+        }
+        i = 0;
+        while i < params.len() {
+            child.bind_pattern(params[i].pat, local_place(plocals[i]));
+            i += 1;
+        }
+        child.expr_into(body, local_place(0));
+        child.return_();
+        child.drops.pop();
+        // (Moves marked and drops elaborated when it is built for code:
+        // build::finish_func.)
+        finish_func(self.p, f);
+        // The value: the captures, taken here.
+        let ops = self.capture_ops(x, &caps);
+        self.assign(
+            dest,
+            Rvalue::Aggregate {
+                kind: AGG_CLOSURE,
+                ty: vt,
+                variant: 0,
+                ops,
+                closure: Some(f),
+            },
+        );
+    }
+
+    // Lowers an async closure (async [move] |params| body): its closure value
+    // holds the captured environment, and calling it returns a coroutine future
+    // (CallRefFuture when lending, CallOnceFuture when by-value or
+    // non-lending).
+    fn own_async_closure(
+        &mut self,
+        x: Ref<Expr>,
+        params: Vec<Ref<ast::Param>>,
+        body: Ref<Expr>,
+        dest: Place,
+    ) {
+        let vt = self.type_of(x);
+        let caps = self.own_captures(x);
+        let mut env_tys: Vec<Ref<Type>> = Vec::new();
+        for c in caps.iter() {
+            env_tys.push(match c.mode {
+                CAP_VALUE => c.ty,
+                CAP_MUT => self.ctx().reference(true, c.ty),
+                _ => self.ctx().reference(false, c.ty),
+            });
+        }
+        let env_ty = self.ctx().tuple(env_tys.clone());
+        let par = self.ctx().shared();
+        self.info.closure_envs.m().insert(x.id, env_ty, par);
+        let main_wf = if vt.int == 4 {
+            let mut wf_ref =
+                self.build_async_closure_pair(x, vt, &caps, &env_tys, env_ty, &params, body, true);
+            let wf_once =
+                self.build_async_closure_pair(x, vt, &caps, &env_tys, env_ty, &params, body, false);
+            wf_ref.async_once = Some(wf_once);
+            wf_ref
+        } else {
+            self.build_async_closure_pair(x, vt, &caps, &env_tys, env_ty, &params, body, false)
+        };
+        let ops = self.capture_ops(x, &caps);
+        self.assign(
+            dest,
+            Rvalue::Aggregate {
+                kind: AGG_CLOSURE,
+                ty: vt,
+                variant: 0,
+                ops,
+                closure: Some(main_wf),
+            },
+        );
+    }
+
+    // Builds the coroutine future and call-wrapper function for an async
+    // closure (by_ref = true for CallRefFuture, false for CallOnceFuture).
+    fn build_async_closure_pair(
+        &mut self,
+        x: Ref<Expr>,
+        vt: Ref<Type>,
+        caps: &Vec<CapPath>,
+        env_tys: &Vec<Ref<Type>>,
+        env_ty: Ref<Type>,
+        params: &Vec<Ref<ast::Param>>,
+        body: Ref<Expr>,
+        by_ref: bool,
+    ) -> Mut<Func> {
+        let ft = vt.el();
+        let out_ty = ft.ret.unwrap();
+        let fut_ty = self.ctx().async_closure_fut(vt, by_ref);
+        let fut_key = types::closure_env_key(fut_ty);
+        let passed_env_ty = if by_ref {
+            self.ctx().reference(vt.is_mut, env_ty)
+        } else {
+            env_ty
+        };
+        let mut cenv_tys: Vec<Ref<Type>> = Vec::new();
+        cenv_tys.push(passed_env_ty);
+        for pt in ft.elems.iter() {
+            cenv_tys.push(*pt);
+        }
+        let cenv_ty = self.ctx().tuple(cenv_tys);
+        let u32_ = self.ctx().int(types::U32);
+        let mut parts: Vec<Ref<Type>> = Vec::new();
+        parts.push(u32_);
+        parts.push(cenv_ty);
+        let value_ty = self.ctx().tuple(parts.clone());
+        let par = self.ctx().shared();
+        self.info.closure_envs.m().insert(fut_key, value_ty, par);
+        let cname = format!("{}::{{async_closure#{}}}", self.fn_.name, self.p.closure_base + self.p.closures.len());
+        let mut coro = new_func(cname, None, self.fn_.owner, self.fn_.file);
+        coro.closure = true;
+        coro.coroutine = Some((fut_ty, x.pos(), false));
+        coro.closure_id = fut_key;
+        coro.captures = parts;
+        self.p.closures.push(coro);
+        let cx_ty = self.context_ref_type();
+        let mut child = Builder {
+            p: self.p,
+            info: self.info,
+            body: self.body,
+            fn_: coro,
+            cur: -1,
+            locals: HashMap::new(),
+            env_local: 0,
+            loops: Vec::new(),
+            ldepth: 0,
+            closure_node: Some(x),
+            or_bound: None,
+            drops: Vec::new(),
+            extend: false,
+            extend_refs: Vec::new(),
+            extend_scope: 0,
+            pos: x.pos(),
+            guard_alias: None,
+            pat_test_only: false,
+            cap_paths: caps.clone(),
+            cap_env: None,
+            async_cx: None,
+        };
+        child.new_local(out_ty, "");
+        child.env_local = child.new_local(cenv_ty, "env");
+        child.cap_env = Some(if by_ref {
+            local_place(child.env_local).field(0).deref()
+        } else {
+            local_place(child.env_local).field(0)
+        });
+        child.async_cx = Some(child.new_local(cx_ty, "cx"));
+        coro.nargs = 2;
+        child.cur = child.new_block() as i64;
+        child.push_scope(true);
+        child.scope_local(child.env_local, true);
+        let mut i = 0;
+        while i < params.len() {
+            child.bind_pattern(params[i].pat, local_place(child.env_local).field(i + 1));
+            i += 1;
+        }
+        child.expr_into(body, local_place(0));
+        child.return_();
+        child.drops.pop();
+        finish_func(self.p, coro);
+
+        // Wrapper function: fn(env: passed_env_ty, arg0, ...) -> fut_ty.
+        let st_ty = match self.info.closure_env(fut_ty) {
+            Some(e) => e.elems[0],
+            None => u32_,
+        };
+        let wname = format!("{}::{{closure#{}}}", self.fn_.name, self.p.closure_base + self.p.closures.len());
+        let mut wf = new_func(wname, None, self.fn_.owner, self.fn_.file);
+        wf.closure = true;
+        wf.closure_id = if !by_ref && vt.int == 4 {
+            x.id | 0x20000000
+        } else {
+            x.id
+        };
+        wf.captures = env_tys.clone();
+        self.p.closures.push(wf);
+        let mut wb = Builder {
+            p: self.p,
+            info: self.info,
+            body: self.body,
+            fn_: wf,
+            cur: -1,
+            locals: HashMap::new(),
+            env_local: 0,
+            loops: Vec::new(),
+            ldepth: 0,
+            closure_node: Some(x),
+            or_bound: None,
+            drops: Vec::new(),
+            extend: false,
+            extend_refs: Vec::new(),
+            extend_scope: 0,
+            pos: x.pos(),
+            guard_alias: None,
+            pat_test_only: false,
+            cap_paths: Vec::new(),
+            cap_env: None,
+            async_cx: None,
+        };
+        wb.new_local(fut_ty, "");
+        let env_l = wb.new_local(passed_env_ty, "env");
+        let mut alocs: Vec<usize> = Vec::new();
+        i = 0;
+        while i < ft.elems.len() {
+            alocs.push(wb.new_local(ft.elems[i], format!("arg{}", i).as_str()));
+            i += 1;
+        }
+        wf.nargs = 1 + alocs.len();
+        wb.cur = wb.new_block() as i64;
+        let mut ce_ops: Vec<Operand> = Vec::new();
+        ce_ops.push(copy(local_place(env_l)));
+        for a in alocs.iter() {
+            ce_ops.push(copy(local_place(*a)));
+        }
+        let ce = wb.temp(cenv_ty);
+        wb.assign(ce.clone(), aggregate(AGG_TUPLE, cenv_ty, 0, ce_ops));
+        let mut vops: Vec<Operand> = Vec::new();
+        vops.push(int_const(
+            C_INT,
+            crate::mir::coroutine::STATE_UNRESUMED,
+            st_ty,
+        ));
+        vops.push(copy(ce));
+        wb.assign(
+            local_place(0),
+            Rvalue::Aggregate {
+                kind: AGG_CLOSURE,
+                ty: fut_ty,
+                variant: 0,
+                ops: vops,
+                closure: Some(coro),
+            },
+        );
+        wb.terminate(Term::Return);
+        finish_func(self.p, wf);
+        wf
+    }
+
+    /// The captures caps of closure (or async block) x, taken here: by
+    /// value, or borrowed.
+    pub fn capture_ops(&mut self, x: Ref<Expr>, caps: &Vec<CapPath>) -> Vec<Operand> {
+        let mut ops: Vec<Operand> = Vec::new();
+        for c in caps.iter() {
+            let l = self.local_by_id(x, c.local).unwrap();
+            let p = self.path_place(l, &c.fields);
+            ops.push(match c.mode {
+                CAP_VALUE => copy(p),
+                _ => {
+                    let is_mut = c.mode == CAP_MUT;
+                    let rt = self.ctx().reference(is_mut, c.ty);
+                    let t = self.temp(rt);
+                    self.assign(
+                        t.clone(),
+                        Rvalue::Ref {
+                            is_mut,
+                            place: p,
+                            kind: BK_PLAIN,
+                        },
+                    );
+                    copy(t)
+                }
+            });
+        }
+        ops
+    }
+}
+
+// The expressions directly in x (for the walk's default).
+fn children(x: Ref<Expr>, out: &mut Vec<Ref<Expr>>) {
+    let mut first = true;
+    crate::syntax::walk::inspect_expr(x, |v: crate::syntax::walk::Visit| -> bool {
+        if let crate::syntax::walk::Visit::Expr(e) = v {
+            if first {
+                first = false;
+                return true;
+            }
+            out.push(e);
+            return false;
+        }
+        true
+    });
+}

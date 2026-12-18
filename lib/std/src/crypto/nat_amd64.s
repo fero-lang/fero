@@ -1,4 +1,4 @@
-// crypto/nat.navi's #[asm] functions for amd64.
+// crypto/nat.fr's #[asm] functions for amd64.
 
 // mont_mul(t, a, b, m, n, m0inv, out): as nat_arm64.s's, z += x * y as Go's
 // addMulVVW without ADX (each limb's product (mul) plus the carry, plus

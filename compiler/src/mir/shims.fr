@@ -1,0 +1,1768 @@
+//! Shims: MIR bodies the compiler generates for builtin impls (lang traits
+//! on primitive and structural types), for one concrete self type.
+//! (#[derive] impls are source: crate::derive.)
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
+    layout::{self, Computer},
+    mir::{
+        build::*,
+        expr::{variant_index, zero_const},
+        *,
+    },
+    resolve::{self, Def},
+    syntax::ast::StructKind,
+    types::{
+        self, Ctx, TraitRef, Type,
+        lower::{param_map, subst},
+    },
+};
+
+/// Whether method of a builtin impl of trait is implemented by a
+/// shim (rather than the trait's default body).
+pub fn uses_shim(trait_name: &str, method: &str) -> bool {
+    match trait_name {
+        "Clone" => method == "clone",
+        "Default" => method == "default",
+        "PartialEq" => method == "eq",
+        "PartialOrd" => method == "partial_cmp",
+        "Ord" => method == "cmp",
+        "Hash" => method == "hash",
+        "Debug" | "Display" | "LowerHex" | "UpperHex" | "Octal" | "Binary" | "Pointer"
+        | "LowerExp" | "UpperExp" => method == "fmt",
+        "Deref" => method == "deref",
+        "DerefMut" => method == "deref_mut",
+        "Index" => method == "index",
+        "IndexMut" => method == "index_mut",
+        "Step" => method == "forward" || method == "backward" || method == "steps_between",
+        _ => true, // operator traits: every method
+    }
+}
+
+fn ptr_key(t: Option<Ref<Type>>) -> String {
+    match t {
+        Some(x) => format!("{}", x.id),
+        None => "0".to_string(),
+    }
+}
+
+/// The key of a shim in Program.shims.
+pub fn shim_key(
+    trait_name: &str,
+    method: Mut<Def>,
+    self_ty: Ref<Type>,
+    targs: &Vec<Ref<Type>>,
+) -> String {
+    format!("{}.{}.{}.{}", trait_name, method.name, self_ty.id, args_key(targs))
+}
+
+pub fn args_key(args: &Vec<Ref<Type>>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for a in args.iter() {
+        parts.push(format!("{}", a.id));
+    }
+    parts.join(",")
+}
+
+pub fn op_of(trait_name: &str) -> BinOp {
+    match trait_name {
+        "Sub" => SUB,
+        "Mul" => MUL,
+        "Div" => DIV,
+        "Rem" => REM,
+        "BitAnd" => BIT_AND,
+        "BitOr" => BIT_OR,
+        "BitXor" => BIT_XOR,
+        "Shl" => SHL,
+        "Shr" => SHR,
+        _ => ADD,
+    }
+}
+
+fn is_scalar_type(t: Ref<Type>) -> bool {
+    let k = t.kind;
+    k == types::K_INT
+        || k == types::K_FLOAT
+        || k == types::K_BOOL
+        || k == types::K_CHAR
+        || k == types::K_PTR
+        || k == types::K_FN
+        || k == types::K_CLOSURE
+        || k == types::K_NEVER
+}
+
+/// The element types of a tuple or array.
+fn elems(t: Ref<Type>) -> Vec<Ref<Type>> {
+    if t.kind == types::K_TUPLE {
+        return t.elems.clone();
+    }
+    let mut out = Vec::new();
+    for _ in 0..t.len {
+        out.push(t.el());
+    }
+    out
+}
+
+fn str_const(mut ctx: Mut<Ctx>, v: &str) -> Operand {
+    let s = ctx.str_;
+    let mut c = cnst(C_STR, Some(ctx.reference(false, s)));
+    c.bytes = v.as_bytes().to_vec();
+    const_op(c.as_ref())
+}
+
+fn vec1<T>(x: T) -> Vec<T> {
+    let mut v = Vec::new();
+    v.push(x);
+    v
+}
+
+fn vec2<T>(x: T, y: T) -> Vec<T> {
+    let mut v = Vec::new();
+    v.push(x);
+    v.push(y);
+    v
+}
+
+/// Builds a shim body.
+pub struct Sb {
+    p: Mut<Program>,
+    f: Mut<Func>,
+    cur: usize,
+    ctx: Mut<Ctx>,
+    lay: Mut<Computer>,
+}
+
+impl Sb {
+    // (Drop glue, D4: a call that may unwind, the parts after it still to
+    // drop then: the call's block's landing pad.)
+    fn glue_unwind(&mut self, rest: &Vec<(Place, Ref<Type>)>) {
+        let mut drops: Vec<UnwindDrop> = Vec::new();
+        for (p, t) in rest.iter() {
+            if self.p.info.m().needs_drop(None, *t) {
+                drops.push(UnwindDrop {
+                    place: p.clone(),
+                    flag: None,
+                    glue: None,
+                });
+            }
+        }
+        if drops.len() > 0 {
+            self.f.unwinds.push(alloc_mut(Unwind {
+                block: self.cur,
+                drops,
+            }));
+        }
+    }
+}
+
+/// One arm of for_each_variant: the variant (-1 for structs), the place of
+/// its fields, their types and the block to lower it in.
+struct VariantArm {
+    v: i64,
+    fp: Place,
+    fts: Vec<Ref<Type>>,
+    block: usize,
+}
+
+impl Sb {
+    fn local(&mut self, t: Ref<Type>) -> Place {
+        local_place(self.f.add_local(t, "", 0))
+    }
+
+    fn block(&mut self) -> usize {
+        self.f.add_block(Vec::new(), Term::None, 0)
+    }
+
+    fn emit(&mut self, st: Stmt) {
+        self.f.blocks[self.cur].stmts.push(st);
+    }
+
+    fn assign(&mut self, p: Place, rv: Rvalue) {
+        self.emit(Stmt::Assign { place: p, rv });
+    }
+
+    fn term(&mut self, t: Term) {
+        self.f.blocks[self.cur].term = t;
+    }
+
+    fn ret(&mut self) {
+        self.term(Term::Return);
+    }
+
+    /// Calls def (a function or trait method) and continues in a new block.
+    fn call(
+        &mut self,
+        def: Mut<Def>,
+        self_ty: Option<Ref<Type>>,
+        targs: Vec<Ref<Type>>,
+        args: Vec<Operand>,
+        dest: Place,
+    ) {
+        let next = self.block();
+        let r = alloc(FnRef {
+            def: Some(def),
+            args: targs,
+            self_ty,
+            closure: None,
+            ctor: false,
+            inst: None,
+        });
+        self.term(Term::Call {
+            fn_op: fn_op(r, None),
+            args,
+            dest,
+            target: next as i64,
+            pos: 0,
+        });
+        self.cur = next;
+    }
+
+    fn trait_item(&self, name: &str, method: &str) -> Mut<Def> {
+        self.p.info.trait_item(name, method).unwrap()
+    }
+
+    fn std_fn(&self, path: &[&str]) -> Mut<Def> {
+        self.p.std_fn(path)
+    }
+
+    fn r(&mut self, p: Place, t: Ref<Type>) -> Operand {
+        let rt = self.ctx.reference(false, t);
+        let r = self.local(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut: false,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
+        copy(r)
+    }
+
+    fn bool_const(&self, v: bool) -> Operand {
+        int_const(C_BOOL, if v { 1 } else { 0 }, self.ctx.bool_)
+    }
+
+    /// Jumps to t if c is true, else to f.
+    fn branch(&mut self, c: Operand, t: usize, f: usize) {
+        let b = self.ctx.bool_;
+        self.term(Term::Switch {
+            x: c,
+            ty: b,
+            vals: vec1(0i64),
+            targets: vec1(f),
+            els: t,
+        });
+    }
+
+    fn gen(
+        &mut self,
+        trait_name: &str,
+        method: &str,
+        self_ty: Ref<Type>,
+        targs: &Vec<Ref<Type>>,
+        params: &Vec<Ref<Type>>,
+    ) {
+        let ret = local_place(0);
+        let a1 = local_place(1);
+        let a2 = local_place(2);
+        let t = trait_name;
+        let unit = const_op(cnst(C_UNIT, Some(self.ctx.unit)).as_ref());
+        match t {
+            "Clone" => {
+                // (A closure: its environment's elements cloned.)
+                let env = if self_ty.kind == types::K_CLOSURE && !self_ty.is_self {
+                    self.p.info.m().closure_env(self_ty)
+                } else {
+                    None
+                };
+                if let Some(e) = env {
+                    let mut ops = Vec::new();
+                    for i in 0..e.elems.len() {
+                        let tmp = self.local(e.elems[i]);
+                        self.clone_into(e.elems[i], a1.deref().field(i), tmp.clone());
+                        ops.push(copy(tmp));
+                    }
+                    self.assign(ret, aggregate(AGG_CLOSURE, self_ty, 0, ops));
+                } else if self_ty.kind == types::K_TUPLE || self_ty.kind == types::K_ARRAY {
+                    self.fieldwise_clone(self_ty, a1.deref(), ret);
+                } else {
+                    self.assign(ret, Rvalue::Use(copy(a1.deref())));
+                }
+                self.ret();
+            }
+            "Default" => {
+                self.default_val(self_ty, ret);
+                self.ret();
+            }
+            // (Ownership semantics: a closure's, function's or fn pointer's
+            // Fn::call, FnMut::call_mut, FnOnce::call_once, for dyn Fn: the
+            // call with the tuple's elements as the arguments.)
+            "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce" => {
+                let by_val = method == "call_once" || method == "async_call_once";
+                let callee = if by_val { a1.clone() } else { a1.deref() };
+                let tt = params[1];
+                let mut ops = Vec::new();
+                for i in 0..tt.elems.len() {
+                    ops.push(copy(a2.field(i)));
+                }
+                let next = self.block();
+                self.term(Term::Call {
+                    fn_op: if by_val {
+                        Operand::Move(callee)
+                    } else {
+                        copy(callee)
+                    },
+                    args: ops,
+                    dest: ret,
+                    target: next as i64,
+                    pos: 0,
+                });
+                self.cur = next;
+                self.ret();
+            }
+            // (An async block's future: its poll function, crate::mir::
+            // coroutine; the call made direct by mono::own_closure_call.)
+            "Future" => {
+                let next = self.block();
+                self.term(Term::Call {
+                    fn_op: copy(a1.field(0).deref()),
+                    args: vec2(Operand::Move(a1), Operand::Move(a2)),
+                    dest: ret,
+                    target: next as i64,
+                    pos: 0,
+                });
+                self.cur = next;
+                self.ret();
+            }
+            "PartialEq" => {
+                let rhs = params[1].el();
+                self.eq(self_ty, rhs, a1.deref(), a2.deref(), ret);
+                self.ret();
+            }
+            "PartialOrd" | "Ord" => {
+                self.cmp(t, self_ty, a1.deref(), a2.deref(), ret);
+                self.ret();
+            }
+            "Hash" => {
+                self.hash(self_ty, a1.deref(), copy(a2), params[1].el());
+                self.assign(ret, Rvalue::Use(unit));
+                self.ret();
+            }
+            "Debug" | "Display" | "LowerHex" | "UpperHex" | "Octal" | "Binary" | "Pointer"
+            | "LowerExp" | "UpperExp" => {
+                self.format(t, self_ty, a1.deref(), copy(a2), ret);
+                self.ret();
+            }
+            "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl"
+            | "Shr" => {
+                let mut x = copy(a1.clone());
+                let mut y = copy(a2.clone());
+                let mut ty = self_ty;
+                if ty.kind == types::K_REF {
+                    ty = ty.el();
+                    x = copy(a1.deref());
+                }
+                if params[1].kind == types::K_REF {
+                    y = copy(a2.deref());
+                }
+                if (t == "Div" || t == "Rem") && ty.kind == types::K_INT {
+                    let b = self.ctx.bool_;
+                    let nz = self.local(b);
+                    self.assign(
+                        nz.clone(),
+                        Rvalue::Bin {
+                            op: NE,
+                            x: y.clone(),
+                            y: int_const(C_INT, 0, params[1]),
+                            ty: params[1],
+                            pos: 0,
+                            checked: false,
+                        },
+                    );
+                    let next = self.block();
+                    self.term(Term::Assert {
+                        cond: copy(nz),
+                        msg: "attempt to divide by zero".to_string(),
+                        target: next,
+                        pos: 0,
+                        bounds: None,
+                    });
+                    self.cur = next;
+                }
+                self.assign(
+                    ret,
+                    Rvalue::Bin {
+                        op: op_of(t),
+                        x,
+                        y,
+                        ty,
+                        pos: 0,
+                        checked: false,
+                    },
+                );
+                self.ret();
+            }
+            _ if t.ends_with("Assign") => {
+                let base = &t[0..t.len() - 6];
+                self.assign(
+                    a1.deref(),
+                    Rvalue::Bin {
+                        op: op_of(base),
+                        x: copy(a1.deref()),
+                        y: copy(a2),
+                        ty: self_ty,
+                        pos: 0,
+                        checked: false,
+                    },
+                );
+                self.assign(ret, Rvalue::Use(unit));
+                self.ret();
+            }
+            "Neg" | "Not" => {
+                let op = match t {
+                    "Not" => NOT,
+                    _ => NEG,
+                };
+                self.assign(
+                    ret,
+                    Rvalue::Un {
+                        op,
+                        x: copy(a1),
+                        ty: self_ty,
+                        pos: 0,
+                        checked: false,
+                    },
+                );
+                self.ret();
+            }
+            "Deref" | "DerefMut" => {
+                self.assign(ret, Rvalue::Use(copy(a1.deref())));
+                self.ret();
+            }
+            "Index" | "IndexMut" => {
+                self.index(self_ty, params, ret, t == "IndexMut");
+                self.ret();
+            }
+            "Step" if method == "steps_between" => {
+                // (end - start) as usize, as 64-bit words (start < end: the
+                // caller's).
+                let u = self.ctx.int(types::U64);
+                let us = self.ctx.usize_();
+                let x = self.local(u);
+                let y = self.local(u);
+                let d = self.local(u);
+                self.assign(
+                    x.clone(),
+                    Rvalue::Cast {
+                        kind: CAST_NUMERIC,
+                        x: copy(a1.deref()),
+                        from: self_ty,
+                        to: u,
+                    },
+                );
+                self.assign(
+                    y.clone(),
+                    Rvalue::Cast {
+                        kind: CAST_NUMERIC,
+                        x: copy(a2.deref()),
+                        from: self_ty,
+                        to: u,
+                    },
+                );
+                self.assign(
+                    d.clone(),
+                    Rvalue::Bin {
+                        op: SUB,
+                        x: copy(y),
+                        y: copy(x),
+                        ty: u,
+                        pos: 0,
+                        checked: false,
+                    },
+                );
+                self.assign(
+                    ret,
+                    Rvalue::Cast {
+                        kind: CAST_NUMERIC,
+                        x: copy(d),
+                        from: u,
+                        to: us,
+                    },
+                );
+                self.ret();
+            }
+            "Step" => {
+                let n = self.local(self_ty);
+                let us = self.ctx.usize_();
+                self.assign(
+                    n.clone(),
+                    Rvalue::Cast {
+                        kind: CAST_NUMERIC,
+                        x: copy(a2),
+                        from: us,
+                        to: self_ty,
+                    },
+                );
+                let op = if method == "backward" { SUB } else { ADD };
+                self.assign(
+                    ret,
+                    Rvalue::Bin {
+                        op,
+                        x: copy(a1),
+                        y: copy(n),
+                        ty: self_ty,
+                        pos: 0,
+                        checked: false,
+                    },
+                );
+                self.ret();
+            }
+            _ => {
+                panic!("mir: no shim for builtin {}", t);
+            }
+        }
+    }
+
+    /// The place of element i of a tuple or array place.
+    // Drops the value at p, of type t: Drop::drop if t has it, then its
+    // parts.
+    fn drop_value(&mut self, t: Ref<Type>, p: Place) {
+        let mut info = self.p.info;
+        let m = self.trait_item("Drop", "drop");
+        let has_drop = match info.resolve_method(m, t, &Vec::new()) {
+            Some(r) => r.builtin.len() == 0 && !r.def.is_same(m),
+            None => false,
+        };
+        // The parts, for the landing pads: a panic in Drop::drop or in a
+        // part's glue leaves the parts after it to drop (structs and
+        // tuples).
+        let mut parts: Vec<(Place, Ref<Type>)> = Vec::new();
+        if t.kind == types::K_TUPLE {
+            for i in 0..t.elems.len() {
+                parts.push((p.field(i), t.elems[i]));
+            }
+        } else if t.kind == types::K_ADT && !info.adt_of(t.d()).is_enum {
+            let fts = self.lay.field_types(t, -1);
+            for i in 0..fts.len() {
+                parts.push((p.field(i), fts[i]));
+            }
+        }
+        if has_drop {
+            self.glue_unwind(&parts);
+            let rt = self.ctx.reference(true, t);
+            let r = self.local(rt);
+            self.assign(
+                r.clone(),
+                Rvalue::Ref {
+                    is_mut: true,
+                    place: p.clone(),
+                    kind: BK_PLAIN,
+                },
+            );
+            let unit = self.ctx.unit;
+            let u = self.local(unit);
+            self.call(m, Some(t), Vec::new(), vec1(Operand::Move(r)), u);
+        }
+        match t.kind {
+            types::K_TUPLE => {
+                for i in 0..t.elems.len() {
+                    let rest: Vec<(Place, Ref<Type>)> = parts[i + 1..].to_vec();
+                    self.drop_part_unwinding(t.elems[i], p.field(i), &rest);
+                }
+            }
+            types::K_ARRAY => {
+                if !info.needs_drop(None, t.el()) {
+                    return;
+                }
+                // for i in 0..len: drop_in_place(&mut p[i])
+                let us = self.ctx.usize_();
+                let i = self.local(us);
+                self.assign(i.clone(), Rvalue::Use(int_const(C_INT, 0, us)));
+                let head = self.block();
+                let body = self.block();
+                let done = self.block();
+                self.term(Term::Goto(head));
+                self.cur = head;
+                let b = self.ctx.bool_;
+                let c = self.local(b);
+                self.assign(
+                    c.clone(),
+                    Rvalue::Bin {
+                        op: LT,
+                        x: copy(i.clone()),
+                        y: int_const(C_INT, t.len, us),
+                        ty: us,
+                        pos: 0,
+                        checked: false,
+                    },
+                );
+                self.branch(copy(c), body, done);
+                self.cur = body;
+                self.drop_part(t.el(), p.index(i.local));
+                self.assign(
+                    i.clone(),
+                    Rvalue::Bin {
+                        op: ADD,
+                        x: copy(i.clone()),
+                        y: int_const(C_INT, 1, us),
+                        ty: us,
+                        pos: 0,
+                        checked: false,
+                    },
+                );
+                self.term(Term::Goto(head));
+                self.cur = done;
+            }
+            types::K_CLOSURE => {
+                // (An async block's future: the function dropping it, by
+                // its state; the call made direct by mono::own_closure_call.)
+                if types::is_coroutine(t) {
+                    let rt = self.ctx.reference(true, t);
+                    let r = self.local(rt);
+                    self.assign(
+                        r.clone(),
+                        Rvalue::Ref {
+                            is_mut: true,
+                            place: p.clone(),
+                            kind: BK_PLAIN,
+                        },
+                    );
+                    let unit = self.local(self.ctx.unit);
+                    let next = self.block();
+                    self.term(Term::Call {
+                        fn_op: copy(p),
+                        args: vec1(Operand::Move(r)),
+                        dest: unit,
+                        target: next as i64,
+                        pos: 0,
+                    });
+                    self.cur = next;
+                    return;
+                }
+                if let Some(e) = info.closure_env(t) {
+                    self.drop_value(e, p);
+                }
+            }
+            types::K_ADT => {
+                let ai = info.adt_of(t.d());
+                if !ai.is_enum {
+                    let fts = self.lay.field_types(t, -1);
+                    for i in 0..fts.len() {
+                        let rest: Vec<(Place, Ref<Type>)> = parts[i + 1..].to_vec();
+                        self.drop_part_unwinding(fts[i], p.field(i), &rest);
+                    }
+                    return;
+                }
+                // match on the variant: each one's fields.
+                let isize_ = self.ctx.int(types::ISIZE);
+                let d = self.local(isize_);
+                self.assign(d.clone(), Rvalue::Discr(p.clone()));
+                let done = self.block();
+                let mut vals: Vec<i64> = Vec::new();
+                let mut targets: Vec<usize> = Vec::new();
+                let mut arms: Vec<(usize, usize)> = Vec::new();
+                let mut v = 0;
+                while v < ai.variants.len() {
+                    let fts = self.lay.field_types(t, v as i64);
+                    if fts.iter().any(|ft| info.needs_drop(None, *ft)) {
+                        let b = self.block();
+                        vals.push(v as i64);
+                        targets.push(b);
+                        arms.push((v, b));
+                    }
+                    v += 1;
+                }
+                self.term(Term::Switch {
+                    x: copy(d),
+                    ty: isize_,
+                    vals,
+                    targets,
+                    els: done,
+                });
+                for (v, b) in arms.iter() {
+                    self.cur = *b;
+                    let fts = self.lay.field_types(t, *v as i64);
+                    let vp = p.downcast(*v);
+                    for i in 0..fts.len() {
+                        self.drop_part(fts[i], vp.field(i));
+                    }
+                    self.term(Term::Goto(done));
+                }
+                self.cur = done;
+            }
+            _ => {}
+        }
+    }
+
+    // drop_part, with rest (the parts after it) dropped if it unwinds.
+    fn drop_part_unwinding(&mut self, t: Ref<Type>, p: Place, rest: &Vec<(Place, Ref<Type>)>) {
+        if !self.p.info.m().needs_drop(None, t) {
+            return;
+        }
+        self.glue_unwind(rest);
+        self.drop_part(t, p);
+    }
+
+    // Drops part p (of type t) of a value: a call of its glue,
+    // std::ptr::drop_in_place::<t>.
+    fn drop_part(&mut self, t: Ref<Type>, p: Place) {
+        if !self.p.info.m().needs_drop(None, t) {
+            return;
+        }
+        let pt = self.ctx.ptr(true, t);
+        let r = self.local(pt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut: true,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
+        let unit = self.ctx.unit;
+        let u = self.local(unit);
+        let d = self.std_fn(&["ptr", "drop_in_place"]);
+        self.call(d, None, vec1(t), vec1(Operand::Move(r)), u);
+    }
+
+    fn elem_place(&mut self, t: Ref<Type>, p: Place, i: usize) -> Place {
+        if t.kind == types::K_TUPLE {
+            return p.field(i);
+        }
+        let us = self.ctx.usize_();
+        let idx = self.local(us);
+        self.assign(idx.clone(), Rvalue::Use(int_const(C_INT, i as i64, us)));
+        p.index(idx.local)
+    }
+
+    /// Clones the value at p (of type t) into dest.
+    fn clone_into(&mut self, t: Ref<Type>, p: Place, dest: Place) {
+        if is_scalar_type(t) || t.kind == types::K_REF && !t.is_mut {
+            self.assign(dest, Rvalue::Use(copy(p)));
+        } else if t.kind == types::K_TUPLE || t.kind == types::K_ARRAY {
+            self.fieldwise_clone(t, p, dest);
+        } else {
+            let m = self.trait_item("Clone", "clone");
+            let a = self.r(p, t);
+            self.call(m, Some(t), Vec::new(), vec1(a), dest);
+        }
+    }
+
+    fn fieldwise_clone(&mut self, t: Ref<Type>, p: Place, dest: Place) {
+        let es = elems(t);
+        let mut ops = Vec::new();
+        for i in 0..es.len() {
+            let tmp = self.local(es[i]);
+            let ep = self.elem_place(t, p.clone(), i);
+            self.clone_into(es[i], ep, tmp.clone());
+            ops.push(copy(tmp));
+        }
+        let kind = if t.kind == types::K_ARRAY {
+            AGG_ARRAY
+        } else {
+            AGG_TUPLE
+        };
+        self.assign(dest, aggregate(kind, t, 0, ops));
+    }
+
+    fn default_val(&mut self, t: Ref<Type>, dest: Place) {
+        match t.kind {
+            types::K_REF => {
+                let c = cnst(C_STR, Some(t));
+                self.assign(dest, Rvalue::Use(const_op(c.as_ref())));
+            }
+            _ if is_scalar_type(t) => {
+                self.assign(dest, Rvalue::Use(zero_const(t)));
+            }
+            types::K_TUPLE | types::K_ARRAY => {
+                let es = elems(t);
+                let mut ops = Vec::new();
+                for et in es.iter() {
+                    let tmp = self.local(*et);
+                    self.default_val(*et, tmp.clone());
+                    ops.push(copy(tmp));
+                }
+                let kind = if t.kind == types::K_ARRAY {
+                    AGG_ARRAY
+                } else {
+                    AGG_TUPLE
+                };
+                self.assign(dest, aggregate(kind, t, 0, ops));
+            }
+            _ => {
+                let m = self.trait_item("Default", "default");
+                self.call(m, Some(t), Vec::new(), Vec::new(), dest);
+            }
+        }
+    }
+
+    /// Stores a == b into dest.
+    fn eq(&mut self, t: Ref<Type>, rhs: Ref<Type>, a: Place, b: Place, dest: Place) {
+        if is_scalar_type(t) {
+            self.assign(
+                dest,
+                Rvalue::Bin {
+                    op: EQ,
+                    x: copy(a),
+                    y: copy(b),
+                    ty: t,
+                    pos: 0,
+                    checked: false,
+                },
+            );
+        } else if t.kind == types::K_STR {
+            let f = self.std_fn(&["rt", "lang", "str_eq"]);
+            let x = self.r(a, t);
+            let y = self.r(b, t);
+            self.call(f, None, Vec::new(), vec2(x, y), dest);
+        } else if t.kind == types::K_REF && rhs.kind == types::K_REF {
+            self.eq(t.el(), rhs.el(), a.deref(), b.deref(), dest);
+        } else if t.kind == types::K_REF {
+            // &[A] == [B; N]
+            self.eq(t.el(), rhs, a.deref(), b, dest);
+        } else if t.kind == types::K_TUPLE {
+            let end = self.block();
+            let fail = self.block();
+            let bt = self.ctx.bool_;
+            for i in 0..t.elems.len() {
+                let r = self.local(bt);
+                self.eq(t.elems[i], rhs.elems[i], a.field(i), b.field(i), r.clone());
+                let next = self.block();
+                self.branch(copy(r), next, fail);
+                self.cur = next;
+            }
+            let tc = self.bool_const(true);
+            self.assign(dest.clone(), Rvalue::Use(tc));
+            self.term(Term::Goto(end));
+            self.cur = fail;
+            let fc = self.bool_const(false);
+            self.assign(dest, Rvalue::Use(fc));
+            self.term(Term::Goto(end));
+            self.cur = end;
+        } else if t.kind == types::K_ARRAY || t.kind == types::K_SLICE {
+            // (Arrays and slices of either kind; [A; N] == &[B] too.)
+            let sa = self.as_slice(t, a);
+            let (rb, pb) = if rhs.kind == types::K_REF {
+                (rhs.el(), b.deref())
+            } else {
+                (rhs, b)
+            };
+            let sbv = self.as_slice(rb, pb);
+            let f = self.std_fn(&["rt", "lang", "eq_slices"]);
+            self.call(f, None, vec2(t.el(), rb.el()), vec2(sa, sbv), dest);
+        } else {
+            let m = self.trait_item("PartialEq", "eq");
+            let x = self.r(a, t);
+            let y = self.r(b, rhs);
+            self.call(m, Some(t), vec1(rhs), vec2(x, y), dest);
+        }
+    }
+
+    /// A &[T] for an array or slice place.
+    fn as_slice(&mut self, t: Ref<Type>, p: Place) -> Operand {
+        if t.kind == types::K_SLICE {
+            return self.r(p, t);
+        }
+        let r = self.r(p, t);
+        let s = self.ctx.slice(t.el());
+        let st = self.ctx.reference(false, s);
+        let out = self.local(st);
+        self.assign(
+            out.clone(),
+            Rvalue::Unsize {
+                x: r,
+                len: t.len,
+                to: st,
+            },
+        );
+        copy(out)
+    }
+
+    fn ordering(&mut self) -> Ref<Type> {
+        let d = self.p.info.lang_def("Ordering").unwrap();
+        self.ctx.adt(d, Vec::new())
+    }
+
+    fn option_of(&mut self, t: Ref<Type>) -> Ref<Type> {
+        let d = self.p.info.lang_def("Option").unwrap();
+        self.ctx.adt(d, vec1(t))
+    }
+
+    fn variant_named(&self, t: Ref<Type>, name: &str) -> usize {
+        let ai = self.p.info.adt_of(t.d());
+        for i in 0..ai.variants.len() {
+            if ai.variants[i].def.name == name {
+                return i;
+            }
+        }
+        0xFFFFFFFF
+    }
+
+    /// Stores Less/Equal/Greater in dest (wrapped in Some for partial_cmp).
+    fn store_ordering(&mut self, name: &str, partial: bool, dest: Place) {
+        let ord = self.ordering();
+        let vi = self.variant_named(ord, name);
+        if !partial {
+            self.assign(dest, aggregate(AGG_ADT, ord, vi, Vec::new()));
+            return;
+        }
+        let tmp = self.local(ord);
+        self.assign(tmp.clone(), aggregate(AGG_ADT, ord, vi, Vec::new()));
+        let opt = self.option_of(ord);
+        let some = self.variant_named(opt, "Some");
+        self.assign(dest, aggregate(AGG_ADT, opt, some, vec1(copy(tmp))));
+    }
+
+    /// Stores the comparison of a and b in dest (Ordering for Ord,
+    /// Option<Ordering> for PartialOrd).
+    fn cmp(&mut self, trait_name: &str, t: Ref<Type>, a: Place, b: Place, dest: Place) {
+        let partial = trait_name == "PartialOrd";
+        if is_scalar_type(t) {
+            let bt = self.ctx.bool_;
+            let lt = self.local(bt);
+            let gt = self.local(bt);
+            self.assign(
+                lt.clone(),
+                Rvalue::Bin {
+                    op: LT,
+                    x: copy(a.clone()),
+                    y: copy(b.clone()),
+                    ty: t,
+                    pos: 0,
+                    checked: false,
+                },
+            );
+            self.assign(
+                gt.clone(),
+                Rvalue::Bin {
+                    op: GT,
+                    x: copy(a.clone()),
+                    y: copy(b.clone()),
+                    ty: t,
+                    pos: 0,
+                    checked: false,
+                },
+            );
+            let less = self.block();
+            let not_less = self.block();
+            let greater = self.block();
+            let not_greater = self.block();
+            let end = self.block();
+            self.branch(copy(lt), less, not_less);
+            self.cur = less;
+            self.store_ordering("Less", partial, dest.clone());
+            self.term(Term::Goto(end));
+            self.cur = not_less;
+            self.branch(copy(gt), greater, not_greater);
+            self.cur = greater;
+            self.store_ordering("Greater", partial, dest.clone());
+            self.term(Term::Goto(end));
+            self.cur = not_greater;
+            if t.kind == types::K_FLOAT && partial {
+                let eq = self.local(bt);
+                self.assign(
+                    eq.clone(),
+                    Rvalue::Bin {
+                        op: EQ,
+                        x: copy(a),
+                        y: copy(b),
+                        ty: t,
+                        pos: 0,
+                        checked: false,
+                    },
+                );
+                let equal = self.block();
+                let nan = self.block();
+                self.branch(copy(eq), equal, nan);
+                self.cur = nan;
+                let ord = self.ordering();
+                let opt = self.option_of(ord);
+                let none = self.variant_named(opt, "None");
+                self.assign(dest.clone(), aggregate(AGG_ADT, opt, none, Vec::new()));
+                self.term(Term::Goto(end));
+                self.cur = equal;
+            }
+            self.store_ordering("Equal", partial, dest);
+            self.term(Term::Goto(end));
+            self.cur = end;
+        } else if t.kind == types::K_STR {
+            let f = self.std_fn(&["rt", "lang", "str_cmp"]);
+            if partial {
+                let ord = self.ordering();
+                let o = self.local(ord);
+                let x = self.r(a, t);
+                let y = self.r(b, t);
+                self.call(f, None, Vec::new(), vec2(x, y), o.clone());
+                let opt = self.option_of(ord);
+                let some = self.variant_named(opt, "Some");
+                self.assign(dest, aggregate(AGG_ADT, opt, some, vec1(copy(o))));
+            } else {
+                let x = self.r(a, t);
+                let y = self.r(b, t);
+                self.call(f, None, Vec::new(), vec2(x, y), dest);
+            }
+        } else if t.kind == types::K_REF {
+            self.cmp(trait_name, t.el(), a.deref(), b.deref(), dest);
+        } else if t.kind == types::K_ARRAY || t.kind == types::K_SLICE {
+            let name = if partial {
+                "partial_cmp_slices"
+            } else {
+                "cmp_slices"
+            };
+            let f = self.std_fn(&["rt", "lang", name]);
+            let x = self.as_slice(t, a);
+            let y = self.as_slice(t, b);
+            self.call(f, None, vec1(t.el()), vec2(x, y), dest);
+        } else if t.kind == types::K_TUPLE {
+            let es = t.elems.clone();
+            self.lexicographic(trait_name, &es, a, b, dest);
+        } else {
+            let (method, targs) = if partial {
+                ("partial_cmp", vec1(t))
+            } else {
+                ("cmp", Vec::new())
+            };
+            let m = self.trait_item(trait_name, method);
+            let x = self.r(a, t);
+            let y = self.r(b, t);
+            self.call(m, Some(t), targs, vec2(x, y), dest);
+        }
+    }
+
+    /// Compares fields a.i and b.i in order, stopping at the first that is
+    /// not Equal.
+    fn lexicographic(
+        &mut self,
+        trait_name: &str,
+        fts: &Vec<Ref<Type>>,
+        a: Place,
+        b: Place,
+        dest: Place,
+    ) {
+        let partial = trait_name == "PartialOrd";
+        let end = self.block();
+        let ord = self.ordering();
+        let isize_ = self.ctx.int(types::ISIZE);
+        for i in 0..fts.len() {
+            let ct = self.cmp_type(partial);
+            let r = self.local(ct);
+            self.cmp(trait_name, fts[i], a.field(i), b.field(i), r.clone());
+            // Equal (or Some(Equal)) continues with the next field.
+            let ord_place = if partial {
+                let opt = self.option_of(ord);
+                let d = self.local(isize_);
+                self.assign(d.clone(), Rvalue::Discr(r.clone()));
+                let is_some = self.block();
+                let done = self.block();
+                let some = self.variant_named(opt, "Some");
+                self.term(Term::Switch {
+                    x: copy(d),
+                    ty: isize_,
+                    vals: vec1(some as i64),
+                    targets: vec1(is_some),
+                    els: done,
+                });
+                self.cur = done;
+                self.assign(dest.clone(), Rvalue::Use(copy(r.clone())));
+                self.term(Term::Goto(end));
+                self.cur = is_some;
+                r.downcast(some).field(0)
+            } else {
+                r.clone()
+            };
+            let d = self.local(isize_);
+            self.assign(d.clone(), Rvalue::Discr(ord_place));
+            let next = self.block();
+            let done = self.block();
+            let eqv = self.variant_named(ord, "Equal");
+            self.term(Term::Switch {
+                x: copy(d),
+                ty: isize_,
+                vals: vec1(eqv as i64),
+                targets: vec1(next),
+                els: done,
+            });
+            self.cur = done;
+            self.assign(dest.clone(), Rvalue::Use(copy(r)));
+            self.term(Term::Goto(end));
+            self.cur = next;
+        }
+        self.store_ordering("Equal", partial, dest);
+        self.term(Term::Goto(end));
+        self.cur = end;
+    }
+
+    /// Option<Ordering> for partial comparisons, else Ordering.
+    fn cmp_type(&mut self, partial: bool) -> Ref<Type> {
+        let ord = self.ordering();
+        if partial {
+            return self.option_of(ord);
+        }
+        ord
+    }
+
+    fn hash(&mut self, t: Ref<Type>, p: Place, state: Operand, hasher: Ref<Type>) {
+        let unit_t = self.ctx.unit;
+        let unit = self.local(unit_t);
+        let k = t.kind;
+        match k {
+            types::K_INT | types::K_BOOL | types::K_CHAR if self.lay.of(t).size <= 8 => {
+                // One word: hasher.write_u64(x as u64).
+                let u64_ = self.ctx.int(types::U64);
+                let w = self.local(u64_);
+                self.assign(
+                    w.clone(),
+                    Rvalue::Cast {
+                        kind: CAST_NUMERIC,
+                        x: copy(p),
+                        from: t,
+                        to: u64_,
+                    },
+                );
+                let m = self.hasher_method("write_u64");
+                self.call(m, Some(hasher), Vec::new(), vec2(state, copy(w)), unit);
+            }
+            types::K_INT | types::K_BOOL | types::K_CHAR | types::K_PTR => {
+                let size = self.lay.of(t).size;
+                let u8_ = self.ctx.int(types::U8);
+                let pt = self.ctx.ptr(false, u8_);
+                let ptr = self.local(pt);
+                let rt = self.ctx.reference(false, t);
+                let rp = self.r(p, t);
+                self.assign(
+                    ptr.clone(),
+                    Rvalue::Cast {
+                        kind: CAST_PTR,
+                        x: rp,
+                        from: rt,
+                        to: pt,
+                    },
+                );
+                let su = self.ctx.slice(u8_);
+                let sut = self.ctx.reference(false, su);
+                let sl = self.local(sut);
+                let f = self.std_fn(&["rt", "slice_from_raw"]);
+                let us = self.ctx.usize_();
+                self.call(
+                    f,
+                    None,
+                    vec1(u8_),
+                    vec2(copy(ptr), int_const(C_INT, size, us)),
+                    sl.clone(),
+                );
+                let w = self.hasher_write();
+                self.call(w, Some(hasher), Vec::new(), vec2(state, copy(sl)), unit);
+            }
+            types::K_STR => {
+                let f = self.std_fn(&["rt", "lang", "str_hash"]);
+                let x = self.r(p, t);
+                self.call(f, None, vec1(hasher), vec2(x, state), unit);
+            }
+            types::K_REF => {
+                self.hash(t.el(), p.deref(), state, hasher);
+            }
+            types::K_TUPLE => {
+                for i in 0..t.elems.len() {
+                    self.hash(t.elems[i], p.field(i), state.clone(), hasher);
+                }
+            }
+            types::K_ARRAY | types::K_SLICE => {
+                let f = self.std_fn(&["rt", "lang", "hash_slice"]);
+                let x = self.as_slice(t, p);
+                self.call(f, None, vec2(t.el(), hasher), vec2(x, state), unit);
+            }
+            _ => {
+                let m = self.trait_item("Hash", "hash");
+                let x = self.r(p, t);
+                self.call(m, Some(t), vec1(hasher), vec2(x, state), unit);
+            }
+        }
+    }
+
+    fn hasher_write(&self) -> Mut<Def> {
+        self.hasher_method("write")
+    }
+
+    fn hasher_method(&self, name: &str) -> Mut<Def> {
+        for (_, ti) in self.p.info.traits.iter() {
+            if ti.def.krate.is_std && ti.def.name == "Hasher" {
+                return ti.items[&name.to_string()];
+            }
+        }
+        panic!("mir: std has no Hasher")
+    }
+
+    fn rt_call(&mut self, name: &str, args: Vec<Operand>, f: Operand, dest: Place) {
+        let d = self.std_fn(&["fmt", "rt", name]);
+        let mut a = args;
+        a.push(f);
+        self.call(d, None, Vec::new(), a, dest);
+    }
+
+    fn cast_to(&mut self, p: Place, from: Ref<Type>, to: Ref<Type>) -> Operand {
+        let tmp = self.local(to);
+        self.assign(
+            tmp.clone(),
+            Rvalue::Cast {
+                kind: CAST_NUMERIC,
+                x: copy(p),
+                from,
+                to,
+            },
+        );
+        copy(tmp)
+    }
+
+    /// Formats the value at p with trait (Display, Debug, ...).
+    fn format(&mut self, trait_name: &str, t: Ref<Type>, p: Place, f: Operand, dest: Place) {
+        let u64_ = self.ctx.int(types::U64);
+        let i64_ = self.ctx.int(types::I64);
+        let k = t.kind;
+        match k {
+            _ if k == types::K_INT && self.lay.of(t).size == 16 => {
+                let tn = trait_name;
+                let u128_ = self.ctx.int(types::U128);
+                match tn {
+                    "LowerHex" | "UpperHex" | "Octal" | "Binary" => {
+                        let (radix, prefix) = match tn {
+                            "Octal" => (8, "0o"),
+                            "Binary" => (2, "0b"),
+                            _ => (16, "0x"),
+                        };
+                        let upper = self.bool_const(tn == "UpperHex");
+                        let pc = str_const(self.ctx, prefix);
+                        let bits = self.cast_to(p, t, u128_);
+                        let mut args = Vec::new();
+                        args.push(bits);
+                        args.push(int_const(C_INT, radix, u64_));
+                        args.push(upper);
+                        args.push(pc);
+                        self.rt_call("fmt_radix128", args, f, dest);
+                    }
+                    "Debug" => {
+                        let name = if types::int_signed(t.int) {
+                            "fmt_debug_i128"
+                        } else {
+                            "fmt_debug_u128"
+                        };
+                        self.rt_call(name, vec1(copy(p)), f, dest);
+                    }
+                    _ => {
+                        let name = if types::int_signed(t.int) {
+                            "fmt_i128"
+                        } else {
+                            "fmt_u128"
+                        };
+                        self.rt_call(name, vec1(copy(p)), f, dest);
+                    }
+                }
+            }
+            types::K_INT => {
+                // Hex and friends show the bits of the value's own width.
+                let mut bits = self.cast_to(p.clone(), t, u64_);
+                if types::int_signed(t.int) {
+                    let size = self.lay.of(t).size;
+                    if size < 8 {
+                        let masked = self.local(u64_);
+                        let mask = (1i64 << (size * 8) as u32) - 1;
+                        self.assign(
+                            masked.clone(),
+                            Rvalue::Bin {
+                                op: BIT_AND,
+                                x: bits,
+                                y: int_const(C_INT, mask, u64_),
+                                ty: u64_,
+                                pos: 0,
+                                checked: false,
+                            },
+                        );
+                        bits = copy(masked);
+                    }
+                }
+                let tn = trait_name;
+                match tn {
+                    "LowerHex" | "UpperHex" | "Octal" | "Binary" => {
+                        let (radix, prefix) = match tn {
+                            "Octal" => (8, "0o"),
+                            "Binary" => (2, "0b"),
+                            _ => (16, "0x"),
+                        };
+                        let upper = self.bool_const(tn == "UpperHex");
+                        let pc = str_const(self.ctx, prefix);
+                        let mut args = Vec::new();
+                        args.push(bits);
+                        args.push(int_const(C_INT, radix, u64_));
+                        args.push(upper);
+                        args.push(pc);
+                        self.rt_call("fmt_radix", args, f, dest);
+                    }
+                    "Debug" if types::int_signed(t.int) => {
+                        let v = self.cast_to(p, t, i64_);
+                        self.rt_call("fmt_debug_i64", vec2(v, bits), f, dest);
+                    }
+                    "Debug" => {
+                        let v = self.cast_to(p, t, u64_);
+                        self.rt_call("fmt_debug_u64", vec1(v), f, dest);
+                    }
+                    _ if types::int_signed(t.int) => {
+                        let v = self.cast_to(p, t, i64_);
+                        self.rt_call("fmt_i64", vec1(v), f, dest);
+                    }
+                    _ => {
+                        let v = self.cast_to(p, t, u64_);
+                        self.rt_call("fmt_u64", vec1(v), f, dest);
+                    }
+                }
+            }
+            types::K_FLOAT => {
+                let mut style = match trait_name {
+                    "Debug" => 1,
+                    "LowerExp" => 2,
+                    "UpperExp" => 3,
+                    _ => 0,
+                };
+                if !t.f64 {
+                    style += 16;
+                }
+                let f64_ = self.ctx.f64;
+                let v = self.cast_to(p, t, f64_);
+                let u8_ = self.ctx.int(types::U8);
+                self.rt_call("fmt_float", vec2(v, int_const(C_INT, style, u8_)), f, dest);
+            }
+            types::K_BOOL => {
+                self.rt_call("fmt_bool", vec1(copy(p)), f, dest);
+            }
+            types::K_CHAR => {
+                let name = if trait_name == "Debug" {
+                    "debug_char"
+                } else {
+                    "fmt_char"
+                };
+                self.rt_call(name, vec1(copy(p)), f, dest);
+            }
+            types::K_STR => {
+                if trait_name == "Debug" {
+                    let x = self.r(p, t);
+                    self.rt_call("debug_str", vec1(x), f, dest);
+                } else {
+                    let fm = self.p.info.lang_def("Formatter").unwrap();
+                    let pad = self.p.inherent_fn(fm, "pad");
+                    let x = self.r(p, t);
+                    self.call(pad, None, Vec::new(), vec2(f, x), dest);
+                }
+            }
+            types::K_PTR => {
+                let usize_ = self.ctx.usize_();
+                let addr = self.local(usize_);
+                self.assign(
+                    addr.clone(),
+                    Rvalue::Cast {
+                        kind: CAST_PTR_INT,
+                        x: copy(p),
+                        from: t,
+                        to: usize_,
+                    },
+                );
+                self.rt_call("fmt_ptr", vec1(copy(addr)), f, dest);
+            }
+            types::K_REF => {
+                if trait_name == "Pointer" {
+                    let usize_ = self.ctx.usize_();
+                    let addr = self.local(usize_);
+                    self.assign(
+                        addr.clone(),
+                        Rvalue::Cast {
+                            kind: CAST_PTR_INT,
+                            x: copy(p),
+                            from: t,
+                            to: usize_,
+                        },
+                    );
+                    self.rt_call("fmt_ptr", vec1(copy(addr)), f, dest);
+                } else {
+                    let m = self.trait_item(trait_name, "fmt");
+                    self.call(m, Some(t.el()), Vec::new(), vec2(copy(p), f), dest);
+                }
+            }
+            types::K_TUPLE => {
+                if t.elems.len() == 0 {
+                    self.rt_call("debug_unit", Vec::new(), f, dest);
+                    return;
+                }
+                let es = t.elems.clone();
+                self.debug_tuple("", &es, p, f, dest);
+            }
+            types::K_ARRAY | types::K_SLICE => {
+                let d = self.std_fn(&["fmt", "rt", "debug_slice"]);
+                let x = self.as_slice(t, p);
+                self.call(d, None, vec1(t.el()), vec2(x, f), dest);
+            }
+            _ => {
+                let m = self.trait_item(trait_name, "fmt");
+                let x = self.r(p, t);
+                self.call(m, Some(t), Vec::new(), vec2(x, f), dest);
+            }
+        }
+    }
+
+    /// Writes name(f0, f1, ...) with Formatter::debug_tuple.
+    fn debug_tuple(
+        &mut self,
+        name: &str,
+        fts: &Vec<Ref<Type>>,
+        base: Place,
+        f: Operand,
+        dest: Place,
+    ) {
+        let fmtr = self.p.info.lang_def("Formatter").unwrap();
+        let bt = self.p.std_type(&["fmt", "DebugTuple"]);
+        let b = self.local(bt);
+        let dt = self.p.inherent_fn(fmtr, "debug_tuple");
+        let nc = str_const(self.ctx, name);
+        self.call(dt, None, Vec::new(), vec2(f, nc), b.clone());
+        let rbt = self.ctx.reference(true, bt);
+        let bref = self.local(rbt);
+        self.assign(
+            bref.clone(),
+            Rvalue::Ref {
+                is_mut: true,
+                place: b,
+                kind: BK_PLAIN,
+            },
+        );
+        for i in 0..fts.len() {
+            let r = self.local(rbt);
+            let fld = self.p.inherent_fn(bt.d(), "field");
+            let dd = self.dyn_debug(base.field(i), fts[i]);
+            self.call(fld, None, Vec::new(), vec2(copy(bref.clone()), dd), r);
+        }
+        let fin = self.p.inherent_fn(bt.d(), "finish");
+        self.call(fin, None, Vec::new(), vec1(copy(bref)), dest);
+    }
+
+    /// &field as &dyn Debug.
+    fn dyn_debug(&mut self, p: Place, t: Ref<Type>) -> Operand {
+        let dbg = self.p.info.lang_def("Debug").unwrap();
+        let tr = alloc(TraitRef {
+            tdef: Some(dbg),
+            self_ty: None,
+            args: Vec::new(),
+            bindings: Vec::new(),
+        });
+        let dt = self.ctx.dyn_(vec1(tr));
+        let dyn_ref = self.ctx.reference(false, dt);
+        let out = self.local(dyn_ref);
+        let x = self.r(p, t);
+        self.assign(
+            out.clone(),
+            Rvalue::MakeDyn {
+                x,
+                concrete: t,
+                to: dyn_ref,
+            },
+        );
+        copy(out)
+    }
+
+    fn index(&mut self, self_ty: Ref<Type>, params: &Vec<Ref<Type>>, ret: Place, is_mut: bool) {
+        let idx_ty = params[1];
+        let recv = local_place(1);
+        let sl = if self_ty.kind == types::K_ARRAY {
+            self.as_slice(self_ty, recv.deref())
+        } else {
+            copy(recv.clone())
+        };
+        let usize_ = self.ctx.usize_();
+        if idx_ty.kind == types::K_INT {
+            let f = self.std_fn(&["rt", "lang", "index_ref"]);
+            self.call(
+                f,
+                None,
+                vec1(self_ty.el()),
+                vec2(sl, copy(local_place(2))),
+                ret,
+            );
+            return;
+        }
+        let mut start = int_const(C_INT, 0, usize_);
+        let mut end = if self_ty.kind == types::K_ARRAY {
+            int_const(C_INT, self_ty.len, usize_)
+        } else {
+            let n = self.local(usize_);
+            self.assign(n.clone(), Rvalue::Len(recv.deref()));
+            copy(n)
+        };
+        let ai = self.p.info.adt_of(idx_ty.d());
+        let ln = self.p.info.lang_name(idx_ty.d());
+        let inclusive = ln == "RangeInclusive" || ln == "RangeToInclusive";
+        for i in 0..ai.fields.len() {
+            match ai.fields[i].name.as_str() {
+                "start" => start = copy(local_place(2).field(i)),
+                "end" => {
+                    end = copy(local_place(2).field(i));
+                    if inclusive {
+                        let e = self.local(usize_);
+                        self.assign(
+                            e.clone(),
+                            Rvalue::Bin {
+                                op: ADD,
+                                x: end,
+                                y: int_const(C_INT, 1, usize_),
+                                ty: usize_,
+                                pos: 0,
+                                // (..=usize::MAX overflows: a panic.)
+                                checked: true,
+                            },
+                        );
+                        end = copy(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut args = Vec::new();
+        args.push(sl);
+        args.push(start);
+        args.push(end);
+        if self_ty.kind == types::K_STR {
+            let f = self.std_fn(&["rt", "lang", "str_index_range"]);
+            self.call(f, None, Vec::new(), args, ret);
+        } else if is_mut {
+            let f = self.std_fn(&["rt", "lang", "index_range_mut"]);
+            self.call(f, None, vec1(self_ty.el()), args, ret);
+        } else {
+            let f = self.std_fn(&["rt", "lang", "index_range"]);
+            self.call(f, None, vec1(self_ty.el()), args, ret);
+        }
+    }
+}
+
+impl Program {
+    /// A std function by path (module segments then name).
+    pub fn std_fn(&self, path: &[&str]) -> Mut<Def> {
+        let p = path.join("::");
+        match resolve::std_item(&self.info.res.crates, p.as_str(), resolve::VALUE_NS) {
+            Some(d) => d,
+            None => panic!("mir: std has no {}", p),
+        }
+    }
+
+    /// An inherent method of a std ADT.
+    pub fn inherent_fn(&self, adt: Mut<Def>, name: &str) -> Mut<Def> {
+        for ii in self.info.inherent_impls_of_adt(adt).iter() {
+            if ii.self_ty.kind == types::K_ADT && ii.self_ty.d().id == adt.id {
+                if let Some(it) = ii.items.get(&name.to_string()) {
+                    return *it;
+                }
+            }
+        }
+        panic!("mir: no std method {}::{}", adt.name, name)
+    }
+
+    /// The shim for a builtin impl method.
+    pub fn shim(
+        &mut self,
+        trait_name: &str,
+        method: Mut<Def>,
+        self_ty: Ref<Type>,
+        targs: &Vec<Ref<Type>>,
+    ) -> Mut<Func> {
+        let key = shim_key(trait_name, method, self_ty, targs);
+        if let Some(f) = self.shims.get(&key) {
+            return *f;
+        }
+        if self.optimized {
+            self.late_built
+                .push(format!("{}::{} for {}", trait_name, method.name, self_ty));
+        }
+        let ctx = self.info.ctx;
+        let sig = self.info.fn_sig_of(method);
+        let ti = self.info.traits[&method.parent.unwrap().id];
+        let mut m = param_map(Some(ti.generics), targs);
+        let own = sig.generics.params.clone();
+        let nt = ti.generics.params.len();
+        for i in 0..own.len() {
+            if nt + i < targs.len() {
+                m.insert(own[i].def.id, targs[nt + i]);
+            }
+        }
+        let mut f = new_func(
+            format!("<{} as {}>::{}", self_ty, trait_name, method.name),
+            None,
+            None,
+            method.file,
+        );
+        f.shim = true;
+        f.shim_for = Some((method, self_ty));
+        let p = Mut::from_mut(self);
+        let mut s = Sb {
+            p,
+            f,
+            cur: 0,
+            ctx,
+            lay: layout::new_computer(self.info),
+        };
+        let rt = subst(ctx, sig.ret, &m, Some(self_ty));
+        let ret_ty = self.info.normalize(None, rt);
+        f.add_local(ret_ty, "", 0);
+        let mut params: Vec<Ref<Type>> = Vec::new();
+        if let Some(st) = sig.self_ty {
+            let x = subst(ctx, st, &m, Some(self_ty));
+            params.push(self.info.normalize(None, x));
+        }
+        for pt in sig.params.iter() {
+            let x = subst(ctx, *pt, &m, Some(self_ty));
+            params.push(self.info.normalize(None, x));
+        }
+        for pt in params.iter() {
+            f.add_local(*pt, "", 0);
+        }
+        f.nargs = params.len();
+        s.cur = s.block();
+        self.shims.insert(key, f);
+        s.gen(trait_name, method.name.as_str(), self_ty, targs, &params);
+        finish_func(p, f);
+        f
+    }
+
+    /// A function that builds a struct or variant from its arguments, for
+    /// constructors used as function values (`.map(Some)`).
+    /// Ownership semantics: drop_in_place::<t>, t's drop glue
+    /// (docs/codegen-own.md): its Drop::drop if it has one, then its parts
+    /// in order (a struct's fields, an enum's variant's, a tuple's, an
+    /// array's elements, a closure's environment), each by its own glue.
+    pub fn drop_glue(&mut self, t: Ref<Type>) -> Mut<Func> {
+        let key = format!("drop.{}", t.id);
+        if let Some(f) = self.shims.get(&key) {
+            return *f;
+        }
+        let mut ctx = self.info.ctx;
+        let mut f = new_func(format!("drop_in_place::<{}>", t), None, None, None);
+        f.shim = true;
+        f.add_local(ctx.unit, "", 0);
+        f.add_local(ctx.ptr(true, t), "", 0);
+        f.nargs = 1;
+        self.shims.insert(key, f);
+        let p = Mut::from_mut(self);
+        let mut s = Sb {
+            p,
+            f,
+            cur: 0,
+            ctx,
+            lay: layout::new_computer(self.info),
+        };
+        s.cur = s.block();
+        s.drop_value(t, local_place(1).deref());
+        s.ret();
+        f
+    }
+
+    /// Ownership semantics: the function a closure that captures nothing is
+    /// as a fn pointer: cf called with its (empty) environment.
+    pub fn reify_thunk(&mut self, cf: Mut<Func>) -> Mut<Func> {
+        let key = format!("reify.{}", cf.id);
+        if let Some(f) = self.shims.get(&key) {
+            return *f;
+        }
+        let mut f = new_func(format!("{}::{{reify}}", cf.name), None, cf.owner, cf.file);
+        f.closure = true;
+        f.nargs = cf.nargs - 1;
+        f.add_local(cf.locals[0].ty, "", 0);
+        let mut args: Vec<Operand> = Vec::new();
+        let pt = cf.locals[1].ty;
+        let et = if pt.kind == crate::types::K_REF {
+            pt.el()
+        } else {
+            pt
+        };
+        let mut i = 2;
+        while i <= cf.nargs {
+            f.add_local(cf.locals[i].ty, "", 0);
+            i += 1;
+        }
+        let e = f.add_local(et, "", 0);
+        let mut stmts = Vec::new();
+        stmts.push(Stmt::Assign {
+            place: local_place(e),
+            rv: aggregate(AGG_TUPLE, et, 0, Vec::new()),
+        });
+        if pt.kind == crate::types::K_REF {
+            let r = f.add_local(pt, "", 0);
+            stmts.push(Stmt::Assign {
+                place: local_place(r),
+                rv: Rvalue::Ref {
+                    is_mut: pt.is_mut,
+                    place: local_place(e),
+                    kind: BK_PLAIN,
+                },
+            });
+            args.push(Operand::Move(local_place(r)));
+        } else {
+            args.push(Operand::Move(local_place(e)));
+        }
+        let mut i = 1;
+        while i <= f.nargs {
+            args.push(Operand::Move(local_place(i)));
+            i += 1;
+        }
+        let mut c = cnst(C_FN, None);
+        c.fn_ref = Some(alloc(FnRef {
+            def: cf.owner,
+            args: Vec::new(),
+            self_ty: None,
+            closure: None,
+            ctor: false,
+            inst: Some(cf),
+        }));
+        let call = Term::Call {
+            fn_op: const_op(c.as_ref()),
+            args,
+            dest: local_place(0),
+            target: 1,
+            pos: 0,
+        };
+        f.add_block(stmts, call, 0);
+        f.add_block(Vec::new(), Term::Return, 0);
+        self.shims.insert(key, f);
+        f
+    }
+
+    pub fn ctor_thunk(&mut self, def: Mut<Def>, adt: Ref<Type>) -> Mut<Func> {
+        let key = format!("ctor.{}.{}", def.id, adt.id);
+        if let Some(f) = self.shims.get(&key) {
+            return *f;
+        }
+        let mut lay = layout::new_computer(self.info);
+        let variant: i64 = if def.kind == resolve::DEF_VARIANT {
+            variant_index(self.info, def) as i64
+        } else {
+            -1
+        };
+        let fts = lay.field_types(adt, variant);
+        if self.optimized {
+            self.late_built.push(format!("constructor {}", def.name));
+        }
+        let mut f = new_func(format!("ctor {}", def.name), None, None, None);
+        f.shim = true;
+        f.nargs = fts.len();
+        f.add_local(adt, "", 0);
+        let mut ops = Vec::new();
+        for i in 0..fts.len() {
+            f.add_local(fts[i], "", 0);
+            ops.push(copy(local_place(i + 1)));
+        }
+        let v = if variant < 0 { 0 } else { variant as usize };
+        let mut stmts = Vec::new();
+        stmts.push(Stmt::Assign {
+            place: local_place(0),
+            rv: aggregate(AGG_ADT, adt, v, ops),
+        });
+        f.add_block(stmts, Term::Return, 0);
+        finish_func(Mut::from_mut(self), f);
+        self.shims.insert(key, f);
+        f
+    }
+}
