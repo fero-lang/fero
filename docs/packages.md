@@ -51,7 +51,7 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 When `fero build` builds more than one target (multiple workspace members, or a package's library and binaries) with `-j > 1`:
 
 1. Shared dependency crates are built once using the build graph (`graph::plan` and `graph::run`, as in `docs/build-graph.md`).
-2. Each target is compiled in a child process (via the internal `fero build <path> --part K` mode, forwarding `-s`, `-c`, `-a`, `-p`, `--bin`, `--target`, `--linker`, and `--var`), with at most `-j` concurrent children.
+2. Each target is compiled in a child process (via the internal `fero build <path> --part K` mode, forwarding `-s`, `-a`, `-p`, `--bin`, `--target`, and `--var`), with at most `-j` concurrent children.
 3. Diagnostics and warnings are printed deterministically in target order (`run_children`).
 
 Single-target builds run directly in the main process.

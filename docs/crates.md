@@ -51,7 +51,7 @@ Global sequential numbering (`_fero_123_name`, `_fero_ty45`, `_fero_vt6`) produc
 
 ## Linking
 
-The built-in linkers (Mach-O, ELF, PE, and WebAssembly) accept multiple object files by first merging them into a single combined object (`compiler/src/merge.fr`) before running the backend linker. System linker paths (`--linker cc`) also accept multiple object files directly.
+The built-in linkers (Mach-O, ELF, PE, and WebAssembly) accept multiple object files by first merging them into a single combined object (`compiler/src/merge.fr`) before running the backend linker.
 
 During merging (`compiler/src/merge.fr`), dead code and unused data are stripped:
 

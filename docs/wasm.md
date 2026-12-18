@@ -153,7 +153,7 @@ Browser-imposed constraints are preserved rather than hidden (browser-managed re
 
 - **`compiler/src/obj.fr`** adds wasm relocation kinds (function index, 32-bit/64-bit data address, global index, type index) using fixed-width 5-byte / 10-byte LEB128 immediates patched in place at link time.
 - **`compiler/src/merge.fr`** merges crate objects, strips unreachable atoms, trims vtables, and rebuilds `_fero_ftab`.
-- **`compiler/src/link/wasm.fr`** (`wasmlink`) emits a complete wasm binary module (`type`, `import`, `function`, `table`, `memory`, `global`, `export`, `element`, `code`, `data`, `name`). `--linker cc` is not used on `js-wasm32`.
+- **`compiler/src/link/wasm.fr`** (`wasmlink`) emits a complete wasm binary module (`type`, `import`, `function`, `table`, `memory`, `global`, `export`, `element`, `code`, `data`, `name`).
 
 ## 10. Testing and CI
 

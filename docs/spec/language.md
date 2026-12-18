@@ -630,7 +630,6 @@ There are no separate `core` and `alloc` crates — only a single `std` crate co
   - An `extern` block without `#[link]` resolves against the system C library: `libSystem` on macOS, `libc`/`libm`/`libpthread` on Linux, and `kernel32.dll` (capitalized names) or `ucrtbase.dll` (others) on Windows.
   - `#[link(name = "z")]` (`kind` defaults to `"dylib"`): the linker records the library name and emits dynamic imports without needing the library binary at link time (like Rust's `kind = "raw-dylib"`). Library names map to `/usr/lib/libz.dylib` (macOS), `libz.so` (Linux), and `z.dll` (Windows); paths or names already containing `.so` or `.dll` are used verbatim.
   - `#[link(name = "CoreFoundation", kind = "framework")]`: links a macOS framework.
-  - When `--linker cc` selects the system linker, these attributes are forwarded as `-l` and `-framework` flags.
 - C functions execute directly on the current OS thread (no runtime, no stack switching). C code may call back into Fero `extern "C" fn` functions freely; panics cannot unwind across a C stack frame and abort at the boundary.
 - The caller is responsible for ensuring that any pointer passed to C remains valid for as long as C uses it (same as Rust).
 
