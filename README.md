@@ -2,13 +2,17 @@
 
 **Fero** is a lightweight, fast-compiling systems programming language with Rust-inspired syntax, ownership and borrow checking (zero GC, no runtime), `Future`-based `async`/`await` with native `select`, and a self-hosted native compiler that builds executables directly without LLVM, a C compiler, or a system linker.
 
+- **Package Registry & Docs**: [https://fero-lang.github.io/registry/](https://fero-lang.github.io/registry/) ([fero-lang/registry](https://github.com/fero-lang/registry))
+- **Performance Benchmarks**: [https://fero-lang.github.io/benchmark/](https://fero-lang.github.io/benchmark/) ([fero-lang/benchmark](https://github.com/fero-lang/benchmark))
+- **Official Crates**: [github.com/fero-crates](https://github.com/fero-crates)
+
 ## Highlights
 
 - **Ownership without GC** — Move semantics, borrow checking, deterministic `Drop`, and unwinding, with no garbage collector or heavyweight runtime.
 - **Fast native compilation** — Purpose-built SSA backend, built-in object/linker pipeline (PE, ELF, Mach-O, WebAssembly), incremental crate caching, and parallel compilation.
 - **Effortless cross-compilation** — Build for any supported target from any host OS with a single `--target` flag and no external toolchain.
-- **Batteries-included standard library** — Collections, `async` I/O, TCP/UDP/TLS, HTTP/1.1 & HTTP/2, JSON, regex, crypto, CLI parsing, logging, and browser WebAssembly bindings (`std::js`).
-- **Integrated tooling** — `fero build`, `fero run`, `fero test` (unit, integration, and doctests), `fero fmt`, `fero doc`, `fero new`/`init`, and `fero lsp` in one self-contained binary.
+- **Minimal standard library + official crate ecosystem** — Core collections, OS/file I/O, `async` tasks, TCP/UDP networking, and browser WebAssembly bindings (`std::js`) in `std`, with official crates (`http`, `tls`, `crypto`, `json`, `toml`, `regex`, `cli`, `term`, `zip`, `serde`, ...) on the [Fero Registry](https://fero-lang.github.io/registry/).
+- **Integrated tooling** — `fero build`, `fero run`, `fero test` (unit, integration, and doctests), `fero fmt`, `fero doc`, `fero search`, `fero publish`, `fero targets`, `fero new`/`init`, and `fero lsp` in one self-contained binary.
 - **Macros** — Module-scoped `macro_rules!`, built-in `format!` / `println!` / `panic!` / `quote!` / `stringify!`, `#[derive(...)]`, and attribute macros.
 
 ## Example
@@ -53,6 +57,8 @@ fero run script.fr               # runs a single .fr file without a project
 ```
 
 ## Supported Targets
+
+Run `fero targets` to list every supported compilation target and highlight the host target:
 
 - `macos-arm64`, `macos-x64`
 - `linux-x64` (glibc), `linux-arm64` (glibc)

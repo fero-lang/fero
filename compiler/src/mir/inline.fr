@@ -828,6 +828,15 @@ pub fn inline_program(
     for f in funcs.iter() {
         let caller = *f;
         let mut ds: Vec<usize> = Vec::new();
+        // Generated shims (drop glue, vtable thunks) have no source file of
+        // their own; don't inline user callees (like Drop::drop) into them so
+        // panics keep the callee's file and line.
+        if caller.shim {
+            skip.push(true);
+            deps.push(ds);
+            fi += 1;
+            continue;
+        }
         // Runtime functions only get leaves.
         let rt = func_in_runtime(caller, false);
         skip.push(false);
@@ -912,12 +921,20 @@ pub fn inline_program(
         crate::util::par_for(lv.len(), 16, |k| {
             let caller = funcs[lv[k]];
             let rt = func_in_runtime(caller, false);
+            let mut unwinds: Vec<Mut<Unwind>> = Vec::with_capacity(caller.unwinds.len());
+            for u in caller.unwinds.iter() {
+                unwinds.push(alloc_mut(Unwind {
+                    block: u.block,
+                    drops: u.drops.clone(),
+                }));
+            }
             let mut body = Body {
                 blocks: caller.blocks.clone(),
                 locals: caller.locals.clone(),
                 ext: caller.ext.clone(),
                 inl: caller.inl.clone(),
                 arg_texts: caller.arg_texts.clone(),
+                unwinds,
             };
             let n = body.blocks.len();
             for bi in 0..n {
@@ -937,6 +954,7 @@ pub fn inline_program(
             f.ext = b.ext;
             f.inl = b.inl;
             f.arg_texts = b.arg_texts;
+            f.unwinds = b.unwinds;
         }
     }
     ctx.leave_threads();
@@ -997,12 +1015,20 @@ pub fn inline_closures(
         if ks.len() == 0 {
             return;
         }
+        let mut unwinds: Vec<Mut<Unwind>> = Vec::with_capacity(caller.unwinds.len());
+        for u in caller.unwinds.iter() {
+            unwinds.push(alloc_mut(Unwind {
+                block: u.block,
+                drops: u.drops.clone(),
+            }));
+        }
         let mut body = Body {
             blocks: caller.blocks.clone(),
             locals: caller.locals.clone(),
             ext: caller.ext.clone(),
             inl: caller.inl.clone(),
             arg_texts: caller.arg_texts.clone(),
+            unwinds,
         };
         let none: Vec<Ref<Type>> = Vec::new();
         for k in ks.iter() {
@@ -1028,6 +1054,7 @@ pub fn inline_closures(
             f.ext = b.ext;
             f.inl = b.inl;
             f.arg_texts = b.arg_texts;
+            f.unwinds = b.unwinds;
             changed[i] = true;
         }
     }
@@ -1042,6 +1069,7 @@ struct Body {
     ext: Vec<(Ref<File>, Pos, i64)>,
     inl: Vec<InlCall>,
     arg_texts: Vec<(Ref<File>, Pos, String)>,
+    unwinds: Vec<Mut<Unwind>>,
 }
 
 /// Replaces the call ending block bi of the body with a copy of callee.
@@ -1157,7 +1185,7 @@ fn inline_call(
     let mut rstmts = Vec::new();
     rstmts.push(Stmt::Assign {
         place: dest,
-        rv: Rvalue::Use(copy(local_place(cp.base))),
+        rv: Rvalue::Use(Operand::Move(local_place(cp.base))),
     });
     let rterm = if target < 0 {
         Term::Unreachable
@@ -1169,6 +1197,66 @@ fn inline_call(
         term: rterm,
         depth: call.depth,
     }));
+    // Compose unwind landing pads: block bi is no longer a Call (just moves +
+    // Goto), while each panicking block of the callee unwinds the callee's own
+    // live locals followed by the caller's live locals at bi.
+    let mut caller_drops: Vec<UnwindDrop> = Vec::new();
+    if body.unwinds.len() > 0 {
+        let mut keep: Vec<Mut<Unwind>> = Vec::with_capacity(body.unwinds.len());
+        for u in body.unwinds.iter() {
+            if u.block == bi {
+                for d in u.drops.iter() {
+                    caller_drops.push(d.clone());
+                }
+            } else {
+                keep.push(*u);
+            }
+        }
+        body.unwinds = keep;
+    }
+    if callee.unwinds.len() > 0 || caller_drops.len() > 0 {
+        let mut callee_unw: Vec<Option<Mut<Unwind>>> = Vec::new();
+        callee_unw.resize(callee.blocks.len(), None);
+        for u in callee.unwinds.iter() {
+            if u.block < callee_unw.len() {
+                callee_unw[u.block] = Some(*u);
+            }
+        }
+        for k in 0..callee.blocks.len() {
+            let cb = callee.blocks[k];
+            let cu = callee_unw[k];
+            let cb_panics = (cb.stmts.len() > 0 && stmt_panics(&cb.stmts[cb.stmts.len() - 1]))
+                || match &cb.term {
+                    Term::Call { .. } | Term::Drop { .. } | Term::Assert { .. } => true,
+                    _ => false,
+                };
+            if cu.is_none() && (!cb_panics || caller_drops.len() == 0) {
+                continue;
+            }
+            let mut drops: Vec<UnwindDrop> = Vec::new();
+            if let Some(u) = cu {
+                for d in u.drops.iter() {
+                    drops.push(UnwindDrop {
+                        place: cp.place(&d.place),
+                        flag: match d.flag {
+                            Some(fl) => Some(cp.base + fl),
+                            None => None,
+                        },
+                        glue: d.glue.clone(),
+                    });
+                }
+            }
+            for d in caller_drops.iter() {
+                drops.push(d.clone());
+            }
+            if drops.len() > 0 {
+                body.unwinds.push(alloc_mut(Unwind {
+                    block: cp.block_base + k,
+                    drops,
+                }));
+            }
+        }
+    }
     // The call becomes the argument moves and a jump to the callee's entry
     // (a new block: the old one may be read as a callee's).
     let mut stmts = call.stmts.clone();

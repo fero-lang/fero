@@ -255,7 +255,22 @@ fn build_simplify(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> (Mut<Program>, Ve
     (p, all)
 }
 
-/// Completes `build_before_mono` with monomorphization and optional MIR dump.
+/// Maximum bottom-up inlining rounds (each round inlines calls that the
+/// previous round made concrete, e.g. iterator adapters and slice indexing).
+const MAX_INLINE_ROUNDS: usize = 4;
+
+fn or_into(dst: &mut Vec<bool>, src: &Vec<bool>) {
+    let mut i = 0;
+    while i < dst.len() && i < src.len() {
+        if src[i] {
+            dst[i] = true;
+        }
+        i += 1;
+    }
+}
+
+/// Completes `build_before_mono` with monomorphization, MIR optimizations,
+/// and optional MIR dump.
 pub fn finish_mono(mut p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
     let mut conc: Vec<Mut<Func>> = Vec::new();
     for f in all.iter() {
@@ -269,6 +284,97 @@ pub fn finish_mono(mut p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
     }
     mircheck(&conc, "mono");
     crate::driver::phase("mir: mono");
+    let info = p.info;
+    if !crate::dflags::on("noinline") {
+        // Lower primitive trait calls (PartialOrd::lt/le, PartialEq, Clone,
+        // Step::forward/backward, arithmetic) before inlining so default trait
+        // methods (like PartialOrd::lt -> partial_cmp) never expand first.
+        crate::util::par_for(conc.len(), 16, |i| {
+            if crate::mir::builtin::lower_builtin_calls(info.ctx, conc[i]) {
+                crate::mir::simplify::simplify(conc[i]);
+            }
+        });
+        let mut changed = crate::mir::inline::inline_program(info, &conc, None);
+        or_into(
+            &mut changed,
+            &crate::mir::inline::inline_closures(info, &conc, None),
+        );
+        crate::util::par_for(conc.len(), 16, |i| {
+            if crate::mir::builtin::lower_builtin_calls(info.ctx, conc[i]) || changed[i] {
+                crate::mir::simplify::simplify(conc[i]);
+            }
+        });
+        let mut round = 1;
+        while round < MAX_INLINE_ROUNDS && !crate::dflags::on("noinline2") {
+            let mut again = crate::mir::inline::inline_program(info, &conc, Some(&changed));
+            or_into(
+                &mut again,
+                &crate::mir::inline::inline_closures(info, &conc, Some(&changed)),
+            );
+            if !again.iter().any(|c| *c) {
+                break;
+            }
+            crate::util::par_for(conc.len(), 16, |i| {
+                if again[i] {
+                    crate::mir::builtin::lower_builtin_calls(info.ctx, conc[i]);
+                    crate::mir::simplify::simplify(conc[i]);
+                }
+            });
+            changed = again;
+            round += 1;
+        }
+        mircheck(&conc, "inline");
+        crate::driver::phase("mir: inline");
+        crate::util::par_for(conc.len(), 16, |i| {
+            crate::mir::builtin::lower_builtin_calls(info.ctx, conc[i]);
+            crate::mir::simplify::simplify(conc[i]);
+            if !crate::dflags::on("nocopyprop") {
+                crate::mir::copyprop::propagate(conc[i]);
+                crate::mir::simplify::simplify(conc[i]);
+            }
+            crate::mir::refprop::forward_refs(conc[i]);
+            if crate::mir::thread::thread_jumps(conc[i]) {
+                crate::mir::simplify::simplify(conc[i]);
+            }
+        });
+        mircheck(&conc, "cleanup");
+    }
+    if !crate::dflags::on("nosroa") {
+        let mut ctx = info.ctx;
+        ctx.enter_threads();
+        let only = crate::dflags::value("sroaonly");
+        crate::util::par_for(conc.len(), 16, |i| {
+            if let Some(w) = &only {
+                let mut hit = false;
+                for part in w.split('+') {
+                    if conc[i].name.contains(part) {
+                        hit = true;
+                    }
+                }
+                if !hit {
+                    return;
+                }
+            }
+            if crate::mir::sroa::split(info, conc[i]) {
+                if !crate::dflags::on("nocopyprop") {
+                    crate::mir::copyprop::propagate(conc[i]);
+                }
+                crate::mir::simplify::simplify(conc[i]);
+            }
+        });
+        ctx.leave_threads();
+        mircheck(&conc, "sroa");
+    }
+    crate::driver::phase("mir: opt");
+    crate::util::par_for(conc.len(), 16, |i| {
+        let f = conc[i];
+        let mut bi = 0;
+        while bi < f.blocks.len() {
+            let mut b = f.blocks[bi];
+            b.stmts.shrink_to_fit();
+            bi += 1;
+        }
+    });
     if let Some(w) = crate::dflags::value("mirdump") {
         for f in conc.iter() {
             if f.name == w
