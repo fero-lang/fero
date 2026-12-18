@@ -2400,13 +2400,32 @@ impl Builder {
             let s = self.ctx().slice(iter_ty.el().el());
             iter_ty = self.ctx().reference(iter_ty.is_mut, s);
         }
-        // Fast path: `for pat in a..b` over a primitive integer Range<T> lowers
-        // directly to a counted loop (cur < end; val = cur; cur += 1), avoiding
-        // IntoIterator / Iterator::next / Step::forward / Option overhead.
-        if !unsize && iter_ty.kind == types::K_ADT && iter_ty.args.len() == 1 {
+        // Fast path: `for pat in a..b` and `for pat in a..=b` over a primitive
+        // integer Range<T> / RangeInclusive<T> lower directly to a counted
+        // loop, avoiding IntoIterator / Iterator::next / Step::forward
+        // / Option overhead.
+        if !unsize
+            && iter_ty.kind == types::K_ADT
+            && iter_ty.args.len() == 1
+            && iter_ty.args[0].kind == types::K_INT
+        {
             if let Some(rdef) = self.info.lang_def("Range") {
-                if iter_ty.d().is_same(rdef) && iter_ty.args[0].kind == types::K_INT {
+                if iter_ty.d().is_same(rdef) {
                     self.for_int_range(x, for_pos, pat, iter_x, body, iter_ty, iter_ty.args[0]);
+                    return;
+                }
+            }
+            if let Some(rdef) = self.info.lang_def("RangeInclusive") {
+                if iter_ty.d().is_same(rdef) {
+                    self.for_int_range_inclusive(
+                        x,
+                        for_pos,
+                        pat,
+                        iter_x,
+                        body,
+                        iter_ty,
+                        iter_ty.args[0],
+                    );
                     return;
                 }
             }
@@ -2614,6 +2633,147 @@ impl Builder {
         if self.cur >= 0 {
             self.terminate(Term::Goto(head));
         }
+        self.ldepth -= 1;
+        self.cur = exit as i64;
+    }
+
+    fn for_int_range_inclusive(
+        &mut self,
+        x: Ref<Expr>,
+        for_pos: Pos,
+        pat: Ref<ast::Pat>,
+        iter_x: Ref<Expr>,
+        body: Ref<Expr>,
+        range_ty: Ref<Type>,
+        elem_ty: Ref<Type>,
+    ) {
+        let cur = self.temp(elem_ty);
+        let end = self.temp(elem_ty);
+        let bool_ = self.ctx().bool_;
+        let exit = self.new_block();
+        let direct = match &iter_x.kind {
+            ExprKind::Range {
+                lo: Some(l),
+                hi: Some(h),
+                inclusive: true,
+                ..
+            } => Some((*l, *h)),
+            _ => None,
+        };
+        if let Some((l, h)) = direct {
+            let lo_op = self.operand(l);
+            let hi_op = self.operand(h);
+            self.assign(cur.clone(), Rvalue::Use(lo_op));
+            self.assign(end.clone(), Rvalue::Use(hi_op));
+        } else {
+            let r = self.temp(range_ty);
+            self.expr_into(iter_x, r.clone());
+            self.assign(cur.clone(), Rvalue::Use(copy(r.clone().field(0))));
+            self.assign(end.clone(), Rvalue::Use(copy(r.field(1))));
+            let exh = self.temp(bool_);
+            self.assign(exh.clone(), Rvalue::Use(copy(r.field(2))));
+            let not_exh = self.new_block();
+            let mut evals = Vec::new();
+            evals.push(0i64);
+            let mut etargets = Vec::new();
+            etargets.push(not_exh);
+            self.terminate(Term::Switch {
+                x: copy(exh),
+                ty: bool_,
+                vals: evals,
+                targets: etargets,
+                els: exit,
+            });
+            self.cur = not_exh as i64;
+        }
+        // Enter the loop only if cur <= end.
+        let body_blk = self.new_block();
+        let latch = self.new_block();
+        let step_blk = self.new_block();
+        let enter_cond = self.temp(bool_);
+        self.assign(
+            enter_cond.clone(),
+            Rvalue::Bin {
+                op: LE,
+                x: copy(cur.clone()),
+                y: copy(end.clone()),
+                ty: elem_ty,
+                pos: for_pos,
+                checked: false,
+            },
+        );
+        let mut vals0 = Vec::new();
+        vals0.push(0i64);
+        let mut targets0 = Vec::new();
+        targets0.push(exit);
+        self.terminate(Term::Switch {
+            x: copy(enter_cond),
+            ty: bool_,
+            vals: vals0,
+            targets: targets0,
+            els: body_blk,
+        });
+        self.ldepth += 1;
+        self.cur = body_blk as i64;
+        let outer = self.drops.len();
+        self.push_scope(true);
+        let val = self.temp(elem_ty);
+        self.assign(val.clone(), Rvalue::Use(copy(cur.clone())));
+        self.bind_pattern(pat, val);
+        self.loops.push(LoopScope {
+            node: x.id,
+            drop_depth: outer,
+            brk: exit,
+            cont: latch,
+            dest: local_place(0),
+            has_value: false,
+        });
+        let unit = self.ctx().unit;
+        let tmp = self.temp(unit);
+        self.expr_into(body, tmp);
+        self.pop_scope();
+        self.loops.pop();
+        if self.cur >= 0 {
+            self.terminate(Term::Goto(latch));
+        }
+        // Bottom-tested exit check: avoids overflow when end == elem_ty::MAX.
+        self.cur = latch as i64;
+        let done = self.temp(bool_);
+        self.assign(
+            done.clone(),
+            Rvalue::Bin {
+                op: EQ,
+                x: copy(cur.clone()),
+                y: copy(end),
+                ty: elem_ty,
+                pos: for_pos,
+                checked: false,
+            },
+        );
+        let mut vals1 = Vec::new();
+        vals1.push(0i64);
+        let mut targets1 = Vec::new();
+        targets1.push(step_blk);
+        self.terminate(Term::Switch {
+            x: copy(done),
+            ty: bool_,
+            vals: vals1,
+            targets: targets1,
+            els: exit,
+        });
+        self.cur = step_blk as i64;
+        self.assign(
+            cur.clone(),
+            Rvalue::Bin {
+                op: ADD,
+                x: copy(cur),
+                y: int_const(C_INT, 1, elem_ty),
+                ty: elem_ty,
+                pos: for_pos,
+                checked: false,
+            },
+        );
+        self.terminate(Term::Goto(body_blk));
         self.ldepth -= 1;
         self.cur = exit as i64;
     }
