@@ -42,6 +42,14 @@ const MAX_BLOCKS: usize = 12;
 /// The limits for functions marked #[inline] (std's iterator adapters).
 const HINT_SIZE: usize = 96;
 const HINT_BLOCKS: usize = 24;
+/// Upper bound on an #[inline] callee after lower levels have inlined into it
+/// (prevents snowballing giant functions across crate/compiler builds).
+const HINT_GROWN_SIZE: usize = 512;
+const HINT_GROWN_BLOCKS: usize = 96;
+/// Caller growth budget for non-trivial callees (prevents quadratic MIR/SSA
+/// blowup in large compiler functions with dozens of HashMap calls).
+const MAX_CALLER_BLOCKS: usize = 160;
+const MAX_CALLER_LOCALS: usize = 640;
 
 fn size(f: Mut<Func>) -> usize {
     let mut n = 0;
@@ -459,6 +467,13 @@ impl<'a> Copier<'a> {
         if self.m.len() == 0 && self.self_ty.is_none() {
             return c;
         }
+        let ty_ok = match c.ty {
+            Some(t) => concrete(t),
+            None => true,
+        };
+        if ty_ok && c.param.is_none() && c.fn_ref.is_none() {
+            return c;
+        }
         let mut n = cnst(
             c.kind,
             match c.ty {
@@ -793,11 +808,121 @@ fn instance_called(t: &Term) -> Option<Mut<Func>> {
 /// only: the callers to look at (all if none). Returns the callers that
 /// got code inlined (for another round: calls in that code may have become
 /// concrete).
+// Rewrites `<prim as std::hash::Hash>::hash(&x, state)` for 1..8-byte primitive
+// integers, bool, and char directly into `<H as Hasher>::write_u64(state, (*x)
+// as u64)` so the inliner can inline `DefaultHasher::write_u64` and SROA the
+// hasher into registers instead of calling the post-inline Hash shim.
+fn rewrite_prim_hash(mut info: Mut<Info>, funcs: &Vec<Mut<Func>>, only: Option<&Vec<bool>>) {
+    let mut write_u64_def: Option<Mut<Def>> = None;
+    for (_, ti) in info.traits.iter() {
+        if ti.def.krate.is_std && ti.def.name == "Hasher" {
+            if let Some(d) = ti.items.get(&"write_u64".to_string()) {
+                write_u64_def = Some(*d);
+            }
+            break;
+        }
+    }
+    let Some(wu64) = write_u64_def else {
+        return;
+    };
+    let u64_ty = info.ctx.int(types::U64);
+    for fi in 0..funcs.len() {
+        if let Some(o) = only {
+            if !o[fi] {
+                continue;
+            }
+        }
+        let mut f = funcs[fi];
+        if f.shim {
+            continue;
+        }
+        for bi in 0..f.blocks.len() {
+            let mut rewrite: Option<(Ref<Type>, Ref<Type>, Place, Operand)> = None;
+            if let Term::Call { fn_op, args, .. } = &f.blocks[bi].term {
+                if !fn_op.is_place() && args.len() == 2 && args[0].is_place() {
+                    let c = fn_op.constant();
+                    if c.kind == C_FN {
+                        let r = c.fn_ref.unwrap();
+                        if r.closure.is_none() && !r.ctor && r.args.len() == 1 {
+                            if let (Some(d), Some(st0)) = (r.def, r.self_ty) {
+                                if d.name == "hash" {
+                                    if let Some(p) = d.parent {
+                                        if p.kind == resolve::DEF_TRAIT
+                                            && p.krate.is_std
+                                            && p.name == "Hash"
+                                        {
+                                            let norm_st = info.normalize(None, st0);
+                                            let st = info.reveal_all(norm_st);
+                                            let norm_h = info.normalize(None, r.args[0]);
+                                            let h_ty = info.reveal_all(norm_h);
+                                            let is_prim = (st.kind == types::K_INT
+                                                && st.int != types::I128
+                                                && st.int != types::U128)
+                                                || st.kind == types::K_BOOL
+                                                || st.kind == types::K_CHAR;
+                                            if is_prim && concrete(h_ty) {
+                                                rewrite = Some((
+                                                    st,
+                                                    h_ty,
+                                                    args[0].place().clone(),
+                                                    args[1].clone(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((st, h_ty, self_ref, state_op)) = rewrite {
+                let tmp_idx = f.locals.len();
+                f.locals.push(alloc_mut(Local {
+                    ty: u64_ty,
+                    name: String::new(),
+                    depth: 0,
+                    mutable: false,
+                }));
+                let mut deref_p = self_ref;
+                deref_p.proj.push(proj(P_DEREF));
+                f.blocks[bi].stmts.push(Stmt::Assign {
+                    place: local_place(tmp_idx),
+                    rv: Rvalue::Cast {
+                        kind: CAST_NUMERIC,
+                        x: Operand::Copy(deref_p),
+                        from: st,
+                        to: u64_ty,
+                    },
+                });
+                let mut nc = cnst(C_FN, None);
+                nc.fn_ref = Some(alloc(FnRef {
+                    def: Some(wu64),
+                    args: Vec::new(),
+                    self_ty: Some(h_ty),
+                    closure: None,
+                    ctor: false,
+                    inst: None,
+                }));
+                let new_fn = const_op(nc.as_ref());
+                let mut new_args = Vec::new();
+                new_args.push(state_op);
+                new_args.push(Operand::Copy(local_place(tmp_idx)));
+                if let Term::Call { fn_op, args, .. } = &mut f.blocks[bi].term {
+                    *fn_op = new_fn;
+                    *args = new_args;
+                }
+            }
+        }
+    }
+}
+
 pub fn inline_program(
     info: Mut<Info>,
     funcs: &Vec<Mut<Func>>,
     only: Option<&Vec<bool>>,
 ) -> Vec<bool> {
+    rewrite_prim_hash(info, funcs, only);
     let mut by_def: HashMap<u32, Mut<Func>> = HashMap::new();
     let mut index: HashMap<u32, usize> = HashMap::new();
     let mut ok: HashMap<u32, bool> = HashMap::new();
@@ -909,11 +1034,23 @@ pub fn inline_program(
                         // measure: iterator adapters, and the methods that
                         // drive them, are meant to inline into each other a
                         // level at a time; std marks them as Rust's does.)
-                        let hinted = match callee.def {
-                            Some(d) => inline_hint(d) || inline_always(d),
+                        let always = match callee.def {
+                            Some(d) => inline_always(d),
                             None => false,
                         };
-                        now.insert(callee.id, hinted || inlinable(info, *callee));
+                        let hinted = match callee.def {
+                            Some(d) => inline_hint(d),
+                            None => false,
+                        };
+                        let allow = if always {
+                            true
+                        } else if hinted {
+                            callee.blocks.len() <= HINT_GROWN_BLOCKS
+                                && size(*callee) <= HINT_GROWN_SIZE
+                        } else {
+                            inlinable(info, *callee)
+                        };
+                        now.insert(callee.id, allow);
                     }
                 }
             }
@@ -921,26 +1058,30 @@ pub fn inline_program(
         crate::util::par_for(lv.len(), 16, |k| {
             let caller = funcs[lv[k]];
             let rt = func_in_runtime(caller, false);
-            let mut unwinds: Vec<Mut<Unwind>> = Vec::with_capacity(caller.unwinds.len());
-            for u in caller.unwinds.iter() {
-                unwinds.push(alloc_mut(Unwind {
-                    block: u.block,
-                    drops: u.drops.clone(),
-                }));
-            }
             let mut body = Body {
                 blocks: caller.blocks.clone(),
                 locals: caller.locals.clone(),
                 ext: caller.ext.clone(),
                 inl: caller.inl.clone(),
                 arg_texts: caller.arg_texts.clone(),
-                unwinds,
+                unwinds: caller.unwinds.clone(),
             };
             let n = body.blocks.len();
             for bi in 0..n {
                 if let Some((callee, args, st)) = calls.get(&((lv[k] as u64) << 32 | bi as u64)) {
                     if callee.id != caller.id && now[&callee.id] && (!rt || rt_inlinable(*callee)) {
-                        inline_call(info, &mut body, bi, caller, *callee, args, *st, None);
+                        let always = match callee.def {
+                            Some(d) => inline_always(d),
+                            None => false,
+                        };
+                        let small_leaf = callee.blocks.len() <= 4 && callee.locals.len() <= 16;
+                        if always
+                            || small_leaf
+                            || (body.blocks.len() < MAX_CALLER_BLOCKS
+                                && body.locals.len() < MAX_CALLER_LOCALS)
+                        {
+                            inline_call(info, &mut body, bi, caller, *callee, args, *st, None);
+                        }
                     }
                 }
             }
@@ -1015,20 +1156,13 @@ pub fn inline_closures(
         if ks.len() == 0 {
             return;
         }
-        let mut unwinds: Vec<Mut<Unwind>> = Vec::with_capacity(caller.unwinds.len());
-        for u in caller.unwinds.iter() {
-            unwinds.push(alloc_mut(Unwind {
-                block: u.block,
-                drops: u.drops.clone(),
-            }));
-        }
         let mut body = Body {
             blocks: caller.blocks.clone(),
             locals: caller.locals.clone(),
             ext: caller.ext.clone(),
             inl: caller.inl.clone(),
             arg_texts: caller.arg_texts.clone(),
-            unwinds,
+            unwinds: caller.unwinds.clone(),
         };
         let none: Vec<Ref<Type>> = Vec::new();
         for k in ks.iter() {
@@ -1172,7 +1306,7 @@ fn inline_call(
     // The continuation: the callee's result goes to dest.
     let ret_blk = body.blocks.len() + callee.blocks.len();
     for b in callee.blocks.iter() {
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(b.stmts.len());
         for s in b.stmts.iter() {
             stmts.push(visit::rewrite_stmt(&mut cp, s));
         }

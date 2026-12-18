@@ -45,20 +45,59 @@ impl Direction {
     }
 }
 
+// Inline single-waker slot with Vec overflow (the 99.9% single-waiter case
+// does zero heap allocation).
+struct Waiters {
+    first: Option<Waker>,
+    rest: Vec<Waker>,
+}
+
+impl Waiters {
+    fn new() -> Waiters {
+        Waiters {
+            first: None,
+            rest: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, w: &Waker) {
+        if let Some(f) = &self.first {
+            if f.will_wake(w) {
+                return;
+            }
+            if !self.rest.iter().any(|x| x.will_wake(w)) {
+                self.rest.push(w.clone());
+            }
+        } else {
+            self.first = Some(w.clone());
+        }
+    }
+
+    fn take(&mut self) -> (Option<Waker>, Vec<Waker>) {
+        let f = self.first.take();
+        let r = if self.rest.len() > 0 {
+            crate::mem::take(&mut self.rest)
+        } else {
+            Vec::new()
+        };
+        (f, r)
+    }
+}
+
 /// A registration's state. (Every task waiting each way: two tasks may
 /// accept on one listener, read one stream, as tokio's waiter lists.)
 pub(crate) struct ScheduledIo {
     readiness: AtomicUsize,
-    reader: Mutex<Vec<Waker>>,
-    writer: Mutex<Vec<Waker>>,
+    reader: Mutex<Waiters>,
+    writer: Mutex<Waiters>,
 }
 
 impl ScheduledIo {
     fn new() -> ScheduledIo {
         ScheduledIo {
             readiness: AtomicUsize::new(0),
-            reader: Mutex::new(Vec::new()),
-            writer: Mutex::new(Vec::new()),
+            reader: Mutex::new(Waiters::new()),
+            writer: Mutex::new(Waiters::new()),
         }
     }
 
@@ -77,14 +116,20 @@ impl ScheduledIo {
             }
         }
         if bits & Direction::Read.mask() != 0 {
-            let ws = crate::mem::take(&mut *self.reader.lock().unwrap());
-            for w in ws {
+            let (f, rest) = self.reader.lock().unwrap().take();
+            if let Some(w) = f {
+                w.wake();
+            }
+            for w in rest {
                 w.wake();
             }
         }
         if bits & Direction::Write.mask() != 0 {
-            let ws = crate::mem::take(&mut *self.writer.lock().unwrap());
-            for w in ws {
+            let (f, rest) = self.writer.lock().unwrap().take();
+            if let Some(w) = f {
+                w.wake();
+            }
+            for w in rest {
                 w.wake();
             }
         }
@@ -101,12 +146,7 @@ impl ScheduledIo {
             Direction::Read => &self.reader,
             Direction::Write => &self.writer,
         };
-        {
-            let mut ws = slot.lock().unwrap();
-            if !ws.iter().any(|w| w.will_wake(cx.waker())) {
-                ws.push(cx.waker().clone());
-            }
-        }
+        slot.lock().unwrap().push(cx.waker());
         // (An event between the load and the waker's keeping.)
         let cur = self.readiness.load(Ordering::Acquire);
         if cur & dir.mask() != 0 {
@@ -192,7 +232,31 @@ impl Slab {
 
 /// The events of a wait: each one's registration told.
 pub(crate) fn dispatch(slab: &Mutex<Slab>, events: &Vec<Event>) {
-    let mut ready: Vec<(Arc<ScheduledIo>, usize)> = Vec::new();
+    if events.len() == 0 {
+        return;
+    }
+    if events.len() == 1 {
+        let e = events[0];
+        let io = slab.lock().unwrap().get(e.token);
+        if let Some(io) = io {
+            let mut bits = 0;
+            if e.readable {
+                bits |= READABLE;
+            }
+            if e.writable {
+                bits |= WRITABLE;
+            }
+            if e.read_closed {
+                bits |= READ_CLOSED;
+            }
+            if e.write_closed {
+                bits |= WRITE_CLOSED;
+            }
+            io.set_readiness(bits);
+        }
+        return;
+    }
+    let mut ready: Vec<(Arc<ScheduledIo>, usize)> = Vec::with_capacity(events.len());
     {
         let s = slab.lock().unwrap();
         for e in events.iter() {
@@ -240,25 +304,27 @@ impl Registration {
         Ok(Registration { io, token, fd })
     }
 
-    /// Tries f while the descriptor is ready for dir: its result, unless
-    /// it would block (then the task waits for the next event).
+    /// Tries f optimistically on the non-blocking descriptor first; if it would
+    /// block, clears readiness, rearms the poller, and waits for the next
+    /// event.
     pub(crate) fn poll_io<R, F: crate::ops::FnMut() -> io::Result<R>>(
         &self,
         cx: &mut Context,
         dir: Direction,
         mut f: F,
     ) -> Poll<io::Result<R>> {
+        let mut seen = self.io.readiness.load(Ordering::Acquire);
         loop {
-            let seen = match self.io.poll_ready(cx, dir) {
-                Poll::Ready(s) => s,
-                Poll::Pending => return Poll::Pending,
-            };
             match f() {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.would_block(seen, dir);
                 }
                 r => return Poll::Ready(r),
             }
+            seen = match self.io.poll_ready(cx, dir) {
+                Poll::Ready(s) => s,
+                Poll::Pending => return Poll::Pending,
+            };
         }
     }
 

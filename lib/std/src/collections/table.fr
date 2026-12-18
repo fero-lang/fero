@@ -14,6 +14,7 @@ use crate::{
     ops::{Drop, Fn, FnMut},
     option::Option::{self, None, Some},
     ptr,
+    result::Result::{self, Err, Ok},
 };
 
 const GROUP: usize = 8;
@@ -56,10 +57,12 @@ fn match_empty_or_deleted(g: u64) -> u64 {
     g & HI
 }
 
-// The index in its group of the lowest byte bits says.
+// The index in its group of the lowest byte bits says (branchless SWAR;
+// bits is a non-zero subset of HI = 0x8080_8080_8080_8080).
 #[inline]
 fn lowest(bits: u64) -> usize {
-    (bits.trailing_zeros() / 8) as usize
+    let lsb = bits & bits.wrapping_neg();
+    (((lsb >> 7).wrapping_sub(1) & LO).wrapping_mul(LO) >> 56) as usize
 }
 
 // The buckets for at least cap values (a power of two; 7/8 full at most).
@@ -243,7 +246,71 @@ impl<T> RawTable<T> {
         }
     }
 
+    /// Probes for a bucket matching `eq`, or returns `Err(slot)` with the first
+    /// `EMPTY`/`DELETED` bucket on the probe sequence (`usize::MAX` if empty).
+    #[inline]
+    pub(crate) fn find_or_insert_slot<F: FnMut(&T) -> bool>(
+        &self,
+        hash: u64,
+        mut eq: F,
+    ) -> Result<usize, usize> {
+        if self.buckets == 0 {
+            return Err(usize::MAX);
+        }
+        let tag = h2(hash);
+        let mut pos = hash as usize & self.mask;
+        let mut stride = 0;
+        let mut first_free = usize::MAX;
+        loop {
+            let g = load(unsafe { self.ctrl.add(pos) } as *const u8);
+            let mut m = match_byte(g, tag);
+            while m != 0 {
+                let i = (pos + lowest(m)) & self.mask;
+                if eq(self.bucket(i)) {
+                    return Ok(i);
+                }
+                m = m & (m - 1);
+            }
+            if first_free == usize::MAX {
+                let ed = match_empty_or_deleted(g);
+                if ed != 0 {
+                    let i = (pos + lowest(ed)) & self.mask;
+                    first_free = if self.ctrl_at(i) & 0x80 == 0 {
+                        lowest(match_empty_or_deleted(load(self.ctrl as *const u8)))
+                    } else {
+                        i
+                    };
+                }
+            }
+            if match_empty(g) != 0 {
+                return Err(first_free);
+            }
+            stride += GROUP;
+            pos = (pos + stride) & self.mask;
+        }
+    }
+
+    /// Whether `slot` can be written without growing the table.
+    #[inline]
+    pub(crate) fn can_insert_at(&self, slot: usize) -> bool {
+        slot != usize::MAX && (self.growth_left > 0 || self.ctrl_at(slot) != EMPTY)
+    }
+
+    /// Writes `value` directly into a known free `slot` (caller checked
+    /// `can_insert_at`).
+    #[inline]
+    pub(crate) fn write_at_slot(&mut self, slot: usize, hash: u64, value: T) -> usize {
+        if self.ctrl_at(slot) == EMPTY {
+            self.growth_left -= 1;
+        }
+        self.set_ctrl(slot, h2(hash));
+        unsafe { ptr::write(self.data.add(slot), value) };
+        self.items += 1;
+        slot
+    }
+
     /// Inserts value (not in the table) of this hash; its bucket.
+    #[inline(never)]
     pub(crate) fn insert<H: Fn(&T) -> u64>(&mut self, hash: u64, value: T, hasher: &H) -> usize {
         let mut i = self.find_insert_slot(hash);
         let old = self.ctrl_at(i);
@@ -275,11 +342,7 @@ impl<T> RawTable<T> {
         } else {
             (eb.leading_zeros() / 8) as usize
         };
-        let trail = if ea == 0 {
-            GROUP
-        } else {
-            (ea.trailing_zeros() / 8) as usize
-        };
+        let trail = if ea == 0 { GROUP } else { lowest(ea) };
         let c = if lead + trail >= GROUP {
             DELETED
         } else {
@@ -414,6 +477,81 @@ fn free<T>(ctrl: *mut u8, data: *mut T, buckets: usize) {
         let dl = data_layout::<T>(buckets);
         if dl.size() != 0 {
             alloc::dealloc(data as *mut u8, dl);
+        }
+    }
+}
+
+impl<K, V> RawTable<(K, V)> {
+    /// Closure-free lookup by key (avoids monomorphizing & calling a closure
+    /// per probe).
+    #[inline(always)]
+    pub(crate) fn find_key<Q: crate::cmp::Eq + ?Sized>(&self, hash: u64, k: &Q) -> Option<usize>
+    where
+        K: crate::borrow::Borrow<Q>,
+    {
+        if self.items == 0 {
+            return None;
+        }
+        let tag = h2(hash);
+        let mut pos = hash as usize & self.mask;
+        let mut stride = 0;
+        loop {
+            let g = load(unsafe { self.ctrl.add(pos) } as *const u8);
+            let mut m = match_byte(g, tag);
+            while m != 0 {
+                let i = (pos + lowest(m)) & self.mask;
+                if crate::cmp::PartialEq::eq(self.bucket(i).0.borrow(), k) {
+                    return Some(i);
+                }
+                m = m & (m - 1);
+            }
+            if match_empty(g) != 0 {
+                return None;
+            }
+            stride += GROUP;
+            pos = (pos + stride) & self.mask;
+        }
+    }
+
+    /// Closure-free combined lookup / insert-slot probe by key.
+    #[inline(always)]
+    pub(crate) fn find_or_insert_key(&self, hash: u64, k: &K) -> Result<usize, usize>
+    where
+        K: crate::cmp::Eq,
+    {
+        if self.buckets == 0 {
+            return Err(usize::MAX);
+        }
+        let tag = h2(hash);
+        let mut pos = hash as usize & self.mask;
+        let mut stride = 0;
+        let mut first_free = usize::MAX;
+        loop {
+            let g = load(unsafe { self.ctrl.add(pos) } as *const u8);
+            let mut m = match_byte(g, tag);
+            while m != 0 {
+                let i = (pos + lowest(m)) & self.mask;
+                if crate::cmp::PartialEq::eq(&self.bucket(i).0, k) {
+                    return Ok(i);
+                }
+                m = m & (m - 1);
+            }
+            if first_free == usize::MAX {
+                let ed = match_empty_or_deleted(g);
+                if ed != 0 {
+                    let i = (pos + lowest(ed)) & self.mask;
+                    first_free = if self.ctrl_at(i) & 0x80 == 0 {
+                        lowest(match_empty_or_deleted(load(self.ctrl as *const u8)))
+                    } else {
+                        i
+                    };
+                }
+            }
+            if match_empty(g) != 0 {
+                return Err(first_free);
+            }
+            stride += GROUP;
+            pos = (pos + stride) & self.mask;
         }
     }
 }

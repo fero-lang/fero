@@ -43,10 +43,18 @@ struct LoopInfo {
     exit: Mut<Block>,
     body: Vec<Mut<Block>>,
     iv: Mut<Value>,
+    iv_init: Mut<Value>,
     iv_next: Mut<Value>,
     limit: Mut<Value>,
+    /// True for `iv <= limit`, false for `iv < limit`.
+    cond_le: bool,
+    /// True for canonical `0..limit` with step 1 (eligible for SIMD vectorization).
+    is_unit_zero: bool,
     mem_phi: Option<Mut<Value>>,
     mem_next: Option<Mut<Value>>,
+    /// Extra scalar loop-carried phis `(phi, init, next)` (allowed for scalar
+    /// bounds-check hoisting, disallowed for SIMD vectorization).
+    extra_phis: Vec<(Mut<Value>, Mut<Value>, Mut<Value>)>,
     guards: Vec<Guard>,
     /// Values that are `base + iv` covered by a bounds guard (safe to make unchecked).
     guarded_adds: Vec<u32>,
@@ -56,15 +64,21 @@ struct LoopInfo {
     panic_blks: Vec<u32>,
 }
 
-/// Checks if `v` is `Add(iv, 1)` or `Add(1, iv)` (unchecked).
-fn is_iv_inc(v: Mut<Value>, iv: Mut<Value>) -> bool {
+/// Checks if `v` is unchecked `Add(iv, step)` or `Add(step, iv)` with `step`
+/// outside `in_loop`; returns `Some(step)`.
+fn match_iv_step(v: Mut<Value>, iv: Mut<Value>, in_loop: &Vec<bool>) -> Option<Mut<Value>> {
     if v.op != OP_ADD || (v.aux_int & 1) != 0 || v.args.len() != 2 {
-        return false;
+        return None;
     }
     let a = v.args[0];
     let b = v.args[1];
-    (a.id == iv.id && b.op == OP_CONST && b.aux_int == 1)
-        || (b.id == iv.id && a.op == OP_CONST && a.aux_int == 1)
+    if a.id == iv.id && !in_loop[b.block.unwrap().id as usize] {
+        return Some(b);
+    }
+    if b.id == iv.id && !in_loop[a.block.unwrap().id as usize] {
+        return Some(a);
+    }
+    None
 }
 
 /// If `v` is `Add(base, iv)` or `Add(iv, base)` with `base` outside `in_loop`,
@@ -250,11 +264,12 @@ fn analyze_loop(
     if !in_loop[body0.id as usize] || in_loop[exit.id as usize] {
         return None;
     }
-    // Header condition must be unsigned `iv < limit`.
+    // Header condition must be unsigned `iv < limit` or `iv <= limit`.
     let cond = h.control?;
-    if cond.op != OP_LT || cond.aux_int != 0 || cond.args.len() != 2 {
+    if (cond.op != OP_LT && cond.op != OP_LE) || cond.aux_int != 0 || cond.args.len() != 2 {
         return None;
     }
+    let cond_le = cond.op == OP_LE;
     let iv = cond.args[0];
     let limit = cond.args[1];
     if iv.op != OP_PHI || iv.block.unwrap().id != h.id || iv.ty != T_I64 {
@@ -263,18 +278,22 @@ fn analyze_loop(
     if in_loop[limit.block.unwrap().id as usize] {
         return None;
     }
-    let init = iv.args[ph_idx as usize];
+    let iv_init = iv.args[ph_idx as usize];
     let iv_next = iv.args[latch_idx as usize];
-    if init.op != OP_CONST || init.aux_int != 0 {
+    if in_loop[iv_init.block.unwrap().id as usize] {
         return None;
     }
-    if !is_iv_inc(iv_next, iv) {
-        return None;
-    }
-    // Header may only contain phis for `iv` and (optionally) `mem`, plus `cond`
-    // and pure ops on them.
+    let step = match_iv_step(iv_next, iv, in_loop)?;
+    let is_unit_zero = !cond_le
+        && iv_init.op == OP_CONST
+        && iv_init.aux_int == 0
+        && step.op == OP_CONST
+        && step.aux_int == 1;
+    // Header may contain phis for `iv`, optional `mem`, and scalar loop-carried
+    // values (e.g. accumulators), plus `cond` and pure ops on them.
     let mut mem_phi: Option<Mut<Value>> = None;
     let mut mem_next: Option<Mut<Value>> = None;
+    let mut extra_phis: Vec<(Mut<Value>, Mut<Value>, Mut<Value>)> = Vec::new();
     for vv in h.values.iter() {
         let v = *vv;
         if v.op == OP_PHI {
@@ -285,6 +304,14 @@ fn analyze_loop(
                 mem_phi = Some(v);
                 mem_next = Some(v.args[latch_idx as usize]);
                 continue;
+            }
+            if v.ty != T_MEM && !is_vec(v.ty) {
+                let p_init = v.args[ph_idx as usize];
+                let p_next = v.args[latch_idx as usize];
+                if !in_loop[p_init.block.unwrap().id as usize] {
+                    extra_phis.push((v, p_init, p_next));
+                    continue;
+                }
             }
             return None;
         }
@@ -331,13 +358,17 @@ fn analyze_loop(
         if idx.id == iv.id {
             guards.push(Guard { offset: None, len });
             guard_cmps.push(bc.id);
-        } else if let Some(base) = match_base_plus_iv(idx, iv, in_loop) {
-            guards.push(Guard {
-                offset: Some((base, idx)),
-                len,
-            });
-            guarded_adds.push(idx.id);
-            guard_cmps.push(bc.id);
+        } else if !cond_le {
+            if let Some(base) = match_base_plus_iv(idx, iv, in_loop) {
+                guards.push(Guard {
+                    offset: Some((base, idx)),
+                    len,
+                });
+                guarded_adds.push(idx.id);
+                guard_cmps.push(bc.id);
+            } else {
+                return None;
+            }
         } else {
             return None;
         }
@@ -401,11 +432,19 @@ fn analyze_loop(
             for a in vv.args.iter() {
                 if let Some(ab) = a.block {
                     if in_loop[ab.id as usize] {
-                        let ok_h = ab.id == h.id
+                        let mut ok_h = ab.id == h.id
                             && match mem_phi {
                                 Some(mp) => a.id == mp.id,
                                 None => false,
                             };
+                        if !ok_h && ab.id == h.id {
+                            for ep in extra_phis.iter() {
+                                if a.id == ep.0.id {
+                                    ok_h = true;
+                                    break;
+                                }
+                            }
+                        }
                         if !ok_h {
                             return None;
                         }
@@ -424,10 +463,14 @@ fn analyze_loop(
         exit,
         body,
         iv,
+        iv_init,
         iv_next,
         limit,
+        cond_le,
+        is_unit_zero,
         mem_phi,
         mem_next,
+        extra_phis,
         guards,
         guarded_adds,
         guard_cmps,
@@ -442,7 +485,8 @@ fn analyze_vectorizable(
     in_loop: &Vec<bool>,
     simd_width: i64,
 ) -> Option<(Ty, Vec<BufRef>)> {
-    if simd_width < 16 || info.mem_phi.is_none() {
+    if simd_width < 16 || !info.is_unit_zero || info.mem_phi.is_none() || info.extra_phis.len() > 0
+    {
         return None;
     }
     let mut elem_ty: Ty = T_VOID;
@@ -643,7 +687,7 @@ fn get_row_ptr(
 }
 
 /// Emits a bounds-check-free scalar loop from `start_iv` to `info.limit` with
-/// hoisted `row_ptr`s, returning `(exit_block, exit_mem)`.
+/// hoisted `row_ptr`s, returning `(exit_block, exit_mem, exit_extra_phis)`.
 fn emit_scalar_fast_loop(
     mut f: Mut<Func>,
     info: &LoopInfo,
@@ -652,7 +696,7 @@ fn emit_scalar_fast_loop(
     start_iv: Mut<Value>,
     start_mem: Option<Mut<Value>>,
     row_cache: &mut Vec<(u32, i64, i64, Mut<Value>)>,
-) -> (Mut<Block>, Option<Mut<Value>>) {
+) -> (Mut<Block>, Option<Mut<Value>>, Vec<Mut<Value>>) {
     let mut fh = f.new_block(B_IF);
     let mut fb = f.new_block(B_PLAIN);
     let fexit = f.new_block(B_PLAIN);
@@ -667,7 +711,14 @@ fn emit_scalar_fast_loop(
         }
         None => None,
     };
-    let cond = emit2(f, fh, OP_LT, T_BOOL, 0, f_iv, info.limit);
+    let mut f_extras: Vec<Mut<Value>> = Vec::new();
+    for ep in info.extra_phis.iter() {
+        let fe = f.new_value(OP_PHI, ep.0.ty, 0);
+        add_value(fh, fe);
+        f_extras.push(fe);
+    }
+    let cmp_op = if info.cond_le { OP_LE } else { OP_LT };
+    let cond = emit2(f, fh, cmp_op, T_BOOL, 0, f_iv, info.limit);
     link_plain(pre, fh);
     link_if(fh, cond, fb, fexit);
 
@@ -677,6 +728,9 @@ fn emit_scalar_fast_loop(
     vmap[info.iv.id as usize] = Some(f_iv);
     if let (Some(mp), Some(fm)) = (info.mem_phi, f_mem) {
         vmap[mp.id as usize] = Some(fm);
+    }
+    for k in 0..info.extra_phis.len() {
+        vmap[info.extra_phis[k].0.id as usize] = Some(f_extras[k]);
     }
     let map_arg = |a: Mut<Value>, vm: &Vec<Option<Mut<Value>>>| -> Mut<Value> {
         if (a.id as usize) < vm.len() {
@@ -734,7 +788,12 @@ fn emit_scalar_fast_loop(
         fm.add_arg(sm);
         fm.add_arg(map_arg(mn, &vmap));
     }
-    (fexit, f_mem)
+    for k in 0..info.extra_phis.len() {
+        let mut fe = f_extras[k];
+        fe.add_arg(info.extra_phis[k].1);
+        fe.add_arg(map_arg(info.extra_phis[k].2, &vmap));
+    }
+    (fexit, f_mem, f_extras)
 }
 
 /// Emits a SIMD vectorized main loop (vbytes = 16 or 32) followed by a
@@ -960,7 +1019,7 @@ fn emit_vector_loop(
     // Emit bounds-check-free scalar epilogue for the remaining `v_iv..limit`
     // elements.
     let mut ep_cache: Vec<(u32, i64, i64, Mut<Value>)> = row_cache.clone();
-    let (ep_exit, ep_exit_mem) =
+    let (ep_exit, ep_exit_mem, _) =
         emit_scalar_fast_loop(f, info, in_loop, vdone, v_iv, Some(ep_mem), &mut ep_cache);
     (ep_exit, ep_exit_mem.unwrap())
 }
@@ -1053,7 +1112,8 @@ pub fn vectorize(mut f: Mut<Func>, simd_width: i64) -> bool {
             seen_g.push((bkey, g.len.id));
             match g.offset {
                 None => {
-                    let ok = emit2(f, cur, OP_LE, T_BOOL, 0, info.limit, g.len);
+                    let gop = if info.cond_le { OP_LT } else { OP_LE };
+                    let ok = emit2(f, cur, gop, T_BOOL, 0, info.limit, g.len);
                     let next = f.new_block(B_PLAIN);
                     let fail = f.new_block(B_PLAIN);
                     link_if(cur, ok, next, fail);
@@ -1185,7 +1245,7 @@ pub fn vectorize(mut f: Mut<Func>, simd_width: i64) -> bool {
         // edges into `merge`. (Must run before clearing dead
         // `h_blk`/`info.body` when `!has_fallback`, since the emitters
         // clone from `info.body`!)
-        let mut fast_exits: Vec<(Mut<Block>, Option<Mut<Value>>)> = Vec::new();
+        let mut fast_exits: Vec<(Mut<Block>, Option<Mut<Value>>, Vec<Mut<Value>>)> = Vec::new();
         if let Some((elem_ty, _)) = &vec_cand {
             let elem_ty = *elem_ty;
             if simd_width >= 32 && !crate::dflags::on("noavx2") {
@@ -1209,26 +1269,26 @@ pub fn vectorize(mut f: Mut<Func>, simd_width: i64) -> bool {
                 let mut c128 = row_cache.clone();
                 let (e128, m128) =
                     emit_vector_loop(f, &info, &mask, pre128, elem_ty, 16, &mut c128);
-                fast_exits.push((e256, Some(m256)));
-                fast_exits.push((e128, Some(m128)));
+                fast_exits.push((e256, Some(m256), Vec::new()));
+                fast_exits.push((e128, Some(m128), Vec::new()));
             } else {
                 let mut c128 = row_cache.clone();
                 let (e128, m128) = emit_vector_loop(f, &info, &mask, cur, elem_ty, 16, &mut c128);
-                fast_exits.push((e128, Some(m128)));
+                fast_exits.push((e128, Some(m128), Vec::new()));
             }
         } else {
-            let c0 = emit0(f, cur, OP_CONST, T_I64, 0);
             let sm = info.mem_phi.map(|mp| mp.args[info.ph_idx]);
-            let (fe, fm) = emit_scalar_fast_loop(f, &info, &mask, cur, c0, sm, &mut row_cache);
-            fast_exits.push((fe, fm));
+            let (fe, fm, fex) =
+                emit_scalar_fast_loop(f, &info, &mask, cur, info.iv_init, sm, &mut row_cache);
+            fast_exits.push((fe, fm, fex));
         }
 
         for fe in fast_exits.iter() {
             link_plain(fe.0, merge);
         }
 
-        // Merge memory phi at `merge` and rewrite all uses of `mem_phi` outside
-        // the loop.
+        // Merge memory phi and any extra scalar phis at `merge` and rewrite all
+        // outside uses.
         if let Some(mp) = info.mem_phi {
             if !has_fallback && fast_exits.len() == 1 {
                 rewrite_outside_uses(
@@ -1249,6 +1309,22 @@ pub fn vectorize(mut f: Mut<Func>, simd_width: i64) -> bool {
                     m_merged.add_arg(fe.1.unwrap());
                 }
                 rewrite_outside_uses(f, mp, m_merged, &mask, &info.panic_blks, merge.id);
+            }
+        }
+        for k in 0..info.extra_phis.len() {
+            let ep = info.extra_phis[k].0;
+            if !has_fallback && fast_exits.len() == 1 {
+                rewrite_outside_uses(f, ep, fast_exits[0].2[k], &mask, &info.panic_blks, merge.id);
+            } else {
+                let mut ep_merged = f.new_value(OP_PHI, ep.ty, 0);
+                add_value(merge, ep_merged);
+                if has_fallback {
+                    ep_merged.add_arg(ep);
+                }
+                for fe in fast_exits.iter() {
+                    ep_merged.add_arg(fe.2[k]);
+                }
+                rewrite_outside_uses(f, ep, ep_merged, &mask, &info.panic_blks, merge.id);
             }
         }
 
