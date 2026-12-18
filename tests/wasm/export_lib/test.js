@@ -51,10 +51,10 @@ try {
   throws(() => m.add(2 ** 40, 1), TypeError, "a: 1099511627776 is out of range", "out of range");
   throws(() => m.sum("x"), TypeError, "xs: expected an array", "not an array");
   throws(() => m.countKeys([1]), TypeError, "m: expected an object", "not an object");
-  eq(m.moved({ x: 1, y: 2, label: "a", tags: ["t"] }, 0.5), { label: "a", tags: ["t"], x: 1.5, y: 2 }, "serde in and out");
-  eq(m.moved({ x: 1, y: 2, tags: [] }, 1), { label: null, tags: [], x: 2, y: 2 }, "a missing Option");
-  eq(m.line(2), [{ label: null, tags: [], x: 0, y: 0 }, { label: null, tags: [], x: 1, y: 0 }], "a Vec of serde data");
-  throws(() => m.moved({ x: "no" }, 1), TypeError, "p:", "serde's error names the parameter");
+  eq(m.moved({ x: 1, y: 2, label: "a", tags: ["t"] }, 0.5), { x: 1.5, y: 2, label: "a", tags: ["t"] }, "derive ToJs/FromJs in and out");
+  eq(m.moved({ x: 1, y: 2, tags: [] }, 1), { x: 2, y: 2, tags: [] }, "a missing Option");
+  eq(m.line(2), [{ x: 0, y: 0, tags: [] }, { x: 1, y: 0, tags: [] }], "a Vec of derived JS data");
+  throws(() => m.moved({ x: "no" }, 1), TypeError, "p:", "FromJs error names the parameter");
   const c = new m.Counter(5);
   eq(c instanceof m.Counter, true, "an instance");
   eq(c.incr(), 6, "a method");
