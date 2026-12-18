@@ -732,6 +732,7 @@ impl Machine for Amd64 {
             c_int_regs: if self.win64 { 4 } else { 6 },
             c_float_regs: if self.win64 { 4 } else { 8 },
             c_shared_regs: self.win64,
+            simd_width: 32,
         }
     }
 
@@ -1093,6 +1094,26 @@ impl Machine for Amd64 {
     }
     fn jump_sym(&mut self, sym: &String) {
         self.a.jmp_sym(sym);
+    }
+    fn ret_trampoline(&mut self, target: LLabel, rw: i64, ws: i64, ws1: i64) {
+        let mut a = self.a;
+        a.push(RBP);
+        a.mov_rr(RBP, RSP);
+        a.imm81(e::SUB, RSP, 16);
+        a.store(8, r(lm::RET), RBP, -8);
+        a.jump_to(e::CALL_REL32, target);
+        a.load(8, r(lm::BASE), RBP, -8);
+        let skip = a.new_label();
+        a.test(r(lm::BASE), r(lm::BASE));
+        a.jcc(CE, skip);
+        a.store(ws, r(lm::V1), r(lm::BASE), 0);
+        if rw == 2 {
+            a.store(ws1, r(lm::V2), r(lm::BASE), 8);
+        }
+        a.bind(skip);
+        a.mov_rr(RSP, RBP);
+        a.pop(RBP);
+        a.ret();
     }
     fn call_reg(&mut self, x: lm::Reg) {
         self.a.call_r(r(x));
@@ -1562,6 +1583,331 @@ impl Machine for Amd64 {
     // mfence.
     fn fence(&mut self) {
         self.a.mfence();
+    }
+
+    fn has_avx2(&mut self, dst: lm::Reg) {
+        let mut a = self.a;
+        let d = r(dst);
+        a.push(RAX);
+        a.push(RBX);
+        a.push(RCX);
+        a.push(RDX);
+        let no = a.new_label();
+        let done = a.new_label();
+        // Leaf 1: ECX bits 12 (FMA), 27 (OSXSAVE), 28 (AVX) -> 0x18001000.
+        a.mov_imm(RAX, 1);
+        e::put_cpuid(&mut a.code);
+        a.imm81(e::AND, RCX, 0x18001000);
+        a.imm81(e::CMP, RCX, 0x18001000);
+        a.jcc(CNE, no);
+        // XGETBV(0): XCR0 bits 1 (XMM) and 2 (YMM) -> 0x6.
+        a.mov_imm(RCX, 0);
+        e::put_xgetbv(&mut a.code);
+        a.imm81(e::AND, RAX, 6);
+        a.imm81(e::CMP, RAX, 6);
+        a.jcc(CNE, no);
+        // Leaf 7, subleaf 0: EBX bit 5 (AVX2) -> 0x20.
+        a.mov_imm(RAX, 7);
+        a.mov_imm(RCX, 0);
+        e::put_cpuid(&mut a.code);
+        a.imm81(e::AND, RBX, 0x20);
+        a.jcc(CE, no);
+        a.mov_imm(R9, 1);
+        a.jmp(done);
+        a.bind(no);
+        a.mov_imm(R9, 0);
+        a.bind(done);
+        a.pop(RDX);
+        a.pop(RCX);
+        a.pop(RBX);
+        a.pop(RAX);
+        if d != R9 {
+            a.mov_rr(d, R9);
+        }
+    }
+
+    fn vload(&mut self, vbytes: i64, dst: lm::Reg, base: lm::Reg, off: i64) {
+        let mut a = self.a;
+        let d = r(dst);
+        let b = r(base);
+        if vbytes == 32 {
+            let i = e::rm(false, 0, d, &e::mem(b, off));
+            e::put_vex(&mut a.code, 1, 2, true, false, 0, 0x6F, &i);
+        } else {
+            a.sse_mem(0xF3, 0x6F, d, b, off);
+        }
+    }
+
+    fn vstore(&mut self, vbytes: i64, src: lm::Reg, base: lm::Reg, off: i64) {
+        let mut a = self.a;
+        let s = r(src);
+        let b = r(base);
+        if vbytes == 32 {
+            let i = e::rm(false, 0, s, &e::mem(b, off));
+            e::put_vex(&mut a.code, 1, 2, true, false, 0, 0x7F, &i);
+        } else {
+            a.sse_mem(0xF3, 0x7F, s, b, off);
+        }
+    }
+
+    fn vmov(&mut self, vbytes: i64, dst: lm::Reg, src: lm::Reg) {
+        let mut a = self.a;
+        let d = r(dst);
+        let s = r(src);
+        if d == s {
+            return;
+        }
+        if vbytes == 32 {
+            let i = e::rr(false, 0, d, s);
+            e::put_vex(&mut a.code, 1, 1, true, false, 0, 0x28, &i);
+        } else {
+            a.movaps(d, s);
+        }
+    }
+
+    fn vsplat(&mut self, vbytes: i64, elem: u8, dst: lm::Reg, src: lm::Reg) {
+        let mut a = self.a;
+        let d = r(dst);
+        let s = r(src);
+        if vbytes == 32 {
+            if elem == crate::ssa::T_F64 {
+                let i = e::rr(false, 0, d, s);
+                e::put_vex(&mut a.code, 2, 1, true, false, 0, 0x19, &i); // vbroadcastsd
+            } else if elem == crate::ssa::T_F32 {
+                let i = e::rr(false, 0, d, s);
+                e::put_vex(&mut a.code, 2, 1, true, false, 0, 0x18, &i); // vbroadcastss
+            } else if elem == crate::ssa::T_I64 {
+                a.movq_to_x(XMM15, s, true);
+                let i = e::rr(false, 0, d, XMM15);
+                e::put_vex(&mut a.code, 2, 1, true, false, 0, 0x59, &i); // vpbroadcastq
+            } else {
+                a.movq_to_x(XMM15, s, false);
+                let i = e::rr(false, 0, d, XMM15);
+                e::put_vex(&mut a.code, 2, 1, true, false, 0, 0x58, &i); // vpbroadcastd
+            }
+            return;
+        }
+        if elem == crate::ssa::T_F64 {
+            a.movaps(d, s);
+            a.sse(0x66, 0x14, false, d, d); // unpcklpd
+        } else if elem == crate::ssa::T_F32 {
+            a.movaps(d, s);
+            let mut i = e::rr(false, 0x0FC6, d, d); // shufps dst, dst, 0
+            i.imm(0, 1);
+            a.put(&i);
+        } else if elem == crate::ssa::T_I64 {
+            a.movq_to_x(d, s, true);
+            a.sse(0x66, 0x6C, false, d, d); // punpcklqdq
+        } else {
+            a.movq_to_x(d, s, false);
+            let mut i = e::rr(false, 0x0F70, d, d); // pshufd dst, dst, 0
+            i.prefix(0x66);
+            i.imm(0, 1);
+            a.put(&i);
+        }
+    }
+
+    fn varith(&mut self, vbytes: i64, elem: u8, op: lm::Op, dst: lm::Reg, x: lm::Reg, y: lm::Reg) {
+        let mut a = self.a;
+        let d = r(dst);
+        let n = r(x);
+        let k = r(y);
+        if vbytes == 32 {
+            let (mm, pp, opc): (u8, u8, u8) = if elem == crate::ssa::T_F64 {
+                let o = if op == lm::ADD {
+                    0x58
+                } else if op == lm::SUB {
+                    0x5C
+                } else if op == lm::MUL {
+                    0x59
+                } else {
+                    0x5E
+                };
+                (1, 1, o)
+            } else if elem == crate::ssa::T_F32 {
+                let o = if op == lm::ADD {
+                    0x58
+                } else if op == lm::SUB {
+                    0x5C
+                } else if op == lm::MUL {
+                    0x59
+                } else {
+                    0x5E
+                };
+                (1, 0, o)
+            } else if elem == crate::ssa::T_I64 {
+                (1, 1, if op == lm::ADD { 0xD4 } else { 0xFB })
+            } else if op == lm::MUL {
+                (2, 1, 0x40) // vpmulld
+            } else {
+                (1, 1, if op == lm::ADD { 0xFE } else { 0xFA })
+            };
+            let i = e::rr(false, 0, d, k);
+            e::put_vex(&mut a.code, mm, pp, true, false, n, opc, &i);
+            return;
+        }
+        // SSE2 128-bit destructive 2-operand form.
+        let (has_66, opc): (bool, u32) = if elem == crate::ssa::T_F64 {
+            let o = if op == lm::ADD {
+                0x58
+            } else if op == lm::SUB {
+                0x5C
+            } else if op == lm::MUL {
+                0x59
+            } else {
+                0x5E
+            };
+            (true, o)
+        } else if elem == crate::ssa::T_F32 {
+            let o = if op == lm::ADD {
+                0x58
+            } else if op == lm::SUB {
+                0x5C
+            } else if op == lm::MUL {
+                0x59
+            } else {
+                0x5E
+            };
+            (false, o)
+        } else if elem == crate::ssa::T_I64 {
+            (true, if op == lm::ADD { 0xD4 } else { 0xFB })
+        } else {
+            (true, if op == lm::ADD { 0xFE } else { 0xFA })
+        };
+        let emit_op = |a: &mut Mut<Asm>, ld: R, ls: R| {
+            if has_66 {
+                a.sse(0x66, opc, false, ld, ls);
+            } else {
+                a.op_rr(false, 0x0F00 | opc, ld, ls);
+            }
+        };
+        if d == n {
+            emit_op(&mut a, d, k);
+        } else if d == k {
+            a.movaps(XMM15, n);
+            emit_op(&mut a, XMM15, k);
+            a.movaps(d, XMM15);
+        } else {
+            a.movaps(d, n);
+            emit_op(&mut a, d, k);
+        }
+    }
+
+    fn vfma(&mut self, vbytes: i64, elem: u8, dst: lm::Reg, acc: lm::Reg, x: lm::Reg, y: lm::Reg) {
+        let mut a = self.a;
+        let d = r(dst);
+        let c = r(acc);
+        let n = r(x);
+        let k = r(y);
+        let f64 = elem == crate::ssa::T_F64;
+        if vbytes == 32 {
+            // vfmadd231pd/ps acc, n, k  =>  acc = acc + n * k
+            if d == c {
+                let i = e::rr(false, 0, d, k);
+                e::put_vex(&mut a.code, 2, 1, true, f64, n, 0xB8, &i);
+            } else if d != n && d != k {
+                let mv = e::rr(false, 0, d, c);
+                e::put_vex(&mut a.code, 1, 1, true, false, 0, 0x28, &mv);
+                let i = e::rr(false, 0, d, k);
+                e::put_vex(&mut a.code, 2, 1, true, f64, n, 0xB8, &i);
+            } else {
+                let mv1 = e::rr(false, 0, XMM15, c);
+                e::put_vex(&mut a.code, 1, 1, true, false, 0, 0x28, &mv1);
+                let i = e::rr(false, 0, XMM15, k);
+                e::put_vex(&mut a.code, 2, 1, true, f64, n, 0xB8, &i);
+                let mv2 = e::rr(false, 0, d, XMM15);
+                e::put_vex(&mut a.code, 1, 1, true, false, 0, 0x28, &mv2);
+            }
+            return;
+        }
+        // SSE2 fallback: XMM15 = n * k; d = c + XMM15.
+        a.movaps(XMM15, n);
+        if f64 {
+            a.sse(0x66, 0x59, false, XMM15, k);
+        } else {
+            a.op_rr(false, 0x0F59, XMM15, k);
+        }
+        if d != c {
+            a.movaps(d, c);
+        }
+        if f64 {
+            a.sse(0x66, 0x58, false, d, XMM15);
+        } else {
+            a.op_rr(false, 0x0F58, d, XMM15);
+        }
+    }
+
+    fn vreduce_add(&mut self, vbytes: i64, elem: u8, dst: lm::Reg, src: lm::Reg) {
+        let mut a = self.a;
+        let d = r(dst);
+        let s = r(src);
+        let work = if vbytes == 32 {
+            // Extract upper 128 bits of ymm `s` into xmm15, add to lower 128
+            // bits into xmm14.
+            let mut ex = e::rr(false, 0, s, XMM15);
+            ex.imm(1, 1);
+            e::put_vex(&mut a.code, 3, 1, true, false, 0, 0x19, &ex); // vextractf128 xmm15, ymm_s, 1
+            let (pp, opc): (u8, u8) = if elem == crate::ssa::T_F64 {
+                (1, 0x58)
+            } else if elem == crate::ssa::T_F32 {
+                (0, 0x58)
+            } else if elem == crate::ssa::T_I64 {
+                (1, 0xD4)
+            } else {
+                (1, 0xFE)
+            };
+            let add128 = e::rr(false, 0, XMM14, XMM15);
+            e::put_vex(&mut a.code, 1, pp, false, false, s, opc, &add128);
+            XMM14
+        } else {
+            s
+        };
+        if elem == crate::ssa::T_F64 {
+            a.op_rr(false, 0x0F12, XMM15, work); // movhlps xmm15, work
+            if d != work {
+                a.movaps(d, work);
+            }
+            a.farith(0x58, d, XMM15, true); // addsd d, xmm15
+        } else if elem == crate::ssa::T_F32 {
+            a.op_rr(false, 0x0F12, XMM15, work); // movhlps xmm15, work
+            if d != work {
+                a.movaps(d, work);
+            }
+            a.op_rr(false, 0x0F58, d, XMM15); // addps d, xmm15
+            let mut sh = e::rr(false, 0x0FC6, XMM15, d); // shufps xmm15, d, 0x55
+            sh.imm(0x55, 1);
+            a.put(&sh);
+            a.farith(0x58, d, XMM15, false); // addss d, xmm15
+        } else if elem == crate::ssa::T_I64 {
+            let mut sh = e::rr(false, 0x0F70, XMM15, work); // pshufd xmm15, work, 0xEE
+            sh.prefix(0x66);
+            sh.imm(0xEE, 1);
+            a.put(&sh);
+            if work != XMM14 {
+                a.movaps(XMM14, work);
+            }
+            a.sse(0x66, 0xD4, false, XMM14, XMM15); // paddq xmm14, xmm15
+            a.movq_from_x(d, XMM14, true);
+        } else {
+            let mut sh1 = e::rr(false, 0x0F70, XMM15, work); // pshufd xmm15, work, 0xEE
+            sh1.prefix(0x66);
+            sh1.imm(0xEE, 1);
+            a.put(&sh1);
+            if work != XMM14 {
+                a.movaps(XMM14, work);
+            }
+            a.sse(0x66, 0xFE, false, XMM14, XMM15); // paddd xmm14, xmm15
+            let mut sh2 = e::rr(false, 0x0F70, XMM15, XMM14); // pshufd xmm15, xmm14, 0x55
+            sh2.prefix(0x66);
+            sh2.imm(0x55, 1);
+            a.put(&sh2);
+            a.sse(0x66, 0xFE, false, XMM14, XMM15);
+            a.movq_from_x(d, XMM14, false);
+        }
+    }
+
+    fn vzeroupper(&mut self) {
+        e::put_vzeroupper(&mut self.a.code);
     }
 }
 

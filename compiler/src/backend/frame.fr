@@ -70,8 +70,27 @@ impl FnGen {
         }
     }
 
+    /// Whether any parameter of size > 0 is passed on the stack.
+    pub(crate) fn has_stack_params(&self) -> bool {
+        for p in self.sig.params.iter() {
+            if p.reg < 0 && p.size > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether direct calls receive the result solely in V1/V2 without saving
+    /// or checking SLOT_RET (the stack entry wraps `.r` via ret_trampoline).
+    pub(crate) fn fast_ret(&self) -> bool {
+        !self.g.ti.wasm && self.sig.ret_words > 0 && !self.has_stack_params()
+    }
+
     /// Whether the function writes a result through RET.
     pub(crate) fn keeps_ret(&mut self) -> bool {
+        if self.fast_ret() {
+            return false;
+        }
         let rt0 = self.ltypes[0];
         rt0.kind != types::K_NEVER && self.g.lay_of(rt0).size > 0
     }
@@ -85,7 +104,13 @@ impl FnGen {
         let f = self.f;
         let al = self.ssa_alloc;
         let n = f.locals.len();
-        let mut cur = FIXED_FRAME;
+        let mut cur = if self.keeps_loc() {
+            24i64
+        } else if self.keeps_ret() {
+            16i64
+        } else {
+            0i64
+        };
         let mut i = 0;
         while i < n {
             if self.param_in_caller(i) || sf.is_var[i] {
@@ -103,6 +128,22 @@ impl FnGen {
             if size == 0 {
                 size = 1;
             }
+            // Register parameters kept in memory and register-returned locals
+            // may be stored/loaded a full word (8 bytes) at a time.
+            if let Some(p) = self.param(i) {
+                if p.reg >= 0 {
+                    let min_sz = 8 * p.class.words();
+                    if size < min_sz {
+                        size = min_sz;
+                    }
+                }
+            }
+            if i == 0 && self.sig.ret_words > 0 {
+                let min_sz = 8 * self.sig.ret_words;
+                if size < min_sz {
+                    size = min_sz;
+                }
+            }
             if align < 1 {
                 align = 1;
             }
@@ -115,40 +156,117 @@ impl FnGen {
             cur += 8;
             self.saved.push((*r, -cur));
         }
+        let mut slot_stride = 8i64;
+        for b in sf.blocks.iter() {
+            for v in b.values.iter() {
+                let vb = crate::ssa::vec_bytes(v.ty);
+                if vb > slot_stride {
+                    slot_stride = vb;
+                }
+            }
+        }
+        self.ssa_slot_stride = slot_stride;
         let nslots = al.slot_ptr.len() as i64;
-        self.ssa_slots = -(cur + 8);
-        cur += 8 * nslots;
-        let (max_res, max_out) = self.call_buffers();
-        cur = (cur + max_res + 7) / 8 * 8;
-        self.res_off = -cur;
-        cur = (cur + 16 + 7) / 8 * 8;
-        self.tmp_off = -cur;
+        cur = (cur + slot_stride - 1) / slot_stride * slot_stride;
+        self.ssa_slots = -(cur + slot_stride);
+        cur += slot_stride * nslots;
+        let (max_res, max_out) = self.call_buffers(sf);
+        if max_res > 0 {
+            cur = (cur + max_res + 7) / 8 * 8;
+            self.res_off = -cur;
+        } else {
+            self.res_off = 0;
+        }
         let frame = ((cur + 15) & !15) + ((max_out + 15) & !15);
         self.frame = frame;
     }
 
     /// The sizes of the call result buffer and of the outgoing area: the
     /// largest result and arguments of the function's calls.
-    fn call_buffers(&mut self) -> (i64, i64) {
+    fn call_buffers(&mut self, sf: Mut<crate::ssa::Func>) -> (i64, i64) {
         let f = self.f;
-        let mut max_res = 16i64;
-        let mut max_out = 48i64;
-        for b in f.blocks.iter() {
-            if let Term::Call { args, dest, .. } = &b.term {
-                let dt = self.place_type(dest);
-                let sz = self.size(dt);
-                if sz > max_res {
-                    max_res = sz;
-                }
-                let mut na = 0i64;
-                for a in args.iter() {
-                    let at = self.operand_type(a);
-                    na += round8(self.size(at));
-                }
-                if na > max_out {
-                    max_out = na;
+        let mut max_res = 0i64;
+        let mut max_out = 0i64;
+        let mut need_res = f.unwinds.len() > 0;
+        for b in sf.blocks.iter() {
+            for v in b.values.iter() {
+                match v.op {
+                    crate::ssa::OP_RESADDR => need_res = true,
+                    crate::ssa::OP_PANIC => {
+                        if max_out < 48 {
+                            max_out = 48;
+                        }
+                    }
+                    crate::ssa::OP_CALL => {
+                        if let crate::ssa::Aux::Call(d) = &v.aux {
+                            if v.aux_int == 0
+                                && (d.ret_words == 0
+                                    || d.kind == crate::backend::abi::K_CLOSURE
+                                    || d.kind == crate::backend::abi::K_VIRTUAL
+                                    || d.kind == crate::backend::abi::K_ASM)
+                            {
+                                need_res = true;
+                            }
+                            for s in d.slots.iter() {
+                                if s.kind == crate::backend::abi::S_STACK
+                                    || s.kind == crate::backend::abi::S_COPY
+                                    || s.kind == crate::backend::abi::S_ZERO
+                                {
+                                    let end = s.off + round8(s.size);
+                                    if end > max_out {
+                                        max_out = end;
+                                    }
+                                }
+                            }
+                            if d.pass_loc && max_out < 48 {
+                                max_out = 48;
+                            }
+                        }
+                    }
+                    crate::ssa::OP_CCALL => {
+                        let na = if v.args.len() > 1 {
+                            8 * (v.args.len() - 1) as i64
+                        } else {
+                            0
+                        };
+                        if na > max_out {
+                            max_out = na;
+                        }
+                    }
+                    _ => {
+                        if (crate::ssa::op_info(v.op) & crate::ssa::I_CHECKED != 0
+                            && v.aux_int & 1 != 0)
+                            || v.op == crate::ssa::OP_DIV
+                            || v.op == crate::ssa::OP_REM
+                        {
+                            if max_out < 48 {
+                                max_out = 48;
+                            }
+                        }
+                    }
                 }
             }
+        }
+        if f.unwinds.len() > 0 && max_out < 48 {
+            max_out = 48;
+        }
+        for b in f.blocks.iter() {
+            if let Term::Call { dest, .. } = &b.term {
+                if need_res {
+                    let dt = self.place_type(dest);
+                    let sz = self.size(dt);
+                    if sz > max_res {
+                        max_res = sz;
+                    }
+                }
+            } else if let Term::Assert { .. } = &b.term {
+                if max_out < 48 {
+                    max_out = 48;
+                }
+            }
+        }
+        if need_res && max_res < 16 {
+            max_res = 16;
         }
         (max_res, max_out)
     }

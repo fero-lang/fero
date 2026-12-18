@@ -1,0 +1,1283 @@
+//! Pure-Fero counted-loop bounds-check hoisting, pointer strength reduction,
+//! and auto-vectorization (SSE2 128-bit, AVX2+FMA 256-bit with runtime CPUID
+//! dispatch, and ARM64 NEON 128-bit).
+//!
+//! Recognizes innermost counted loops `for iv in 0..limit` whose body is a
+//! linear chain of bounds checks leading to a single latch. Clones a
+//! preheader-guarded fast path:
+//!   - Bounds-check hoisting: proves `limit <= len` (or `base <= len && limit
+//!     <= len - base`) once before the loop; failure falls back to the original
+//!     scalar loop with exact panic semantics.
+//!   - Pointer strength reduction: hoists `IndexPtr(ptr, base)` out of the loop
+//!     so inner accesses use only `IndexPtr(row_ptr, iv)`.
+//!   - Auto-vectorization: when all loads/stores/ops form a stride-1 SIMD graph
+//!     on `f64`/`f32`/`i64`/`i32` (with optional FMA fusion `acc + a * b`),
+//!     adds runtime non-overlap alias guards and emits a vectorized main loop
+//!     (AVX2+FMA 256-bit or SSE2/NEON 128-bit) plus a bounds-check-free scalar
+//!     epilogue loop.
+
+use crate::{
+    arena::Mut,
+    ssa::{dom, *},
+};
+
+struct Guard {
+    /// None for `iv < len`, Some((base, add_val)) for `(base + iv) < len`.
+    offset: Option<(Mut<Value>, Mut<Value>)>,
+    len: Mut<Value>,
+}
+
+struct BufRef {
+    ptr: Mut<Value>,
+    base: Option<Mut<Value>>,
+    elem_size: i64,
+    is_write: bool,
+}
+
+struct LoopInfo {
+    h: Mut<Block>,
+    ph: Mut<Block>,
+    ph_idx: usize,
+    latch: Mut<Block>,
+    latch_idx: usize,
+    exit: Mut<Block>,
+    body: Vec<Mut<Block>>,
+    iv: Mut<Value>,
+    iv_next: Mut<Value>,
+    limit: Mut<Value>,
+    mem_phi: Option<Mut<Value>>,
+    mem_next: Option<Mut<Value>>,
+    guards: Vec<Guard>,
+    /// Values that are `base + iv` covered by a bounds guard (safe to make unchecked).
+    guarded_adds: Vec<u32>,
+    /// Values that are bounds-check `Lt` comparisons eliminated in the fast path.
+    guard_cmps: Vec<u32>,
+    /// Panic blocks attached to `body` (must not have `mem_phi` rewritten to `m_merged`).
+    panic_blks: Vec<u32>,
+}
+
+/// Checks if `v` is `Add(iv, 1)` or `Add(1, iv)` (unchecked).
+fn is_iv_inc(v: Mut<Value>, iv: Mut<Value>) -> bool {
+    if v.op != OP_ADD || (v.aux_int & 1) != 0 || v.args.len() != 2 {
+        return false;
+    }
+    let a = v.args[0];
+    let b = v.args[1];
+    (a.id == iv.id && b.op == OP_CONST && b.aux_int == 1)
+        || (b.id == iv.id && a.op == OP_CONST && a.aux_int == 1)
+}
+
+/// If `v` is `Add(base, iv)` or `Add(iv, base)` with `base` outside `in_loop`,
+/// returns `Some(base)`.
+fn match_base_plus_iv(v: Mut<Value>, iv: Mut<Value>, in_loop: &Vec<bool>) -> Option<Mut<Value>> {
+    if v.op != OP_ADD || v.args.len() != 2 {
+        return None;
+    }
+    let a = v.args[0];
+    let b = v.args[1];
+    if a.id == iv.id && !in_loop[b.block.unwrap().id as usize] {
+        return Some(b);
+    }
+    if b.id == iv.id && !in_loop[a.block.unwrap().id as usize] {
+        return Some(a);
+    }
+    None
+}
+
+fn is_panic_block(b: Mut<Block>) -> bool {
+    if b.kind != B_EXIT {
+        return false;
+    }
+    match b.control {
+        Some(c) => c.op == OP_PANIC,
+        None => false,
+    }
+}
+
+fn contains_u32(xs: &Vec<u32>, id: u32) -> bool {
+    for x in xs.iter() {
+        if *x == id {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_value(mut b: Mut<Block>, mut v: Mut<Value>) -> Mut<Value> {
+    v.block = Some(b);
+    b.values.push(v);
+    v
+}
+
+fn emit0(mut f: Mut<Func>, b: Mut<Block>, op: Op, ty: Ty, aux_int: i64) -> Mut<Value> {
+    let v = f.new_value(op, ty, aux_int);
+    add_value(b, v)
+}
+
+fn emit1(
+    mut f: Mut<Func>,
+    b: Mut<Block>,
+    op: Op,
+    ty: Ty,
+    aux_int: i64,
+    a0: Mut<Value>,
+) -> Mut<Value> {
+    let mut v = f.new_value(op, ty, aux_int);
+    v.add_arg(a0);
+    add_value(b, v)
+}
+
+fn emit2(
+    mut f: Mut<Func>,
+    b: Mut<Block>,
+    op: Op,
+    ty: Ty,
+    aux_int: i64,
+    a0: Mut<Value>,
+    a1: Mut<Value>,
+) -> Mut<Value> {
+    let mut v = f.new_value(op, ty, aux_int);
+    v.add_arg(a0);
+    v.add_arg(a1);
+    add_value(b, v)
+}
+
+fn emit3(
+    mut f: Mut<Func>,
+    b: Mut<Block>,
+    op: Op,
+    ty: Ty,
+    aux_int: i64,
+    a0: Mut<Value>,
+    a1: Mut<Value>,
+    a2: Mut<Value>,
+) -> Mut<Value> {
+    let mut v = f.new_value(op, ty, aux_int);
+    v.add_arg(a0);
+    v.add_arg(a1);
+    v.add_arg(a2);
+    add_value(b, v)
+}
+
+fn link_plain(mut from: Mut<Block>, mut to: Mut<Block>) {
+    from.kind = B_PLAIN;
+    from.control = None;
+    from.succs.clear();
+    from.succs.push(to);
+    to.preds.push(from);
+}
+
+fn link_if(mut from: Mut<Block>, mut cond: Mut<Value>, mut yes: Mut<Block>, mut no: Mut<Block>) {
+    from.kind = B_IF;
+    from.control = Some(cond);
+    cond.uses += 1;
+    from.succs.clear();
+    from.succs.push(yes);
+    from.succs.push(no);
+    yes.preds.push(from);
+    no.preds.push(from);
+}
+
+/// Replaces `old` with `new_v` in all uses OUTSIDE `in_loop` (and outside
+/// `skip_blk` and `panic_blks`).
+fn rewrite_outside_uses(
+    f: Mut<Func>,
+    old: Mut<Value>,
+    mut new_v: Mut<Value>,
+    in_loop: &Vec<bool>,
+    panic_blks: &Vec<u32>,
+    skip_blk: u32,
+) {
+    let mut old_m = old;
+    for bb in f.blocks.iter() {
+        let mut b = *bb;
+        if b.id == skip_blk
+            || ((b.id as usize) < in_loop.len() && in_loop[b.id as usize])
+            || contains_u32(panic_blks, b.id)
+        {
+            continue;
+        }
+        if let Some(c) = b.control {
+            if c.id == old.id {
+                b.control = Some(new_v);
+                old_m.uses -= 1;
+                new_v.uses += 1;
+            }
+        }
+        for vv in b.values.iter() {
+            let mut v = *vv;
+            for i in 0..v.args.len() {
+                if v.args[i].id == old.id {
+                    v.args[i] = new_v;
+                    old_m.uses -= 1;
+                    new_v.uses += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Analyzes whether natural loop headed at `h` is a clean innermost counted
+/// `0..limit` loop with hoistable bounds checks.
+fn analyze_loop(
+    f: Mut<Func>,
+    d: &dom::Dom,
+    h: Mut<Block>,
+    in_loop: &Vec<bool>,
+) -> Option<LoopInfo> {
+    if h.kind != B_IF || h.preds.len() != 2 || h.succs.len() != 2 {
+        return None;
+    }
+    let mut ph_idx: i64 = -1;
+    let mut latch_idx: i64 = -1;
+    for k in 0..2 {
+        if in_loop[h.preds[k].id as usize] {
+            latch_idx = k as i64;
+        } else {
+            ph_idx = k as i64;
+        }
+    }
+    if ph_idx < 0 || latch_idx < 0 {
+        return None;
+    }
+    let ph = h.preds[ph_idx as usize];
+    let latch = h.preds[latch_idx as usize];
+    if ph.kind != B_PLAIN || latch.kind != B_PLAIN {
+        return None;
+    }
+    let body0 = h.succs[0];
+    let exit = h.succs[1];
+    if !in_loop[body0.id as usize] || in_loop[exit.id as usize] {
+        return None;
+    }
+    // Header condition must be unsigned `iv < limit`.
+    let cond = h.control?;
+    if cond.op != OP_LT || cond.aux_int != 0 || cond.args.len() != 2 {
+        return None;
+    }
+    let iv = cond.args[0];
+    let limit = cond.args[1];
+    if iv.op != OP_PHI || iv.block.unwrap().id != h.id || iv.ty != T_I64 {
+        return None;
+    }
+    if in_loop[limit.block.unwrap().id as usize] {
+        return None;
+    }
+    let init = iv.args[ph_idx as usize];
+    let iv_next = iv.args[latch_idx as usize];
+    if init.op != OP_CONST || init.aux_int != 0 {
+        return None;
+    }
+    if !is_iv_inc(iv_next, iv) {
+        return None;
+    }
+    // Header may only contain phis for `iv` and (optionally) `mem`, plus `cond`
+    // and pure ops on them.
+    let mut mem_phi: Option<Mut<Value>> = None;
+    let mut mem_next: Option<Mut<Value>> = None;
+    for vv in h.values.iter() {
+        let v = *vv;
+        if v.op == OP_PHI {
+            if v.id == iv.id {
+                continue;
+            }
+            if v.ty == T_MEM && mem_phi.is_none() {
+                mem_phi = Some(v);
+                mem_next = Some(v.args[latch_idx as usize]);
+                continue;
+            }
+            return None;
+        }
+        if v.id != cond.id && v.op != OP_CONST && v.op != OP_COPY {
+            return None;
+        }
+    }
+    // Walk the linear body chain `body0 -> ... -> latch`.
+    let mut body: Vec<Mut<Block>> = Vec::new();
+    let mut guards: Vec<Guard> = Vec::new();
+    let mut guarded_adds: Vec<u32> = Vec::new();
+    let mut guard_cmps: Vec<u32> = Vec::new();
+    let mut cur = body0;
+    loop {
+        if !in_loop[cur.id as usize] || cur.preds.len() != 1 || cur.id == h.id {
+            return None;
+        }
+        body.push(cur);
+        if cur.id == latch.id {
+            if cur.kind != B_PLAIN || cur.succs.len() != 1 || cur.succs[0].id != h.id {
+                return None;
+            }
+            break;
+        }
+        if cur.kind == B_PLAIN && cur.succs.len() == 1 {
+            cur = cur.succs[0];
+            if body.len() > 32 {
+                return None;
+            }
+            continue;
+        }
+        if cur.kind != B_IF || cur.succs.len() != 2 || !is_panic_block(cur.succs[1]) {
+            return None;
+        }
+        let bc = cur.control?;
+        if bc.op != OP_LT || bc.aux_int != 0 || bc.args.len() != 2 {
+            return None;
+        }
+        let idx = bc.args[0];
+        let len = bc.args[1];
+        if in_loop[len.block.unwrap().id as usize] {
+            return None;
+        }
+        if idx.id == iv.id {
+            guards.push(Guard { offset: None, len });
+            guard_cmps.push(bc.id);
+        } else if let Some(base) = match_base_plus_iv(idx, iv, in_loop) {
+            guards.push(Guard {
+                offset: Some((base, idx)),
+                len,
+            });
+            guarded_adds.push(idx.id);
+            guard_cmps.push(bc.id);
+        } else {
+            return None;
+        }
+        cur = cur.succs[0];
+        if body.len() > 16 {
+            return None;
+        }
+    }
+    // Make sure the loop has no other blocks (strictly innermost, no inner
+    // loops).
+    let mut n_in = 0usize;
+    for b in f.blocks.iter() {
+        if in_loop[b.id as usize] {
+            n_in += 1;
+        }
+    }
+    if n_in != 1 + body.len() {
+        return None;
+    }
+    // Reject calls, atomics, or side-effectful runtime ops in the loop body
+    // (they may mutate memory/lengths, unwind via unw_of[v.id], or clobber
+    // state).
+    for bb in body.iter() {
+        for vv in bb.values.iter() {
+            let op = vv.op;
+            if op == OP_CALL
+                || op == OP_CCALL
+                || op == OP_PANIC
+                || op == OP_ATOMICLOAD
+                || op == OP_ATOMICSTORE
+                || op == OP_ATOMICADD
+                || op == OP_ATOMICCAS
+                || op == OP_SPILLREGS
+            {
+                return None;
+            }
+        }
+    }
+    // Check that no value defined in `body` (other than `mem_phi` in `h`) is
+    // used outside `in_loop` (except `iv_next`/`mem_next` in `h`'s phis, or in
+    // panic blocks attached to `body`).
+    let mut panic_blks: Vec<u32> = Vec::new();
+    for b in body.iter() {
+        if b.kind == B_IF {
+            panic_blks.push(b.succs[1].id);
+        }
+    }
+    for bb in f.blocks.iter() {
+        let b = *bb;
+        if in_loop[b.id as usize] || contains_u32(&panic_blks, b.id) {
+            continue;
+        }
+        if let Some(c) = b.control {
+            if let Some(cb) = c.block {
+                if in_loop[cb.id as usize] {
+                    return None;
+                }
+            }
+        }
+        for vv in b.values.iter() {
+            for a in vv.args.iter() {
+                if let Some(ab) = a.block {
+                    if in_loop[ab.id as usize] {
+                        let ok_h = ab.id == h.id
+                            && match mem_phi {
+                                Some(mp) => a.id == mp.id,
+                                None => false,
+                            };
+                        if !ok_h {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = d;
+    Some(LoopInfo {
+        h,
+        ph,
+        ph_idx: ph_idx as usize,
+        latch,
+        latch_idx: latch_idx as usize,
+        exit,
+        body,
+        iv,
+        iv_next,
+        limit,
+        mem_phi,
+        mem_next,
+        guards,
+        guarded_adds,
+        guard_cmps,
+        panic_blks,
+    })
+}
+
+/// Checks if a counted loop's body can be SIMD-vectorized for element type
+/// `elem`. Returns `Some((elem_ty, bufs))` if vectorizable, else `None`.
+fn analyze_vectorizable(
+    info: &LoopInfo,
+    in_loop: &Vec<bool>,
+    simd_width: i64,
+) -> Option<(Ty, Vec<BufRef>)> {
+    if simd_width < 16 || info.mem_phi.is_none() {
+        return None;
+    }
+    let mut elem_ty: Ty = T_VOID;
+    let mut bufs: Vec<BufRef> = Vec::new();
+    let mut vec_vals: Vec<u32> = Vec::new();
+    let mut nstores = 0usize;
+    let mut nloads = 0usize;
+    let ok_vec_arg = |a: Mut<Value>, et: Ty, vv_ids: &Vec<u32>| -> bool {
+        if a.ty != et {
+            return false;
+        }
+        if !in_loop[a.block.unwrap().id as usize] {
+            return true;
+        }
+        contains_u32(vv_ids, a.id)
+    };
+    for bb in info.body.iter() {
+        for vv in bb.values.iter() {
+            let v = *vv;
+            if v.id == info.iv_next.id
+                || contains_u32(&info.guarded_adds, v.id)
+                || contains_u32(&info.guard_cmps, v.id)
+            {
+                continue;
+            }
+            match v.op {
+                OP_INDEXPTR => {
+                    let ptr = v.args[0];
+                    let idx = v.args[1];
+                    if in_loop[ptr.block.unwrap().id as usize] {
+                        return None;
+                    }
+                    let ok_idx =
+                        idx.id == info.iv.id || match_base_plus_iv(idx, info.iv, in_loop).is_some();
+                    if !ok_idx {
+                        return None;
+                    }
+                }
+                OP_LOAD => {
+                    if v.aux_int != 0 {
+                        return None;
+                    }
+                    let t = v.ty;
+                    if t != T_F64 && t != T_F32 && t != T_I64 && t != T_I32 {
+                        return None;
+                    }
+                    if elem_ty == T_VOID {
+                        elem_ty = t;
+                    } else if elem_ty != t {
+                        return None;
+                    }
+                    let addr = v.args[0];
+                    if addr.op != OP_INDEXPTR || addr.aux_int != ty_size(t) {
+                        return None;
+                    }
+                    let ptr = addr.args[0];
+                    let idx = addr.args[1];
+                    let base = if idx.id == info.iv.id {
+                        None
+                    } else {
+                        Some(match_base_plus_iv(idx, info.iv, in_loop)?)
+                    };
+                    bufs.push(BufRef {
+                        ptr,
+                        base,
+                        elem_size: ty_size(t),
+                        is_write: false,
+                    });
+                    vec_vals.push(v.id);
+                    nloads += 1;
+                }
+                OP_STORE => {
+                    if v.aux_int != 0 {
+                        return None;
+                    }
+                    let val = v.args[1];
+                    let t = val.ty;
+                    if t != T_F64 && t != T_F32 && t != T_I64 && t != T_I32 {
+                        return None;
+                    }
+                    if elem_ty == T_VOID {
+                        elem_ty = t;
+                    } else if elem_ty != t {
+                        return None;
+                    }
+                    if !ok_vec_arg(val, elem_ty, &vec_vals) {
+                        return None;
+                    }
+                    let addr = v.args[0];
+                    if addr.op != OP_INDEXPTR || addr.aux_int != ty_size(t) {
+                        return None;
+                    }
+                    let ptr = addr.args[0];
+                    let idx = addr.args[1];
+                    let base = if idx.id == info.iv.id {
+                        None
+                    } else {
+                        Some(match_base_plus_iv(idx, info.iv, in_loop)?)
+                    };
+                    bufs.push(BufRef {
+                        ptr,
+                        base,
+                        elem_size: ty_size(t),
+                        is_write: true,
+                    });
+                    nstores += 1;
+                }
+                OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
+                    let t = v.ty;
+                    if t != T_F64 && t != T_F32 {
+                        return None;
+                    }
+                    if elem_ty == T_VOID {
+                        elem_ty = t;
+                    } else if elem_ty != t {
+                        return None;
+                    }
+                    if !ok_vec_arg(v.args[0], elem_ty, &vec_vals)
+                        || !ok_vec_arg(v.args[1], elem_ty, &vec_vals)
+                    {
+                        return None;
+                    }
+                    vec_vals.push(v.id);
+                }
+                OP_ADD | OP_SUB => {
+                    // Only unchecked integer add/sub (checked overflow would
+                    // panic).
+                    if (v.aux_int & 1) != 0 {
+                        return None;
+                    }
+                    let t = v.ty;
+                    if t != T_I64 && t != T_I32 {
+                        return None;
+                    }
+                    if elem_ty == T_VOID {
+                        elem_ty = t;
+                    } else if elem_ty != t {
+                        return None;
+                    }
+                    if !ok_vec_arg(v.args[0], elem_ty, &vec_vals)
+                        || !ok_vec_arg(v.args[1], elem_ty, &vec_vals)
+                    {
+                        return None;
+                    }
+                    vec_vals.push(v.id);
+                }
+                OP_COPY => {
+                    if !ok_vec_arg(v.args[0], elem_ty, &vec_vals) {
+                        return None;
+                    }
+                    vec_vals.push(v.id);
+                }
+                _ => return None,
+            }
+        }
+    }
+    if elem_ty == T_VOID || nstores == 0 || nstores > 4 || nloads > 6 {
+        return None;
+    }
+    Some((elem_ty, bufs))
+}
+
+fn same_buf(a: &BufRef, b: &BufRef) -> bool {
+    if a.ptr.id != b.ptr.id {
+        return false;
+    }
+    match (a.base, b.base) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.id == y.id,
+        _ => false,
+    }
+}
+
+/// Finds or creates the hoisted row pointer `IndexPtr(ptr, base)` in `blk`.
+fn get_row_ptr(
+    f: Mut<Func>,
+    blk: Mut<Block>,
+    cache: &mut Vec<(u32, i64, i64, Mut<Value>)>,
+    ptr: Mut<Value>,
+    base: Option<Mut<Value>>,
+    elem_size: i64,
+) -> Mut<Value> {
+    let base_key: i64 = match base {
+        Some(b) => b.id as i64,
+        None => -1,
+    };
+    for e in cache.iter() {
+        if e.0 == ptr.id && e.1 == base_key && e.2 == elem_size {
+            return e.3;
+        }
+    }
+    let res = match base {
+        Some(b) => emit2(f, blk, OP_INDEXPTR, T_PTR, elem_size, ptr, b),
+        None => ptr,
+    };
+    cache.push((ptr.id, base_key, elem_size, res));
+    res
+}
+
+/// Emits a bounds-check-free scalar loop from `start_iv` to `info.limit` with
+/// hoisted `row_ptr`s, returning `(exit_block, exit_mem)`.
+fn emit_scalar_fast_loop(
+    mut f: Mut<Func>,
+    info: &LoopInfo,
+    in_loop: &Vec<bool>,
+    mut pre: Mut<Block>,
+    start_iv: Mut<Value>,
+    start_mem: Option<Mut<Value>>,
+    row_cache: &mut Vec<(u32, i64, i64, Mut<Value>)>,
+) -> (Mut<Block>, Option<Mut<Value>>) {
+    let mut fh = f.new_block(B_IF);
+    let mut fb = f.new_block(B_PLAIN);
+    let fexit = f.new_block(B_PLAIN);
+
+    let f_iv = f.new_value(OP_PHI, T_I64, 0);
+    add_value(fh, f_iv);
+    let f_mem = match start_mem {
+        Some(_) => {
+            let m = f.new_value(OP_PHI, T_MEM, 0);
+            add_value(fh, m);
+            Some(m)
+        }
+        None => None,
+    };
+    let cond = emit2(f, fh, OP_LT, T_BOOL, 0, f_iv, info.limit);
+    link_plain(pre, fh);
+    link_if(fh, cond, fb, fexit);
+
+    // Map old value ids inside `in_loop` to their cloned values in `fb`.
+    let mut vmap: Vec<Option<Mut<Value>>> = Vec::new();
+    vmap.resize(f.values.len(), None);
+    vmap[info.iv.id as usize] = Some(f_iv);
+    if let (Some(mp), Some(fm)) = (info.mem_phi, f_mem) {
+        vmap[mp.id as usize] = Some(fm);
+    }
+    let map_arg = |a: Mut<Value>, vm: &Vec<Option<Mut<Value>>>| -> Mut<Value> {
+        if (a.id as usize) < vm.len() {
+            if let Some(m) = vm[a.id as usize] {
+                return m;
+            }
+        }
+        a
+    };
+
+    for bb in info.body.iter() {
+        for vv in bb.values.iter() {
+            let v = *vv;
+            if contains_u32(&info.guard_cmps, v.id) {
+                continue;
+            }
+            // Strength-reduce `IndexPtr(ptr, base + iv)` -> `IndexPtr(row_ptr,
+            // f_iv)` when `base + iv` is unchecked or proven overflow-free.
+            if v.op == OP_INDEXPTR
+                && !in_loop[v.args[0].block.unwrap().id as usize]
+                && ((v.args[1].aux_int & 1) == 0 || contains_u32(&info.guarded_adds, v.args[1].id))
+            {
+                if let Some(base) = match_base_plus_iv(v.args[1], info.iv, in_loop) {
+                    let rp = get_row_ptr(f, pre, row_cache, v.args[0], Some(base), v.aux_int);
+                    let nv = emit2(f, fb, OP_INDEXPTR, T_PTR, v.aux_int, rp, f_iv);
+                    vmap[v.id as usize] = Some(nv);
+                    continue;
+                }
+            }
+            // For guarded `base + iv`, clear the overflow-check bit (proven
+            // safe!).
+            let aux_int = if contains_u32(&info.guarded_adds, v.id) {
+                v.aux_int & !1
+            } else {
+                v.aux_int
+            };
+            let mut nv = f.new_value(v.op, v.ty, aux_int);
+            nv.aux = v.aux.clone();
+            nv.pos = v.pos;
+            for a in v.args.iter() {
+                nv.add_arg(map_arg(*a, &vmap));
+            }
+            add_value(fb, nv);
+            vmap[v.id as usize] = Some(nv);
+        }
+    }
+    let f_iv_next = map_arg(info.iv_next, &vmap);
+    link_plain(fb, fh);
+
+    // Wire phis in `fh`: pred 0 is `pre`, pred 1 is `fb`.
+    let mut f_iv_m = f_iv;
+    f_iv_m.add_arg(start_iv);
+    f_iv_m.add_arg(f_iv_next);
+    if let (Some(mut fm), Some(sm), Some(mn)) = (f_mem, start_mem, info.mem_next) {
+        fm.add_arg(sm);
+        fm.add_arg(map_arg(mn, &vmap));
+    }
+    (fexit, f_mem)
+}
+
+/// Emits a SIMD vectorized main loop (vbytes = 16 or 32) followed by a
+/// bounds-check-free scalar epilogue loop, returning `(exit_block, exit_mem)`.
+fn emit_vector_loop(
+    mut f: Mut<Func>,
+    info: &LoopInfo,
+    in_loop: &Vec<bool>,
+    pre: Mut<Block>,
+    elem_ty: Ty,
+    vbytes: i64,
+    row_cache: &mut Vec<(u32, i64, i64, Mut<Value>)>,
+) -> (Mut<Block>, Mut<Value>) {
+    let vty: Ty = if vbytes == 32 { T_V256 } else { T_V128 };
+    let elem_sz = ty_size(elem_ty);
+    let vf = vbytes / elem_sz; // 2 or 4 for f64/i64; 4 or 8 for f32/i32
+    let start_mem = info.mem_phi.unwrap().args[info.ph_idx];
+
+    // Precompute `vec_limit = limit & !(vf - 1)` and splat loop-invariant
+    // operands.
+    let c0 = emit0(f, pre, OP_CONST, T_I64, 0);
+    let cvf = emit0(f, pre, OP_CONST, T_I64, vf);
+    let mask_c = emit0(f, pre, OP_CONST, T_I64, !(vf - 1));
+    let vec_limit = emit2(f, pre, OP_AND, T_I64, 0, info.limit, mask_c);
+
+    // Hoist all row pointers into `pre` and splat any loop-invariant scalar
+    // inputs.
+    let mut splats: Vec<(u32, Mut<Value>)> = Vec::new();
+    let get_splat = |f: Mut<Func>,
+    pre: Mut<Block>,
+    splats: &mut Vec<(u32, Mut<Value>)>,
+    s: Mut<Value>|
+     -> Mut<Value> {
+        for e in splats.iter() {
+            if e.0 == s.id {
+                return e.1;
+            }
+        }
+        let sp = emit1(f, pre, OP_VSPLAT, vty, elem_ty as i64, s);
+        splats.push((s.id, sp));
+        sp
+    };
+
+    // Identify FMA fusion pairs: `FAdd(acc, FMul(a, b))` where FMul has 1 use.
+    let mut fma_skip_mul: Vec<u32> = Vec::new();
+    let mut fma_info: Vec<(u32, Mut<Value>, Mut<Value>, Mut<Value>)> = Vec::new();
+    if elem_ty == T_F64 || elem_ty == T_F32 {
+        for bb in info.body.iter() {
+            for vv in bb.values.iter() {
+                let v = *vv;
+                if v.op != OP_FADD {
+                    continue;
+                }
+                let a = v.args[0];
+                let b = v.args[1];
+                if b.op == OP_FMUL
+                    && b.uses == 1
+                    && in_loop[b.block.unwrap().id as usize]
+                    && !contains_u32(&fma_skip_mul, b.id)
+                {
+                    fma_skip_mul.push(b.id);
+                    fma_info.push((v.id, a, b.args[0], b.args[1]));
+                } else if a.op == OP_FMUL
+                    && a.uses == 1
+                    && in_loop[a.block.unwrap().id as usize]
+                    && !contains_u32(&fma_skip_mul, a.id)
+                {
+                    fma_skip_mul.push(a.id);
+                    fma_info.push((v.id, b, a.args[0], a.args[1]));
+                }
+            }
+        }
+    }
+
+    let vh = f.new_block(B_IF);
+    let vb = f.new_block(B_PLAIN);
+    let vdone = f.new_block(B_PLAIN);
+
+    let mut v_iv = f.new_value(OP_PHI, T_I64, 0);
+    add_value(vh, v_iv);
+    let mut v_mem = f.new_value(OP_PHI, T_MEM, 0);
+    add_value(vh, v_mem);
+    let vcond = emit2(f, vh, OP_LT, T_BOOL, 0, v_iv, vec_limit);
+    link_plain(pre, vh);
+    link_if(vh, vcond, vb, vdone);
+
+    // Map old scalar values in `body` to their vectorized counterparts in `vb`.
+    let mut vmap: Vec<Option<Mut<Value>>> = Vec::new();
+    vmap.resize(f.values.len(), None);
+    vmap[info.iv.id as usize] = Some(v_iv);
+    vmap[info.mem_phi.unwrap().id as usize] = Some(v_mem);
+
+    let mut addr_cache: Vec<(u32, Mut<Value>)> = Vec::new();
+    let resolve_vec_arg = |f: Mut<Func>,
+    pre: Mut<Block>,
+    splats: &mut Vec<(u32, Mut<Value>)>,
+    vm: &Vec<Option<Mut<Value>>>,
+    a: Mut<Value>|
+     -> Mut<Value> {
+        if (a.id as usize) < vm.len() {
+            if let Some(m) = vm[a.id as usize] {
+                return m;
+            }
+        }
+        get_splat(f, pre, splats, a)
+    };
+    let resolve_mem = |vm: &Vec<Option<Mut<Value>>>, a: Mut<Value>| -> Mut<Value> {
+        if (a.id as usize) < vm.len() {
+            if let Some(m) = vm[a.id as usize] {
+                return m;
+            }
+        }
+        a
+    };
+
+    for bb in info.body.iter() {
+        for vv in bb.values.iter() {
+            let v = *vv;
+            if v.id == info.iv_next.id
+                || contains_u32(&info.guarded_adds, v.id)
+                || contains_u32(&info.guard_cmps, v.id)
+                || contains_u32(&fma_skip_mul, v.id)
+            {
+                continue;
+            }
+            match v.op {
+                OP_INDEXPTR => {
+                    let ptr = v.args[0];
+                    let idx = v.args[1];
+                    let base = if idx.id == info.iv.id {
+                        None
+                    } else {
+                        match_base_plus_iv(idx, info.iv, in_loop)
+                    };
+                    let rp = get_row_ptr(f, pre, row_cache, ptr, base, v.aux_int);
+                    // Reuse `IndexPtr(rp, v_iv)` if the same `rp` was already
+                    // indexed.
+                    let mut found: Option<Mut<Value>> = None;
+                    for e in addr_cache.iter() {
+                        if e.0 == rp.id {
+                            found = Some(e.1);
+                            break;
+                        }
+                    }
+                    let addr = match found {
+                        Some(a) => a,
+                        None => {
+                            let a = emit2(f, vb, OP_INDEXPTR, T_PTR, v.aux_int, rp, v_iv);
+                            addr_cache.push((rp.id, a));
+                            a
+                        }
+                    };
+                    vmap[v.id as usize] = Some(addr);
+                }
+                OP_LOAD => {
+                    let addr = resolve_mem(&vmap, v.args[0]);
+                    let mem = resolve_mem(&vmap, v.args[1]);
+                    let ld = emit2(f, vb, OP_VLOAD, vty, 0, addr, mem);
+                    vmap[v.id as usize] = Some(ld);
+                }
+                OP_STORE => {
+                    let addr = resolve_mem(&vmap, v.args[0]);
+                    let val = resolve_vec_arg(f, pre, &mut splats, &vmap, v.args[1]);
+                    let mem = resolve_mem(&vmap, v.args[2]);
+                    let st = emit3(f, vb, OP_VSTORE, T_MEM, 0, addr, val, mem);
+                    vmap[v.id as usize] = Some(st);
+                }
+                OP_FADD => {
+                    let mut fused = false;
+                    for fi in fma_info.iter() {
+                        if fi.0 == v.id {
+                            let acc = resolve_vec_arg(f, pre, &mut splats, &vmap, fi.1);
+                            let x = resolve_vec_arg(f, pre, &mut splats, &vmap, fi.2);
+                            let y = resolve_vec_arg(f, pre, &mut splats, &vmap, fi.3);
+                            let res = emit3(f, vb, OP_VFMA, vty, elem_ty as i64, acc, x, y);
+                            vmap[v.id as usize] = Some(res);
+                            fused = true;
+                            break;
+                        }
+                    }
+                    if !fused {
+                        let a = resolve_vec_arg(f, pre, &mut splats, &vmap, v.args[0]);
+                        let b = resolve_vec_arg(f, pre, &mut splats, &vmap, v.args[1]);
+                        let res = emit2(f, vb, OP_VADD, vty, elem_ty as i64, a, b);
+                        vmap[v.id as usize] = Some(res);
+                    }
+                }
+                OP_FSUB | OP_FMUL | OP_FDIV | OP_ADD | OP_SUB => {
+                    let vop = match v.op {
+                        OP_ADD => OP_VADD,
+                        OP_FSUB | OP_SUB => OP_VSUB,
+                        OP_FMUL => OP_VMUL,
+                        _ => OP_VDIV,
+                    };
+                    let a = resolve_vec_arg(f, pre, &mut splats, &vmap, v.args[0]);
+                    let b = resolve_vec_arg(f, pre, &mut splats, &vmap, v.args[1]);
+                    let res = emit2(f, vb, vop, vty, elem_ty as i64, a, b);
+                    vmap[v.id as usize] = Some(res);
+                }
+                OP_COPY => {
+                    let a = resolve_vec_arg(f, pre, &mut splats, &vmap, v.args[0]);
+                    vmap[v.id as usize] = Some(a);
+                }
+                _ => {}
+            }
+        }
+    }
+    let v_iv_next = emit2(f, vb, OP_ADD, T_I64, 0, v_iv, cvf);
+    let v_mem_next = resolve_mem(&vmap, info.mem_next.unwrap());
+    link_plain(vb, vh);
+    v_iv.add_arg(c0);
+    v_iv.add_arg(v_iv_next);
+    v_mem.add_arg(start_mem);
+    v_mem.add_arg(v_mem_next);
+
+    // Clear upper YMM halves on exit of a 256-bit AVX2 loop before scalar SSE
+    // code.
+    let ep_mem = if vbytes == 32 {
+        emit1(f, vdone, OP_VZEROUPPER, T_MEM, 0, v_mem)
+    } else {
+        v_mem
+    };
+    // Emit bounds-check-free scalar epilogue for the remaining `v_iv..limit`
+    // elements.
+    let mut ep_cache: Vec<(u32, i64, i64, Mut<Value>)> = row_cache.clone();
+    let (ep_exit, ep_exit_mem) =
+        emit_scalar_fast_loop(f, info, in_loop, vdone, v_iv, Some(ep_mem), &mut ep_cache);
+    (ep_exit, ep_exit_mem.unwrap())
+}
+
+/// Runs bounds-check hoisting, pointer strength reduction, and
+/// auto-vectorization on counted innermost loops in `f`. Returns true if `f`
+/// was modified.
+pub fn vectorize(mut f: Mut<Func>, simd_width: i64) -> bool {
+    if crate::dflags::on("novec") {
+        return false;
+    }
+    copyelim(f);
+    deadcode(f);
+    let d = dom::dominators(f);
+    let n = f.blocks.len();
+    let mut in_loop: Vec<bool> = Vec::new();
+    in_loop.resize(n, false);
+    let mut work: Vec<Mut<Block>> = Vec::new();
+    let mut candidates: Vec<(Mut<Block>, Vec<bool>)> = Vec::new();
+    for hh in d.rpo.iter() {
+        let h = *hh;
+        let mut latches = false;
+        for p in h.preds.iter() {
+            if d.order[p.id as usize] >= 0 && d.dominates(h.id, p.id) {
+                latches = true;
+            }
+        }
+        if !latches {
+            continue;
+        }
+        for k in 0..n {
+            in_loop[k] = false;
+        }
+        in_loop[h.id as usize] = true;
+        for p in h.preds.iter() {
+            if d.order[p.id as usize] >= 0 && d.dominates(h.id, p.id) && !in_loop[p.id as usize] {
+                in_loop[p.id as usize] = true;
+                work.push(*p);
+            }
+        }
+        while let Some(b) = work.pop() {
+            for p in b.preds.iter() {
+                if !in_loop[p.id as usize] && d.order[p.id as usize] >= 0 {
+                    in_loop[p.id as usize] = true;
+                    work.push(*p);
+                }
+            }
+        }
+        candidates.push((h, in_loop.clone()));
+    }
+
+    let mut changed = false;
+    let mut has_avx2_val: Option<Mut<Value>> = None;
+    for (h, loop_mask) in candidates.iter() {
+        let mut mask = loop_mask.clone();
+        mask.resize(f.blocks.len(), false);
+        let Some(info) = analyze_loop(f, &d, *h, &mask) else {
+            continue;
+        };
+        let vec_cand = analyze_vectorizable(&info, &mask, simd_width);
+        // Skip trivial loops with neither bounds checks nor vectorization.
+        if info.guards.len() == 0 && vec_cand.is_none() {
+            continue;
+        }
+
+        // Detach `ph -> h` so we can insert preheader guard chain before `h`.
+        let mut ph = info.ph;
+        let mut h_blk = info.h;
+        let mut h_pred_idx = info.ph_idx;
+        let mut cur = ph;
+
+        // Deduplicate identical guards so we don't emit redundant checks.
+        let mut seen_g: Vec<(i64, u32)> = Vec::new();
+        let mut guard_fails: Vec<Mut<Block>> = Vec::new();
+        for g in info.guards.iter() {
+            let bkey: i64 = match g.offset {
+                Some((b, _)) => b.id as i64,
+                None => -1,
+            };
+            let mut dup = false;
+            for sg in seen_g.iter() {
+                if sg.0 == bkey && sg.1 == g.len.id {
+                    dup = true;
+                    break;
+                }
+            }
+            if dup {
+                continue;
+            }
+            seen_g.push((bkey, g.len.id));
+            match g.offset {
+                None => {
+                    let ok = emit2(f, cur, OP_LE, T_BOOL, 0, info.limit, g.len);
+                    let next = f.new_block(B_PLAIN);
+                    let fail = f.new_block(B_PLAIN);
+                    link_if(cur, ok, next, fail);
+                    guard_fails.push(fail);
+                    cur = next;
+                }
+                Some((base, _)) => {
+                    // Check `base <= len`, then `limit <= len - base`
+                    // (unsigned!).
+                    let ok1 = emit2(f, cur, OP_LE, T_BOOL, 0, base, g.len);
+                    let mid = f.new_block(B_PLAIN);
+                    let fail1 = f.new_block(B_PLAIN);
+                    link_if(cur, ok1, mid, fail1);
+                    guard_fails.push(fail1);
+                    let rem = emit2(f, mid, OP_SUB, T_I64, 0, g.len, base);
+                    let ok2 = emit2(f, mid, OP_LE, T_BOOL, 0, info.limit, rem);
+                    let next = f.new_block(B_PLAIN);
+                    let fail2 = f.new_block(B_PLAIN);
+                    link_if(mid, ok2, next, fail2);
+                    guard_fails.push(fail2);
+                    cur = next;
+                }
+            }
+        }
+
+        // Hoist row pointers for all buffers and emit alias non-overlap guards
+        // if we are vectorizing.
+        let mut row_cache: Vec<(u32, i64, i64, Mut<Value>)> = Vec::new();
+        if let Some((_, bufs)) = &vec_cand {
+            // Collect unique buffers, distinguishing writes vs reads.
+            let mut uniq: Vec<BufRef> = Vec::new();
+            for br in bufs.iter() {
+                let mut found = false;
+                for u in uniq.iter_mut() {
+                    if same_buf(u, br) {
+                        if br.is_write {
+                            u.is_write = true;
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    uniq.push(BufRef {
+                        ptr: br.ptr,
+                        base: br.base,
+                        elem_size: br.elem_size,
+                        is_write: br.is_write,
+                    });
+                }
+            }
+            let mut uniq_ptrs: Vec<(Mut<Value>, i64, bool)> = Vec::new();
+            for u in uniq.iter() {
+                let rp = get_row_ptr(f, cur, &mut row_cache, u.ptr, u.base, u.elem_size);
+                uniq_ptrs.push((rp, u.elem_size, u.is_write));
+            }
+            for i in 0..uniq_ptrs.len() {
+                if !uniq_ptrs[i].2 {
+                    continue;
+                }
+                for j in 0..uniq_ptrs.len() {
+                    if i == j {
+                        continue;
+                    }
+                    if j < i && uniq_ptrs[j].2 {
+                        continue;
+                    }
+                    let pi = uniq_ptrs[i].0;
+                    let pj = uniq_ptrs[j].0;
+                    let esz = uniq_ptrs[i].1;
+                    // Fast path valid if pi == pj || pi + limit*esz <= pj || pj
+                    // + limit*esz <= pi.
+                    let ai = emit1(f, cur, OP_RETYPE, T_I64, 0, pi);
+                    let aj = emit1(f, cur, OP_RETYPE, T_I64, 0, pj);
+                    let eq_p = emit2(f, cur, OP_EQ, T_BOOL, 0, ai, aj);
+                    let check_disj = f.new_block(B_PLAIN);
+                    let ok_blk = f.new_block(B_PLAIN);
+                    link_if(cur, eq_p, ok_blk, check_disj);
+
+                    let c_esz = emit0(f, check_disj, OP_CONST, T_I64, esz);
+                    let bytes = emit2(f, check_disj, OP_MUL, T_I64, 0, info.limit, c_esz);
+                    let end_i = emit2(f, check_disj, OP_ADD, T_I64, 0, ai, bytes);
+                    let c1 = emit2(f, check_disj, OP_LE, T_BOOL, 0, end_i, aj);
+                    let check_c2 = f.new_block(B_PLAIN);
+                    link_if(check_disj, c1, ok_blk, check_c2);
+
+                    let end_j = emit2(f, check_c2, OP_ADD, T_I64, 0, aj, bytes);
+                    let c2 = emit2(f, check_c2, OP_LE, T_BOOL, 0, end_j, ai);
+                    let fail_a = f.new_block(B_PLAIN);
+                    link_if(check_c2, c2, ok_blk, fail_a);
+                    guard_fails.push(fail_a);
+                    cur = ok_blk;
+                }
+            }
+        }
+
+        let has_fallback = guard_fails.len() > 0;
+        if has_fallback {
+            // Connect all guard failure blocks to a single fallback trampoline
+            // -> `h`.
+            let mut fallback = f.new_block(B_PLAIN);
+            for gf in guard_fails.iter() {
+                link_plain(*gf, fallback);
+            }
+            h_blk.preds[h_pred_idx] = fallback;
+            fallback.kind = B_PLAIN;
+            fallback.succs.push(h_blk);
+        }
+
+        // Create `merge` block right before `info.exit` so scalar fallback (if
+        // any) and fast/vector exits merge cleanly.
+        let mut exit_blk = info.exit;
+        let mut merge = f.new_block(B_PLAIN);
+        let mut exit_pred_idx: usize = 0;
+        for k in 0..exit_blk.preds.len() {
+            if exit_blk.preds[k].id == h_blk.id {
+                exit_pred_idx = k;
+                break;
+            }
+        }
+        exit_blk.preds[exit_pred_idx] = merge;
+        merge.succs.push(exit_blk);
+        if has_fallback {
+            h_blk.succs[1] = merge;
+            merge.preds.push(h_blk);
+        }
+
+        // Emit fast path(s) and collect `(fast_exit_block, fast_exit_mem)`
+        // edges into `merge`. (Must run before clearing dead
+        // `h_blk`/`info.body` when `!has_fallback`, since the emitters
+        // clone from `info.body`!)
+        let mut fast_exits: Vec<(Mut<Block>, Option<Mut<Value>>)> = Vec::new();
+        if let Some((elem_ty, _)) = &vec_cand {
+            let elem_ty = *elem_ty;
+            if simd_width >= 32 && !crate::dflags::on("noavx2") {
+                // Runtime AVX2+FMA dispatch (hoisted once into entry block
+                // `b0`).
+                let avx = match has_avx2_val {
+                    Some(v) => v,
+                    None => {
+                        let b0 = f.entry.unwrap();
+                        let v = emit0(f, b0, OP_HASAVX2, T_BOOL, 0);
+                        has_avx2_val = Some(v);
+                        v
+                    }
+                };
+                let pre256 = f.new_block(B_PLAIN);
+                let pre128 = f.new_block(B_PLAIN);
+                link_if(cur, avx, pre256, pre128);
+                let mut c256 = row_cache.clone();
+                let (e256, m256) =
+                    emit_vector_loop(f, &info, &mask, pre256, elem_ty, 32, &mut c256);
+                let mut c128 = row_cache.clone();
+                let (e128, m128) =
+                    emit_vector_loop(f, &info, &mask, pre128, elem_ty, 16, &mut c128);
+                fast_exits.push((e256, Some(m256)));
+                fast_exits.push((e128, Some(m128)));
+            } else {
+                let mut c128 = row_cache.clone();
+                let (e128, m128) = emit_vector_loop(f, &info, &mask, cur, elem_ty, 16, &mut c128);
+                fast_exits.push((e128, Some(m128)));
+            }
+        } else {
+            let c0 = emit0(f, cur, OP_CONST, T_I64, 0);
+            let sm = info.mem_phi.map(|mp| mp.args[info.ph_idx]);
+            let (fe, fm) = emit_scalar_fast_loop(f, &info, &mask, cur, c0, sm, &mut row_cache);
+            fast_exits.push((fe, fm));
+        }
+
+        for fe in fast_exits.iter() {
+            link_plain(fe.0, merge);
+        }
+
+        // Merge memory phi at `merge` and rewrite all uses of `mem_phi` outside
+        // the loop.
+        if let Some(mp) = info.mem_phi {
+            if !has_fallback && fast_exits.len() == 1 {
+                rewrite_outside_uses(
+                    f,
+                    mp,
+                    fast_exits[0].1.unwrap(),
+                    &mask,
+                    &info.panic_blks,
+                    merge.id,
+                );
+            } else {
+                let mut m_merged = f.new_value(OP_PHI, T_MEM, 0);
+                add_value(merge, m_merged);
+                if has_fallback {
+                    m_merged.add_arg(mp);
+                }
+                for fe in fast_exits.iter() {
+                    m_merged.add_arg(fe.1.unwrap());
+                }
+                rewrite_outside_uses(f, mp, m_merged, &mask, &info.panic_blks, merge.id);
+            }
+        }
+
+        if !has_fallback {
+            // Original loop is dead: clear it completely AFTER cloning so
+            // fuse/copyelim never see a 1-pred unreachable cycle.
+            h_blk.kind = B_EXIT;
+            h_blk.control = None;
+            h_blk.preds.clear();
+            h_blk.succs.clear();
+            h_blk.values.clear();
+            for bb in info.body.iter() {
+                let mut b = *bb;
+                b.kind = B_EXIT;
+                b.control = None;
+                b.preds.clear();
+                b.succs.clear();
+                b.values.clear();
+            }
+        }
+
+        changed = true;
+        let _ = h_pred_idx;
+    }
+
+    if changed {
+        f.invalidate_cfg();
+        opt::prune(f);
+        deadcode(f);
+    }
+    changed
+}

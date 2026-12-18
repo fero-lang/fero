@@ -1,0 +1,366 @@
+//! Tail-recursion elimination (pure tail calls and unsigned-addition
+//! accumulator tail calls such as `fib(n - 1) + fib(n - 2)`): turns direct
+//! self-recursive calls right before `return` into a loop at block 0.
+
+use crate::{
+    arena::{Mut, alloc_mut},
+    mir::*,
+    types,
+};
+
+struct TailSite {
+    block: usize,
+    /// If Some((other_op, checked, pos)), accumulate `acc = acc + other_op`.
+    acc_add: Option<(Operand, bool, Pos)>,
+}
+
+fn is_self_call(f: Mut<Func>, fn_op: &Operand) -> bool {
+    let Operand::Const(c) = fn_op else {
+        return false;
+    };
+    if c.kind != C_FN {
+        return false;
+    }
+    let Some(fr) = c.fn_ref else {
+        return false;
+    };
+    if let Some(inst) = fr.inst {
+        return inst.id == f.id;
+    }
+    if !f.mono && fr.args.len() == 0 && fr.self_ty.is_none() && fr.closure.is_none() && !fr.ctor {
+        if let (Some(fd), Some(cd)) = (f.def, fr.def) {
+            return fd.id == cd.id;
+        }
+    }
+    false
+}
+
+fn is_unsigned_int(t: crate::arena::Ref<types::Type>) -> bool {
+    t.kind == types::K_INT && !types::int_signed(t.int) && crate::layout::int_size(t.int) <= 8
+}
+
+fn op_is_local(op: &Operand, local: usize) -> bool {
+    op.is_place() && op.place().local == local && op.place().proj.len() == 0
+}
+
+fn op_mentions(op: &Operand, local: usize) -> bool {
+    if !op.is_place() {
+        return false;
+    }
+    let p = op.place();
+    if p.local == local {
+        return true;
+    }
+    for pr in p.proj.iter() {
+        if pr.kind == P_INDEX && pr.index == local {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks if a return block `tb` after `dest = self(...)` is either a pure
+/// tail return (`_0 = dest; return`) or an unsigned-add accumulator return
+/// (`_0 = other + dest; return` or `_0 = dest + other; return`).
+fn classify_tail_target(
+    f: Mut<Func>,
+    tb_idx: usize,
+    dest: &Place,
+    allow_acc: bool,
+) -> Option<Option<(Operand, bool, Pos)>> {
+    if dest.proj.len() != 0 {
+        return None;
+    }
+    let tb = f.blocks[tb_idx];
+    if !matches!(tb.term, Term::Return) {
+        return None;
+    }
+    let mut assign_rv: Option<&Rvalue> = None;
+    for s in tb.stmts.iter() {
+        match s {
+            Stmt::StorageDead(_) => {}
+            Stmt::Assign { place, rv } => {
+                if place.local != 0 || place.proj.len() != 0 || assign_rv.is_some() {
+                    return None;
+                }
+                assign_rv = Some(rv);
+            }
+            _ => return None,
+        }
+    }
+    match assign_rv {
+        None => {
+            if dest.local == 0 {
+                Some(None)
+            } else {
+                None
+            }
+        }
+        Some(Rvalue::Use(op)) => {
+            if op_is_local(op, dest.local) {
+                Some(None)
+            } else {
+                None
+            }
+        }
+        Some(Rvalue::Bin {
+            op,
+            x,
+            y,
+            pos,
+            checked,
+            ..
+        }) if allow_acc && *op == ADD => {
+            if op_is_local(x, dest.local) && !op_mentions(y, dest.local) && !op_mentions(y, 0) {
+                Some(Some((y.clone(), *checked, *pos)))
+            } else if op_is_local(y, dest.local)
+                && !op_mentions(x, dest.local)
+                && !op_mentions(x, 0)
+            {
+                Some(Some((x.clone(), *checked, *pos)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn redirect_term_block(t: &mut Term, old: usize, new_b: usize) {
+    match t {
+        Term::Goto(b) => {
+            if *b == old {
+                *b = new_b;
+            }
+        }
+        Term::Switch { targets, els, .. } => {
+            for b in targets.iter_mut() {
+                if *b == old {
+                    *b = new_b;
+                }
+            }
+            if *els == old {
+                *els = new_b;
+            }
+        }
+        Term::Call { target, .. } => {
+            if *target == old as i64 {
+                *target = new_b as i64;
+            }
+        }
+        Term::Drop { target, unwind, .. } => {
+            if *target == old {
+                *target = new_b;
+            }
+            if let Some(u) = unwind {
+                if *u == old {
+                    *u = new_b;
+                }
+            }
+        }
+        Term::Assert { target, .. } => {
+            if *target == old {
+                *target = new_b;
+            }
+        }
+        Term::None | Term::Return | Term::Unreachable => {}
+    }
+}
+
+/// Eliminates direct self-recursive tail calls (and unsigned-addition
+/// accumulator tail calls) in `f`. Returns true if `f` was modified.
+pub fn eliminate(mut f: Mut<Func>) -> bool {
+    if f.closure
+        || f.shim
+        || f.promoted
+        || f.coroutine.is_some()
+        || f.unwinds.len() > 0
+        || f.blocks.len() == 0
+        || f.locals.len() == 0
+    {
+        return false;
+    }
+    // Bail out if any block drops values or takes the address of a parameter
+    // (a reference to a param would be invalidated by overwriting the param
+    // in place).
+    for b in f.blocks.iter() {
+        if matches!(b.term, Term::Drop { .. }) {
+            return false;
+        }
+        for s in b.stmts.iter() {
+            if let Stmt::Assign {
+                rv: Rvalue::Ref { place, .. },
+                ..
+            } = s
+            {
+                if place.local >= 1 && place.local <= f.nargs {
+                    return false;
+                }
+            }
+        }
+    }
+    let ret_ty = f.locals[0].ty;
+    let allow_acc = is_unsigned_int(ret_ty);
+    let mut sites: Vec<TailSite> = Vec::new();
+    let mut target_used: Vec<bool> = Vec::new();
+    target_used.resize(f.blocks.len(), false);
+    let mut needs_acc = false;
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi];
+        if let Term::Call {
+            fn_op,
+            args,
+            dest,
+            target,
+            ..
+        } = &b.term
+        {
+            if *target < 0 || args.len() != f.nargs || !is_self_call(f, fn_op) {
+                continue;
+            }
+            let tb = *target as usize;
+            if let Some(acc_add) = classify_tail_target(f, tb, dest, allow_acc) {
+                if acc_add.is_some() {
+                    needs_acc = true;
+                }
+                target_used[tb] = true;
+                sites.push(TailSite { block: bi, acc_add });
+            }
+        }
+    }
+    if sites.len() == 0 {
+        return false;
+    }
+    // Verify that if we need an accumulator, every tail site's return block is
+    // ONLY reached from tail calls (otherwise another path jumping to that
+    // return block would still execute Return and need +acc, which is fine too
+    // as long as we add +acc to ALL remaining Return blocks!).
+    let mut pred_non_tail: Vec<bool> = Vec::new();
+    pred_non_tail.resize(f.blocks.len(), false);
+    let mut is_tail_block: Vec<bool> = Vec::new();
+    is_tail_block.resize(f.blocks.len(), false);
+    for s in sites.iter() {
+        is_tail_block[s.block] = true;
+    }
+    // Check that we don't have a recursive call with args that contain Move
+    // of a non-Copy type? Since we verified no Term::Drop in the entire
+    // function, all locals in f have no drop glue! Still, evaluate all args
+    // into fresh temporaries first so parameter updates never alias each other.
+    //
+    // Move block 0's body to a new block `loop_hdr`, redirect any existing
+    // edges targeting 0 to `loop_hdr`, and use block 0 as the preheader.
+    let loop_hdr = f.blocks.len();
+    let old0_stmts = std::mem::take(&mut f.blocks[0].m().stmts);
+    let old0_term = std::mem::replace(&mut f.blocks[0].m().term, Term::Goto(loop_hdr));
+    let old0_depth = f.blocks[0].depth;
+    let new_blk = alloc_mut(Block {
+        stmts: old0_stmts,
+        term: old0_term,
+        depth: old0_depth,
+    });
+    f.blocks.push(new_blk);
+    for bi in 1..f.blocks.len() {
+        redirect_term_block(&mut f.blocks[bi].m().term, 0, loop_hdr);
+    }
+    // Update sites if block 0 itself was a tail site.
+    for s in sites.iter_mut() {
+        if s.block == 0 {
+            s.block = loop_hdr;
+        }
+    }
+    // Create accumulator local if needed.
+    let mut acc_local: usize = 0;
+    if needs_acc {
+        acc_local = f.locals.len();
+        f.locals.push(alloc_mut(Local {
+            ty: ret_ty,
+            name: String::new(),
+            depth: 0,
+            mutable: true,
+        }));
+        f.blocks[0].m().stmts.push(Stmt::StorageLive(acc_local));
+        f.blocks[0].m().stmts.push(Stmt::Assign {
+            place: local_place(acc_local),
+            rv: Rvalue::Use(int_const(C_INT, 0, ret_ty)),
+        });
+        // At every remaining Return block, add `acc` to `_0` before returning.
+        // Note: tail-call target blocks that become unreachable will be pruned
+        // by simplify, and any still-reachable return block adds `acc`.
+        let mut add_checked = false;
+        let mut add_pos: Pos = 0;
+        for s in sites.iter() {
+            if let Some((_, ch, p)) = &s.acc_add {
+                if *ch {
+                    add_checked = true;
+                }
+                if add_pos == 0 {
+                    add_pos = *p;
+                }
+            }
+        }
+        for bi in 1..f.blocks.len() {
+            if !matches!(f.blocks[bi].term, Term::Return) {
+                continue;
+            }
+            f.blocks[bi].m().stmts.push(Stmt::Assign {
+                place: local_place(0),
+                rv: Rvalue::Bin {
+                    op: ADD,
+                    x: Operand::Copy(local_place(0)),
+                    y: Operand::Copy(local_place(acc_local)),
+                    ty: ret_ty,
+                    pos: add_pos,
+                    checked: add_checked,
+                },
+            });
+        }
+    }
+    // Rewrite each tail-call block into parameter updates + Goto(loop_hdr).
+    for s in sites.iter() {
+        let mut b = f.blocks[s.block];
+        let old_term = std::mem::replace(&mut b.term, Term::Goto(loop_hdr));
+        let Term::Call { args, .. } = old_term else {
+            continue;
+        };
+        if let Some((other_op, checked, pos)) = &s.acc_add {
+            b.stmts.push(Stmt::Assign {
+                place: local_place(acc_local),
+                rv: Rvalue::Bin {
+                    op: ADD,
+                    x: Operand::Copy(local_place(acc_local)),
+                    y: other_op.clone(),
+                    ty: ret_ty,
+                    pos: *pos,
+                    checked: *checked,
+                },
+            });
+        }
+        let mut temps: Vec<usize> = Vec::new();
+        for k in 0..args.len() {
+            let p_ty = f.locals[1 + k].ty;
+            let t = f.locals.len();
+            f.locals.push(alloc_mut(Local {
+                ty: p_ty,
+                name: String::new(),
+                depth: b.depth,
+                mutable: true,
+            }));
+            b.stmts.push(Stmt::StorageLive(t));
+            b.stmts.push(Stmt::Assign {
+                place: local_place(t),
+                rv: Rvalue::Use(args[k].clone()),
+            });
+            temps.push(t);
+        }
+        for k in 0..temps.len() {
+            let t = temps[k];
+            b.stmts.push(Stmt::Assign {
+                place: local_place(1 + k),
+                rv: Rvalue::Use(Operand::Move(local_place(t))),
+            });
+            b.stmts.push(Stmt::StorageDead(t));
+        }
+    }
+    f.fill_pos();
+    true
+}
