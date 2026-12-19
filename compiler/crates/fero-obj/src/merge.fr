@@ -81,6 +81,30 @@ fn align_to(s: &mut Vec<u8>, a: usize) {
     }
 }
 
+fn put_u32(b: &mut Vec<u8>, v: u32) {
+    b.push((v & 0xff) as u8);
+    b.push(((v >> 8) & 0xff) as u8);
+    b.push(((v >> 16) & 0xff) as u8);
+    b.push(((v >> 24) & 0xff) as u8);
+}
+
+fn put_u64(b: &mut Vec<u8>, v: u64) {
+    put_u32(b, v as u32);
+    put_u32(b, (v >> 32) as u32);
+}
+
+fn atom_align(st: u64, cap: u64) -> u64 {
+    let mut al = 1u64;
+    while al < cap && st % (al * 2) == 0 {
+        al *= 2;
+    }
+    al
+}
+
+fn icf_skip_name(name: &str) -> bool {
+    name == "main" || name == "_main" || name == "fero_main" || name.starts_with("_fero_init")
+}
+
 // The index of the last of the sorted starts at or before off.
 fn find(starts: &Vec<u64>, off: u64) -> usize {
     let mut lo = 0usize;
@@ -818,9 +842,449 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
         }
     }
 
-    // Stack map entries of the functions reached; the merged table first
-    // in DATA_CONST, then their maps, then the parts' data.
-    // For lazy parts, collect only live TEXT atoms' entries sorted by orig_idx.
+    // 1. Emit RO_DATA first, deduplicating identical 0-relocation constant
+    // atoms (e.g. string literals) across crates so TEXT ICF can also merge
+    // functions that reference identical strings from different crates.
+    let ro_cap = 1u64 << o.align[obj::RO_DATA];
+    let mut ro_dedup: HashMap<Vec<u8>, u64> = HashMap::new();
+    pi = 0;
+    while pi < parts.len() {
+        let p = parts[pi];
+        let mut c = cuts[pi];
+        let sect = &mut o.sects[obj::RO_DATA];
+        let na = c.num_atoms(obj::RO_DATA);
+        for a in 0..na {
+            if !c.live[obj::RO_DATA][a] {
+                continue;
+            }
+            let st = c.atom_start(obj::RO_DATA, a);
+            let al = atom_align(st, ro_cap);
+            let has_reloc = match c.lazy {
+                Some(lib) => {
+                    let (r0, r1) = lib.reloc_range(obj::RO_DATA, a);
+                    r0 < r1
+                }
+                None => c.first[obj::RO_DATA][a] < c.first[obj::RO_DATA][a + 1],
+            };
+            let is_bare = a == 0 && c.bare[obj::RO_DATA];
+            if let Some(lib) = c.lazy {
+                let bytes = lib.atom_bytes(obj::RO_DATA, a);
+                if !all && !has_reloc && !is_bare && !bytes.is_empty() {
+                    let key = bytes.to_vec();
+                    if let Some(prev_off) = ro_dedup.get(&key) {
+                        if *prev_off % al == 0 {
+                            c.to[obj::RO_DATA][a] = *prev_off;
+                            continue;
+                        }
+                    }
+                    align_to(sect, al as usize);
+                    let off = sect.len() as u64;
+                    c.to[obj::RO_DATA][a] = off;
+                    sect.extend_from_slice(bytes);
+                    ro_dedup.insert(key, off);
+                    continue;
+                }
+                align_to(sect, al as usize);
+                c.to[obj::RO_DATA][a] = sect.len() as u64;
+                sect.extend_from_slice(bytes);
+            } else {
+                let en = c.end(p, obj::RO_DATA, a);
+                let bytes = &p.sects[obj::RO_DATA][st as usize..en as usize];
+                if !all && !has_reloc && !is_bare && !bytes.is_empty() {
+                    let key = bytes.to_vec();
+                    if let Some(prev_off) = ro_dedup.get(&key) {
+                        if *prev_off % al == 0 {
+                            c.to[obj::RO_DATA][a] = *prev_off;
+                            continue;
+                        }
+                    }
+                    align_to(sect, al as usize);
+                    let off = sect.len() as u64;
+                    c.to[obj::RO_DATA][a] = off;
+                    sect.extend_from_slice(bytes);
+                    ro_dedup.insert(key, off);
+                    continue;
+                }
+                align_to(sect, al as usize);
+                c.to[obj::RO_DATA][a] = sect.len() as u64;
+                sect.extend_from_slice(bytes);
+            }
+        }
+        pi += 1;
+    }
+
+    // 2. Identical Code Folding (ICF) for live native TEXT atoms.
+    let mut folded_text: Vec<Vec<bool>> = Vec::with_capacity(parts.len());
+    let mut canon_text: Vec<Vec<(usize, usize)>> = Vec::with_capacity(parts.len());
+    let mut text_align: Vec<Vec<u64>> = Vec::with_capacity(parts.len());
+    let text_cap = 1u64 << o.align[obj::TEXT];
+    pi = 0;
+    while pi < parts.len() {
+        let c = cuts[pi];
+        let na = c.num_atoms(obj::TEXT);
+        let mut fl: Vec<bool> = Vec::with_capacity(na);
+        let mut cn: Vec<(usize, usize)> = Vec::with_capacity(na);
+        let mut alv: Vec<u64> = Vec::with_capacity(na);
+        for a in 0..na {
+            fl.push(false);
+            cn.push((pi, a));
+            alv.push(if c.live[obj::TEXT][a] {
+                atom_align(c.atom_start(obj::TEXT, a), text_cap)
+            } else {
+                1
+            });
+        }
+        folded_text.push(fl);
+        canon_text.push(cn);
+        text_align.push(alv);
+        pi += 1;
+    }
+
+    if !all && arch != "wasm32" {
+        // Pre-index eager parts' per-TEXT-atom ftab entries, frames, and
+        // eligibility flags (lazy parts already have O(1) per-atom ranges).
+        let mut eager_ftab_idx: Vec<Vec<i64>> = Vec::with_capacity(parts.len());
+        let mut eager_ftab_cnt: Vec<Vec<u32>> = Vec::with_capacity(parts.len());
+        let mut eager_map_mos: Vec<Vec<u64>> = Vec::with_capacity(parts.len());
+        let mut eager_frame_idx: Vec<Vec<i64>> = Vec::with_capacity(parts.len());
+        let mut eager_frame_cnt: Vec<Vec<u32>> = Vec::with_capacity(parts.len());
+        let mut eligible: Vec<Vec<bool>> = Vec::with_capacity(parts.len());
+
+        pi = 0;
+        while pi < parts.len() {
+            let p = parts[pi];
+            let c = cuts[pi];
+            let na = c.num_atoms(obj::TEXT);
+            let mut el: Vec<bool> = Vec::with_capacity(na);
+            match c.lazy {
+                Some(lib) => {
+                    for a in 0..na {
+                        let mut ok = c.live[obj::TEXT][a]
+                            && !(a == 0 && c.bare[obj::TEXT])
+                            && !lib.atom_bytes(obj::TEXT, a).is_empty();
+                        if ok {
+                            let (f0, f1) = lib.ftab_range(a);
+                            let (fr0, fr1) = lib.frame_range(a);
+                            if f1 - f0 > 1 || fr1 - fr0 > 1 {
+                                ok = false;
+                            }
+                        }
+                        if ok {
+                            let ast = lib.atom_start(obj::TEXT, a);
+                            let (s0, s1) = lib.sym_range(obj::TEXT, a);
+                            for si in s0..s1 {
+                                let (_, nid, soff, gl) = lib.sym_at(obj::TEXT, si);
+                                if gl || soff != ast || icf_skip_name(lib.name_str(nid)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        el.push(ok);
+                    }
+                    eager_ftab_idx.push(Vec::new());
+                    eager_ftab_cnt.push(Vec::new());
+                    eager_map_mos.push(Vec::new());
+                    eager_frame_idx.push(Vec::new());
+                    eager_frame_cnt.push(Vec::new());
+                }
+                None => {
+                    let mut fi_v: Vec<i64> = Vec::with_capacity(na);
+                    let mut fc_v: Vec<u32> = Vec::with_capacity(na);
+                    let mut fri_v: Vec<i64> = Vec::with_capacity(na);
+                    let mut frc_v: Vec<u32> = Vec::with_capacity(na);
+                    for a in 0..na {
+                        fi_v.push(-1);
+                        fc_v.push(0);
+                        fri_v.push(-1);
+                        frc_v.push(0);
+                        let st = c.starts[obj::TEXT][a];
+                        let en = c.end(p, obj::TEXT, a);
+                        el.push(c.live[obj::TEXT][a] && !(a == 0 && c.bare[obj::TEXT]) && en > st);
+                    }
+                    let mut mos: Vec<u64> = Vec::with_capacity(c.entries.len());
+                    for (ei, e) in c.entries.iter().enumerate() {
+                        mos.push(e.2);
+                        let a = find(&c.starts[obj::TEXT], e.0);
+                        fi_v[a] = ei as i64;
+                        fc_v[a] += 1;
+                    }
+                    mos.sort();
+                    mos.dedup();
+                    for (fri, fr) in p.frames.iter().enumerate() {
+                        let a = find(&c.starts[obj::TEXT], fr.0);
+                        fri_v[a] = fri as i64;
+                        frc_v[a] += 1;
+                    }
+                    for a in 0..na {
+                        if fc_v[a] > 1 || frc_v[a] > 1 {
+                            el[a] = false;
+                        }
+                    }
+                    for sy in p.syms.iter() {
+                        if sy.sec != obj::TEXT || program_wide(sy.name.as_str()) {
+                            continue;
+                        }
+                        let a = find(&c.starts[obj::TEXT], sy.off);
+                        if sy.global
+                            || sy.off != c.starts[obj::TEXT][a]
+                            || icf_skip_name(sy.name.as_str())
+                        {
+                            el[a] = false;
+                        }
+                    }
+                    eager_ftab_idx.push(fi_v);
+                    eager_ftab_cnt.push(fc_v);
+                    eager_map_mos.push(mos);
+                    eager_frame_idx.push(fri_v);
+                    eager_frame_cnt.push(frc_v);
+                }
+            }
+            eligible.push(el);
+            pi += 1;
+        }
+
+        // Up to 2 rounds of exact ICF refinement (handles 1-level callee
+        // folding).
+        let mut round = 0usize;
+        while round < 2 {
+            let mut next_canon: Vec<Vec<(usize, usize)>> = Vec::with_capacity(parts.len());
+            for c_row in canon_text.iter() {
+                next_canon.push(c_row.clone());
+            }
+            let mut icf_map: HashMap<Vec<u8>, (usize, usize)> = HashMap::new();
+            let mut changed = false;
+            pi = 0;
+            while pi < parts.len() {
+                let p = parts[pi];
+                let c = cuts[pi];
+                let na = c.num_atoms(obj::TEXT);
+                for a in 0..na {
+                    if !eligible[pi][a] {
+                        continue;
+                    }
+                    let st = c.atom_start(obj::TEXT, a);
+                    let my_canon = canon_text[pi][a];
+                    let mut key: Vec<u8> = Vec::new();
+                    match c.lazy {
+                        Some(lib) => {
+                            let bytes = lib.atom_bytes(obj::TEXT, a);
+                            put_u32(&mut key, bytes.len() as u32);
+                            key.extend_from_slice(bytes);
+                            let (r0, r1) = lib.reloc_range(obj::TEXT, a);
+                            let mut ri = r0;
+                            while ri < r1 {
+                                let (roff, rkind, rsym) = lib.reloc_at(obj::TEXT, ri);
+                                ri += 1;
+                                if rkind == obj::DYN_USE || rkind == obj::DYN_SLOT {
+                                    continue;
+                                }
+                                let mut id = ms.local_gid(&cuts, pi, rsym) as usize;
+                                if ms.resolve_init_of(&cuts, id) >= 0 && !ms.reached_id(&cuts, id) {
+                                    id = nop as usize;
+                                }
+                                put_u32(&mut key, (roff as u64 - st) as u32);
+                                key.push(rkind);
+                                let d = ms.resolve_def(&cuts, id);
+                                if d.0 < 0 {
+                                    key.push(0);
+                                    put_u32(&mut key, id as u32);
+                                } else if d.1 == obj::RO_DATA {
+                                    key.push(1);
+                                    put_u64(&mut key, cuts[d.0 as usize].to[obj::RO_DATA][d.2]);
+                                } else if d.1 == obj::TEXT {
+                                    if inner_label(ms.g.names[id].as_str(), obj::TEXT) {
+                                        key.push(5);
+                                        put_u32(&mut key, id as u32);
+                                    } else {
+                                        let tc = canon_text[d.0 as usize][d.2];
+                                        if tc == my_canon {
+                                            key.push(2);
+                                        } else {
+                                            key.push(3);
+                                            put_u32(&mut key, tc.0 as u32);
+                                            put_u32(&mut key, tc.1 as u32);
+                                        }
+                                    }
+                                } else {
+                                    key.push(4);
+                                    put_u32(&mut key, id as u32);
+                                }
+                            }
+                            let (f0, f1) = lib.ftab_range(a);
+                            if f0 < f1 {
+                                let (_, toff, sz, moff, mend) = lib.ftab_entry_at(f0);
+                                let msl = lib.map_slice(moff, mend);
+                                key.push(1);
+                                put_u32(&mut key, (toff - st) as u32);
+                                put_u32(&mut key, sz as u32);
+                                put_u32(&mut key, msl.len() as u32);
+                                key.extend_from_slice(msl);
+                            } else {
+                                key.push(0);
+                            }
+                            let (fr0, fr1) = lib.frame_range(a);
+                            if fr0 < fr1 {
+                                let (_, foff, fsz, fpush) = lib.frame_at(fr0);
+                                key.push(1);
+                                put_u32(&mut key, (foff - st) as u32);
+                                put_u64(&mut key, fsz);
+                                put_u64(&mut key, fpush);
+                            } else {
+                                key.push(0);
+                            }
+                        }
+                        None => {
+                            let en = c.end(p, obj::TEXT, a);
+                            let bytes = &p.sects[obj::TEXT][st as usize..en as usize];
+                            put_u32(&mut key, bytes.len() as u32);
+                            key.extend_from_slice(bytes);
+                            let f = &c.first[obj::TEXT];
+                            let rl = &c.rels[obj::TEXT];
+                            let mut ri = f[a];
+                            while ri < f[a + 1] {
+                                let r = &p.relocs[rl[ri as usize] as usize];
+                                ri += 1;
+                                if r.kind == obj::DYN_USE || r.kind == obj::DYN_SLOT {
+                                    continue;
+                                }
+                                let mut id = c.gid[r.sym as usize] as usize;
+                                if ms.resolve_init_of(&cuts, id) >= 0 && !ms.reached_id(&cuts, id) {
+                                    id = nop as usize;
+                                }
+                                put_u32(&mut key, (r.off as u64 - st) as u32);
+                                key.push(r.kind);
+                                let d = ms.resolve_def(&cuts, id);
+                                if d.0 < 0 {
+                                    key.push(0);
+                                    put_u32(&mut key, id as u32);
+                                } else if d.1 == obj::RO_DATA {
+                                    key.push(1);
+                                    put_u64(&mut key, cuts[d.0 as usize].to[obj::RO_DATA][d.2]);
+                                } else if d.1 == obj::TEXT {
+                                    if inner_label(ms.g.names[id].as_str(), obj::TEXT) {
+                                        key.push(5);
+                                        put_u32(&mut key, id as u32);
+                                    } else {
+                                        let tc = canon_text[d.0 as usize][d.2];
+                                        if tc == my_canon {
+                                            key.push(2);
+                                        } else {
+                                            key.push(3);
+                                            put_u32(&mut key, tc.0 as u32);
+                                            put_u32(&mut key, tc.1 as u32);
+                                        }
+                                    }
+                                } else {
+                                    key.push(4);
+                                    put_u32(&mut key, id as u32);
+                                }
+                            }
+                            let fi = eager_ftab_idx[pi][a];
+                            if fi >= 0 {
+                                let e = c.entries[fi as usize];
+                                let mos = &eager_map_mos[pi];
+                                let mi = find(mos, e.2);
+                                let from = c.maps + e.2;
+                                let to = if mi + 1 < mos.len() {
+                                    c.maps + mos[mi + 1]
+                                } else {
+                                    c.maps_end
+                                };
+                                let msl = &p.sects[obj::DATA_CONST][from as usize..to as usize];
+                                key.push(1);
+                                put_u32(&mut key, (e.0 - st) as u32);
+                                put_u32(&mut key, e.1 as u32);
+                                put_u32(&mut key, msl.len() as u32);
+                                key.extend_from_slice(msl);
+                            } else {
+                                key.push(0);
+                            }
+                            let fri = eager_frame_idx[pi][a];
+                            if fri >= 0 {
+                                let (foff, fsz, fpush) = p.frames[fri as usize];
+                                key.push(1);
+                                put_u32(&mut key, (foff - st) as u32);
+                                put_u64(&mut key, fsz);
+                                put_u64(&mut key, fpush);
+                            } else {
+                                key.push(0);
+                            }
+                        }
+                    }
+                    if let Some(prev) = icf_map.get(&key) {
+                        let target = *prev;
+                        if next_canon[pi][a] != target {
+                            changed = true;
+                        }
+                        next_canon[pi][a] = target;
+                    } else {
+                        icf_map.insert(key, (pi, a));
+                        if next_canon[pi][a] != (pi, a) {
+                            changed = true;
+                        }
+                        next_canon[pi][a] = (pi, a);
+                    }
+                }
+                pi += 1;
+            }
+            canon_text = next_canon;
+            if !changed {
+                break;
+            }
+            round += 1;
+        }
+
+        pi = 0;
+        while pi < parts.len() {
+            let na = cuts[pi].num_atoms(obj::TEXT);
+            for a in 0..na {
+                let (cp, ca) = canon_text[pi][a];
+                if cp != pi || ca != a {
+                    folded_text[pi][a] = true;
+                    if text_align[pi][a] > text_align[cp][ca] {
+                        text_align[cp][ca] = text_align[pi][a];
+                    }
+                }
+            }
+            pi += 1;
+        }
+    }
+
+    // 3. Emit TEXT atoms (skipping folded duplicates, aliasing their `to`).
+    o.define("_fero_text0", obj::TEXT, 4, false);
+    pi = 0;
+    while pi < parts.len() {
+        let p = parts[pi];
+        let mut c = cuts[pi];
+        let sect = &mut o.sects[obj::TEXT];
+        let na = c.num_atoms(obj::TEXT);
+        for a in 0..na {
+            if !c.live[obj::TEXT][a] {
+                continue;
+            }
+            if folded_text[pi][a] {
+                let (cp, ca) = canon_text[pi][a];
+                c.to[obj::TEXT][a] = cuts[cp].to[obj::TEXT][ca];
+                continue;
+            }
+            align_to(sect, text_align[pi][a] as usize);
+            c.to[obj::TEXT][a] = sect.len() as u64;
+            match c.lazy {
+                Some(lib) => sect.extend_from_slice(lib.atom_bytes(obj::TEXT, a)),
+                None => {
+                    let st = c.starts[obj::TEXT][a];
+                    let en = c.end(p, obj::TEXT, a);
+                    sect.extend_from_slice(&p.sects[obj::TEXT][st as usize..en as usize]);
+                }
+            }
+        }
+        pi += 1;
+    }
+
+    // 4. Stack map entries of the non-folded functions reached; the merged
+    // table first in DATA_CONST, then their maps, then the parts' DATA_CONST
+    // and DATA atoms.
     let mut lazy_ftab: Vec<Vec<(u32, u64, u64, u64, u64, usize)>> = Vec::with_capacity(parts.len());
     let mut nentries = 0usize;
     pi = 0;
@@ -831,7 +1295,7 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                 let mut list: Vec<(u32, u64, u64, u64, u64, usize)> = Vec::new();
                 let nt = lib.num_atoms[obj::TEXT];
                 for a in 0..nt {
-                    if c.live[obj::TEXT][a] {
+                    if c.live[obj::TEXT][a] && !folded_text[pi][a] {
                         let (f0, f1) = lib.ftab_range(a);
                         for fi in f0..f1 {
                             let (oi, toff, sz, moff, mend) = lib.ftab_entry_at(fi);
@@ -845,7 +1309,8 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
             }
             None => {
                 for e in c.entries.iter() {
-                    if c.reached(obj::TEXT, e.0) {
+                    let a = find(&c.starts[obj::TEXT], e.0);
+                    if c.live[obj::TEXT][a] && !folded_text[pi][a] {
                         nentries += 1;
                     }
                 }
@@ -889,7 +1354,8 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                 mos.dedup();
                 let mut at: HashMap<u64, u64> = HashMap::new();
                 for e in c.entries.iter() {
-                    if !c.reached(obj::TEXT, e.0) || at.contains_key(&e.2) {
+                    let a = find(&c.starts[obj::TEXT], e.0);
+                    if !c.live[obj::TEXT][a] || folded_text[pi][a] || at.contains_key(&e.2) {
                         continue;
                     }
                     let i = find(&mos, e.2);
@@ -909,24 +1375,20 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
         }
         pi += 1;
     }
-    o.define("_fero_text0", obj::TEXT, 4, false);
-    // The atoms reached, in order, each as aligned as it was.
+    // 5. Emit DATA_CONST and DATA atoms in order, each as aligned as it was.
     pi = 0;
     while pi < parts.len() {
         let p = parts[pi];
         let mut c = cuts[pi];
-        let mut s = 0;
-        while s < obj::NUM_SECTIONS {
+        for s in [obj::DATA_CONST, obj::DATA].iter() {
+            let s = *s;
             let cap = 1u64 << o.align[s];
             let sect = &mut o.sects[s];
             let na = c.num_atoms(s);
             for a in 0..na {
                 if c.live[s][a] {
                     let st = c.atom_start(s, a);
-                    let mut al = 1u64;
-                    while al < cap && st % (al * 2) == 0 {
-                        al = al * 2;
-                    }
+                    let al = atom_align(st, cap);
                     align_to(sect, al as usize);
                     c.to[s][a] = sect.len() as u64;
                     match c.lazy {
@@ -938,7 +1400,6 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                     }
                 }
             }
-            s += 1;
         }
         pi += 1;
     }
@@ -972,7 +1433,8 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                 }
                 None => {
                     for e in c.entries.iter() {
-                        if !c.reached(obj::TEXT, e.0) {
+                        let a = find(&c.starts[obj::TEXT], e.0);
+                        if !c.live[obj::TEXT][a] || folded_text[pi][a] {
                             continue;
                         }
                         let fo = c.at(obj::TEXT, e.0);
@@ -1055,7 +1517,7 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                     let na = lib.num_atoms[s];
                     let mut a = 0;
                     while a < na {
-                        if c.live[s][a] {
+                        if c.live[s][a] && !(s == obj::TEXT && folded_text[pi][a]) {
                             let delta = c.to[s][a] as i64 - lib.atom_start(s, a) as i64;
                             let (r0, r1) = lib.reloc_range(s, a);
                             let mut ri = r0;
@@ -1112,7 +1574,7 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                     let mut fmap: HashMap<u32, u32> = HashMap::new();
                     let mut a = 0usize;
                     while a < nt {
-                        if c.live[obj::TEXT][a] {
+                        if c.live[obj::TEXT][a] && !folded_text[pi][a] {
                             let base_to = c.to[obj::TEXT][a];
                             let base_st = lib.atom_start(obj::TEXT, a);
                             let (l0, l1) = lib.line_range(a);
@@ -1139,7 +1601,7 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                     let mut live_funcs: Vec<(u32, obj::FuncRange, usize)> = Vec::new();
                     a = 0;
                     while a < nt {
-                        if c.live[obj::TEXT][a] {
+                        if c.live[obj::TEXT][a] && !folded_text[pi][a] {
                             let (f0, f1) = lib.func_range(a);
                             for fi in f0..f1 {
                                 let (oi, fr) = lib.decode_func(fi);
@@ -1168,7 +1630,7 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                 let mut live_frames: Vec<(u32, u64, u64, u64, usize)> = Vec::new();
                 let mut a = 0usize;
                 while a < nt {
-                    if c.live[obj::TEXT][a] {
+                    if c.live[obj::TEXT][a] && !folded_text[pi][a] {
                         let (fr0, fr1) = lib.frame_range(a);
                         for fri in fr0..fr1 {
                             let (oi, off, size, push) = lib.frame_at(fri);
@@ -1212,7 +1674,7 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                     let rl = &c.rels[s];
                     let mut a = 0;
                     while a < c.starts[s].len() {
-                        if c.live[s][a] {
+                        if c.live[s][a] && !(s == obj::TEXT && folded_text[pi][a]) {
                             let delta = c.to[s][a] as i64 - c.starts[s][a] as i64;
                             let mut i = f[a];
                             while i < f[a + 1] {
@@ -1271,7 +1733,7 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                     if l.off < ts[a] || a + 1 < ts.len() && l.off >= ts[a + 1] {
                         a = find(ts, l.off);
                     }
-                    if !c.live[obj::TEXT][a] {
+                    if !c.live[obj::TEXT][a] || folded_text[pi][a] {
                         continue;
                     }
                     let fi = match fmap.get(&l.file) {
@@ -1290,7 +1752,8 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                     });
                 }
                 for f in p.funcs.iter() {
-                    if !c.reached(obj::TEXT, f.off) {
+                    let fa = find(&c.starts[obj::TEXT], f.off);
+                    if !c.live[obj::TEXT][fa] || folded_text[pi][fa] {
                         continue;
                     }
                     let mut inl: Vec<obj::InlNode> = Vec::with_capacity(f.inl.len());
@@ -1310,7 +1773,8 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
                     });
                 }
                 for (off, size, push) in p.frames.iter() {
-                    if !c.reached(obj::TEXT, *off) {
+                    let fa = find(&c.starts[obj::TEXT], *off);
+                    if !c.live[obj::TEXT][fa] || folded_text[pi][fa] {
                         continue;
                     }
                     o.frames.push((c.at(obj::TEXT, *off), *size, *push));

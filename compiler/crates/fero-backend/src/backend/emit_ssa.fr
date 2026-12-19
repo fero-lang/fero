@@ -1,6 +1,8 @@
 //! Machine code from a function's SSA form: where values are (registers,
 //! spill slots, remade), each value's code and the moves of phis.
 
+use std::collections::HashMap;
+
 use crate::{
     arena::Mut,
     backend::{fngen::*, frame::*, machine::*},
@@ -921,6 +923,21 @@ impl FnGen {
             m.store(8, l, SP, 0);
             let ix = self.ssa_in(v.args[1], V1);
             m.store(8, ix, SP, 8);
+            if !self.g.ti.wasm {
+                if !self.g.dwarf {
+                    let lbl = self.bounds_stub(v.pos);
+                    m.jump(lbl);
+                    return;
+                }
+                let key = self.bounds_stub_key(v.pos);
+                if let Some(lbl) = self.stubs.get(&key) {
+                    m.jump(*lbl);
+                    return;
+                }
+                let lbl = m.new_label();
+                m.bind(lbl);
+                self.stubs.insert(key, lbl);
+            }
             if self.keeps_loc() {
                 self.store_caller_loc(16);
             } else {
@@ -937,6 +954,21 @@ impl FnGen {
             crate::ssa::Aux::Str(s) => s.clone(),
             _ => String::new(),
         };
+        if !self.g.ti.wasm {
+            if !self.g.dwarf {
+                let lbl = self.panic_stub(msg.as_str(), v.pos);
+                m.jump(lbl);
+                return;
+            }
+            let key = self.panic_stub_key(msg.as_str(), v.pos);
+            if let Some(lbl) = self.stubs.get(&key) {
+                m.jump(*lbl);
+                return;
+            }
+            let lbl = m.new_label();
+            m.bind(lbl);
+            self.stubs.insert(key, lbl);
+        }
         self.call_panic(msg.as_str(), v.pos);
     }
 
@@ -953,9 +985,164 @@ impl FnGen {
 
     /// The out-of-line panic stubs.
     pub(crate) fn emit_stubs(&mut self) {
+        if self.stub_list.is_empty() {
+            return;
+        }
         let mut m = self.m;
+        if self.g.dwarf || self.g.ti.wasm {
+            let mut k = 0;
+            while k < self.stub_list.len() {
+                match &self.stub_list[k] {
+                    Stub::Panic {
+                        label,
+                        msg,
+                        pos,
+                        unw,
+                    } => {
+                        let (label, ms, pos, unw) = (*label, msg.clone(), *pos, *unw);
+                        m.bind(label);
+                        m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
+                        if self.g.dwarf && pos > 0 {
+                            self.note_line(pos);
+                        }
+                        self.call_panic(ms.as_str(), pos);
+                    }
+                    Stub::Bounds { label, pos, unw } => {
+                        let (label, pos, unw) = (*label, *pos, *unw);
+                        m.bind(label);
+                        m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
+                        if self.g.dwarf && pos > 0 {
+                            self.note_line(pos);
+                        }
+                        if self.keeps_loc() {
+                            self.store_caller_loc(16);
+                        } else {
+                            match self.f.file_pos(pos) {
+                                (Some(file), p) => self.store_file_pos(16, file, p),
+                                (None, _) => self.store_file_line(16, "<unknown>", 0, 0),
+                            }
+                        }
+                        self.call_runtime("panic_bounds");
+                        m.trap();
+                    }
+                }
+                k += 1;
+            }
+            return;
+        }
+        // Stripped native builds (-s): merge shared cold panic tails per
+        // (msg, file, unw) and (file, unw) so repeated checks only store
+        // line/col and jump, preserving exact messages, locations, and
+        // unwind landing pads.
+        if self.keeps_loc() {
+            let mut panic_by_unw: HashMap<i64, usize> = HashMap::new();
+            for st in self.stub_list.iter() {
+                if let Stub::Panic { unw, .. } = st {
+                    let c = match panic_by_unw.get(unw) {
+                        Some(n) => *n,
+                        None => 0,
+                    };
+                    panic_by_unw.insert(*unw, c + 1);
+                }
+            }
+            let mut caller_map: HashMap<i64, Label> = HashMap::new();
+            let mut caller_tails: Vec<(i64, Label)> = Vec::new();
+            let mut k = 0;
+            while k < self.stub_list.len() {
+                match &self.stub_list[k] {
+                    Stub::Panic {
+                        label,
+                        msg,
+                        pos,
+                        unw,
+                    } => {
+                        let (label, ms, pos, unw) = (*label, msg.clone(), *pos, *unw);
+                        if panic_by_unw[&unw] < 2 {
+                            m.bind(label);
+                            m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
+                            self.call_panic(ms.as_str(), pos);
+                        } else {
+                            let tail = match caller_map.get(&unw) {
+                                Some(l) => *l,
+                                None => {
+                                    let l = m.new_label();
+                                    caller_map.insert(unw, l);
+                                    caller_tails.push((unw, l));
+                                    l
+                                }
+                            };
+                            m.bind(label);
+                            let sym = self.g.str_sym(ms.as_str());
+                            m.adr_sym(V1, &sym);
+                            m.store(8, V1, SP, 0);
+                            m.mov_imm(V1, ms.len() as i64);
+                            m.store(8, V1, SP, 8);
+                            m.jump(tail);
+                        }
+                    }
+                    Stub::Bounds { label, unw, .. } => {
+                        let (label, unw) = (*label, *unw);
+                        m.bind(label);
+                        m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
+                        self.store_caller_loc(16);
+                        self.call_runtime("panic_bounds");
+                        m.trap();
+                    }
+                }
+                k += 1;
+            }
+            for (unw, tail) in caller_tails.iter() {
+                m.bind(*tail);
+                m.set_tag(if *unw >= 0 { *unw + 1 } else { -1 });
+                self.store_caller_loc(16);
+                self.call_runtime("panic_raw");
+                m.trap();
+            }
+            return;
+        }
+        let mut locs: Vec<(String, i64, i64)> = Vec::with_capacity(self.stub_list.len());
+        let mut p_file_cnt: HashMap<String, usize> = HashMap::new();
+        let mut p_msg_cnt: HashMap<String, usize> = HashMap::new();
+        let mut b_file_cnt: HashMap<String, usize> = HashMap::new();
+        for st in self.stub_list.iter() {
+            match st {
+                Stub::Panic { msg, pos, unw, .. } => {
+                    let (file, line, col) = self.resolve_file_pos(*pos);
+                    let fk = format!("{}#{}", file, unw);
+                    let fc = match p_file_cnt.get(&fk) {
+                        Some(n) => *n,
+                        None => 0,
+                    };
+                    p_file_cnt.insert(fk, fc + 1);
+                    let mk = format!("{}\x00{}#{}", msg, file, unw);
+                    let mc = match p_msg_cnt.get(&mk) {
+                        Some(n) => *n,
+                        None => 0,
+                    };
+                    p_msg_cnt.insert(mk, mc + 1);
+                    locs.push((file, line, col));
+                }
+                Stub::Bounds { pos, unw, .. } => {
+                    let (file, line, col) = self.resolve_file_pos(*pos);
+                    let fk = format!("{}#{}", file, unw);
+                    let fc = match b_file_cnt.get(&fk) {
+                        Some(n) => *n,
+                        None => 0,
+                    };
+                    b_file_cnt.insert(fk, fc + 1);
+                    locs.push((file, line, col));
+                }
+            }
+        }
+        let mut p_file_map: HashMap<String, Label> = HashMap::new();
+        let mut p_file_tails: Vec<(String, i64, Label)> = Vec::new();
+        let mut p_msg_map: HashMap<String, Label> = HashMap::new();
+        let mut p_msg_tails: Vec<(String, Label, Label)> = Vec::new();
+        let mut b_file_map: HashMap<String, Label> = HashMap::new();
+        let mut b_file_tails: Vec<(String, i64, Label)> = Vec::new();
         let mut k = 0;
         while k < self.stub_list.len() {
+            let (file, line, col) = (locs[k].0.clone(), locs[k].1, locs[k].2);
             match &self.stub_list[k] {
                 Stub::Panic {
                     label,
@@ -964,15 +1151,113 @@ impl FnGen {
                     unw,
                 } => {
                     let (label, ms, pos, unw) = (*label, msg.clone(), *pos, *unw);
-                    m.bind(label);
-                    m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
-                    if self.g.dwarf && pos > 0 {
-                        self.note_line(pos);
+                    let fk = format!("{}#{}", file, unw);
+                    if p_file_cnt[&fk] < 2 {
+                        m.bind(label);
+                        m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
+                        self.call_panic(ms.as_str(), pos);
+                    } else {
+                        let ftail = match p_file_map.get(&fk) {
+                            Some(l) => *l,
+                            None => {
+                                let l = m.new_label();
+                                p_file_map.insert(fk, l);
+                                p_file_tails.push((file.clone(), unw, l));
+                                l
+                            }
+                        };
+                        let mk = format!("{}\x00{}#{}", ms, file, unw);
+                        if p_msg_cnt[&mk] >= 2 {
+                            let mtail = match p_msg_map.get(&mk) {
+                                Some(l) => *l,
+                                None => {
+                                    let l = m.new_label();
+                                    p_msg_map.insert(mk, l);
+                                    p_msg_tails.push((ms.clone(), l, ftail));
+                                    l
+                                }
+                            };
+                            m.bind(label);
+                            m.mov_imm(V1, line);
+                            m.store(4, V1, SP, 32);
+                            m.mov_imm(V1, col);
+                            m.store(4, V1, SP, 40);
+                            m.jump(mtail);
+                        } else {
+                            m.bind(label);
+                            let sym = self.g.str_sym(ms.as_str());
+                            m.adr_sym(V1, &sym);
+                            m.store(8, V1, SP, 0);
+                            m.mov_imm(V1, ms.len() as i64);
+                            m.store(8, V1, SP, 8);
+                            m.mov_imm(V1, line);
+                            m.store(4, V1, SP, 32);
+                            m.mov_imm(V1, col);
+                            m.store(4, V1, SP, 40);
+                            m.jump(ftail);
+                        }
                     }
-                    self.call_panic(ms.as_str(), pos);
+                }
+                Stub::Bounds { label, unw, .. } => {
+                    let (label, unw) = (*label, *unw);
+                    let fk = format!("{}#{}", file, unw);
+                    if b_file_cnt[&fk] < 2 {
+                        m.bind(label);
+                        m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
+                        self.store_file_line(16, file.as_str(), line, col);
+                        self.call_runtime("panic_bounds");
+                        m.trap();
+                    } else {
+                        let btail = match b_file_map.get(&fk) {
+                            Some(l) => *l,
+                            None => {
+                                let l = m.new_label();
+                                b_file_map.insert(fk, l);
+                                b_file_tails.push((file, unw, l));
+                                l
+                            }
+                        };
+                        m.bind(label);
+                        m.mov_imm(V1, line);
+                        m.store(4, V1, SP, 32);
+                        m.mov_imm(V1, col);
+                        m.store(4, V1, SP, 40);
+                        m.jump(btail);
+                    }
                 }
             }
             k += 1;
+        }
+        for (ms, mlabel, ftail) in p_msg_tails.iter() {
+            m.bind(*mlabel);
+            let sym = self.g.str_sym(ms.as_str());
+            m.adr_sym(V1, &sym);
+            m.store(8, V1, SP, 0);
+            m.mov_imm(V1, ms.len() as i64);
+            m.store(8, V1, SP, 8);
+            m.jump(*ftail);
+        }
+        for (file, unw, flabel) in p_file_tails.iter() {
+            m.bind(*flabel);
+            m.set_tag(if *unw >= 0 { *unw + 1 } else { -1 });
+            let fs = self.g.str_sym(file.as_str());
+            m.adr_sym(V1, &fs);
+            m.store(8, V1, SP, 16);
+            m.mov_imm(V1, file.len() as i64);
+            m.store(8, V1, SP, 24);
+            self.call_runtime("panic_raw");
+            m.trap();
+        }
+        for (file, unw, blabel) in b_file_tails.iter() {
+            m.bind(*blabel);
+            m.set_tag(if *unw >= 0 { *unw + 1 } else { -1 });
+            let fs = self.g.str_sym(file.as_str());
+            m.adr_sym(V1, &fs);
+            m.store(8, V1, SP, 16);
+            m.mov_imm(V1, file.len() as i64);
+            m.store(8, V1, SP, 24);
+            self.call_runtime("panic_bounds");
+            m.trap();
         }
     }
 }
