@@ -63,6 +63,8 @@ struct Ra {
     touched: Vec<u32>,
     // Outputs by value id (grown as values are made).
     reg: Vec<i32>,
+    // Preferred header-phi value id for backedge latch inputs (-1: none).
+    phi_hint: Vec<i32>,
     // By block: the registers at its start and at its end, the moves on the
     // edge out of it.
     start: Vec<Vec<Held>>,
@@ -172,6 +174,7 @@ fn has_phis(b: Mut<Block>) -> bool {
 fn liveness(
     f: Mut<Func>,
     order: &Vec<usize>,
+    depths: &Vec<i32>,
     needs: &Vec<bool>,
     fused: &Vec<bool>,
     crosses: &mut Vec<bool>,
@@ -252,16 +255,28 @@ fn liveness(
             let mut k = 0;
             while k < b.preds.len() {
                 let p = b.preds[k];
+                // Penalize uses across loop-exit edges so loop-invariant values
+                // used on the next iteration stay pinned in registers.
+                let exit_pen: i32 = if depths[b.id as usize] < depths[p.id as usize] {
+                    4096 * (depths[p.id as usize] - depths[b.id as usize]) as i32
+                } else {
+                    0
+                };
                 let mut nl = live[p.id as usize].clone();
                 for e in nl.iter() {
                     pd[e.0 as usize] = e.1;
                 }
                 let mut grew = false;
                 for id in set.iter() {
-                    let d = dist[*id as usize];
-                    if d == INF {
+                    let raw_d = dist[*id as usize];
+                    if raw_d == INF {
                         continue;
                     }
+                    let d = if exit_pen > 0 && raw_d < INF - exit_pen {
+                        raw_d + exit_pen
+                    } else {
+                        raw_d
+                    };
                     let x = *id as usize;
                     if pd[x] == INF {
                         nl.push((*id, d));
@@ -330,26 +345,59 @@ pub fn allocate(f: Mut<Func>, cfg: &Config, fused: &Vec<bool>, a: Mut<Alloc>) {
     }
     let n0 = f.values.len();
     let order = rpo(f);
+    let depths = crate::ssa::dom::loop_depths(f);
     let mut needs: Vec<bool> = Vec::new();
     for v in f.values.iter() {
         needs.push(v.op != OP_INVALID && needs_reg(*v, fused));
     }
     let mut crosses: Vec<bool> = Vec::new();
     crosses.resize(n0, false);
-    let live = liveness(f, &order, &needs, fused, &mut crosses);
-    let mut s = new_ra(f, cfg, needs, crosses);
+    let live = liveness(f, &order, &depths, &needs, fused, &mut crosses);
+    let mut s = new_ra(f, cfg, needs, crosses, &order);
     alloc_blocks(f, cfg, fused, &mut s, &order, &live);
     edge_moves(f, &mut s);
-    place_spills(f, &mut s);
+    place_spills(f, &mut s, &depths);
     let (slot, slot_ptr) = slots(f, &mut s);
     write_outputs(f, &s, &slot, &slot_ptr, a);
 }
 
 // The allocator's state (needs, crosses: by value, whether it needs a
 // register and whether it is live across a call).
-fn new_ra(f: Mut<Func>, cfg: &Config, needs: Vec<bool>, crosses: Vec<bool>) -> Ra {
+fn new_ra(
+    f: Mut<Func>,
+    cfg: &Config,
+    needs: Vec<bool>,
+    crosses: Vec<bool>,
+    order: &Vec<usize>,
+) -> Ra {
     let n0 = f.values.len();
     let nb = f.blocks.len();
+    let mut rpo_pos: Vec<usize> = Vec::new();
+    rpo_pos.resize(nb, nb);
+    for oi in 0..order.len() {
+        rpo_pos[order[oi]] = oi;
+    }
+    let mut phi_hint: Vec<i32> = Vec::new();
+    phi_hint.resize(n0, -1);
+    for bb in f.blocks.iter() {
+        let b = *bb;
+        let bp = rpo_pos[b.id as usize];
+        for v in b.values.iter() {
+            if v.op != OP_PHI {
+                break;
+            }
+            let mut k = 0;
+            while k < b.preds.len() && k < v.args.len() {
+                if rpo_pos[b.preds[k].id as usize] >= bp {
+                    let arg_id = orig_of(f, v.args[k]) as usize;
+                    if arg_id < n0 && phi_hint[arg_id] < 0 {
+                        phi_hint[arg_id] = v.id as i32;
+                    }
+                }
+                k += 1;
+            }
+        }
+    }
     let ncaller = cfg.caller.len();
     let nint = ncaller + cfg.callee.len();
     let mut abs: Vec<u8> = Vec::new();
@@ -382,6 +430,7 @@ fn new_ra(f: Mut<Func>, cfg: &Config, needs: Vec<bool>, crosses: Vec<bool>) -> R
         udist: Vec::new(),
         touched: Vec::new(),
         reg: Vec::new(),
+        phi_hint,
         start: Vec::new(),
         end: Vec::new(),
         moves: Vec::new(),
@@ -745,22 +794,70 @@ fn alloc_result(
     } else if id < n0 && s.needs[id] {
         let fl = is_float(v.ty);
         let mut took = false;
-        let first = cfg.reuse_first
+        let commutes = cfg.reuse_first
             && (v.op == OP_ADD
-                || v.op == OP_SUB
                 || v.op == OP_MUL
                 || v.op == OP_AND
                 || v.op == OP_OR
                 || v.op == OP_XOR
-                || v.op == OP_SHL
-                || v.op == OP_SHR
-                || v.op == OP_ROTL
                 || v.op == OP_FADD
-                || v.op == OP_FSUB
-                || v.op == OP_FMUL
-                || v.op == OP_FDIV);
-        if (v.op == OP_COPY || v.op == OP_RETYPE || v.op == OP_ZEXT || first) && !call {
+                || v.op == OP_FMUL);
+        let first = commutes
+            || (cfg.reuse_first
+                && (v.op == OP_SUB
+                    || v.op == OP_SHL
+                    || v.op == OP_SHR
+                    || v.op == OP_ROTL
+                    || v.op == OP_FSUB
+                    || v.op == OP_FDIV));
+        let can_reuse_0 = (v.op == OP_COPY || v.op == OP_RETYPE || v.op == OP_ZEXT || first)
+            && !call
+            && v.args.len() >= 1;
+        let can_reuse_1 = commutes && !call && v.args.len() >= 2;
+        // First try backedge phi-coalescing: if this value feeds a loop-header
+        // phi whose register is already allocated and currently free (or held
+        // by a reusable dead operand), place the result directly in that reg.
+        if !args_prefix && !call {
+            let h = s.phi_hint[id];
+            if h >= 0 && (h as usize) < s.reg.len() {
+                let hr_i = s.reg[h as usize];
+                if hr_i >= 0 {
+                    let hr = hr_i as usize;
+                    if s.is_float_reg(hr) == fl && (!s.crosses[id] || s.is_callee(hr)) {
+                        if s.holds[hr] < 0 {
+                            s.put(hr, v.id, v.id);
+                            s.reg[id] = hr_i;
+                            took = true;
+                        } else {
+                            let held = s.holds[hr] as u32;
+                            let reuse_ok = (can_reuse_0 && orig_of(f, v.args[0]) == held)
+                                || (can_reuse_1 && orig_of(f, v.args[1]) == held);
+                            if reuse_ok && s.next_use(held) == INF {
+                                s.free(hr);
+                                s.put(hr, v.id, v.id);
+                                s.reg[id] = hr_i;
+                                took = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !took && can_reuse_0 {
             let x = orig_of(f, v.args[0]);
+            let xi = x as usize;
+            if xi < n0 && s.needs[xi] && s.next_use(x) == INF && s.in_reg[xi] >= 0 {
+                let rr = s.in_reg[xi] as usize;
+                if s.is_float_reg(rr) == fl && (!s.crosses[id] || s.is_callee(rr)) {
+                    s.free(rr);
+                    s.put(rr, v.id, v.id);
+                    s.reg[id] = rr as i32;
+                    took = true;
+                }
+            }
+        }
+        if !took && can_reuse_1 {
+            let x = orig_of(f, v.args[1]);
             let xi = x as usize;
             if xi < n0 && s.needs[xi] && s.next_use(x) == INF && s.in_reg[xi] >= 0 {
                 let rr = s.in_reg[xi] as usize;
@@ -948,11 +1045,10 @@ fn moves_on_edge(
 // tree, the first block the value is in a register at the start of (and
 // no deeper in loops than the value's), else right after the value. A
 // spill nothing reads is dropped.
-fn place_spills(f: Mut<Func>, s: &mut Ra) {
+fn place_spills(f: Mut<Func>, s: &mut Ra, depth: &Vec<i32>) {
     let d = crate::ssa::dom::dominators(f);
-    let depth = crate::ssa::dom::loop_depths(f);
     let lca = spill_readers(f, s, d);
-    let (after, at_start) = spill_blocks(f, s, d, &depth, &lca);
+    let (after, at_start) = spill_blocks(f, s, d, depth, &lca);
     insert_spills(f, s, &after, &at_start);
 }
 
@@ -1252,9 +1348,18 @@ fn alloc_reg(f: Mut<Func>, s: &mut Ra, fl: bool, callee: bool) -> i32 {
     let mut far = -1;
     for r in lo..hi {
         if !s.pinned[r] {
-            let d = s.next_use(s.holds[r] as u32);
-            if d > far {
-                far = d;
+            let vid = s.holds[r] as u32;
+            let d = s.next_use(vid);
+            // Slightly prefer evicting values that already have a spill slot to
+            // avoid emitting a fresh StoreReg.
+            let score =
+                if (vid as usize) < s.spill.len() && s.spill[vid as usize] >= 0 && d < INF - 64 {
+                    d + 64
+                } else {
+                    d
+                };
+            if score > far {
+                far = score;
                 best = r as i32;
             }
         }
