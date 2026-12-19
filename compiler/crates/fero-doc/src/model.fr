@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    arena::{Mut, Ref, alloc, alloc_mut},
+    arena::{Mut, Ref, alloc_mut},
     resolve::{self, Binding, Crate, Def, MACRO_NS, Module, RES_DEF, RES_PRIM, TYPE_NS, VALUE_NS},
     syntax::{
         ast::*,
@@ -13,6 +13,68 @@ use crate::{
     },
     util,
 };
+
+/// Target platform bitmask constants for multi-target documentation merging.
+pub const CFG_LINUX: u8 = 1;
+pub const CFG_MACOS: u8 = 2;
+pub const CFG_WINDOWS: u8 = 4;
+pub const CFG_JS: u8 = 8;
+
+/// Formats a compact platform badge (e.g. `js-wasm32`, `Windows`, `Unix`,
+/// `Native`) when `mask` is a strict non-empty subset of `all_mask`.
+pub fn cfg_badge(mask: u8, all_mask: u8) -> String {
+    let m = mask & all_mask;
+    if m == 0 || all_mask == 0 || m == all_mask {
+        return String::new();
+    }
+    if m == CFG_JS {
+        return "js-wasm32".to_string();
+    }
+    if m == CFG_WINDOWS {
+        return "Windows".to_string();
+    }
+    if m == CFG_LINUX {
+        return "Linux".to_string();
+    }
+    if m == CFG_MACOS {
+        return "macOS".to_string();
+    }
+    let unix_bits = CFG_LINUX | CFG_MACOS;
+    if m == unix_bits {
+        return "Unix".to_string();
+    }
+    if m == (unix_bits | CFG_WINDOWS) {
+        return "Native".to_string();
+    }
+    let mut parts: Vec<&'static str> = Vec::new();
+    if (m & unix_bits) == unix_bits {
+        parts.push("Unix");
+    } else {
+        if (m & CFG_LINUX) != 0 {
+            parts.push("Linux");
+        }
+        if (m & CFG_MACOS) != 0 {
+            parts.push("macOS");
+        }
+    }
+    if (m & CFG_WINDOWS) != 0 {
+        parts.push("Windows");
+    }
+    if (m & CFG_JS) != 0 {
+        parts.push("js-wasm32");
+    }
+    parts.join(", ")
+}
+
+/// One `pub use` re-export row attached to a module page.
+#[derive(Clone)]
+pub struct ReexportEntry {
+    /// Owning model for `binding` (None means the page's own model).
+    pub model: Option<Ref<Model>>,
+    pub binding: Mut<Binding>,
+    pub name: String,
+    pub cfg_mask: u8,
+}
 
 /// A page: a module, an item, or a primitive type.
 pub struct Page {
@@ -34,9 +96,13 @@ pub struct Page {
     pub krate: String,
     /// A module's pages and re-exports (`pub use` lines, as HTML).
     pub children: Vec<Mut<Page>>,
-    pub reexports: Vec<(Mut<Binding>, String)>,
+    pub reexports: Vec<ReexportEntry>,
     /// (For links to it from elsewhere.)
     pub parent: Option<Mut<Page>>,
+    /// Bitmask of targets where this page exists (0 in single-target mode).
+    pub cfg_mask: u8,
+    /// Owning model for pages merged in from another target (None = primary).
+    pub owner: Option<Ref<Model>>,
 }
 
 impl Page {
@@ -70,6 +136,8 @@ pub struct Model {
     pub pages: Vec<Mut<Page>>,
     /// Where each documented definition's page is (by Def id).
     pub loc: HashMap<u32, Mut<Page>>,
+    /// Every page in this model indexed by its URL (for multi-target merging).
+    pub by_url: HashMap<String, Mut<Page>>,
     /// Base URLs for externally hosted dependency docs (by crate name, e.g. "std").
     pub extern_urls: HashMap<String, String>,
     /// Root pages of externally linked crates (for crate-root intra-doc links).
@@ -78,6 +146,10 @@ pub struct Model {
     pub impls: HashMap<u32, Vec<ImplRef>>,
     pub prim_impls: HashMap<String, Vec<ImplRef>>,
     pub implementors: HashMap<u32, Vec<ImplRef>>,
+    /// Union of all target bits merged into this model (0 in single-target mode).
+    pub all_cfg_mask: u8,
+    /// All per-target models `(cfg_bit, model)` participating in a merged doc set.
+    pub alt_models: Vec<(u8, Ref<Model>)>,
 }
 
 pub fn kind_of(it: &Item) -> &'static str {
@@ -166,17 +238,29 @@ impl Model {
         names: &Vec<String>,
         extern_urls: HashMap<String, String>,
     ) -> Ref<Model> {
+        Model::new_mut_with_extern(info, names, extern_urls).as_ref()
+    }
+
+    /// Mutable variant of `new_with_extern`, used by `merge_targets`.
+    pub fn new_mut_with_extern(
+        info: Mut<resolve::Info>,
+        names: &Vec<String>,
+        extern_urls: HashMap<String, String>,
+    ) -> Mut<Model> {
         let mut m = Model {
             info,
             crates: Vec::new(),
             roots: Vec::new(),
             pages: Vec::new(),
             loc: HashMap::new(),
+            by_url: HashMap::new(),
             extern_urls,
             ext_roots: Vec::new(),
             impls: HashMap::new(),
             prim_impls: HashMap::new(),
             implementors: HashMap::new(),
+            all_cfg_mask: 0,
+            alt_models: Vec::new(),
         };
         for c in info.r().crates.iter() {
             if !names.contains(&c.name) {
@@ -271,12 +355,124 @@ impl Model {
                     children: Vec::new(),
                     reexports: Vec::new(),
                     parent: Some(r),
+                    cfg_mask: 0,
+                    owner: None,
                 });
                 r.children.push(pg);
                 m.pages.push(pg);
             }
         }
-        alloc(m)
+        for p in m.pages.iter() {
+            m.by_url.insert(p.url(), *p);
+        }
+        alloc_mut(m)
+    }
+
+    /// Merges platform-specific pages and re-exports from `extras` into
+    /// `primary`, tagging each page with the bitmask of targets where it
+    /// appears and wiring cross-model intra-doc link resolution.
+    pub fn merge_targets(
+        mut primary: Mut<Model>,
+        primary_bit: u8,
+        mut extras: Vec<(u8, Mut<Model>)>,
+    ) -> Ref<Model> {
+        let mut all_mask = primary_bit;
+        for (bit, _) in extras.iter() {
+            all_mask = all_mask | *bit;
+        }
+        let mut all_models: Vec<(u8, Ref<Model>)> = Vec::with_capacity(1 + extras.len());
+        all_models.push((primary_bit, primary.as_ref()));
+        for (bit, em) in extras.iter() {
+            all_models.push((*bit, Mut::as_ref(*em)));
+        }
+        primary.all_cfg_mask = all_mask;
+        primary.alt_models = all_models.clone();
+        for (_, em) in extras.iter_mut() {
+            em.all_cfg_mask = all_mask;
+            em.alt_models = all_models.clone();
+        }
+
+        let mut reexport_idx: HashMap<String, usize> = HashMap::new();
+        for p in primary.pages.iter() {
+            let mut pg = *p;
+            pg.cfg_mask = primary_bit;
+            let pg_url = pg.url();
+            for (k, re) in pg.reexports.iter_mut().enumerate() {
+                re.cfg_mask = primary_bit;
+                let turl = re
+                    .binding
+                    .res
+                    .def
+                    .and_then(|d| primary.r().url_of(d))
+                    .unwrap_or_default();
+                let rkey = format!("{}\0{}\0{}", pg_url, turl, re.name);
+                reexport_idx.insert(rkey, k);
+            }
+        }
+        let mut child_seen: HashMap<String, bool> = HashMap::new();
+        for p in primary.pages.iter() {
+            let pu = p.url();
+            for c in p.children.iter() {
+                child_seen.insert(format!("{}\0{}", pu, c.url()), true);
+            }
+        }
+
+        for (bit, em) in extras.iter() {
+            let em_ref = Mut::as_ref(*em);
+            let extra_pages = em.pages.clone();
+            for p0 in extra_pages.iter() {
+                let mut p = *p0;
+                let u = p.url();
+                if let Some(existing) = primary.by_url.get(&u) {
+                    let mut ex = *existing;
+                    ex.cfg_mask = ex.cfg_mask | *bit;
+                    if ex.kind == "mod" && p.kind == "mod" {
+                        for re in p.reexports.iter() {
+                            let turl = re
+                                .binding
+                                .res
+                                .def
+                                .and_then(|d| em_ref.url_of(d))
+                                .unwrap_or_default();
+                            let rkey = format!("{}\0{}\0{}", u, turl, re.name);
+                            if let Some(idx) = reexport_idx.get(&rkey) {
+                                ex.reexports[*idx].cfg_mask = ex.reexports[*idx].cfg_mask | *bit;
+                            } else {
+                                let idx = ex.reexports.len();
+                                ex.reexports.push(ReexportEntry {
+                                    model: Some(em_ref),
+                                    binding: re.binding,
+                                    name: re.name.clone(),
+                                    cfg_mask: *bit,
+                                });
+                                reexport_idx.insert(rkey, idx);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                p.cfg_mask = *bit;
+                p.owner = Some(em_ref);
+                for re in p.reexports.iter_mut() {
+                    re.model = Some(em_ref);
+                    re.cfg_mask = *bit;
+                }
+                primary.by_url.insert(u.clone(), p);
+                primary.pages.push(p);
+                if let Some(par) = p.parent {
+                    let pu = par.url();
+                    if let Some(merged_par) = primary.by_url.get(&pu) {
+                        let ckey = format!("{}\0{}", pu, u);
+                        if !child_seen.contains_key(&ckey) {
+                            child_seen.insert(ckey, true);
+                            let mut mp = *merged_par;
+                            mp.children.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        primary.as_ref()
     }
 
     // A module's page at dir (path: its module path) and its items'.
@@ -308,6 +504,8 @@ impl Model {
             children: Vec::new(),
             reexports: Vec::new(),
             parent,
+            cfg_mask: 0,
+            owner: None,
         });
         if let Some(d) = rm.def {
             self.loc.insert(d.id, p);
@@ -410,6 +608,8 @@ impl Model {
             children: Vec::new(),
             reexports: Vec::new(),
             parent: Some(p),
+            cfg_mask: 0,
+            owner: None,
         });
         if let Some(d) = def {
             self.loc.insert(d.id, pg);
@@ -477,13 +677,18 @@ impl Model {
                     None => false,
                 };
                 if !glob {
-                    p.reexports.push((*b, name.clone()));
+                    p.reexports.push(ReexportEntry {
+                        model: None,
+                        binding: *b,
+                        name: name.clone(),
+                        cfg_mask: 0,
+                    });
                 }
                 continue;
             }
-            // Inlined: hidden items stay hidden.
+            // Inlined: private and hidden items stay hidden.
             if let resolve::Node::Item(it) = d.node {
-                if hidden(&it.base().attrs) {
+                if it.base().vis != Vis::Pub || hidden(&it.base().attrs) {
                     continue;
                 }
             }
@@ -541,7 +746,7 @@ impl Model {
                 }
                 let file = match self.info.def_of.get(&d.base.id) {
                     Some(def) => def.file,
-                    None => rm.file,
+                    None => continue,
                 };
                 let file = match file {
                     Some(f) => f,
@@ -694,9 +899,55 @@ impl Model {
         self_def: Option<Mut<Def>>,
         text: &str,
     ) -> Option<String> {
+        if let Some(u) = self.link_local(scope, self_def, text) {
+            return Some(u);
+        }
+        if self.alt_models.len() <= 1 {
+            return None;
+        }
+        let scope_url = scope.and_then(|s| self.module_page_url(s));
+        let self_url = self_def.and_then(|d| self.loc.get(&d.id).map(|p| p.url()));
+        for (_, am) in self.alt_models.iter() {
+            let alt_scope = match &scope_url {
+                Some(u) => am.by_url.get(u).and_then(|p| p.module),
+                None => None,
+            };
+            let alt_self = match &self_url {
+                Some(u) => am.by_url.get(u).and_then(|p| p.def),
+                None => None,
+            };
+            if let Some(u) = am.link_local(alt_scope, alt_self, text) {
+                return Some(u);
+            }
+        }
+        None
+    }
+
+    fn module_page_url(&self, m: Mut<Module>) -> Option<String> {
+        if let Some(d) = m.def {
+            if let Some(p) = self.loc.get(&d.id) {
+                return Some(p.url());
+            }
+        }
+        for r in self.roots.iter() {
+            if let Some(rm) = r.module {
+                if rm.id == m.id {
+                    return Some(r.url());
+                }
+            }
+        }
+        None
+    }
+
+    fn link_local(
+        &self,
+        scope: Option<Mut<Module>>,
+        self_def: Option<Mut<Def>>,
+        text: &str,
+    ) -> Option<String> {
         if let Some(k) = text.find('#') {
             let frag = &text[k + 1..];
-            let u = self.link(scope, self_def, &text[..k])?;
+            let u = self.link_local(scope, self_def, &text[..k])?;
             if frag.len() == 0 || u.contains('#') {
                 return None;
             }
