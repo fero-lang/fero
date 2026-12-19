@@ -1,0 +1,2804 @@
+//! Builds the SSA form of a function instance from its MIR (docs/ssa.md,
+//! after Go's ssagen). Locals used only whole (or as pointers to
+//! dereference) become variables: scalars one, fat pointers, closures and
+//! 128-bit integers two (their words). Every other local stays in its frame
+//! slot and is read and written through its address. Variables read before
+//! a block defines them get forward references, resolved at the end to the
+//! predecessors' values: copies for one predecessor, phis for several (Go's
+//! resolveFwdRefs).
+
+use crate::{
+    arena::{Mut, Ref},
+    backend::{
+        abi::{self, C_MEM, C_NONE, C_ONE, C_TWO, Class, int_ty},
+        fngen::FnGen,
+    },
+    codegen, layout,
+    mir::{self, Func as MFunc, Operand, Place, Rvalue, Stmt, Term},
+    ssa::{self, Block, Ty, Value},
+    types::{self, Type},
+};
+
+/// A local split into variables (struct, tuple or enum used only through
+/// its fields, its variant and whole copies among such locals).
+struct Agg {
+    /// The variant index's variable (enums; -1 for others).
+    tag: i64,
+    /// By variant, where its fields start in vars (structs: one variant).
+    base: Vec<usize>,
+    /// Each field's first variable, and whether it has two.
+    vars: Vec<usize>,
+    two: Vec<bool>,
+}
+
+struct Builder {
+    fg: Mut<FnGen>,
+    mf: Mut<MFunc>,
+    f: Mut<ssa::Func>,
+    /// By MIR local: its first variable (-1: in memory).
+    var_of: Vec<i32>,
+    /// By MIR local: a variable of two words.
+    pair: Vec<bool>,
+    /// By MIR local: its split form (index into aggs, -1: none).
+    agg_of: Vec<i64>,
+    aggs: Vec<Agg>,
+    /// By variable: its type. Variable 0 is the memory.
+    var_ty: Vec<Ty>,
+    /// The SSA block starting each MIR block.
+    blocks: Vec<Mut<Block>>,
+    cur: Option<Mut<Block>>,
+    /// The current block's definitions, by variable.
+    defs: Vec<Option<Mut<Value>>>,
+    touched: Vec<usize>,
+    /// Each block's last definitions: by block id the first entry (index +
+    /// 1), entries (variable, value, next) chained (a block defines few
+    /// variables: searched linearly).
+    end_head: Vec<u32>,
+    end_defs: Vec<(usize, Mut<Value>, u32)>,
+    fwd: Vec<Mut<Value>>,
+    /// Forward references made, put at the start of their blocks at the end.
+    head: Vec<Mut<Value>>,
+    /// Why the function cannot be built ("" if it can).
+    fail: String,
+}
+
+static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NOT_BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+static TIMES: [std::sync::atomic::AtomicUsize; 4] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+/// Adds ns to phase i's time (-d ssatime).
+pub fn add_time(i: usize, ns: u64) {
+    TIMES[i].fetch_add(ns as usize, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn time(i: usize) -> u64 {
+    TIMES[i].load(std::sync::atomic::Ordering::Relaxed) as u64
+}
+
+/// Counts a function built (or not).
+pub fn count(ok: bool) {
+    if ok {
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        NOT_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The functions built and not built so far.
+pub fn counts() -> (usize, usize) {
+    (
+        BUILT.load(std::sync::atomic::Ordering::Relaxed),
+        NOT_BUILT.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Builds f's SSA form; Err with the reason when it has something the SSA
+/// backend does not handle yet.
+pub fn build(fg: &mut FnGen) -> Result<Mut<ssa::Func>, String> {
+    let fg_h = Mut::from_mut(fg);
+    let mf = fg_h.f;
+    let mut b = Builder {
+        fg: fg_h,
+        mf,
+        f: ssa::new_func_in(mf.name.clone(), fg_h.g.ssa_cache),
+        var_of: Vec::new(),
+        pair: Vec::new(),
+        agg_of: Vec::new(),
+        aggs: Vec::new(),
+        var_ty: Vec::new(),
+        blocks: Vec::new(),
+        cur: None,
+        defs: Vec::new(),
+        touched: Vec::new(),
+        end_head: Vec::new(),
+        end_defs: Vec::new(),
+        fwd: Vec::new(),
+        head: Vec::new(),
+        fail: String::new(),
+    };
+    b.run();
+    if b.fail.len() > 0 {
+        ssa::recycle(b.f);
+        return Err(b.fail.clone());
+    }
+    Ok(b.f)
+}
+
+impl Builder {
+    fn run(&mut self) {
+        let mf = self.mf;
+        self.choose_vars();
+        let entry = self.f.new_block(ssa::B_PLAIN);
+        self.f.entry = Some(entry);
+        for _ in 0..mf.blocks.len() {
+            let blk = self.f.new_block(ssa::B_PLAIN);
+            self.blocks.push(blk);
+        }
+        // The entry: the memory and the arguments.
+        self.start(entry);
+        let mem = self.value0(ssa::OP_INITMEM, ssa::T_MEM, 0);
+        self.set_var(0, mem);
+        let first = self.fg.first_arg();
+        let mut a = first;
+        while a <= mf.nargs {
+            let v = self.var_of[a];
+            if v >= 0 {
+                let w0 = self.value0(ssa::OP_ARG, self.var_ty[v as usize], (a as i64) << 1);
+                self.set_var(v as usize, w0);
+                if self.two(a) {
+                    let w1 = self.value0(
+                        ssa::OP_ARG,
+                        self.var_ty[v as usize + 1],
+                        (a as i64) << 1 | 1,
+                    );
+                    self.set_var(v as usize + 1, w1);
+                }
+            }
+            a += 1;
+        }
+        self.finish_plain(self.blocks[0]);
+        let mut unw_by_block: Vec<i64> = Vec::new();
+        if mf.unwinds.len() > 0 {
+            unw_by_block.resize(mf.blocks.len(), -1);
+            for ui in 0..mf.unwinds.len() {
+                let ub = mf.unwinds[ui].block;
+                if ub < unw_by_block.len() {
+                    unw_by_block[ub] = ui as i64;
+                }
+            }
+        }
+        for bi in 0..mf.blocks.len() {
+            if self.fail.len() > 0 {
+                return;
+            }
+            self.start(self.blocks[bi]);
+            let mb = mf.blocks[bi];
+            let block_unw = if unw_by_block.len() > 0 {
+                unw_by_block[bi]
+            } else {
+                -1
+            };
+            for si in 0..mb.stmts.len() {
+                // (Ownership semantics: a checked statement ending its
+                // block has the block's landing pad, its values the panic
+                // stubs' tags: D4.)
+                let ns = mb.stmts.len();
+                let stmt_unw = if block_unw >= 0 && si + 1 == ns && mir::stmt_panics(&mb.stmts[si])
+                {
+                    Some(block_unw as usize)
+                } else {
+                    None
+                };
+                let v0 = self.f.values.len();
+                self.stmt(bi, si, &mb.stmts[si]);
+                if let Some(u) = stmt_unw {
+                    for k in v0..self.f.values.len() {
+                        self.fg.unw_of.insert(self.f.values[k].id, u as i64);
+                    }
+                }
+            }
+            self.fg.cur_unw = block_unw;
+            self.term(&mb.term);
+            self.fg.cur_unw = -1;
+        }
+        if self.fail.len() > 0 {
+            return;
+        }
+        self.prune();
+        self.resolve();
+        // The forward references (now phis, copies and constants) go first
+        // in their blocks.
+        let mut heads: Vec<Vec<Mut<Value>>> = Vec::new();
+        for _ in self.f.blocks.iter() {
+            heads.push(Vec::new());
+        }
+        let mut maxid = 0usize;
+        for b in self.f.blocks.iter() {
+            if b.id as usize > maxid {
+                maxid = b.id as usize;
+            }
+        }
+        let mut pos: Vec<i32> = Vec::new();
+        pos.resize(maxid + 1, -1);
+        let mut i = 0;
+        while i < self.f.blocks.len() {
+            pos[self.f.blocks[i].id as usize] = i as i32;
+            i += 1;
+        }
+        for x in self.head.iter() {
+            if x.op == ssa::OP_INVALID {
+                continue;
+            }
+            let b = x.block.unwrap();
+            let k = pos[b.id as usize];
+            if k >= 0 {
+                heads[k as usize].push(*x);
+            }
+        }
+        i = 0;
+        while i < self.f.blocks.len() {
+            let mut b = self.f.blocks[i];
+            if heads[i].len() > 0 {
+                let mut vs: Vec<Mut<Value>> = Vec::new();
+                for x in heads[i].iter() {
+                    if x.op == ssa::OP_PHI {
+                        vs.push(*x);
+                    }
+                }
+                for x in heads[i].iter() {
+                    if x.op != ssa::OP_PHI {
+                        vs.push(*x);
+                    }
+                }
+                for x in b.values.iter() {
+                    vs.push(*x);
+                }
+                b.values = vs;
+            }
+            b.id = i as u32;
+            i += 1;
+        }
+        ssa::copyelim(self.f);
+    }
+
+    fn failf(&mut self, why: String) {
+        if self.fail.len() == 0 {
+            self.fail = why;
+        }
+    }
+
+    // --- Variables -----------------------------------------------------------
+
+    /// t's class (abi::class).
+    fn class(&mut self, t: Ref<Type>) -> Class {
+        abi::class(self.fg.m(), t)
+    }
+
+    /// Whether a local is a variable of two words.
+    fn two(&self, local: usize) -> bool {
+        self.pair[local]
+    }
+
+    /// Which locals are variables: of a register class, never borrowed
+    /// whole, only projected through a dereference.
+    fn choose_vars(&mut self) {
+        let mf = self.mf;
+        let n = mf.locals.len();
+        let mut bad: Vec<bool> = Vec::new();
+        bad.resize(n, false);
+        // (Landing pads read their locals in the frame: D4.)
+        for u in mf.unwinds.iter() {
+            for d in u.drops.iter() {
+                bad[d.place.local] = true;
+                if let Some(fl) = d.flag {
+                    bad[fl] = true;
+                }
+            }
+        }
+        for b in mf.blocks.iter() {
+            for st in b.stmts.iter() {
+                match st {
+                    Stmt::Assign { place, rv } => {
+                        mark_place(&mut bad, place, false);
+                        match rv {
+                            Rvalue::Use(x)
+                            | Rvalue::Un { x, .. }
+                            | Rvalue::Cast { x, .. }
+                            | Rvalue::Unsize { x, .. }
+                            | Rvalue::MakeDyn { x, .. } => mark_op(&mut bad, x),
+                            Rvalue::Bin { x, y, .. } => {
+                                mark_op(&mut bad, x);
+                                mark_op(&mut bad, y);
+                            }
+                            Rvalue::Ref { place: p, .. } => mark_place(&mut bad, p, true),
+                            Rvalue::Discr(p) | Rvalue::Len(p) => mark_place(&mut bad, p, false),
+                            Rvalue::Aggregate { ops, .. } => {
+                                for o in ops.iter() {
+                                    mark_op(&mut bad, o);
+                                }
+                            }
+                        }
+                    }
+                    Stmt::SetDiscr { place, .. } => mark_place(&mut bad, place, true),
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Term::Switch { x, .. } => mark_op(&mut bad, x),
+                Term::Call {
+                    fn_op, args, dest, ..
+                } => {
+                    mark_op(&mut bad, fn_op);
+                    for a in args.iter() {
+                        mark_op(&mut bad, a);
+                    }
+                    mark_place(&mut bad, dest, false);
+                }
+                Term::Assert { cond, bounds, .. } => {
+                    mark_op(&mut bad, cond);
+                    if let Some((len, index)) = bounds {
+                        mark_op(&mut bad, len);
+                        mark_op(&mut bad, index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.var_ty.push(ssa::T_MEM);
+        for i in 0..n {
+            let t = self.fg.ltypes[i];
+            let c = self.class(t);
+            if !bad[i] && (c.kind == C_ONE || c.kind == C_TWO) {
+                self.var_of.push(self.var_ty.len() as i32);
+                self.pair.push(c.kind == C_TWO);
+                self.var_ty.push(c.t0);
+                if c.kind == C_TWO {
+                    self.var_ty.push(c.t1);
+                }
+            } else {
+                self.var_of.push(-1);
+                self.pair.push(false);
+            }
+        }
+        self.defs.resize(self.var_ty.len(), None);
+        self.choose_aggs();
+        for li in 0..n {
+            self.f
+                .is_var
+                .push(self.var_of[li] >= 0 || self.agg_of[li] >= 0);
+        }
+    }
+
+    fn start(&mut self, b: Mut<Block>) {
+        self.cur = Some(b);
+        for v in self.touched.iter() {
+            self.defs[*v] = None;
+        }
+        self.touched.clear();
+    }
+
+    fn set_var(&mut self, v: usize, x: Mut<Value>) {
+        if self.defs[v].is_none() {
+            self.touched.push(v);
+        }
+        self.defs[v] = Some(x);
+    }
+
+    fn get_var(&mut self, v: usize) -> Mut<Value> {
+        if let Some(x) = self.defs[v] {
+            return x;
+        }
+        let b = self.cur.unwrap();
+        let x = self.fwdref(b, v);
+        self.set_var(v, x);
+        x
+    }
+
+    /// A forward reference to v at the start of b.
+    fn fwdref(&mut self, b: Mut<Block>, v: usize) -> Mut<Value> {
+        let mut x = self.f.new_value(ssa::OP_FWDREF, self.var_ty[v], v as i64);
+        x.block = Some(b);
+        self.head.push(x);
+        self.fwd.push(x);
+        x
+    }
+
+    fn mem(&mut self) -> Mut<Value> {
+        self.get_var(0)
+    }
+
+    /// Ends the current block (its last definitions are kept).
+    fn end_block(&mut self) {
+        let b = self.cur.unwrap();
+        let id = b.id as usize;
+        while self.end_head.len() <= id {
+            self.end_head.push(0);
+        }
+        for v in self.touched.iter() {
+            let next = self.end_head[id];
+            self.end_defs.push((*v, self.defs[*v].unwrap(), next));
+            self.end_head[id] = self.end_defs.len() as u32;
+        }
+        self.cur = None;
+    }
+
+    fn finish_plain(&mut self, to: Mut<Block>) {
+        let mut b = self.cur.unwrap();
+        b.kind = ssa::B_PLAIN;
+        b.add_succ(to);
+        self.end_block();
+    }
+
+    /// v's value at the end of b.
+    fn end_def(&mut self, b: Mut<Block>, v: usize) -> Mut<Value> {
+        let id = b.id as usize;
+        while self.end_head.len() <= id {
+            self.end_head.push(0);
+        }
+        let mut k = self.end_head[id] as usize;
+        while k > 0 {
+            if self.end_defs[k - 1].0 == v {
+                return self.end_defs[k - 1].1;
+            }
+            k = self.end_defs[k - 1].2 as usize;
+        }
+        let x = self.fwdref(b, v);
+        let next = self.end_head[id];
+        self.end_defs.push((v, x, next));
+        self.end_head[id] = self.end_defs.len() as u32;
+        x
+    }
+
+    /// Drops the blocks the entry does not reach (no phis exist yet, so
+    /// predecessor lists may change).
+    fn prune(&mut self) {
+        let mut f = self.f;
+        let rpo = crate::ssa::dom::postorder_rev(f);
+        if rpo.len() == f.blocks.len() {
+            return;
+        }
+        let mut seen: Vec<bool> = Vec::new();
+        seen.resize(f.blocks.len(), false);
+        for b in rpo.iter() {
+            seen[b.id as usize] = true;
+        }
+        let mut kept: Vec<Mut<Block>> = Vec::new();
+        for bb in f.blocks.iter() {
+            let mut b = *bb;
+            if seen[b.id as usize] {
+                let mut ps: Vec<Mut<Block>> = Vec::new();
+                for p in b.preds.iter() {
+                    if seen[p.id as usize] {
+                        ps.push(*p);
+                    }
+                }
+                b.preds = ps;
+                kept.push(b);
+                continue;
+            }
+            for vv in b.values.iter() {
+                let mut v = *vv;
+                for aa in v.args.iter() {
+                    let mut a = *aa;
+                    a.uses -= 1;
+                }
+                v.args.clear();
+                v.op = ssa::OP_INVALID;
+                v.block = None;
+            }
+            b.values.clear();
+            if let Some(mut c) = b.control {
+                c.uses -= 1;
+            }
+            b.control = None;
+        }
+        // Renumbered after resolve (end_defs are kept by the ids).
+        f.blocks = kept;
+        for xx in self.head.iter() {
+            let mut x = *xx;
+            if !seen[x.block.unwrap().id as usize] {
+                for aa in x.args.iter() {
+                    let mut a = *aa;
+                    a.uses -= 1;
+                }
+                x.args.clear();
+                x.op = ssa::OP_INVALID;
+            }
+        }
+        // Forward references of dropped blocks are not resolved.
+        let mut fw: Vec<Mut<Value>> = Vec::new();
+        for x in self.fwd.iter() {
+            if x.op == ssa::OP_FWDREF {
+                fw.push(*x);
+            }
+        }
+        self.fwd = fw;
+    }
+
+    fn resolve(&mut self) {
+        let entry = self.f.entry.unwrap().id;
+        let mut i = 0;
+        while i < self.fwd.len() {
+            let mut x = self.fwd[i];
+            i += 1;
+            let b = x.block.unwrap();
+            let v = x.aux_int as usize;
+            if b.id == entry || b.preds.len() == 0 {
+                // Read before any assignment on some path: never used there.
+                x.op = ssa::OP_CONST;
+                x.aux_int = 0;
+                if x.ty == ssa::T_MEM {
+                    self.failf(format!("{}: memory read before the entry", self.mf.name));
+                }
+                continue;
+            }
+            if b.preds.len() == 1 {
+                let p = b.preds[0];
+                let d = self.end_def(p, v);
+                x.op = ssa::OP_COPY;
+                x.aux_int = 0;
+                x.add_arg(d);
+                continue;
+            }
+            x.op = ssa::OP_PHI;
+            x.aux_int = 0;
+            for k in 0..b.preds.len() {
+                let d = self.end_def(b.preds[k], v);
+                x.add_arg(d);
+            }
+        }
+    }
+
+    // --- Values --------------------------------------------------------------
+
+    fn value0(&mut self, op: ssa::Op, ty: Ty, aux_int: i64) -> Mut<Value> {
+        let v = self.f.new_value(op, ty, aux_int);
+        self.cur.unwrap().m().add(v);
+        v
+    }
+
+    fn value1(&mut self, op: ssa::Op, ty: Ty, aux_int: i64, a: Mut<Value>) -> Mut<Value> {
+        let mut v = self.value0(op, ty, aux_int);
+        v.add_arg(a);
+        v
+    }
+
+    fn value2(
+        &mut self,
+        op: ssa::Op,
+        ty: Ty,
+        aux_int: i64,
+        a: Mut<Value>,
+        b: Mut<Value>,
+    ) -> Mut<Value> {
+        let mut v = self.value1(op, ty, aux_int, a);
+        v.add_arg(b);
+        v
+    }
+
+    fn cnst(&mut self, ty: Ty, x: i64) -> Mut<Value> {
+        self.value0(ssa::OP_CONST, ty, x)
+    }
+
+    fn local_addr(&mut self, l: usize) -> Mut<Value> {
+        self.value0(ssa::OP_LOCALADDR, ssa::T_PTR, l as i64)
+    }
+
+    fn off_ptr(&mut self, p: Mut<Value>, off: i64) -> Mut<Value> {
+        if off == 0 {
+            return p;
+        }
+        self.value1(ssa::OP_OFFPTR, ssa::T_PTR, off, p)
+    }
+
+    fn load(&mut self, ty: Ty, p: Mut<Value>) -> Mut<Value> {
+        let m = self.mem();
+        self.value2(ssa::OP_LOAD, ty, 0, p, m)
+    }
+
+    fn store(&mut self, p: Mut<Value>, x: Mut<Value>) {
+        let m = self.mem();
+        let mut s = self.value2(ssa::OP_STORE, ssa::T_MEM, 0, p, x);
+        s.add_arg(m);
+        self.set_var(0, s);
+    }
+
+    fn mem_op2(&mut self, op: ssa::Op, size: i64, a: Mut<Value>, b: Mut<Value>) {
+        let m = self.mem();
+        let mut s = self.value2(op, ssa::T_MEM, size, a, b);
+        s.add_arg(m);
+        self.set_var(0, s);
+    }
+
+    fn mem_op1(&mut self, op: ssa::Op, aux_int: i64, a: Mut<Value>) -> Mut<Value> {
+        let m = self.mem();
+        let s = self.value2(op, ssa::T_MEM, aux_int, a, m);
+        self.set_var(0, s);
+        s
+    }
+
+    // --- Places --------------------------------------------------------------
+
+    /// The address of a place, its type and (unsized places) its metadata.
+    fn addr(&mut self, pl: &Place) -> (Mut<Value>, Ref<Type>, Option<Mut<Value>>) {
+        let mut ty = self.fg.ltypes[pl.local];
+        let mut start = 0;
+        let mut base: Mut<Value>;
+        let mut meta: Option<Mut<Value>> = None;
+        let v = self.var_of[pl.local];
+        if self.agg_of[pl.local] >= 0 {
+            // A split local's pointer field, dereferenced: from its
+            // variable(s).
+            let k = field_deref(pl);
+            if k == 0 {
+                self.failf(format!("{}: address of split local _{}", self.mf.name, pl.local));
+                return (self.cnst(ssa::T_PTR, 0), ty, None);
+            }
+            let fpl = Place {
+                local: pl.local,
+                proj: pl.proj[..k].to_vec(),
+            };
+            let (fv, two) = self.field_var(&fpl);
+            let (variant, fi) = if k == 1 {
+                (-1i64, pl.proj[0].field)
+            } else {
+                (pl.proj[0].variant as i64, pl.proj[1].field)
+            };
+            let (_, ft) = self.fg.field_of(ty, variant, fi);
+            base = self.get_var(fv as usize);
+            if two {
+                meta = Some(self.get_var(fv as usize + 1));
+            }
+            let ft_rev = self.fg.reveal(ft);
+            ty = self.fg.reveal(ft_rev.el());
+            start = k + 1;
+        } else if v >= 0 {
+            if pl.proj.len() == 0 || pl.proj[0].kind != mir::P_DEREF {
+                self.failf(format!("{}: address of variable _{}", self.mf.name, pl.local));
+                return (self.cnst(ssa::T_PTR, 0), ty, None);
+            }
+            base = self.get_var(v as usize);
+            if self.two(pl.local) {
+                meta = Some(self.get_var(v as usize + 1));
+            }
+            ty = self.fg.reveal(ty.el());
+            start = 1;
+        } else {
+            base = self.local_addr(pl.local);
+        }
+        let mut off = 0i64;
+        let mut variant = -1i64;
+        let mut i = start;
+        while i < pl.proj.len() {
+            let pr = &pl.proj[i];
+            i += 1;
+            match pr.kind {
+                mir::P_DEREF => {
+                    let el = self.fg.reveal(ty.el());
+                    let p = self.off_ptr(base, off);
+                    off = 0;
+                    if layout::is_fat(el) {
+                        let mp = self.off_ptr(p, 8);
+                        meta = Some(self.load(ssa::T_I64, mp));
+                    } else {
+                        meta = None;
+                    }
+                    base = self.load(ssa::T_PTR, p);
+                    ty = el;
+                    variant = -1;
+                }
+                mir::P_DOWNCAST => {
+                    variant = pr.variant as i64;
+                }
+                mir::P_FIELD => {
+                    let (fo, ft) = self.fg.field_of(ty, variant, pr.field);
+                    off += fo;
+                    ty = ft;
+                    variant = -1;
+                    // (An unsized newtype's field has its metadata.)
+                    if !layout::is_fat(ft) {
+                        meta = None;
+                    }
+                }
+                _ => {
+                    let el = self.fg.reveal(ty.el());
+                    let p = self.off_ptr(base, off);
+                    off = 0;
+                    let ix = self.local_word(pr.index);
+                    let es = self.fg.size(el);
+                    base = self.value2(ssa::OP_INDEXPTR, ssa::T_PTR, es, p, ix);
+                    ty = el;
+                    variant = -1;
+                    meta = None;
+                }
+            }
+        }
+        (self.off_ptr(base, off), ty, meta)
+    }
+
+    /// The value of a usize local (indexes).
+    fn local_word(&mut self, l: usize) -> Mut<Value> {
+        let v = self.var_of[l];
+        if v >= 0 {
+            return self.get_var(v as usize);
+        }
+        let a = self.local_addr(l);
+        self.load(ssa::T_I64, a)
+    }
+
+    /// The fields' types of an aggregate type by variant (structs and
+    /// tuples: one), none if it cannot be split.
+    fn agg_fields(&mut self, t: Ref<Type>) -> Option<(bool, Vec<Vec<Ref<Type>>>)> {
+        let mut out: Vec<Vec<Ref<Type>>> = Vec::new();
+        if t.kind == types::K_TUPLE {
+            let mut fs: Vec<Ref<Type>> = Vec::new();
+            for e in t.elems.iter() {
+                fs.push(self.fg.reveal(*e));
+            }
+            out.push(fs);
+            return Some((false, out));
+        }
+        if t.kind != types::K_ADT {
+            return None;
+        }
+        let ai = self.fg.g.p.info.adt_of(t.d());
+        if ai.is_enum {
+            for v in 0..ai.variants.len() {
+                let mut fs: Vec<Ref<Type>> = Vec::new();
+                let fts = self.fg.g.field_types(t, v as i64);
+                for ft in fts.iter() {
+                    fs.push(self.fg.reveal(*ft));
+                }
+                out.push(fs);
+            }
+            return Some((true, out));
+        }
+        let mut fs: Vec<Ref<Type>> = Vec::new();
+        let fts = self.fg.g.field_types(t, -1);
+        for ft in fts.iter() {
+            fs.push(self.fg.reveal(*ft));
+        }
+        out.push(fs);
+        Some((false, out))
+    }
+
+    fn agg_type_splittable(&mut self, t: Ref<Type>) -> bool {
+        if let Some(ok) = self.fg.g.agg_ok.get(&t.id) {
+            return *ok;
+        }
+        let mut ok = (t.kind == types::K_ADT || t.kind == types::K_TUPLE) && self.fg.size(t) > 0;
+        if ok {
+            match self.agg_fields(t) {
+                Some((_, vs)) => {
+                    for fs in vs.iter() {
+                        for ft in fs.iter() {
+                            let c = self.class(*ft);
+                            if c.kind != C_ONE && c.kind != C_TWO {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                None => ok = false,
+            }
+        }
+        self.fg.g.agg_ok.insert(t.id, ok);
+        ok
+    }
+
+    /// Which aggregate locals are split: used only through their fields
+    /// (r.f, (r as V).f), their variant (Discr, SetDiscr), whole assignments
+    /// of aggregates and whole copies among split locals of their type.
+    fn choose_aggs(&mut self) {
+        let mf = self.mf;
+        let n = mf.locals.len();
+        let mut unw_local: Vec<bool> = Vec::new();
+        unw_local.resize(n, false);
+        for u in mf.unwinds.iter() {
+            for d in u.drops.iter() {
+                unw_local[d.place.local] = true;
+            }
+        }
+        let mut cand: Vec<bool> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let t = self.fg.ltypes[i];
+            let ok = i > mf.nargs
+                && !unw_local[i]
+                && (t.kind == types::K_ADT || t.kind == types::K_TUPLE)
+                && self.agg_type_splittable(t);
+            cand.push(ok);
+            i += 1;
+        }
+        // Whole copies dest <- src among candidates.
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for b in mf.blocks.iter() {
+            for st in b.stmts.iter() {
+                match st {
+                    Stmt::Assign { place, rv } => {
+                        if place.proj.len() == 0 && cand[place.local] {
+                            match rv {
+                                Rvalue::Aggregate { kind, .. } => {
+                                    let k = self.agg_kind(*kind);
+                                    if k != mir::AGG_TUPLE && k != mir::AGG_ADT {
+                                        cand[place.local] = false;
+                                    }
+                                }
+                                Rvalue::Use(x) => {
+                                    if x.is_place()
+                                        && x.place().proj.len() == 0
+                                        && cand[x.place().local]
+                                    {
+                                        pairs.push((place.local, x.place().local));
+                                    } else if x.is_place() || x.constant().kind != mir::C_ZERO {
+                                        cand[place.local] = false;
+                                    }
+                                }
+                                _ => cand[place.local] = false,
+                            }
+                        } else {
+                            agg_place(&mut cand, place);
+                        }
+                        let whole_dest = place.proj.len() == 0 && cand[place.local];
+                        match rv {
+                            Rvalue::Use(x) => {
+                                if !(x.is_place() && x.place().proj.len() == 0 && whole_dest) {
+                                    agg_op(&mut cand, x);
+                                }
+                            }
+                            Rvalue::Un { x, .. }
+                            | Rvalue::Cast { x, .. }
+                            | Rvalue::Unsize { x, .. }
+                            | Rvalue::MakeDyn { x, .. } => agg_op(&mut cand, x),
+                            Rvalue::Bin { x, y, .. } => {
+                                agg_op(&mut cand, x);
+                                agg_op(&mut cand, y);
+                            }
+                            Rvalue::Ref { place: p, .. } => {
+                                if field_deref(p) > 0 {
+                                    agg_place(&mut cand, p);
+                                } else {
+                                    cand[p.local] = false;
+                                }
+                            }
+                            Rvalue::Discr(p) => {
+                                if p.proj.len() != 0 {
+                                    agg_place(&mut cand, p);
+                                }
+                            }
+                            Rvalue::Len(p) => {
+                                if field_deref(p) > 0 {
+                                    agg_place(&mut cand, p);
+                                } else {
+                                    cand[p.local] = false;
+                                }
+                            }
+                            Rvalue::Aggregate { ops, .. } => {
+                                for o in ops.iter() {
+                                    agg_op(&mut cand, o);
+                                }
+                            }
+                        }
+                    }
+                    Stmt::SetDiscr { place, .. } => {
+                        if place.proj.len() != 0 {
+                            cand[place.local] = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match &b.term {
+                Term::Switch { x, .. } => agg_op(&mut cand, x),
+                Term::Call {
+                    fn_op, args, dest, ..
+                } => {
+                    agg_op(&mut cand, fn_op);
+                    for a in args.iter() {
+                        agg_op(&mut cand, a);
+                    }
+                    if dest.proj.len() == 0 {
+                        // From the result buffer, field by field.
+                        if cand[dest.local] && !self.loadable(self.fg.ltypes[dest.local]) {
+                            cand[dest.local] = false;
+                        }
+                    } else {
+                        agg_place(&mut cand, dest);
+                    }
+                }
+                Term::Assert { cond, bounds, .. } => {
+                    agg_op(&mut cand, cond);
+                    if let Some((len, index)) = bounds {
+                        agg_op(&mut cand, len);
+                        agg_op(&mut cand, index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A copy between a split local and one that is not (or of another
+        // type) splits neither.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for pr in pairs.iter() {
+                let (d, s0) = *pr;
+                let same = self.fg.ltypes[d].id == self.fg.ltypes[s0].id;
+                if cand[d] != cand[s0] || (cand[d] && !same) {
+                    if cand[d] || cand[s0] {
+                        changed = true;
+                    }
+                    cand[d] = false;
+                    cand[s0] = false;
+                }
+            }
+        }
+        i = 0;
+        while i < n {
+            self.agg_of.push(-1);
+            i += 1;
+        }
+        i = 0;
+        while i < n {
+            if cand[i] && self.var_of[i] < 0 {
+                let t = self.fg.ltypes[i];
+                let (is_enum, vs) = self.agg_fields(t).unwrap();
+                let mut a = Agg {
+                    tag: -1,
+                    base: Vec::new(),
+                    vars: Vec::new(),
+                    two: Vec::new(),
+                };
+                if is_enum {
+                    a.tag = self.var_ty.len() as i64;
+                    self.var_ty.push(ssa::T_I64);
+                }
+                for fs in vs.iter() {
+                    a.base.push(a.vars.len());
+                    for ft in fs.iter() {
+                        let c = self.class(*ft);
+                        a.vars.push(self.var_ty.len());
+                        a.two.push(c.kind == C_TWO);
+                        self.var_ty.push(c.t0);
+                        if c.kind == C_TWO {
+                            self.var_ty.push(c.t1);
+                        }
+                    }
+                }
+                self.agg_of[i] = self.aggs.len() as i64;
+                self.aggs.push(a);
+            }
+            i += 1;
+        }
+        self.defs.resize(self.var_ty.len(), None);
+    }
+
+    /// Whether a split local of type t may be loaded from memory: every
+    /// variant's fields read (enums: the inactive ones' bits too, so no
+    /// pointers among them).
+    fn loadable(&mut self, t: Ref<Type>) -> bool {
+        let (is_enum, vs) = match self.agg_fields(t) {
+            Some(x) => x,
+            None => return false,
+        };
+        if !is_enum {
+            return true;
+        }
+        for fs in vs.iter() {
+            for ft in fs.iter() {
+                let c = self.class(*ft);
+                if c.t0 == ssa::T_PTR || c.t1 == ssa::T_PTR {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Loads a split local from memory at p (its type's layout).
+    fn load_agg(&mut self, l: usize, p: Mut<Value>) {
+        let t = self.fg.ltypes[l];
+        let k = self.agg_of[l] as usize;
+        let (is_enum, vs) = self.agg_fields(t).unwrap();
+        if is_enum {
+            let m = self.mem();
+            let mut d = self.value2(ssa::OP_DISCR, ssa::T_I64, 0, p, m);
+            d.aux = ssa::Aux::Ty(t);
+            self.set_var(self.aggs[k].tag as usize, d);
+        }
+        for vi in 0..vs.len() {
+            let mut fi = 0;
+            while fi < vs[vi].len() {
+                let (off, _) = self
+                    .fg
+                    .field_of(t, if is_enum { vi as i64 } else { -1 }, fi);
+                let idx = self.aggs[k].base[vi] + fi;
+                let v = self.aggs[k].vars[idx];
+                let q = self.off_ptr(p, off);
+                let w0 = self.load(self.var_ty[v], q);
+                self.set_var(v, w0);
+                if self.aggs[k].two[idx] {
+                    let q1 = self.off_ptr(p, off + 8);
+                    let w1 = self.load(self.var_ty[v + 1], q1);
+                    self.set_var(v + 1, w1);
+                }
+                fi += 1;
+            }
+        }
+    }
+
+    /// The variable of a split local's field place (and whether it has two
+    /// words), or -1.
+    fn field_var(&self, pl: &Place) -> (i64, bool) {
+        let k = self.agg_of[pl.local];
+        if k < 0 {
+            return (-1, false);
+        }
+        let a = &self.aggs[k as usize];
+        let fi = if pl.proj.len() == 1 && pl.proj[0].kind == mir::P_FIELD {
+            a.base[0] + pl.proj[0].field
+        } else if pl.proj.len() == 2
+            && pl.proj[0].kind == mir::P_DOWNCAST
+            && pl.proj[1].kind == mir::P_FIELD
+        {
+            a.base[pl.proj[0].variant] + pl.proj[1].field
+        } else {
+            return (-1, false);
+        };
+        (a.vars[fi] as i64, a.two[fi])
+    }
+
+    /// A whole copy between split locals: every variable.
+    fn copy_agg(&mut self, d: usize, s0: usize) {
+        let ad = self.agg_of[d] as usize;
+        let as_ = self.agg_of[s0] as usize;
+        if self.aggs[ad].tag >= 0 {
+            let t = self.get_var(self.aggs[as_].tag as usize);
+            self.set_var(self.aggs[ad].tag as usize, t);
+        }
+        let mut i = 0;
+        while i < self.aggs[ad].vars.len() {
+            let w = if self.aggs[ad].two[i] { 2 } else { 1 };
+            for k in 0..w {
+                let x = self.get_var(self.aggs[as_].vars[i] + k);
+                self.set_var(self.aggs[ad].vars[i] + k, x);
+            }
+            i += 1;
+        }
+    }
+
+    fn whole_var(&self, pl: &Place) -> i32 {
+        if pl.proj.len() == 0 {
+            self.var_of[pl.local]
+        } else {
+            -1
+        }
+    }
+
+    // --- Operands ------------------------------------------------------------
+
+    /// The words of a register-class operand.
+    fn operand(&mut self, op: &Operand, c: &Class) -> (Mut<Value>, Option<Mut<Value>>) {
+        if op.is_place() {
+            let (fv, two) = self.field_var(op.place());
+            if fv >= 0 {
+                let w0 = self.get_var(fv as usize);
+                if two {
+                    return (w0, Some(self.get_var(fv as usize + 1)));
+                }
+                return (w0, None);
+            }
+            let v = self.whole_var(op.place());
+            if v >= 0 {
+                let w0 = self.get_var(v as usize);
+                if c.kind == C_TWO {
+                    return (w0, Some(self.get_var(v as usize + 1)));
+                }
+                return (w0, None);
+            }
+            let (a, _, _) = self.addr(op.place());
+            let w0 = self.load(c.t0, a);
+            if c.kind == C_TWO {
+                let a1 = self.off_ptr(a, 8);
+                return (w0, Some(self.load(c.t1, a1)));
+            }
+            return (w0, None);
+        }
+        let k = op.constant();
+        match k.kind {
+            mir::C_INT | mir::C_CHAR | mir::C_BOOL => {
+                if c.kind == C_TWO {
+                    // A 128-bit integer: int is the low word; bytes, if set,
+                    // the high word.
+                    let mut h = 0i64;
+                    if k.bytes.len() == 8 {
+                        let mut i = 8;
+                        while i > 0 {
+                            i -= 1;
+                            h = h << 8 | k.bytes[i] as i64;
+                        }
+                    }
+                    let lo = self.cnst(ssa::T_I64, k.int);
+                    return (lo, Some(self.cnst(ssa::T_I64, h)));
+                }
+                (self.cnst(c.t0, canon(c.t0, k.int)), None)
+            }
+            mir::C_FLOAT => {
+                let bits = if c.t0 == ssa::T_F32 {
+                    (k.float as f32).to_bits() as i64
+                } else {
+                    k.float.to_bits() as i64
+                };
+                (self.cnst(c.t0, bits), None)
+            }
+            mir::C_STR | mir::C_BYTES | mir::C_FN | mir::C_STATIC => {
+                let mut w0 = self.value0(ssa::OP_CONSTSYM, c.t0, 0);
+                w0.aux = ssa::Aux::Cnst(k);
+                if c.kind == C_TWO {
+                    if k.kind == mir::C_STR || k.kind == mir::C_BYTES {
+                        return (w0, Some(self.cnst(ssa::T_I64, k.bytes.len() as i64)));
+                    }
+                    let mut w1 = self.value0(ssa::OP_CONSTSYM, c.t1, 1);
+                    w1.aux = ssa::Aux::Cnst(k);
+                    return (w0, Some(w1));
+                }
+                (w0, None)
+            }
+            mir::C_PARAM => {
+                let mut v = self.value0(ssa::OP_CONSTPARAM, c.t0, 0);
+                v.aux = ssa::Aux::Cnst(k);
+                (v, None)
+            }
+            _ => {
+                let w0 = self.cnst(c.t0, 0);
+                if c.kind == C_TWO {
+                    return (w0, Some(self.cnst(c.t1, 0)));
+                }
+                (w0, None)
+            }
+        }
+    }
+
+    fn op_type(&mut self, op: &Operand) -> Ref<Type> {
+        self.fg.operand_type(op)
+    }
+
+    /// Stores the operand of type t at p (any class).
+    fn store_operand(&mut self, p: Mut<Value>, op: &Operand, t: Ref<Type>) {
+        let c = self.class(t);
+        match c.kind {
+            C_NONE => {}
+            C_MEM => {
+                let size = self.fg.size(t);
+                if op.is_place() {
+                    let (src, _, _) = self.addr(op.place());
+                    self.mem_op2(ssa::OP_MOVE, size, p, src);
+                } else {
+                    let k = op.constant().kind;
+                    if k == mir::C_ZERO || k == mir::C_UNIT {
+                        self.mem_op1(ssa::OP_ZERO, size, p);
+                    } else {
+                        self.failf(format!("{}: constant of {} in memory", self.mf.name, t));
+                    }
+                }
+            }
+            _ => {
+                let (w0, w1) = self.operand(op, &c);
+                self.store(p, w0);
+                if let Some(x) = w1 {
+                    let p1 = self.off_ptr(p, 8);
+                    self.store(p1, x);
+                }
+            }
+        }
+    }
+
+    /// Assigns words to a place.
+    fn assign_words(&mut self, pl: &Place, c: &Class, w0: Mut<Value>, w1: Option<Mut<Value>>) {
+        let (fv, _) = self.field_var(pl);
+        if fv >= 0 {
+            self.set_var(fv as usize, w0);
+            if let Some(x) = w1 {
+                self.set_var(fv as usize + 1, x);
+            }
+            return;
+        }
+        let v = self.whole_var(pl);
+        if v >= 0 {
+            self.set_var(v as usize, w0);
+            if let Some(x) = w1 {
+                self.set_var(v as usize + 1, x);
+            }
+            return;
+        }
+        let (p, _, _) = self.addr(pl);
+        self.store(p, w0);
+        if let Some(x) = w1 {
+            let p1 = self.off_ptr(p, 8);
+            self.store(p1, x);
+        }
+        let _ = c;
+    }
+
+    // An aggregate's kind as made: a closure value is its environment, a
+    // tuple of the captures.
+    fn agg_kind(&self, k: mir::AggKind) -> mir::AggKind {
+        if k == mir::AGG_CLOSURE {
+            mir::AGG_TUPLE
+        } else {
+            k
+        }
+    }
+
+    // --- Statements ----------------------------------------------------------
+
+    fn stmt(&mut self, bi: usize, si: usize, st: &Stmt) {
+        match st {
+            Stmt::Assign { place, rv } => {
+                self.assign(bi, si, place, rv);
+            }
+            Stmt::SetDiscr { place, variant } => {
+                if place.proj.len() == 0 && self.agg_of[place.local] >= 0 {
+                    let tag = self.aggs[self.agg_of[place.local] as usize].tag;
+                    if tag >= 0 {
+                        let t = self.cnst(ssa::T_I64, *variant as i64);
+                        self.set_var(tag as usize, t);
+                    }
+                    return;
+                }
+                let (p, ty, _) = self.addr(place);
+                let mut s = self.mem_op1(ssa::OP_SETDISCR, *variant as i64, p);
+                s.aux = ssa::Aux::Ty(ty);
+            }
+            _ => {}
+        }
+    }
+
+    /// The location a call at pos passes: the one received
+    /// (#[track_caller]), else pos's.
+    fn loc_ptr(
+        &mut self,
+        file: Option<Ref<crate::syntax::source::File>>,
+        pos: crate::syntax::source::Pos,
+    ) -> Mut<Value> {
+        if self.fg.inst.track_caller && !self.mf.closure {
+            return self.value0(ssa::OP_CALLERLOC, ssa::T_PTR, 0);
+        }
+        let mf = self.mf;
+        let l = self.fg.g.loc(file, pos, mf.arg_text(file, pos));
+        let mut v = self.value0(ssa::OP_SYMADDR, ssa::T_PTR, 0);
+        v.aux = ssa::Aux::Str(l);
+        v
+    }
+
+    /// Adds the call arguments to v as its descriptor has them: the words
+    /// of register-class ones, the addresses of ones in memory (constants
+    /// in memory: a zero word).
+    fn args_into(
+        &mut self,
+        v: Mut<Value>,
+        d: Mut<abi::CallDesc>,
+        fn_op: &Operand,
+        args: &Vec<Operand>,
+    ) {
+        // The callee, unless it is a constant.
+        if fn_op.is_place() {
+            self.word_args(v, fn_op, &d.callee);
+        }
+        for i in 0..args.len() {
+            self.word_args(v, &args[i], &d.args[i]);
+        }
+    }
+
+    fn word_args(&mut self, mut v: Mut<Value>, a: &Operand, c: &Class) {
+        match c.kind {
+            C_NONE => {}
+            C_MEM => {
+                if a.is_place() {
+                    let (p, _, _) = self.addr(a.place());
+                    v.add_arg(p);
+                } else {
+                    let z = self.cnst(ssa::T_PTR, 0);
+                    v.add_arg(z);
+                }
+            }
+            _ => {
+                let (w0, w1) = self.operand(a, c);
+                v.add_arg(w0);
+                if let Some(x) = w1 {
+                    v.add_arg(x);
+                }
+            }
+        }
+    }
+
+    fn assign(&mut self, bi: usize, si: usize, place: &Place, rv: &Rvalue) {
+        let dt = self.fg.place_type(place);
+        if dt.kind == types::K_NEVER {
+            return;
+        }
+        if place.proj.len() == 0 && self.agg_of[place.local] >= 0 {
+            self.assign_agg(place.local, rv);
+            return;
+        }
+        let c = self.class(dt);
+        if c.kind == C_NONE {
+            return;
+        }
+        match rv {
+            Rvalue::Use(x) => {
+                if c.kind == C_MEM {
+                    let (p, _, _) = self.addr(place);
+                    self.store_operand(p, x, dt);
+                    return;
+                }
+                let (w0, w1) = self.operand(x, &c);
+                self.assign_words(place, &c, w0, w1);
+            }
+            Rvalue::Ref { place: src, .. } => {
+                let (p, pt, meta) = self.addr(src);
+                if layout::is_fat(pt) {
+                    match meta {
+                        Some(m) => self.assign_words(place, &c, p, Some(m)),
+                        None => {
+                            // An array behind the pointer: its length.
+                            self.failf(
+                                format!("{}: reference to an unsized place without metadata", self.mf.name),
+                            );
+                        }
+                    }
+                } else {
+                    self.assign_words(place, &c, p, None);
+                }
+            }
+            Rvalue::Bin {
+                op,
+                x,
+                y,
+                ty,
+                pos,
+                checked,
+            } => {
+                let r = self.bin(*op, x, y, *ty, *pos, *checked, &c);
+                self.assign_words(place, &c, r, None);
+            }
+            Rvalue::Un {
+                op,
+                x,
+                ty,
+                pos,
+                checked,
+            } => {
+                let t = self.fg.conc(*ty);
+                let xc = self.class(t);
+                let (a, _) = self.operand(x, &xc);
+                let r = if t.kind == types::K_FLOAT {
+                    self.value1(ssa::OP_FNEG, c.t0, 0, a)
+                } else if *op == mir::NOT || t.kind == types::K_BOOL {
+                    self.value1(ssa::OP_NOT, c.t0, 0, a)
+                } else {
+                    let chk = if is_signed(t) && *checked { 3 } else { 0 };
+                    let mut v = self.value1(ssa::OP_NEG, c.t0, chk, a);
+                    v.pos = *pos;
+                    v
+                };
+                self.assign_words(place, &c, r, None);
+            }
+            Rvalue::Cast { kind, x, from, .. } => {
+                let ft = self.fg.conc(*from);
+                self.cast(*kind, x, ft, dt, place, &c);
+            }
+            Rvalue::Aggregate {
+                kind,
+                ty,
+                variant,
+                ops,
+                ..
+            } => {
+                let kind = self.agg_kind(*kind);
+                if c.kind != C_MEM {
+                    self.failf(format!("{}: aggregate in a variable", self.mf.name));
+                    return;
+                }
+                let (p, _, _) = self.addr(place);
+                let aty = self.fg.conc(*ty);
+                let l = self.fg.g.lay_of(aty);
+                if kind == mir::AGG_TUPLE {
+                    for i in 0..ops.len() {
+                        let q = self.off_ptr(p, l.fields[i]);
+                        let t = self.op_type(&ops[i]);
+                        self.store_operand(q, &ops[i], t);
+                    }
+                } else if kind == mir::AGG_ARRAY && all_zero(ops) {
+                    self.mem_op1(ssa::OP_ZERO, l.size, p);
+                } else if kind == mir::AGG_ARRAY {
+                    if ops.len() > 0 {
+                        let stride = l.size / ops.len() as i64;
+                        for i in 0..ops.len() {
+                            let q = self.off_ptr(p, i as i64 * stride);
+                            let t = self.op_type(&ops[i]);
+                            self.store_operand(q, &ops[i], t);
+                        }
+                    }
+                } else {
+                    let is_enum = self.fg.g.p.info.adt_of(aty.d()).is_enum;
+                    for i in 0..ops.len() {
+                        let fo = if is_enum {
+                            l.variants[*variant][i]
+                        } else {
+                            l.fields[i]
+                        };
+                        let q = self.off_ptr(p, fo);
+                        let t = self.op_type(&ops[i]);
+                        self.store_operand(q, &ops[i], t);
+                    }
+                    if is_enum {
+                        // The words other variants keep pointers in, outside
+                        // this one's fields, cleared: the maps take every
+                        // such word as a pointer whatever the variant (as
+                        // the analyses take this as a write of all of it),
+                        // and they held whatever was there before (docs/
+                        // argslots.md).
+                        if l.tag == layout::TAG_INT {
+                            let fts = self.fg.g.field_types(aty, *variant as i64);
+                            for w in l.ptrs.iter() {
+                                let mut inside = false;
+                                let mut fi = 0;
+                                while fi < l.variants[*variant].len() && fi < fts.len() {
+                                    let fo = l.variants[*variant][fi];
+                                    let ft_rev = self.fg.reveal(fts[fi]);
+                                    let fsz = self.fg.g.lay_of(ft_rev).size;
+                                    if *w >= fo && *w < fo + fsz {
+                                        inside = true;
+                                    }
+                                    fi += 1;
+                                }
+                                if !inside {
+                                    let q = self.off_ptr(p, *w);
+                                    self.mem_op1(ssa::OP_ZERO, 8, q);
+                                }
+                            }
+                        }
+                        let mut s = self.mem_op1(ssa::OP_SETDISCR, *variant as i64, p);
+                        s.aux = ssa::Aux::Ty(aty);
+                    }
+                }
+            }
+            Rvalue::Discr(p) => {
+                if p.proj.len() == 0 && self.agg_of[p.local] >= 0 {
+                    let tag = self.aggs[self.agg_of[p.local] as usize].tag;
+                    let x = if tag >= 0 {
+                        self.get_var(tag as usize)
+                    } else {
+                        self.cnst(ssa::T_I64, 0)
+                    };
+                    let r = self.int_conv(x, false, 8, c.t0);
+                    self.assign_words(place, &c, r, None);
+                    return;
+                }
+                let (a, ty, _) = self.addr(p);
+                let m = self.mem();
+                let mut d = self.value2(ssa::OP_DISCR, c.t0, 0, a, m);
+                d.aux = ssa::Aux::Ty(ty);
+                self.assign_words(place, &c, d, None);
+            }
+            Rvalue::Len(p) => {
+                let pt = self.fg.place_type(p);
+                if pt.kind == types::K_ARRAY {
+                    let n = self.cnst(c.t0, pt.len);
+                    self.assign_words(place, &c, n, None);
+                    return;
+                }
+                let (_, _, meta) = self.addr(p);
+                match meta {
+                    Some(m) => self.assign_words(place, &c, m, None),
+                    None => self.failf(format!("{}: length without metadata", self.mf.name)),
+                }
+            }
+            Rvalue::Unsize { x, len, .. } => {
+                let n = if *len >= 0 {
+                    *len
+                } else {
+                    self.op_type(x).el().len
+                };
+                let pc = Class {
+                    kind: C_ONE,
+                    t0: ssa::T_PTR,
+                    t1: ssa::T_VOID,
+                };
+                let (a, _) = self.operand(x, &pc);
+                let l = self.cnst(ssa::T_I64, n);
+                self.assign_words(place, &c, a, Some(l));
+            }
+            Rvalue::MakeDyn { x, .. } => {
+                let pc = Class {
+                    kind: C_ONE,
+                    t0: ssa::T_PTR,
+                    t1: ssa::T_VOID,
+                };
+                let (a, _) = self.operand(x, &pc);
+                let mut vt = self.value0(ssa::OP_VTABLE, ssa::T_I64, (bi as i64) << 32 | si as i64);
+                let key = codegen::dyn_site(self.mf, bi, si);
+                vt.aux = ssa::Aux::Str(self.fg.g.p.site_vtable(self.fg.inst, &key).sym.clone());
+                self.assign_words(place, &c, a, Some(vt));
+            }
+        }
+    }
+
+    /// A whole assignment to a split local.
+    fn assign_agg(&mut self, l: usize, rv: &Rvalue) {
+        let k = self.agg_of[l] as usize;
+        match rv {
+            Rvalue::Use(x) => {
+                if x.is_place() {
+                    self.copy_agg(l, x.place().local);
+                    return;
+                }
+                // The zero value.
+                if self.aggs[k].tag >= 0 {
+                    let z = self.cnst(ssa::T_I64, 0);
+                    self.set_var(self.aggs[k].tag as usize, z);
+                }
+                let mut i = 0;
+                while i < self.aggs[k].vars.len() {
+                    let w = if self.aggs[k].two[i] { 2 } else { 1 };
+                    for j in 0..w {
+                        let v = self.aggs[k].vars[i] + j;
+                        let z = self.cnst(self.var_ty[v], 0);
+                        self.set_var(v, z);
+                    }
+                    i += 1;
+                }
+            }
+            Rvalue::Aggregate { variant, ops, .. } => {
+                let vi = if self.aggs[k].tag >= 0 { *variant } else { 0 };
+                if self.aggs[k].tag >= 0 {
+                    let t = self.cnst(ssa::T_I64, vi as i64);
+                    self.set_var(self.aggs[k].tag as usize, t);
+                }
+                let base = self.aggs[k].base[vi];
+                for i in 0..ops.len() {
+                    let v = self.aggs[k].vars[base + i];
+                    let two = self.aggs[k].two[base + i];
+                    let c = if two {
+                        Class {
+                            kind: C_TWO,
+                            t0: self.var_ty[v],
+                            t1: self.var_ty[v + 1],
+                        }
+                    } else {
+                        Class {
+                            kind: C_ONE,
+                            t0: self.var_ty[v],
+                            t1: ssa::T_VOID,
+                        }
+                    };
+                    let (w0, w1) = self.operand(&ops[i], &c);
+                    self.set_var(v, w0);
+                    if let Some(x) = w1 {
+                        self.set_var(v + 1, x);
+                    }
+                }
+            }
+            _ => self.failf(format!("{}: assignment to split local _{}", self.mf.name, l)),
+        }
+    }
+
+    fn bin(
+        &mut self,
+        op: mir::BinOp,
+        x: &Operand,
+        y: &Operand,
+        ty0: Ref<Type>,
+        pos: crate::syntax::source::Pos,
+        checked: bool,
+        dc: &Class,
+    ) -> Mut<Value> {
+        let t = self.fg.conc(ty0);
+        if op == mir::OFFSET {
+            let pc = Class {
+                kind: C_ONE,
+                t0: ssa::T_PTR,
+                t1: ssa::T_VOID,
+            };
+            let (p, _) = self.operand(x, &pc);
+            let ic = Class {
+                kind: C_ONE,
+                t0: ssa::T_I64,
+                t1: ssa::T_VOID,
+            };
+            let (n, _) = self.operand(y, &ic);
+            let pt = self.op_type(x);
+            let el = self.fg.reveal(pt.el());
+            let es = self.fg.size(el);
+            return self.value2(ssa::OP_INDEXPTR, ssa::T_PTR, es, p, n);
+        }
+        if t.kind == types::K_INT && layout::int_size(t.int) == 16 {
+            self.failf(format!("{}: 128-bit operation", self.mf.name));
+            return self.cnst(dc.t0, 0);
+        }
+        let xc = self.class(t);
+        let (a, _) = self.operand(x, &xc);
+        // Shift amounts have their own type.
+        let yt = self.op_type(y);
+        let yc = self.class(yt);
+        let (b, _) = self.operand(y, &yc);
+        let signed = if is_signed(t) { 2 } else { 0 };
+        if t.kind == types::K_FLOAT {
+            let fop = match op {
+                mir::ADD => ssa::OP_FADD,
+                mir::SUB => ssa::OP_FSUB,
+                mir::MUL => ssa::OP_FMUL,
+                mir::DIV => ssa::OP_FDIV,
+                mir::REM => ssa::OP_FREM,
+                mir::EQ => ssa::OP_FEQ,
+                mir::NE => ssa::OP_FNE,
+                mir::LT | mir::GT => ssa::OP_FLT,
+                _ => ssa::OP_FLE,
+            };
+            if op == mir::GT || op == mir::GE {
+                return self.value2(fop, dc.t0, 0, b, a);
+            }
+            return self.value2(fop, dc.t0, 0, a, b);
+        }
+        let ovf = if checked { 1 } else { 0 };
+        let (iop, aux) = match op {
+            // (Overflow checked where the program wrote the operation: MIR's
+            // checked; what the compiler makes cannot overflow.)
+            mir::ADD => (ssa::OP_ADD, signed | ovf),
+            mir::SUB => (ssa::OP_SUB, signed | ovf),
+            mir::MUL => (ssa::OP_MUL, signed | ovf),
+            mir::DIV => (ssa::OP_DIV, signed | 1),
+            mir::REM => (ssa::OP_REM, signed | 1),
+            mir::BIT_AND => (ssa::OP_AND, 0),
+            mir::BIT_OR => (ssa::OP_OR, 0),
+            mir::BIT_XOR => (ssa::OP_XOR, 0),
+            mir::SHL => (ssa::OP_SHL, signed | 1),
+            mir::SHR => (ssa::OP_SHR, signed | 1),
+            mir::EQ => (ssa::OP_EQ, 0),
+            mir::NE => (ssa::OP_NE, 0),
+            mir::LT | mir::GT => (ssa::OP_LT, signed),
+            _ => (ssa::OP_LE, signed),
+        };
+        let mut v = if op == mir::GT || op == mir::GE {
+            self.value2(iop, dc.t0, aux, b, a)
+        } else {
+            self.value2(iop, dc.t0, aux, a, b)
+        };
+        v.pos = pos;
+        v
+    }
+
+    fn cast(
+        &mut self,
+        kind: mir::CastKind,
+        x: &Operand,
+        from: Ref<Type>,
+        to: Ref<Type>,
+        place: &Place,
+        dc: &Class,
+    ) {
+        let fc = self.class(from);
+        match kind {
+            mir::CAST_PTR => {
+                let (w0, w1) = self.operand(x, &fc);
+                if dc.kind == C_TWO {
+                    match w1 {
+                        Some(m) => self.assign_words(place, dc, w0, Some(m)),
+                        None => self.failf(
+                            format!("{}: cast of a thin pointer to a fat one", self.mf.name),
+                        ),
+                    }
+                } else {
+                    self.assign_words(place, dc, w0, None);
+                }
+                return;
+            }
+            mir::CAST_FN_ENV => {
+                // (The value points at the first capture: the tuple starts
+                // a word before, docs/closures.md.)
+                let (_, w1) = self.operand(x, &fc);
+                match w1 {
+                    Some(e) => {
+                        let t = self.value1(ssa::OP_OFFPTR, ssa::T_PTR, -8, e);
+                        self.assign_words(place, dc, t, None)
+                    }
+                    None => self.failf(
+                        format!("{}: the environment of a thin function value", self.mf.name),
+                    ),
+                }
+                return;
+            }
+            mir::CAST_PTR_INT | mir::CAST_FN_PTR | mir::CAST_INT_PTR => {
+                let (w0, _) = self.operand(x, &fc);
+                let r = if w0.ty == dc.t0 {
+                    w0
+                } else {
+                    self.value1(ssa::OP_RETYPE, dc.t0, 0, w0)
+                };
+                self.assign_words(place, dc, r, None);
+                return;
+            }
+            mir::CAST_ENUM => {
+                let ai = self.fg.g.p.info.adt_of(from.d());
+                let vs = &ai.variants;
+                let mut neg = false;
+                for v in vs.iter() {
+                    if v.discr < 0 {
+                        neg = true;
+                    }
+                }
+                if !x.is_place() || fc.kind != C_MEM {
+                    let (w0, _) = self.operand(x, &fc);
+                    let r = self.int_conv(w0, neg, ty_bytes(w0.ty), dc.t0);
+                    self.assign_words(place, dc, r, None);
+                    return;
+                }
+                let (p, _, _) = self.addr(x.place());
+                let l = self.fg.g.lay_of(from);
+                if l.tag != layout::TAG_INT {
+                    let d = if vs.len() > 0 { vs[0].discr } else { 0 };
+                    let r = self.cnst(dc.t0, canon(dc.t0, d));
+                    self.assign_words(place, dc, r, None);
+                    return;
+                }
+                let tp = self.off_ptr(p, l.tag_off);
+                let tag = self.load(int_ty(l.tag_size), tp);
+                let r = self.int_conv(tag, neg, l.tag_size, dc.t0);
+                self.assign_words(place, dc, r, None);
+                return;
+            }
+            _ => {}
+        }
+        let (a, _) = self.operand(x, &fc);
+        let r = if from.kind == types::K_FLOAT && to.kind == types::K_FLOAT {
+            if from.f64 == to.f64 {
+                a
+            } else {
+                self.value1(ssa::OP_FCONV, dc.t0, 0, a)
+            }
+        } else if from.kind == types::K_FLOAT {
+            self.value1(ssa::OP_FTOI, dc.t0, if is_signed(to) { 256 } else { 0 }, a)
+        } else if to.kind == types::K_FLOAT {
+            self.value1(
+                ssa::OP_ITOF,
+                dc.t0,
+                if is_signed(from) {
+                    256 | ty_bytes(a.ty)
+                } else {
+                    ty_bytes(a.ty)
+                },
+                a,
+            )
+        } else {
+            self.int_conv(a, is_signed(from), ty_bytes(a.ty), dc.t0)
+        };
+        self.assign_words(place, dc, r, None);
+    }
+
+    /// An integer of size bytes (signed or not) as type t.
+    fn int_conv(&mut self, a: Mut<Value>, signed: bool, size: i64, t: Ty) -> Mut<Value> {
+        let ts = ty_bytes(t);
+        if ts == size {
+            if a.ty == t {
+                return a;
+            }
+            return self.value1(ssa::OP_RETYPE, t, 0, a);
+        }
+        if ts < size {
+            return self.value1(ssa::OP_TRUNC, t, size, a);
+        }
+        if signed {
+            return self.value1(ssa::OP_SEXT, t, size, a);
+        }
+        self.value1(ssa::OP_ZEXT, t, size, a)
+    }
+
+    // --- Terminators ---------------------------------------------------------
+
+    fn term(&mut self, t: &Term) {
+        match t {
+            Term::Goto(target) => self.finish_plain(self.blocks[*target]),
+            Term::Switch {
+                x,
+                ty,
+                vals,
+                targets,
+                els,
+            } => {
+                let st = self.fg.conc(*ty);
+                let xc = self.class(st);
+                let (v, _) = self.operand(x, &xc);
+                if vals.len() == 1 && (vals[0] == 0 || vals[0] == 1) && v.ty == ssa::T_BOOL {
+                    let (yes, no) = if vals[0] == 1 {
+                        (self.blocks[targets[0]], self.blocks[*els])
+                    } else {
+                        (self.blocks[*els], self.blocks[targets[0]])
+                    };
+                    self.finish_if(v, yes, no);
+                    return;
+                }
+                for i in 0..vals.len() {
+                    let k = self.cnst(v.ty, canon(v.ty, vals[i]));
+                    let c = self.value2(ssa::OP_EQ, ssa::T_BOOL, 0, v, k);
+                    let next = if i + 1 < vals.len() {
+                        self.f.new_block(ssa::B_PLAIN)
+                    } else {
+                        self.blocks[*els]
+                    };
+                    self.finish_if(c, self.blocks[targets[i]], next);
+                    if i + 1 < vals.len() {
+                        self.start(next);
+                    }
+                }
+                if vals.len() == 0 {
+                    self.finish_plain(self.blocks[*els]);
+                }
+            }
+            Term::Return => {
+                let mut r = self.f.new_value(ssa::OP_RETURN, ssa::T_MEM, 0);
+                let v = self.var_of[0];
+                if v >= 0 {
+                    let a0 = self.get_var(v as usize);
+                    r.add_arg(a0);
+                    if self.two(0) {
+                        let a1 = self.get_var(v as usize + 1);
+                        r.add_arg(a1);
+                    }
+                }
+                let m = self.mem();
+                r.add_arg(m);
+                self.cur.unwrap().m().add(r);
+                self.finish_exit(ssa::B_RET, r);
+            }
+            Term::Unreachable => {
+                let m = self.mem();
+                self.finish_exit(ssa::B_EXIT, m);
+            }
+            Term::Call {
+                fn_op,
+                args,
+                dest,
+                target,
+                pos,
+            } => self.call(fn_op, args, dest, *target, *pos),
+            Term::Assert {
+                cond,
+                msg,
+                target,
+                pos,
+                bounds,
+            } => {
+                let bc = Class {
+                    kind: C_ONE,
+                    t0: ssa::T_BOOL,
+                    t1: ssa::T_VOID,
+                };
+                let (c, _) = self.operand(cond, &bc);
+                let fail = self.f.new_block(ssa::B_EXIT);
+                self.finish_if(c, self.blocks[*target], fail);
+                self.start(fail);
+                let mut p = self.f.new_value(ssa::OP_PANIC, ssa::T_MEM, 0);
+                let unw = self.fg.cur_unw;
+                if unw >= 0 {
+                    self.fg.unw_of.insert(p.id, unw);
+                }
+                p.aux = ssa::Aux::Str(msg.clone());
+                p.pos = *pos;
+                if let Some((len, index)) = bounds {
+                    let ic = Class {
+                        kind: C_ONE,
+                        t0: ssa::T_I64,
+                        t1: ssa::T_VOID,
+                    };
+                    let (l, _) = self.operand(len, &ic);
+                    let (ix, _) = self.operand(index, &ic);
+                    p.add_arg(l);
+                    p.add_arg(ix);
+                    p.aux_int = 1;
+                }
+                let m = self.mem();
+                p.add_arg(m);
+                self.cur.unwrap().m().add(p);
+                self.finish_exit(ssa::B_EXIT, p);
+            }
+            Term::None => self.failf(format!("{}: block without terminator", self.mf.name)),
+            Term::Drop { place, target, .. } => {
+                // (A type parameter's value of a type with nothing to drop,
+                // once concrete.)
+                let t = self.fg.place_type(place);
+                if !self.fg.g.p.info.needs_drop(None, t) {
+                    self.finish_plain(self.blocks[*target]);
+                } else {
+                    self.failf(
+                        format!("{}: drop of {} (drop glue: docs/codegen.md, D2)", self.mf.name, t),
+                    );
+                }
+            }
+        }
+    }
+
+    fn finish_if(&mut self, c: Mut<Value>, yes: Mut<Block>, no: Mut<Block>) {
+        let mut b = self.cur.unwrap();
+        b.kind = ssa::B_IF;
+        b.set_control(c);
+        b.add_succ(yes);
+        b.add_succ(no);
+        self.end_block();
+    }
+
+    fn finish_exit(&mut self, kind: ssa::BlockKind, m: Mut<Value>) {
+        let mut b = self.cur.unwrap();
+        b.kind = kind;
+        b.set_control(m);
+        self.end_block();
+    }
+
+    fn call(
+        &mut self,
+        fn_op: &Operand,
+        args: &Vec<Operand>,
+        dest: &Place,
+        target: i64,
+        pos: crate::syntax::source::Pos,
+    ) {
+        let dt = self.fg.place_type(dest);
+        let dc = self.class(dt);
+        let mut site: Option<Mut<codegen::Target>> = None;
+        if !fn_op.is_place() && fn_op.constant().kind == mir::C_FN {
+            let tg = self.fg.g.p.site_target(self.fg.inst, fn_op.constant());
+            site = Some(tg);
+            // (An #[asm] function is called as others are.)
+            if tg.kind == codegen::T_INTRINSIC && tg.intrinsic != "asm" {
+                if tg.intrinsic == "extern" {
+                    self.c_call(site, fn_op, args, dest, dt, &dc, target, pos);
+                } else if !self.intrinsic(tg, args, dest, dt, &dc, target, pos) {
+                    self.failf(
+                        format!("{}: intrinsic {} has no native implementation", self.mf.name, tg.intrinsic),
+                    );
+                }
+                return;
+            }
+            // Direct C malloc/free fast path when building an executable using
+            // the default System allocator (no #[global_allocator]) and
+            // alignment fits standard malloc (align <= 16; on Unix align <=
+            // size).
+            if tg.kind == codegen::T_INTRINSIC
+                && tg.intrinsic == "asm"
+                && !self.fg.g.ti.wasm
+                && self.fg.g.p.main.is_some()
+                && target >= 0
+                && crate::mir::build::allocator_fn(self.fg.g.p.info, tg.def.name.as_str()).is_none()
+            {
+                let ic = Class {
+                    kind: C_ONE,
+                    t0: ssa::T_I64,
+                    t1: ssa::T_VOID,
+                };
+                if tg.def.name == "global_alloc" && args.len() == 2 {
+                    let (sz_v, _) = self.operand(&args[0], &ic);
+                    let (al_v, _) = self.operand(&args[1], &ic);
+                    let al_ok = al_v.op == ssa::OP_CONST && al_v.aux_int > 0 && al_v.aux_int <= 16;
+                    let os_ok = self.fg.g.tgt.os == "windows"
+                        || (sz_v.op == ssa::OP_CONST && al_v.aux_int <= sz_v.aux_int);
+                    if al_ok && os_ok {
+                        let s = self.fg.g.extern_sym("malloc");
+                        let mut ma = Vec::new();
+                        ma.push(args[0].clone());
+                        let c = self.c_routine(s, &ma, 8, pos);
+                        let r = self.value1(ssa::OP_SELECT, dc.t0, 0, c);
+                        self.assign_words(dest, &dc, r, None);
+                        self.finish_plain(self.blocks[target as usize]);
+                        return;
+                    }
+                }
+                if tg.def.name == "global_dealloc" && args.len() == 3 {
+                    let (al_v, _) = self.operand(&args[2], &ic);
+                    if al_v.op == ssa::OP_CONST && al_v.aux_int > 0 && al_v.aux_int <= 16 {
+                        let s = self.fg.g.extern_sym("free");
+                        let mut fa = Vec::new();
+                        fa.push(args[0].clone());
+                        self.c_routine(s, &fa, 0, pos);
+                        self.finish_plain(self.blocks[target as usize]);
+                        return;
+                    }
+                }
+            }
+            // Lower `std::rt::float_op(4, x)` directly to hardware `OP_FSQRT`
+            // (exact IEEE-754 sqrt without FFI call or XMM spills; remains
+            // bootstrap-compatible with older compilers that call float_op).
+            if tg.kind == codegen::T_INST
+                && target >= 0
+                && args.len() == 2
+                && !args[0].is_place()
+                && args[0].constant().kind == mir::C_INT
+                && args[0].constant().int == 4
+                && tg.def.name == "float_op"
+                && crate::mir::build::qual_name(Some(tg.def)) == "std::rt::float_op"
+            {
+                let fc = Class {
+                    kind: C_ONE,
+                    t0: ssa::T_F64,
+                    t1: ssa::T_VOID,
+                };
+                let (x, _) = self.operand(&args[1], &fc);
+                let r = self.value1(ssa::OP_FSQRT, ssa::T_F64, 0, x);
+                self.assign_words(dest, &dc, r, None);
+                self.finish_plain(self.blocks[target as usize]);
+                return;
+            }
+            // Lower `std::num::bits::{ctz64, clz64}` directly to hardware
+            // `OP_CTZ` / `OP_CLZ` (bsf/bsr on amd64, rbit+clz/clz on arm64,
+            // i64.ctz/i64.clz on wasm32).
+            if tg.kind == codegen::T_INST
+                && target >= 0
+                && args.len() == 1
+                && (tg.def.name == "ctz64" || tg.def.name == "clz64")
+                && tg.def.krate.name == "std"
+            {
+                let q = crate::mir::build::qual_name(Some(tg.def));
+                if q == "std::num::bits::ctz64" || q == "std::num::bits::clz64" {
+                    let ic = Class {
+                        kind: C_ONE,
+                        t0: ssa::T_I64,
+                        t1: ssa::T_VOID,
+                    };
+                    let (x, _) = self.operand(&args[0], &ic);
+                    let op = if tg.def.name == "ctz64" {
+                        ssa::OP_CTZ
+                    } else {
+                        ssa::OP_CLZ
+                    };
+                    let r = self.value1(op, ssa::T_I32, 0, x);
+                    self.assign_words(dest, &dc, r, None);
+                    self.finish_plain(self.blocks[target as usize]);
+                    return;
+                }
+            }
+        }
+        if self.c_fn_pointer(fn_op) {
+            self.c_call(site, fn_op, args, dest, dt, &dc, target, pos);
+            return;
+        }
+        // A direct call returns a result of up to two words in registers
+        // (as Go's register ABI, abi::ret_words): a tuple of the words and
+        // the memory.
+        let d = abi::call(self.fg.m(), fn_op, args, site, dt);
+        let nw = d.ret_words;
+        // A result in memory going to a whole local in the frame is made
+        // there: RET points at it (the callee copies its result there only
+        // on returning, after every use of the arguments), no buffer, no
+        // copy.
+        let rvo = nw == 0
+            && dc.kind == C_MEM
+            && dest.proj.len() == 0
+            && self.var_of[dest.local] < 0
+            && self.agg_of[dest.local] < 0;
+        let mut v = self.f.new_value(
+            ssa::OP_CALL,
+            if nw > 0 { ssa::T_TUPLE } else { ssa::T_MEM },
+            if rvo { dest.local as i64 + 1 } else { 0 },
+        );
+        v.aux = ssa::Aux::Call(d);
+        v.pos = pos;
+        let unw = self.fg.cur_unw;
+        if unw >= 0 {
+            self.fg.unw_of.insert(v.id, unw);
+        }
+        self.args_into(v, d, fn_op, args);
+        let m = self.mem();
+        v.add_arg(m);
+        self.cur.unwrap().m().add(v);
+        if nw > 0 {
+            let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, nw, v);
+            self.set_var(0, m2);
+            if target < 0 || dt.kind == types::K_NEVER {
+                self.finish_exit(ssa::B_EXIT, m2);
+                return;
+            }
+            if dc.kind != C_MEM {
+                let w0 = self.value1(ssa::OP_SELECT, dc.t0, 0, v);
+                let w1 = if nw == 2 {
+                    Some(self.value1(ssa::OP_SELECT, dc.t1, 1, v))
+                } else {
+                    None
+                };
+                self.assign_words(dest, &dc, w0, w1);
+            } else {
+                self.words_to(dest, dt, v, nw);
+            }
+            self.finish_plain(self.blocks[target as usize]);
+            return;
+        }
+        self.set_var(0, v);
+        if target < 0 || dt.kind == types::K_NEVER {
+            self.finish_exit(ssa::B_EXIT, v);
+            return;
+        }
+        if dc.kind != C_NONE && !rvo {
+            self.result_to(dest, dt, &dc);
+        }
+        self.finish_plain(self.blocks[target as usize]);
+    }
+
+    /// Whether fn_op is a C function pointer.
+    fn c_fn_pointer(&mut self, fn_op: &Operand) -> bool {
+        if !fn_op.is_place() {
+            return false;
+        }
+        let ft = self.fg.operand_type(fn_op);
+        ft.kind == types::K_FN && ft.abi == "C"
+    }
+
+    /// A C call (OP_CCALL): through a C function pointer (fn_op), or to an
+    /// extern fn (site). Each argument is a word; the result, of at most a
+    /// word, comes back as one.
+    fn c_call(
+        &mut self,
+        site: Option<Mut<codegen::Target>>,
+        fn_op: &Operand,
+        args: &Vec<Operand>,
+        dest: &Place,
+        dt: Ref<Type>,
+        dc: &Class,
+        target: i64,
+        pos: crate::syntax::source::Pos,
+    ) {
+        if self.fg.size(dt) > 8 {
+            self.failf(format!("{}: a C function's result of {}", self.mf.name, dt));
+            return;
+        }
+        let d = abi::c_call(self.fg.m(), fn_op, args, site, dt);
+        let mut v = self.f.new_value(ssa::OP_CCALL, ssa::T_TUPLE, 0);
+        v.aux = ssa::Aux::Call(d);
+        v.pos = pos;
+        if fn_op.is_place() {
+            let (w, _) = self.operand(fn_op, &d.callee);
+            v.add_arg(w);
+        }
+        for i in 0..args.len() {
+            let w = self.c_arg(&args[i], &d.args[i], d.cargs[i].variadic);
+            v.add_arg(w);
+        }
+        let m = self.mem();
+        v.add_arg(m);
+        self.cur.unwrap().m().add(v);
+        let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, v);
+        self.set_var(0, m2);
+        if target < 0 || dt.kind == types::K_NEVER {
+            self.finish_exit(ssa::B_EXIT, m2);
+            return;
+        }
+        if dc.kind == C_ONE {
+            let w = self.value1(ssa::OP_SELECT, dc.t0, 0, v);
+            self.assign_words(dest, dc, w, None);
+        } else if dc.kind == C_MEM {
+            self.words_to(dest, dt, v, 1);
+        }
+        self.finish_plain(self.blocks[target as usize]);
+    }
+
+    /// An intrinsic made inline (false: not one of these, or not of this
+    /// type), its block ended.
+    fn intrinsic(
+        &mut self,
+        tg: Mut<codegen::Target>,
+        args: &Vec<Operand>,
+        dest: &Place,
+        dt: Ref<Type>,
+        dc: &Class,
+        target: i64,
+        pos: crate::syntax::source::Pos,
+    ) -> bool {
+        let name = tg.intrinsic.as_str();
+        let targ0: Option<Ref<Type>> = if tg.type_args.len() > 0 {
+            Some(tg.type_args[0])
+        } else {
+            None
+        };
+        let pc = Class {
+            kind: C_ONE,
+            t0: ssa::T_PTR,
+            t1: ssa::T_VOID,
+        };
+        let ic = Class {
+            kind: C_ONE,
+            t0: ssa::T_I64,
+            t1: ssa::T_VOID,
+        };
+        let fat = Class {
+            kind: C_TWO,
+            t0: ssa::T_PTR,
+            t1: ssa::T_I64,
+        };
+        // The result's words (none: the arm assigned it, or there is none).
+        let mut res: Option<Mut<Value>> = None;
+        let mut res1: Option<Mut<Value>> = None;
+        match name {
+            // Never return: the block ends with a trap.
+            "unreachable" => {}
+            "abort" => {
+                let s = self.fg.g.extern_sym("abort");
+                self.c_routine(s, &Vec::new(), 0, pos);
+            }
+            "resume_context" => {
+                self.c_routine("_fero_longjmp".to_string(), args, 0, pos);
+            }
+            "unwind_jump" => {
+                self.c_routine("_fero_unw_jump".to_string(), args, 0, pos);
+            }
+            "save_context" => {
+                let c = self.c_routine("_fero_setjmp".to_string(), args, 8, pos);
+                res = Some(self.value1(ssa::OP_SELECT, dc.t0, 0, c));
+            }
+            // Registers and the runtime's symbols.
+            "frame_address" => res = Some(self.value0(ssa::OP_FRAMEADDR, dc.t0, 0)),
+            "stack_pointer" => res = Some(self.value0(ssa::OP_STACKPTR, dc.t0, 0)),
+            "spill_registers" => {
+                let (p, _) = self.operand(&args[0], &pc);
+                self.mem_op1(ssa::OP_SPILLREGS, 0, p);
+            }
+            "stack_top" => {
+                let a = self.sym_addr(ssa::T_PTR, "_fero_stack_top".to_string());
+                res = Some(self.load(dc.t0, a));
+            }
+            // ([profile] panic = "abort", the word the program's entry defines.)
+            // (std::any::TypeId::of, a hash of the type's name, as Rust's.)
+            "type_id" => {
+                let t = self.fg.conc(targ0.unwrap());
+                let mut canon = crate::symbols::new_canon();
+                let name = canon.ty(t);
+                let mut h: u64 = 0xcbf29ce484222325;
+                for c in name.as_bytes().iter() {
+                    h = (h ^ *c as u64).wrapping_mul(0x100000001b3);
+                }
+                res = Some(self.cnst(dc.t0, h as i64));
+            }
+            "data_stack_top" => {
+                res = Some(self.sym_addr(dc.t0, "_fero_stack_top".to_string()));
+            }
+            "panic_abort" => {
+                let a = self.sym_addr(ssa::T_PTR, "_fero_panic_abort".to_string());
+                res = Some(self.load(dc.t0, a));
+            }
+            "func_table" => {
+                res = Some(self.sym_addr(dc.t0, "_fero_ftab".to_string()));
+            }
+            "type_desc" | "type_info" => {
+                let t = targ0.unwrap();
+                let d = if name == "type_desc" {
+                    self.fg.g.p.descs[&t.id]
+                } else {
+                    self.fg.g.p.descs[&codegen::info_key(t)]
+                };
+                res = Some(self.sym_addr(dc.t0, d.sym.clone()));
+            }
+            "caller_location" => {
+                let (lf, lp) = self.mf.file_pos(pos);
+                let p = self.loc_ptr(lf, lp);
+                self.copy_to(dest, dt, dc, p);
+            }
+            // js-wasm32's bulk memory.
+            "mem_copy" | "mem_fill" => {
+                let (d, _) = self.operand(&args[0], &pc);
+                let x = if name == "mem_copy" {
+                    let (s, _) = self.operand(&args[1], &pc);
+                    s
+                } else {
+                    let bc = Class {
+                        kind: C_ONE,
+                        t0: ssa::T_I8,
+                        t1: ssa::T_VOID,
+                    };
+                    let (c, _) = self.operand(&args[1], &bc);
+                    c
+                };
+                let (n, _) = self.operand(&args[2], &ic);
+                let op = if name == "mem_copy" {
+                    ssa::OP_MEMCOPY
+                } else {
+                    ssa::OP_MEMFILL
+                };
+                let mut v = self.value2(op, ssa::T_MEM, 0, d, x);
+                v.add_arg(n);
+                let m = self.mem();
+                v.add_arg(m);
+                self.set_var(0, v);
+            }
+            // Atomic operations on words.
+            // (Generic ones, lib/std2's: the size of the type argument's.)
+            "atomic_load" | "atomic_add" | "atomic_cas" | "atomic_cxchg" => {
+                let size = match targ0 {
+                    Some(t) => self.fg.size(t),
+                    None => 8,
+                };
+                let (p, _) = self.operand(&args[0], &pc);
+                let (op, ty, mut aux) = match name {
+                    "atomic_load" => (ssa::OP_ATOMICLOAD, ssa::T_I64, 0),
+                    "atomic_add" => (ssa::OP_ATOMICADD, ssa::T_I64, 0),
+                    "atomic_cxchg" => (ssa::OP_ATOMICCAS, ssa::T_I64, 0x10),
+                    _ => (ssa::OP_ATOMICCAS, ssa::T_BOOL, 0),
+                };
+                if size < 8 {
+                    aux = aux | size;
+                }
+                let mut v = self.value1(op, ssa::T_TUPLE, aux, p);
+                for k in 1..args.len() {
+                    let (x, _) = self.operand(&args[k], &ic);
+                    v.add_arg(x);
+                }
+                let m = self.mem();
+                v.add_arg(m);
+                let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, v);
+                self.set_var(0, m2);
+                res = Some(self.value1(ssa::OP_SELECT, ty, 0, v));
+            }
+            "atomic_store" => {
+                let size = match targ0 {
+                    Some(t) => self.fg.size(t),
+                    None => 8,
+                };
+                let (p, _) = self.operand(&args[0], &pc);
+                let (x, _) = self.operand(&args[1], &ic);
+                self.mem_op2(ssa::OP_ATOMICSTORE, if size < 8 { size } else { 0 }, p, x);
+            }
+            // A full fence: a store of nothing (aux_int 0x100).
+            "atomic_fence" => {
+                let z = self.cnst(ssa::T_I64, 0);
+                let z2 = self.cnst(ssa::T_I64, 0);
+                self.mem_op2(ssa::OP_ATOMICSTORE, 0x100, z, z2);
+            }
+            // Values.
+            "add_carry" | "sub_borrow" => {
+                // (u64, bool): the sum (difference) and the carry (borrow).
+                let bc = Class {
+                    kind: C_ONE,
+                    t0: ssa::T_BOOL,
+                    t1: ssa::T_VOID,
+                };
+                let (a, _) = self.operand(&args[0], &ic);
+                let (b, _) = self.operand(&args[1], &ic);
+                let (c, _) = self.operand(&args[2], &bc);
+                let op = if name == "add_carry" {
+                    ssa::OP_ADDC
+                } else {
+                    ssa::OP_SUBB
+                };
+                let mut t = self.value2(op, ssa::T_TUPLE, 0, a, b);
+                t.add_arg(c);
+                let w = self.value1(ssa::OP_SELECT, ssa::T_I64, 0, t);
+                let k = self.value1(ssa::OP_SELECT, ssa::T_BOOL, 1, t);
+                let p0 = field_place(dest, 0);
+                let p1 = field_place(dest, 1);
+                self.assign_words(&p0, &ic, w, None);
+                self.assign_words(&p1, &bc, k, None);
+            }
+            "mul_hi" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+                if dc.kind != C_ONE {
+                    return false;
+                }
+                let (a, _) = self.operand(&args[0], dc);
+                let (b, _) = self.operand(&args[1], dc);
+                let op = match name {
+                    "mul_hi" => ssa::OP_MULHI,
+                    "wrapping_add" => ssa::OP_ADD,
+                    "wrapping_sub" => ssa::OP_SUB,
+                    _ => ssa::OP_MUL,
+                };
+                res = Some(self.value2(op, dc.t0, 0, a, b));
+            }
+            "size_of" | "align_of" | "has_pointers" | "is_copy_clone" | "needs_drop" => {
+                let t = targ0.unwrap();
+                let x = match name {
+                    "size_of" => self.fg.size(t),
+                    "needs_drop" => {
+                        if self.fg.g.p.info.needs_drop(None, t) {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    "align_of" => self.fg.g.lay_of(t).align,
+                    "has_pointers" => {
+                        if self.fg.noscan(t) {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    _ => {
+                        if copy_clone(t) {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                };
+                res = Some(self.cnst(dc.t0, x));
+            }
+            "ptr_offset" => {
+                let (a, _) = self.operand(&args[0], &pc);
+                let (b, _) = self.operand(&args[1], &ic);
+                let es = self.fg.size(targ0.unwrap());
+                let r = self.value2(ssa::OP_INDEXPTR, ssa::T_PTR, es, a, b);
+                res = Some(self.retype(r, dc.t0));
+            }
+            "slice_from_raw" | "slice_from_raw_mut" | "str_from_raw" => {
+                let (a, _) = self.operand(&args[0], &pc);
+                let (b, _) = self.operand(&args[1], &ic);
+                res = Some(a);
+                res1 = Some(b);
+            }
+            // std::ptr::untraced: the address as an integer (no pointer to
+            // the collector from here on: docs/rtframes.md).
+            "untraced" => {
+                let (a, _) = self.operand(&args[0], &pc);
+                res = Some(self.retype(a, dc.t0));
+            }
+            // (Ownership semantics.) A sized value's size and alignment are
+            // its type's; a slice's its length's; a dyn value's in its vtable
+            // ([drop, size, align, methods...]).
+            "size_of_val" | "align_of_val" => {
+                let mut t = targ0.unwrap();
+                // (An unsized newtype: its field's.)
+                while t.kind == types::K_ADT && layout::dst_newtype(t.d().id) {
+                    let (_, ft) = self.fg.field_of(t, -1, 0);
+                    t = ft;
+                }
+                let size = name == "size_of_val";
+                if t.kind == types::K_DYN {
+                    let (_, b) = self.operand(&args[0], &fat);
+                    let vt = self.retype(b.unwrap(), ssa::T_PTR);
+                    let p = self.off_ptr(vt, if size { 8 } else { 16 });
+                    res = Some(self.load(dc.t0, p));
+                } else if t.kind == types::K_SLICE || t.kind == types::K_STR {
+                    let el = if t.kind == types::K_STR {
+                        self.fg.g.p.info.ctx.int(types::U8)
+                    } else {
+                        t.el()
+                    };
+                    let l = self.fg.g.lay_of(el);
+                    if size {
+                        let (_, b) = self.operand(&args[0], &fat);
+                        let es = self.cnst(dc.t0, l.size);
+                        res = Some(self.value2(ssa::OP_MUL, dc.t0, 0, b.unwrap(), es));
+                    } else {
+                        res = Some(self.cnst(dc.t0, l.align));
+                    }
+                } else {
+                    let l = self.fg.g.lay_of(t);
+                    res = Some(self.cnst(dc.t0, if size { l.size } else { l.align }));
+                }
+            }
+            "dyn_data" | "dyn_vtable" => {
+                let (a, b) = self.operand(&args[0], &fat);
+                if name == "dyn_data" {
+                    res = Some(self.retype(a, dc.t0));
+                } else {
+                    res = Some(self.retype(b.unwrap(), dc.t0));
+                }
+            }
+            "slice_len" | "slice_ptr" | "str_as_bytes" => {
+                let (a, b) = self.operand(&args[0], &fat);
+                if name == "str_as_bytes" {
+                    res = Some(a);
+                    res1 = b;
+                } else if name == "slice_len" {
+                    res = b;
+                } else {
+                    res = Some(self.retype(a, dc.t0));
+                }
+            }
+            _ => return false,
+        }
+        if target < 0 || dt.kind == types::K_NEVER {
+            let m = self.mem();
+            self.finish_exit(ssa::B_EXIT, m);
+            return true;
+        }
+        if let Some(w) = res {
+            let want = if res1.is_some() { C_TWO } else { C_ONE };
+            if dc.kind != want {
+                return false;
+            }
+            self.assign_words(dest, dc, w, res1);
+        }
+        self.finish_plain(self.blocks[target as usize]);
+        true
+    }
+
+    /// The address of a symbol as a value of type ty.
+    fn sym_addr(&mut self, ty: Ty, sym: String) -> Mut<Value> {
+        let mut v = self.value0(ssa::OP_SYMADDR, ty, 0);
+        v.aux = ssa::Aux::Str(sym);
+        v
+    }
+
+    /// x as type t (a pointer as an integer, or the same).
+    fn retype(&mut self, x: Mut<Value>, t: Ty) -> Mut<Value> {
+        if x.ty == t {
+            return x;
+        }
+        self.value1(ssa::OP_RETYPE, t, 0, x)
+    }
+
+    /// A call of a runtime routine taking words under the C ABI (OP_CCALL;
+    /// ret: its result's size): the call, whose result is its Select 0.
+    fn c_routine(
+        &mut self,
+        sym: String,
+        args: &Vec<Operand>,
+        ret: i64,
+        pos: crate::syntax::source::Pos,
+    ) -> Mut<Value> {
+        let d = abi::c_routine(self.fg.m(), sym, args, ret);
+        let mut v = self.f.new_value(ssa::OP_CCALL, ssa::T_TUPLE, ret);
+        v.aux = ssa::Aux::Call(d);
+        v.pos = pos;
+        for i in 0..args.len() {
+            let w = self.c_arg(&args[i], &d.args[i], false);
+            v.add_arg(w);
+        }
+        let m = self.mem();
+        v.add_arg(m);
+        self.cur.unwrap().m().add(v);
+        let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, v);
+        self.set_var(0, m2);
+        v
+    }
+
+    /// A C argument as a word: an integer extended to 64 bits (as its
+    /// signedness), a float as is (a variadic one a double, C's default
+    /// promotion), something else of 1, 2, 4 or 8 bytes as an integer.
+    fn c_arg(&mut self, a: &Operand, c: &Class, variadic: bool) -> Mut<Value> {
+        let at = self.op_type(a);
+        if c.kind == C_ONE {
+            let (w, _) = self.operand(a, c);
+            if ssa::is_float(c.t0) {
+                if variadic && c.t0 == ssa::T_F32 {
+                    return self.value1(ssa::OP_FCONV, ssa::T_F64, 0, w);
+                }
+                return w;
+            }
+            let s = ty_bytes(c.t0);
+            if s < 8 {
+                return self.int_conv(w, is_signed(at), s, ssa::T_I64);
+            }
+            return w;
+        }
+        let size = self.fg.size(at);
+        if c.kind == C_NONE {
+            return self.cnst(ssa::T_I64, 0);
+        }
+        if c.kind == C_MEM && (size == 1 || size == 2 || size == 4 || size == 8) {
+            if a.is_place() {
+                let (p, _, _) = self.addr(a.place());
+                let w = self.load(int_ty(size), p);
+                if size < 8 {
+                    return self.int_conv(w, false, size, ssa::T_I64);
+                }
+                return w;
+            }
+            let k = a.constant().kind;
+            if k == mir::C_ZERO || k == mir::C_UNIT {
+                return self.cnst(ssa::T_I64, 0);
+            }
+        }
+        self.failf(format!("{}: unsupported C argument type {}", self.mf.name, at));
+        self.cnst(ssa::T_I64, 0)
+    }
+
+    /// Stores the nw words an aggregate result came in (the tuple call) at
+    /// dest, or splits them into its variables through the result buffer.
+    fn words_to(&mut self, dest: &Place, dt: Ref<Type>, call: Mut<Value>, nw: i64) {
+        let size = self.fg.size(dt);
+        let (mask, _) = self.fg.ptr_mask(dt);
+        let mut ws: Vec<Mut<Value>> = Vec::new();
+        let mut k = 0;
+        while k < nw {
+            let n = if size - 8 * k < 8 { size - 8 * k } else { 8 };
+            let ty = if mask & (1i64 << k as u32) != 0 {
+                ssa::T_PTR
+            } else {
+                int_ty(n)
+            };
+            ws.push(self.value1(ssa::OP_SELECT, ty, k, call));
+            k += 1;
+        }
+        let split = dest.proj.len() == 0 && self.agg_of[dest.local] >= 0;
+        let p = if split {
+            self.value0(ssa::OP_RESADDR, ssa::T_PTR, 0)
+        } else {
+            let (a, _, _) = self.addr(dest);
+            a
+        };
+        k = 0;
+        while k < nw {
+            let q = self.off_ptr(p, 8 * k);
+            self.store(q, ws[k as usize]);
+            k += 1;
+        }
+        if split {
+            self.load_agg(dest.local, p);
+        }
+    }
+
+    /// Copies the call result buffer to dest.
+    fn result_to(&mut self, dest: &Place, dt: Ref<Type>, dc: &Class) {
+        let r = self.value0(ssa::OP_RESADDR, ssa::T_PTR, 0);
+        self.copy_to(dest, dt, dc, r);
+    }
+
+    /// Copies the dt at r to dest.
+    fn copy_to(&mut self, dest: &Place, dt: Ref<Type>, dc: &Class, r: Mut<Value>) {
+        if dest.proj.len() == 0 && self.agg_of[dest.local] >= 0 {
+            self.load_agg(dest.local, r);
+            return;
+        }
+        if dc.kind == C_MEM {
+            let size = self.fg.size(dt);
+            let (p, _, _) = self.addr(dest);
+            self.mem_op2(ssa::OP_MOVE, size, p, r);
+        } else {
+            let w0 = self.load(dc.t0, r);
+            let w1 = if dc.kind == C_TWO {
+                let r1 = self.off_ptr(r, 8);
+                Some(self.load(dc.t1, r1))
+            } else {
+                None
+            };
+            self.assign_words(dest, dc, w0, w1);
+        }
+    }
+}
+
+/// Field k of the place pl.
+fn field_place(pl: &Place, k: usize) -> Place {
+    let mut proj: Vec<mir::Proj> = Vec::new();
+    for x in pl.proj.iter() {
+        proj.push(x.clone());
+    }
+    let mut f = mir::proj(mir::P_FIELD);
+    f.field = k;
+    proj.push(f);
+    Place {
+        local: pl.local,
+        proj,
+    }
+}
+
+/// Whether every operand is a zero constant (arrays like [0; n]).
+fn all_zero(ops: &Vec<Operand>) -> bool {
+    if ops.len() < 2 {
+        return false;
+    }
+    for o in ops.iter() {
+        if o.is_place() {
+            return false;
+        }
+        let c = o.constant();
+        let zero = match c.kind {
+            mir::C_INT | mir::C_CHAR | mir::C_BOOL => c.int == 0 && c.bytes.len() == 0,
+            mir::C_FLOAT => c.float.to_bits() == 0,
+            mir::C_ZERO | mir::C_UNIT => true,
+            _ => false,
+        };
+        if !zero {
+            return false;
+        }
+    }
+    true
+}
+
+// A place used in part: a split candidate only through r.f or (r as V).f,
+// or what a pointer there points to (*r.f...: a slice iterator's elements).
+fn agg_place(cand: &mut Vec<bool>, pl: &Place) {
+    if !cand[pl.local] {
+        return;
+    }
+    let n = pl.proj.len();
+    let ok = (n == 1 && pl.proj[0].kind == mir::P_FIELD)
+        || (n == 2 && pl.proj[0].kind == mir::P_DOWNCAST && pl.proj[1].kind == mir::P_FIELD)
+        || field_deref(pl) > 0;
+    if !ok {
+        cand[pl.local] = false;
+    }
+}
+
+// Where the dereference of a field's pointer is in pl (r.f then *, or (r
+// as V).f then *: 1 or 2), else 0.
+fn field_deref(pl: &Place) -> usize {
+    let n = pl.proj.len();
+    if n >= 2 && pl.proj[0].kind == mir::P_FIELD && pl.proj[1].kind == mir::P_DEREF {
+        return 1;
+    }
+    if n >= 3
+        && pl.proj[0].kind == mir::P_DOWNCAST
+        && pl.proj[1].kind == mir::P_FIELD
+        && pl.proj[2].kind == mir::P_DEREF
+    {
+        return 2;
+    }
+    0
+}
+
+fn agg_op(cand: &mut Vec<bool>, x: &Operand) {
+    if !x.is_place() {
+        return;
+    }
+    if x.place().proj.len() == 0 {
+        cand[x.place().local] = false;
+    } else {
+        agg_place(cand, x.place());
+    }
+}
+
+fn mark_place(bad: &mut Vec<bool>, pl: &Place, as_ref: bool) {
+    if pl.proj.len() == 0 {
+        if as_ref {
+            bad[pl.local] = true;
+        }
+    } else if pl.proj[0].kind != mir::P_DEREF {
+        bad[pl.local] = true;
+    }
+}
+
+fn mark_op(bad: &mut Vec<bool>, x: &Operand) {
+    if x.is_place() {
+        mark_place(bad, x.place(), false);
+    }
+}
+
+fn ty_bytes(t: Ty) -> i64 {
+    ssa::ty_size(t)
+}
+
+/// x in the canonical form of type t: narrow integers zero-extended.
+fn canon(t: Ty, x: i64) -> i64 {
+    match t {
+        ssa::T_BOOL | ssa::T_I8 => x & 0xff,
+        ssa::T_I16 => x & 0xffff,
+        ssa::T_I32 => x & 0xffffffff,
+        _ => x,
+    }
+}
+
+fn is_signed(t: Ref<Type>) -> bool {
+    t.kind == types::K_INT && types::int_signed(t.int)
+}
+
+/// Whether cloning a t is a bitwise copy.
+fn copy_clone(t: Ref<Type>) -> bool {
+    let k = t.kind;
+    match k {
+        types::K_INT
+        | types::K_FLOAT
+        | types::K_BOOL
+        | types::K_CHAR
+        | types::K_PTR
+        | types::K_FN => return true,
+        types::K_CLOSURE => return t.is_self,
+        types::K_REF => return !t.is_mut,
+        types::K_ARRAY => return copy_clone(t.el()),
+        types::K_TUPLE => {
+            for e in t.elems.iter() {
+                if !copy_clone(*e) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        _ => {}
+    }
+    false
+}

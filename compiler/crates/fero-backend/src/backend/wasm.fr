@@ -1,0 +1,1773 @@
+//! WebAssembly code for js-wasm32 (docs/wasm.md, as Go's js/wasm): the
+//! Machine implementation and the runtime routines (RtRoutines).
+//!
+//! - The machine's registers are wasm locals (i64, f64 for the floating point
+//!   ones); SP, FP, the G and the registers calls pass (CTX, RET, LOC) are
+//!   globals. Frames stay in linear memory as on the other targets, so stack
+//!   maps, stack scanning, moving and unwinding are unchanged.
+//! - Every function is `(resume: i32) -> i32`. Its code is in blocks (a label
+//!   or a call's return starts one); a block's number is a PC. The blocks are
+//!   in segments, which the body's dispatch enters: a loop around nested wasm
+//!   blocks with a br_table on the block number. A segment starts where the
+//!   function is entered or resumed (its start, after calls) and where jumps
+//!   from other segments land; within one, code is structured (wasm blocks for
+//!   jumps forward, loops for jumps back), so a loop calling nothing is a wasm
+//!   loop. A jump back to another segment sets the number and branches to the
+//!   dispatch. A call passes the caller's PC (function index << 16 | the block
+//!   after the call) in G_RA, which the prologue keeps in the frame as a return
+//!   address.
+//! - A call returning 1 unwinds: its caller returns 1 too, up to the run loop
+//!   (link::wasm), which then calls G_TARGET's function with its block. Context
+//!   switches, longjmp and going back to JS unwind so; a frame resumed so
+//!   returns 0 to the run loop, which goes on with G_RA_OUT (its caller's PC).
+//!   Nothing lives in locals across a call (the register allocator gets no
+//!   callee-saved registers).
+
+pub use crate::bits::{
+    G_CTX, G_DEPTH, G_FP, G_G, G_IDLE_FP, G_IDLE_PC, G_IDLE_SP, G_LOC, G_NEED, G_RA, G_RA_OUT,
+    G_REASON, G_RET, G_RV, G_SP, G_TARGET, G_WAIT, NUM_GLOBALS, get_sleb_n, put_sleb_n, put_uleb_n,
+    sleb, uleb,
+};
+use crate::{
+    arena::{Mut, alloc_mut},
+    backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RtRoutines},
+    obj::{self, Reloc},
+};
+
+/// Past this depth a prologue unwinds the engine's stack and the run loop
+/// resumes it (fero's stack, in memory, grows by copying instead).
+const MAX_DEPTH: i64 = 400;
+
+/// The collector's arenas on js (std::rt::gc's ARENA_SHIFT there): 4 MiB,
+/// as Go's on wasm. scan_heap finds a span by it.
+pub const ARENA_SHIFT: i64 = 22;
+
+// Locals: 0 the resume parameter, 1 the block number, then the machine's
+// registers (2 + reg), then scratch ones.
+const L_RESUME: u32 = 0;
+const L_PCB: u32 = 1;
+const L_REG0: u32 = 2;
+const L_FA: u32 = L_REG0 + lm::NUM_REGS as u32;
+const L_FB: u32 = L_FA + 1;
+const L_CARRY: u32 = L_FA + 2;
+const L_T0: u32 = L_FA + 3;
+const L_T1: u32 = L_FA + 4;
+const L_T2: u32 = L_FA + 5;
+// SP, FP and the G as of this activation (the globals change only in its
+// calls: read again after each, and on each entry).
+const L_SP: u32 = L_FA + 7;
+const L_FP: u32 = L_FA + 8;
+const L_G: u32 = L_FA + 9;
+const NUM_LOCALS: u32 = L_FA + 10;
+
+// Value types.
+const I32: u8 = 0x7f;
+const I64: u8 = 0x7e;
+
+// Fixups in a block: the block number of a label (a padded i32.const).
+const FIX_BLOCK: u8 = 0;
+// A jump's branch depth (label << 8 | the ifs around the branch): to its
+// target's wasm block or loop in the segment, to a later segment's code, or
+// to the dispatch.
+const FIX_JUMP: u8 = 2;
+
+/// A block's code: relocations and fixups at offsets into it.
+struct Blk {
+    code: Vec<u8>,
+    relocs: Vec<Reloc>,
+    fixes: Vec<(usize, u8, u64)>,
+}
+
+pub struct Wasm {
+    blks: Vec<Blk>,
+    labels: Vec<i64>,
+    calls: Vec<u64>,
+    // Blocks entered from elsewhere but calls' returns (the dispatch's).
+    entries: Vec<usize>,
+    tag: i64,
+    err: String,
+}
+
+pub fn new_machine() -> Mut<Wasm> {
+    alloc_mut(Wasm {
+        blks: Vec::new(),
+        labels: Vec::new(),
+        calls: Vec::new(),
+        entries: Vec::new(),
+        tag: 0,
+        err: String::new(),
+    })
+}
+
+// A function that could not be compiled.
+fn failed(err: String) -> Code {
+    Code {
+        code: Vec::new(),
+        relocs: Vec::new(),
+        calls: Vec::new(),
+        err,
+        frame: -1,
+    }
+}
+
+/// How a function's blocks are emitted (see Wasm::shape).
+struct Shape {
+    /// The first block of each block's segment.
+    start: Vec<usize>,
+    /// Each block's segment.
+    seg: Vec<usize>,
+    nseg: usize,
+    /// For a loop's header, its last block (-1: none).
+    lend: Vec<i64>,
+    /// Whether a jump forward within the segment lands at the block.
+    fwd: Vec<bool>,
+    /// The innermost loop holding such a block (its header; -1: none).
+    owner: Vec<i64>,
+}
+
+// --- Encoding
+// ------------------------------------------------------------------
+
+// The type of register x's local, or the global it is.
+fn global_of(x: lm::Reg) -> i64 {
+    if x == lm::SP {
+        G_SP as i64
+    } else if x == lm::FP {
+        G_FP as i64
+    } else if x == lm::GREG {
+        G_G as i64
+    } else if x == lm::CTX {
+        G_CTX as i64
+    } else if x == lm::RET {
+        G_RET as i64
+    } else if x == lm::LOC {
+        G_LOC as i64
+    } else {
+        -1
+    }
+}
+
+// The type of local i (registers hold bits, the floating point ones too).
+fn local_type(i: u32) -> u8 {
+    if i == L_RESUME || i == L_PCB {
+        I32
+    } else {
+        I64
+    }
+}
+
+impl Wasm {
+    fn b(&mut self) -> &mut Blk {
+        let n = self.blks.len();
+        &mut self.blks[n - 1]
+    }
+
+    fn op(&mut self, x: u8) {
+        self.b().code.push(x);
+    }
+
+    fn u(&mut self, v: u64) {
+        let b = self.b();
+        uleb(&mut b.code, v);
+    }
+
+    fn s(&mut self, v: i64) {
+        let b = self.b();
+        sleb(&mut b.code, v);
+    }
+
+    fn new_block(&mut self) {
+        self.blks.push(Blk {
+            code: Vec::new(),
+            relocs: Vec::new(),
+            fixes: Vec::new(),
+        });
+    }
+
+    fn lget(&mut self, l: u32) {
+        self.op(0x20);
+        self.u(l as u64);
+    }
+
+    fn lset(&mut self, l: u32) {
+        self.op(0x21);
+        self.u(l as u64);
+    }
+
+    // The local caching global g (SP, FP, G), or none.
+    fn cached(g: u32) -> i64 {
+        if g == G_SP {
+            L_SP as i64
+        } else if g == G_FP {
+            L_FP as i64
+        } else if g == G_G {
+            L_G as i64
+        } else {
+            -1
+        }
+    }
+
+    fn gget(&mut self, g: u32) {
+        let l = Wasm::cached(g);
+        if l >= 0 {
+            self.lget(l as u32);
+            return;
+        }
+        self.op(0x23);
+        self.u(g as u64);
+    }
+
+    fn gset(&mut self, g: u32) {
+        let l = Wasm::cached(g);
+        if l >= 0 {
+            self.op(0x22); // local.tee
+            self.u(l as u64);
+        }
+        self.op(0x24);
+        self.u(g as u64);
+    }
+
+    // The cached globals read again (after a call: it may have moved the
+    // stack, or switched).
+    fn reload(&mut self) {
+        let gs = [G_SP, G_FP, G_G];
+        for g in gs.iter() {
+            self.op(0x23);
+            self.u(*g as u64);
+            self.lset(Wasm::cached(*g) as u32);
+        }
+    }
+
+    // Pushes register x.
+    fn get(&mut self, x: lm::Reg) {
+        let g = global_of(x);
+        if g >= 0 {
+            self.gget(g as u32);
+        } else {
+            self.lget(L_REG0 + x as u32);
+        }
+    }
+
+    // Pops into register x.
+    fn set(&mut self, x: lm::Reg) {
+        let g = global_of(x);
+        if g >= 0 {
+            self.gset(g as u32);
+        } else {
+            self.lset(L_REG0 + x as u32);
+        }
+    }
+
+    // Pushes floating point register x as an f64 (else an f32).
+    fn fget(&mut self, x: lm::Reg, f64: bool) {
+        self.get(x);
+        if f64 {
+            self.op(0xbf); // f64.reinterpret_i64
+        } else {
+            self.op(0xa7);
+            self.op(0xbe); // f32.reinterpret_i32
+        }
+    }
+
+    // Pops an f64 (else an f32) into floating point register x: its bits.
+    fn fset(&mut self, x: lm::Reg, f64: bool) {
+        if f64 {
+            self.op(0xbd); // i64.reinterpret_f64
+        } else {
+            self.op(0xbc); // i32.reinterpret_f32
+            self.op(0xad);
+        }
+        self.set(x);
+    }
+
+    fn i64c(&mut self, v: i64) {
+        self.op(0x42);
+        self.s(v);
+    }
+
+    fn i32c(&mut self, v: i64) {
+        self.op(0x41);
+        self.s(v);
+    }
+
+    // Pushes the i32 address of x + off for a memory access, the offset
+    // given to the access (non-negative ones in its immediate).
+    fn addr(&mut self, x: lm::Reg, off: i64) -> u64 {
+        self.get(x);
+        self.wrap_off(off)
+    }
+
+    // The same for the value on the stack.
+    fn wrap_off(&mut self, off: i64) -> u64 {
+        if off >= 0 && off < 0x40000000 {
+            self.op(0xa7); // i32.wrap_i64
+            return off as u64;
+        }
+        self.i64c(off);
+        self.op(0x7c);
+        self.op(0xa7);
+        0
+    }
+
+    fn laddr(&mut self, l: u32, off: i64) -> u64 {
+        self.lget(l);
+        self.wrap_off(off)
+    }
+
+    fn gaddr(&mut self, g: u32, off: i64) -> u64 {
+        self.gget(g);
+        self.wrap_off(off)
+    }
+
+    // A memory access with its offset (alignment hint 0).
+    fn mem(&mut self, opcode: u8, off: u64) {
+        self.op(opcode);
+        self.u(0);
+        self.u(off);
+    }
+
+    fn load_op(size: i64) -> u8 {
+        match size {
+            1 => 0x31,
+            2 => 0x33,
+            4 => 0x35,
+            _ => 0x29,
+        }
+    }
+
+    fn store_op(size: i64) -> u8 {
+        match size {
+            1 => 0x3c,
+            2 => 0x3d,
+            4 => 0x3e,
+            _ => 0x37,
+        }
+    }
+
+    // [g + off] for global g.
+    fn gload(&mut self, g: u32, off: i64) {
+        let o = self.gaddr(g, off);
+        self.mem(0x29, o);
+    }
+
+    fn gstore_g(&mut self, g: u32, off: i64, v: u32) {
+        let o = self.gaddr(g, off);
+        self.gget(v);
+        self.mem(0x37, o);
+    }
+
+    fn gadd(&mut self, g: u32, v: i64) {
+        self.gget(g);
+        self.i64c(v);
+        self.op(0x7c);
+        self.gset(g);
+    }
+
+    // A padded field fixed up at finish.
+    fn fix(&mut self, kind: u8, v: u64) {
+        let b = self.b();
+        let at = b.code.len();
+        b.fixes.push((at, kind, v));
+        for _ in 0..5 {
+            b.code.push(0x80);
+        }
+        b.code[at + 4] = 0;
+    }
+
+    // Branches to label l (extra: the ifs around the branch): forward to
+    // its block's code directly, else through the loop's dispatch.
+    fn jump_to(&mut self, l: LLabel, extra: u64) {
+        self.op(0x41); // i32.const block
+        self.fix(FIX_BLOCK, l as u64);
+        self.lset(L_PCB);
+        self.op(0x0c);
+        self.fix(FIX_JUMP, (l as u64) << 8 | extra);
+    }
+
+    // If the i32 on the stack is not 0, to l.
+    fn jump_if(&mut self, l: LLabel) {
+        self.op(0x04);
+        self.op(0x40);
+        self.jump_to(l, 1);
+        self.op(0x0b);
+    }
+
+    // A relocation of kind against sym at the current offset; n bytes of
+    // field (its implicit addend v) follow.
+    fn reloc(&mut self, kind: obj::RelocKind, sym: &String, n: usize, addend: i64) {
+        let b = self.b();
+        let at = b.code.len();
+        b.relocs.push(Reloc {
+            sec: obj::TEXT,
+            off: at as u32,
+            kind,
+            sym: sym.clone(),
+        });
+        for _ in 0..n {
+            b.code.push(0);
+        }
+        put_sleb_n(&mut b.code, at, addend, n);
+    }
+
+    // Pushes the condition c of the last compare (an i32).
+    fn cond(&mut self, c: lm::Cond) {
+        self.lget(L_FA);
+        self.lget(L_FB);
+        self.op(match c {
+            lm::EQ => 0x51,
+            lm::NE => 0x52,
+            lm::LT => 0x53,
+            lm::LE => 0x57,
+            lm::GT => 0x55,
+            lm::GE => 0x59,
+            lm::LTU => 0x54,
+            lm::LEU => 0x58,
+            lm::GTU => 0x56,
+            _ => 0x5a, // GEU
+        });
+    }
+
+    // G_RA = this function's PC at the block after the call (the next).
+    fn pass_ra(&mut self) {
+        self.op(0x42);
+        let next = self.blks.len() as i64;
+        self.reloc(obj::WASM_SELFPC, &"_fero_self".to_string(), 10, next);
+        self.gset(G_RA);
+    }
+
+    // After a call: unwinds if it did; the next block is where the caller
+    // goes on (its PC was passed).
+    fn after_call(&mut self) {
+        self.op(0x04);
+        self.op(0x40);
+        self.i32c(1);
+        self.op(0x0f); // return 1
+        self.op(0x0b);
+        let next = self.blks.len() as u64;
+        self.calls.push(next << 32 | (self.tag + 1) as u64);
+        self.new_block();
+        self.reload();
+    }
+
+    // Calls sym (a fero function, or a block of one: a .r entry).
+    fn call_sym(&mut self, sym: &String) {
+        self.pass_ra();
+        self.op(0x41); // i32.const the entry block
+        self.reloc(obj::WASM_CALL, sym, 5, 0);
+        self.op(0x10); // call the function
+        let c = &mut self.b().code;
+        let at = c.len();
+        for _ in 0..5 {
+            c.push(0x80);
+        }
+        c[at + 4] = 0;
+        self.after_call();
+    }
+
+    // Returns 0 to the caller (or to the run loop: then on at G_RA_OUT).
+    fn return0(&mut self) {
+        self.i32c(0);
+        self.op(0x0f);
+    }
+
+    fn return1(&mut self) {
+        self.i32c(1);
+        self.op(0x0f);
+    }
+
+    // The frame: [SP - 16] = FP, [SP - 8] = G_RA; FP = SP - 16.
+    fn push_record(&mut self) {
+        self.gadd(G_SP, -16);
+        self.gstore_g(G_SP, 0, G_FP);
+        self.gstore_g(G_SP, 8, G_RA);
+    }
+
+    // FP = [SP], G_RA_OUT = [SP + 8], SP += 16.
+    fn pop_record(&mut self) {
+        self.gload(G_SP, 8);
+        self.gset(G_RA_OUT);
+        self.gload(G_SP, 0);
+        self.gset(G_FP);
+        self.gadd(G_SP, 16);
+    }
+}
+
+impl Machine for Wasm {
+    fn info(&self) -> lm::TargetInfo {
+        // Locals only: A1-A7 and S0-S8, which calls clobber too (CTX, RET
+        // and LOC are globals, slow).
+        let mut caller = lm::reg_range(lm::A1, lm::NUM_A);
+        caller.append(&mut lm::reg_range(lm::S0, lm::NUM_SAVED));
+        lm::TargetInfo {
+            arch: "wasm32".to_string(),
+            wasm: true,
+            code_unit: 1,
+            func_align: 1,
+            arg_regs: Vec::new(),
+            ret_regs: 0,
+            entry_sp: -16,
+            alloc_caller: caller,
+            num_saved: 0,
+            num_fregs: lm::NUM_FA_ARM64,
+            reuse_first: true,
+            const_sets_flags: false,
+            ops_keep_flags: true,
+            ovf_imm: false,
+            ovf32: false,
+            c_int_regs: 8,
+            c_float_regs: 8,
+            c_shared_regs: false,
+            simd_width: 0,
+        }
+    }
+
+    fn begin(&mut self) {
+        self.blks = Vec::new();
+        self.new_block();
+        self.labels = Vec::new();
+        self.calls = Vec::new();
+        self.entries = Vec::new();
+        self.tag = 0;
+        self.err = String::new();
+    }
+
+    fn finish(&mut self) -> Code {
+        if self.err.len() > 0 {
+            return failed(self.err.clone());
+        }
+        let k = self.blks.len();
+        // The jumps: (block, target block).
+        let mut jumps: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < k {
+            for f in self.blks[i].fixes.iter() {
+                let (_, kind, v) = *f;
+                let l = if kind == FIX_JUMP { v >> 8 } else { v };
+                let t = self.labels[l as usize];
+                if t < 0 {
+                    return failed("wasm: a label is not bound".to_string());
+                }
+                if kind == FIX_JUMP {
+                    jumps.push((i, t as usize));
+                }
+            }
+            i += 1;
+        }
+        let sh = self.shape(&jumps);
+        let mut body: Vec<u8> = Vec::new();
+        // Locals 1.. by runs of one type (0 is the parameter).
+        let mut runs: Vec<(u32, u8)> = Vec::new();
+        for l in 1u32..NUM_LOCALS {
+            let t = local_type(l);
+            let n = runs.len();
+            if n > 0 && runs[n - 1].1 == t {
+                runs[n - 1] = (runs[n - 1].0 + 1, t);
+            } else {
+                runs.push((1, t));
+            }
+        }
+        uleb(&mut body, runs.len() as u64);
+        for (n, t) in runs.iter() {
+            uleb(&mut body, *n as u64);
+            body.push(*t);
+        }
+        // local.get 0; local.set 1; the cached globals; loop; block per
+        // segment; local.get 1; br_table to the segment of each block.
+        body.push(0x20);
+        body.push(0);
+        body.push(0x21);
+        body.push(1);
+        let gs = [G_SP, G_FP, G_G];
+        for g in gs.iter() {
+            body.push(0x23);
+            uleb(&mut body, *g as u64);
+            body.push(0x21);
+            uleb(&mut body, Wasm::cached(*g) as u64);
+        }
+        body.push(0x03);
+        body.push(0x40);
+        i = 0;
+        while i < sh.nseg {
+            body.push(0x02);
+            body.push(0x40);
+            i += 1;
+        }
+        body.push(0x20);
+        body.push(1);
+        body.push(0x0e);
+        uleb(&mut body, k as u64);
+        i = 0;
+        while i < k {
+            uleb(
+                &mut body,
+                if sh.start[i] == i {
+                    sh.seg[i] as u64
+                } else {
+                    0
+                },
+            );
+            i += 1;
+        }
+        uleb(&mut body, 0);
+        // The segments: each block's code within the wasm blocks and loops
+        // open there (stack: target << 1 for a block, header << 1 | 1 for a
+        // loop).
+        let mut starts: Vec<usize> = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
+        i = 0;
+        while i < k {
+            if sh.start[i] == i {
+                if stack.len() > 0 {
+                    return failed("wasm: a segment's structure is open".to_string());
+                }
+                body.push(0x0b);
+                // Blocks for jumps to the segment's top level, the last
+                // target's outermost.
+                let mut e = i + 1;
+                while e < k && sh.start[e] != e {
+                    e += 1;
+                }
+                let mut t = e - 1;
+                while t > i {
+                    if sh.fwd[t] && sh.owner[t] < 0 {
+                        body.push(0x02);
+                        body.push(0x40);
+                        stack.push(t << 1);
+                    }
+                    t -= 1;
+                }
+            } else if sh.fwd[i] {
+                let n = stack.len();
+                if n == 0 || stack[n - 1] != i << 1 {
+                    return failed("wasm: a jump's block is not innermost".to_string());
+                }
+                body.push(0x0b);
+                stack.pop();
+            }
+            if sh.lend[i] >= 0 {
+                body.push(0x03);
+                body.push(0x40);
+                stack.push(i << 1 | 1);
+                let mut t = sh.lend[i] as usize;
+                while t > i {
+                    if sh.fwd[t] && sh.owner[t] == i as i64 {
+                        body.push(0x02);
+                        body.push(0x40);
+                        stack.push(t << 1);
+                    }
+                    t -= 1;
+                }
+            }
+            let b = &mut self.blks[i];
+            for f in b.fixes.iter() {
+                let (at, kind, v) = *f;
+                if kind == FIX_BLOCK {
+                    put_sleb_n(&mut b.code, at, self.labels[v as usize], 5);
+                    continue;
+                }
+                let t = self.labels[(v >> 8) as usize] as usize;
+                let x = v & 255;
+                let n = stack.len();
+                let d = if sh.start[t] == sh.start[i] {
+                    let want = if t > i { t << 1 } else { t << 1 | 1 };
+                    let mut j = n;
+                    while j > 0 && stack[j - 1] != want {
+                        j -= 1;
+                    }
+                    if j == 0 {
+                        return failed("wasm: a jump's target is not open".to_string());
+                    }
+                    n - j
+                } else if t > i {
+                    n + sh.seg[t] - sh.seg[i] - 1
+                } else {
+                    n + sh.nseg - 1 - sh.seg[i]
+                };
+                put_uleb_n(&mut b.code, at, d as u64 + x, 5);
+            }
+            starts.push(body.len());
+            body.extend_from_slice(b.code.as_slice());
+            // Loops whose last block this is.
+            while stack.len() > 0 {
+                let top = stack[stack.len() - 1];
+                if top & 1 == 0 || sh.lend[top >> 1] != i as i64 {
+                    break;
+                }
+                body.push(0x0b);
+                stack.pop();
+            }
+            i += 1;
+        }
+        if stack.len() > 0 {
+            return failed("wasm: a segment's structure is open".to_string());
+        }
+        body.push(0x0b); // the loop
+        body.push(0x00); // unreachable
+        body.push(0x0b); // the function
+        let mut code: Vec<u8> = Vec::new();
+        uleb(&mut code, body.len() as u64);
+        let pre = code.len();
+        code.extend_from_slice(body.as_slice());
+        let mut relocs: Vec<Reloc> = Vec::new();
+        i = 0;
+        while i < k {
+            for r in self.blks[i].relocs.iter() {
+                relocs.push(Reloc {
+                    sec: r.sec,
+                    off: (pre + starts[i]) as u32 + r.off,
+                    kind: r.kind,
+                    sym: r.sym.clone(),
+                });
+            }
+            i += 1;
+        }
+        let calls = std::mem::replace(&mut self.calls, Vec::new());
+        Code {
+            code,
+            relocs,
+            calls,
+            err: String::new(),
+            frame: -1,
+        }
+    }
+
+    // The current block's number (a PC within the function).
+    fn offset(&self) -> usize {
+        self.blks.len() - 1
+    }
+
+    fn entry_point(&mut self) -> usize {
+        if self.b().code.len() > 0 {
+            self.new_block();
+        }
+        let n = self.blks.len() - 1;
+        self.entries.push(n);
+        n
+    }
+
+    fn set_tag(&mut self, tag: i64) {
+        self.tag = tag;
+    }
+
+    fn new_label(&mut self) -> LLabel {
+        self.labels.push(-1);
+        self.labels.len() - 1
+    }
+
+    fn bind(&mut self, l: LLabel) {
+        if self.b().code.len() > 0 {
+            self.new_block();
+        }
+        self.labels[l] = (self.blks.len() - 1) as i64;
+    }
+
+    fn prologue(&mut self, frame: i64) {
+        self.push_record();
+        self.gget(G_SP);
+        self.gset(G_FP);
+        self.gadd(G_SP, -frame);
+        // Too deep: on from the next block, from the run loop.
+        self.gadd(G_DEPTH, 1);
+        self.gget(G_DEPTH);
+        self.i64c(MAX_DEPTH);
+        self.op(0x55);
+        self.op(0x04);
+        self.op(0x40);
+        self.i64c(0);
+        self.gset(G_DEPTH);
+        self.op(0x42);
+        let next = self.blks.len() as i64;
+        self.reloc(obj::WASM_SELFPC, &"_fero_self".to_string(), 10, next);
+        self.gset(G_TARGET);
+        self.i64c(0);
+        self.gset(G_REASON);
+        self.return1();
+        self.op(0x0b);
+        self.new_block();
+        self.entries.push(self.blks.len() - 1);
+    }
+
+    fn ret(&mut self) {
+        self.gget(G_FP);
+        self.gset(G_SP);
+        self.pop_record();
+        self.gadd(G_DEPTH, -1);
+        self.return0();
+    }
+
+    fn entry_prologue(&mut self, frame: i64) {
+        self.prologue(frame);
+    }
+
+    fn entry_return0(&mut self) {
+        self.ret();
+    }
+
+    fn entry_args(&mut self) {
+        self.load_sym(lm::V1, &"_fero_argc".to_string());
+        self.store(8, lm::V1, lm::SP, 0);
+        self.load_sym(lm::V1, &"_fero_argv".to_string());
+        self.store(8, lm::V1, lm::SP, 8);
+    }
+
+    fn mov_imm(&mut self, x: lm::Reg, v: i64) {
+        self.i64c(v);
+        self.set(x);
+    }
+
+    fn mov(&mut self, dst: lm::Reg, src: lm::Reg) {
+        self.get(src);
+        self.set(dst);
+    }
+
+    fn load(&mut self, size: i64, dst: lm::Reg, base: lm::Reg, off: i64) {
+        let o = self.addr(base, off);
+        self.mem(Wasm::load_op(size), o);
+        self.set(dst);
+    }
+
+    fn store(&mut self, size: i64, src: lm::Reg, base: lm::Reg, off: i64) {
+        let o = self.addr(base, off);
+        self.get(src);
+        self.mem(Wasm::store_op(size), o);
+    }
+
+    fn store_zero(&mut self, size: i64, base: lm::Reg, off: i64) {
+        let o = self.addr(base, off);
+        self.i64c(0);
+        self.mem(Wasm::store_op(size), o);
+    }
+
+    fn addr_of(&mut self, dst: lm::Reg, base: lm::Reg, off: i64) {
+        self.get(base);
+        if off != 0 {
+            self.i64c(off);
+            self.op(0x7c);
+        }
+        self.set(dst);
+    }
+
+    fn add_imm(&mut self, x: lm::Reg, v: i64) {
+        self.addr_of(x, x, v);
+    }
+
+    fn adr_sym(&mut self, dst: lm::Reg, sym: &String) {
+        self.op(0x42);
+        self.reloc(obj::WASM_ADDR, sym, 10, 0);
+        self.set(dst);
+    }
+
+    fn mark(&mut self, kind: obj::RelocKind, sym: &String) {
+        self.reloc(kind, sym, 0, 0);
+    }
+
+    fn load_sym(&mut self, dst: lm::Reg, sym: &String) {
+        self.adr_sym(dst, sym);
+        self.load(8, dst, dst, 0);
+    }
+
+    fn sign_ext(&mut self, dst: lm::Reg, src: lm::Reg, size: i64) {
+        self.get(src);
+        match size {
+            1 => self.op(0xc2),
+            2 => self.op(0xc3),
+            4 => self.op(0xc4),
+            _ => {}
+        }
+        self.set(dst);
+    }
+
+    fn zero_ext(&mut self, dst: lm::Reg, src: lm::Reg, size: i64) {
+        self.get(src);
+        if size < 8 {
+            self.i64c((1i64 << (8 * size) as u32) - 1);
+            self.op(0x83);
+        }
+        self.set(dst);
+    }
+
+    fn arith(&mut self, op: lm::Op, dst: lm::Reg, a: lm::Reg, b: lm::Reg) {
+        if op == lm::MULHI_U {
+            self.mulhi(dst, a, b);
+            return;
+        }
+        self.get(a);
+        self.get(b);
+        self.op(match op {
+            lm::ADD => 0x7c,
+            lm::SUB => 0x7d,
+            lm::MUL => 0x7e,
+            lm::AND => 0x83,
+            lm::OR => 0x84,
+            lm::XOR => 0x85,
+            lm::SHL => 0x86,
+            lm::SHR_U => 0x88,
+            lm::SHR_S => 0x87,
+            lm::DIV_S => 0x7f,
+            lm::DIV_U => 0x80,
+            lm::REM_S => 0x81,
+            _ => 0x82, // REM_U
+        });
+        self.set(dst);
+    }
+
+    fn arith_ovf(
+        &mut self,
+        op: lm::Op,
+        signed: bool,
+        dst: lm::Reg,
+        a: lm::Reg,
+        b: lm::Reg,
+        ovf: LLabel,
+    ) {
+        // The result in T0, the overflow (an i32) from a, b and it.
+        self.get(a);
+        self.get(b);
+        self.op(match op {
+            lm::ADD => 0x7c,
+            lm::SUB => 0x7d,
+            _ => 0x7e,
+        });
+        self.lset(L_T0);
+        if op == lm::ADD {
+            if signed {
+                // ((a ^ r) & (b ^ r)) < 0
+                self.get(a);
+                self.lget(L_T0);
+                self.op(0x85);
+                self.get(b);
+                self.lget(L_T0);
+                self.op(0x85);
+                self.op(0x83);
+                self.i64c(0);
+                self.op(0x53);
+            } else {
+                self.lget(L_T0);
+                self.get(a);
+                self.op(0x54);
+            }
+        } else if op == lm::SUB {
+            if signed {
+                // ((a ^ b) & (a ^ r)) < 0
+                self.get(a);
+                self.get(b);
+                self.op(0x85);
+                self.get(a);
+                self.lget(L_T0);
+                self.op(0x85);
+                self.op(0x83);
+                self.i64c(0);
+                self.op(0x53);
+            } else {
+                self.get(a);
+                self.get(b);
+                self.op(0x54);
+            }
+        } else {
+            // Both 32-bit (signed: in [-2^31, 2^31)): no overflow; else
+            // a != 0 && r / a != b (signed: a == -1 overflows only for MIN,
+            // whose division by -1 would trap).
+            let bias = if signed { 0x80000000i64 } else { 0 };
+            self.get(a);
+            if signed {
+                self.i64c(bias);
+                self.op(0x7c);
+            }
+            self.get(b);
+            if signed {
+                self.i64c(bias);
+                self.op(0x7c);
+            }
+            self.op(0x84);
+            self.i64c(32);
+            self.op(0x88);
+            self.op(0x50);
+            self.op(0x04);
+            self.op(I32);
+            self.i32c(0);
+            self.op(0x05);
+            self.get(a);
+            self.op(0x50);
+            self.op(0x04);
+            self.op(I32);
+            self.i32c(0);
+            self.op(0x05);
+            if signed {
+                self.get(a);
+                self.i64c(-1);
+                self.op(0x51);
+                self.op(0x04);
+                self.op(I32);
+                self.get(b);
+                self.i64c(i64::MIN);
+                self.op(0x51);
+                self.op(0x05);
+                self.lget(L_T0);
+                self.get(a);
+                self.op(0x7f);
+                self.get(b);
+                self.op(0x52);
+                self.op(0x0b);
+            } else {
+                self.lget(L_T0);
+                self.get(a);
+                self.op(0x80);
+                self.get(b);
+                self.op(0x52);
+            }
+            self.op(0x0b);
+            self.op(0x0b); // (the 32-bit test's)
+        }
+        self.op(0x04);
+        self.op(0x40);
+        self.jump_to(ovf, 1);
+        self.op(0x0b);
+        self.lget(L_T0);
+        self.set(dst);
+    }
+
+    fn mul_add(&mut self, dst: lm::Reg, a: lm::Reg, b: lm::Reg, c: lm::Reg) {
+        self.get(c);
+        self.get(a);
+        self.get(b);
+        self.op(0x7e);
+        self.op(0x7c);
+        self.set(dst);
+    }
+
+    // (The bits.)
+    fn fload(&mut self, size: i64, f: lm::Reg, base: lm::Reg, off: i64) {
+        let o = self.addr(base, off);
+        self.mem(if size == 4 { 0x35 } else { 0x29 }, o);
+        self.set(f);
+    }
+
+    fn fstore(&mut self, size: i64, f: lm::Reg, base: lm::Reg, off: i64) {
+        let o = self.addr(base, off);
+        self.get(f);
+        self.mem(if size == 4 { 0x3e } else { 0x37 }, o);
+    }
+
+    fn fmov(&mut self, dst: lm::Reg, src: lm::Reg) {
+        self.get(src);
+        self.set(dst);
+    }
+
+    fn shift_imm(&mut self, op: lm::Op, dst: lm::Reg, src: lm::Reg, n: i64) {
+        self.get(src);
+        self.i64c(n);
+        self.op(match op {
+            lm::SHL => 0x86,
+            lm::SHR_U => 0x88,
+            _ => 0x87,
+        });
+        self.set(dst);
+    }
+
+    fn rotl_imm(&mut self, dst: lm::Reg, src: lm::Reg, n: i64) {
+        self.get(src);
+        self.i64c(n & 63);
+        self.op(0x89); // i64.rotl
+        self.set(dst);
+    }
+
+    fn ctz64(&mut self, dst: lm::Reg, src: lm::Reg) {
+        self.get(src);
+        self.op(0x7a); // i64.ctz
+        self.set(dst);
+    }
+
+    fn clz64(&mut self, dst: lm::Reg, src: lm::Reg) {
+        self.get(src);
+        self.op(0x79); // i64.clz
+        self.set(dst);
+    }
+
+    fn add_scaled(&mut self, dst: lm::Reg, base: lm::Reg, index: lm::Reg, shift: i64) {
+        self.get(base);
+        self.get(index);
+        if shift > 0 {
+            self.i64c(shift);
+            self.op(0x86);
+        }
+        self.op(0x7c);
+        self.set(dst);
+    }
+
+    fn neg(&mut self, dst: lm::Reg, src: lm::Reg) {
+        self.i64c(0);
+        self.get(src);
+        self.op(0x7d);
+        self.set(dst);
+    }
+
+    fn not(&mut self, dst: lm::Reg, src: lm::Reg) {
+        self.get(src);
+        self.i64c(-1);
+        self.op(0x85);
+        self.set(dst);
+    }
+
+    fn cmp(&mut self, a: lm::Reg, b: lm::Reg) {
+        self.get(a);
+        self.lset(L_FA);
+        self.get(b);
+        self.lset(L_FB);
+    }
+
+    fn cmp_imm(&mut self, a: lm::Reg, v: i64) {
+        self.get(a);
+        self.lset(L_FA);
+        self.i64c(v);
+        self.lset(L_FB);
+    }
+
+    fn set_cond(&mut self, dst: lm::Reg, c: lm::Cond) {
+        self.cond(c);
+        self.op(0xad); // i64.extend_i32_u
+        self.set(dst);
+    }
+
+    fn carry_in(&mut self, c: lm::Reg, sub: bool) {
+        let _ = sub;
+        self.get(c);
+        self.lset(L_CARRY);
+    }
+
+    fn add_carry(&mut self, dst: lm::Reg, a: lm::Reg, b: lm::Reg, carried: bool, sub: bool) {
+        self.get(a);
+        self.get(b);
+        self.op(if sub { 0x7d } else { 0x7c });
+        self.lset(L_T0);
+        // T1: the carry (borrow) of a op b.
+        if sub {
+            self.get(a);
+            self.get(b);
+            self.op(0x54);
+        } else {
+            self.lget(L_T0);
+            self.get(a);
+            self.op(0x54);
+        }
+        self.op(0xad);
+        self.lset(L_T1);
+        if carried {
+            if sub {
+                // T0 < carry borrows again.
+                self.lget(L_T0);
+                self.lget(L_CARRY);
+                self.op(0x54);
+                self.op(0xad);
+                self.lget(L_T1);
+                self.op(0x84);
+                self.lset(L_T1);
+                self.lget(L_T0);
+                self.lget(L_CARRY);
+                self.op(0x7d);
+                self.lset(L_T0);
+            } else {
+                self.lget(L_T0);
+                self.lget(L_CARRY);
+                self.op(0x7c);
+                self.lset(L_T2);
+                self.lget(L_T2);
+                self.lget(L_T0);
+                self.op(0x54);
+                self.op(0xad);
+                self.lget(L_T1);
+                self.op(0x84);
+                self.lset(L_T1);
+                self.lget(L_T2);
+                self.lset(L_T0);
+            }
+        }
+        self.lget(L_T1);
+        self.lset(L_CARRY);
+        self.lget(L_T0);
+        self.set(dst);
+    }
+
+    fn carry_out(&mut self, dst: lm::Reg, sub: bool) {
+        let _ = sub;
+        self.lget(L_CARRY);
+        self.set(dst);
+    }
+
+    fn branch_if(&mut self, c: lm::Cond, l: LLabel) {
+        self.cond(c);
+        self.jump_if(l);
+    }
+
+    fn select_reg(&mut self, dst: lm::Reg, a: lm::Reg, b: lm::Reg, c: lm::Cond) {
+        self.get(a);
+        self.get(b);
+        self.cond(c);
+        self.op(0x1b);
+        self.set(dst);
+    }
+
+    fn jump(&mut self, l: LLabel) {
+        self.jump_to(l, 0);
+    }
+
+    fn branch_zero(&mut self, x: lm::Reg, l: LLabel) {
+        self.get(x);
+        self.op(0x50);
+        self.jump_if(l);
+    }
+
+    fn branch_non_zero(&mut self, x: lm::Reg, l: LLabel) {
+        self.get(x);
+        self.i64c(0);
+        self.op(0x52);
+        self.jump_if(l);
+    }
+
+    // Bits between the registers (an f32's: the low 32).
+    fn fmov_to(&mut self, f: lm::Reg, x: lm::Reg, f64: bool) {
+        self.get(x);
+        if !f64 {
+            self.i64c(0xffffffff);
+            self.op(0x83);
+        }
+        self.set(f);
+    }
+
+    fn fmov_from(&mut self, x: lm::Reg, f: lm::Reg, f64: bool) {
+        self.get(f);
+        if !f64 {
+            self.i64c(0xffffffff);
+            self.op(0x83);
+        }
+        self.set(x);
+    }
+
+    fn farith(&mut self, op: lm::Op, dst: lm::Reg, a: lm::Reg, b: lm::Reg, f64: bool) {
+        self.fget(a, f64);
+        self.fget(b, f64);
+        if f64 {
+            self.op(match op {
+                lm::ADD => 0xa0,
+                lm::SUB => 0xa1,
+                lm::MUL => 0xa2,
+                _ => 0xa3,
+            });
+        } else {
+            self.op(match op {
+                lm::ADD => 0x92,
+                lm::SUB => 0x93,
+                lm::MUL => 0x94,
+                _ => 0x95,
+            });
+        }
+        self.fset(dst, f64);
+    }
+
+    fn fneg(&mut self, dst: lm::Reg, src: lm::Reg, f64: bool) {
+        self.fget(src, f64);
+        self.op(if f64 { 0x9a } else { 0x8c });
+        self.fset(dst, f64);
+    }
+
+    fn fsqrt(&mut self, dst: lm::Reg, src: lm::Reg, f64: bool) {
+        self.fget(src, f64);
+        self.op(if f64 { 0x9f } else { 0x91 });
+        self.fset(dst, f64);
+    }
+
+    fn fcompare(&mut self, dst: lm::Reg, c: lm::Cond, a: lm::Reg, b: lm::Reg, f64: bool) {
+        self.fget(a, f64);
+        self.fget(b, f64);
+        let k: u8 = match c {
+            lm::EQ => 0,
+            lm::NE => 1,
+            lm::LT => 2,
+            lm::GT => 3,
+            lm::LE => 4,
+            _ => 5,
+        };
+        self.op(if f64 { 0x61 + k } else { 0x5b + k });
+        self.op(0xad);
+        self.set(dst);
+    }
+
+    fn int_to_float(&mut self, f: lm::Reg, x: lm::Reg, signed: bool, f64: bool) {
+        self.get(x);
+        if f64 {
+            self.op(if signed { 0xb9 } else { 0xba });
+        } else {
+            self.op(if signed { 0xb4 } else { 0xb5 });
+        }
+        self.fset(f, f64);
+    }
+
+    fn float_to_int(&mut self, x: lm::Reg, f: lm::Reg, signed: bool, f64: bool) {
+        self.fget(f, f64);
+        self.op(0xfc);
+        // i64.trunc_sat_f64_s/u, _f32_s/u
+        let k = if f64 {
+            if signed { 6 } else { 7 }
+        } else if signed {
+            4
+        } else {
+            5
+        };
+        self.u(k);
+        self.set(x);
+    }
+
+    fn float_conv(&mut self, dst: lm::Reg, src: lm::Reg, to_f64: bool) {
+        self.fget(src, !to_f64);
+        self.op(if to_f64 { 0xbb } else { 0xb6 });
+        self.fset(dst, to_f64);
+    }
+
+    fn call(&mut self, sym: &String) {
+        self.call_sym(sym);
+    }
+    fn jump_sym(&mut self, sym: &String) {
+        self.op(0x41); // i32.const the entry block
+        self.reloc(obj::WASM_CALL, sym, 5, 0);
+        self.op(0x10); // call the target function
+        let c = &mut self.b().code;
+        let at = c.len();
+        for _ in 0..5 {
+            c.push(0x80);
+        }
+        c[at + 4] = 0;
+        self.op(0x0f); // return its status directly
+    }
+
+    fn call_reg(&mut self, x: lm::Reg) {
+        self.pass_ra();
+        self.get(x);
+        self.i64c(0xffff);
+        self.op(0x83);
+        self.op(0xa7);
+        self.get(x);
+        self.i64c(16);
+        self.op(0x88);
+        self.op(0xa7);
+        self.op(0x11); // call_indirect (type 0, table 0)
+        self.u(0);
+        self.u(0);
+        self.after_call();
+    }
+
+    fn call_c(
+        &mut self,
+        sym: &str,
+        fn_reg: lm::Reg,
+        args: &Vec<CArg>,
+        float_ret: bool,
+        f64: bool,
+        ret: i64,
+    ) {
+        let _ = fn_reg;
+        if sym.starts_with("_fero_") {
+            // A runtime routine of this backend: its arguments at SP, its
+            // result in G_RV.
+            self.call_sym(&sym.to_string());
+            self.gget(G_RV);
+            self.set(lm::V1);
+            return;
+        }
+        if sym.len() == 0 {
+            self.err = "wasm: calls of C function pointers are not supported".to_string();
+            return;
+        }
+        // An import: its signature after # in the symbol (link::wasm makes
+        // the type): i/I/f/F per parameter, then : and the result's.
+        let mut sig = String::new();
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            let o = self.gaddr(G_SP, 8 * i as i64);
+            if a.float {
+                if a.f64 {
+                    self.mem(0x2b, o);
+                    sig.push('F');
+                } else {
+                    self.mem(0x2a, o);
+                    sig.push('f');
+                }
+            } else if a.size == 8 {
+                self.mem(0x29, o);
+                sig.push('I');
+            } else {
+                self.mem(0x28, o); // i32.load
+                sig.push('i');
+            }
+            i += 1;
+        }
+        sig.push(':');
+        if float_ret {
+            sig.push(if f64 { 'F' } else { 'f' });
+        } else if ret == 8 {
+            sig.push('I');
+        } else if ret > 0 {
+            sig.push('i');
+        }
+        self.op(0x10);
+        let name = format!("{}#{}", sym, sig);
+        self.reloc(obj::WASM_IMPORT, &name, 5, 0);
+        // (A padded unsigned field: its last byte without the continuation.)
+        let c = &mut self.b().code;
+        let n = c.len();
+        c[n - 1] = 0;
+        let mut j = n - 5;
+        while j < n - 1 {
+            c[j] = 0x80;
+            j += 1;
+        }
+        // (JS may have called fero back on this G: its stack may have
+        // moved.)
+        self.reload();
+        if float_ret {
+            if f64 {
+                self.op(0xbd);
+            } else {
+                self.op(0xbc);
+                self.op(0xad);
+            }
+            self.set(lm::V1);
+        } else if ret == 8 {
+            self.set(lm::V1);
+        } else if ret > 0 {
+            self.op(0xad);
+            self.set(lm::V1);
+        }
+    }
+
+    fn c_callback(&mut self, cb: &lm::CCallback) {
+        let _ = cb;
+        self.err = "wasm: extern \"C\" functions cannot be called from C on js-wasm32".to_string();
+    }
+
+    fn trap(&mut self) {
+        self.op(0x00);
+    }
+
+    fn copy_words(&mut self, dst: lm::Reg, src: lm::Reg, n: i64) {
+        self.get(dst);
+        self.op(0xa7);
+        self.get(src);
+        self.op(0xa7);
+        self.i32c(8 * n);
+        self.op(0xfc);
+        self.u(10);
+        self.op(0);
+        self.op(0);
+        self.add_imm(dst, 8 * n);
+        self.add_imm(src, 8 * n);
+    }
+
+    // Single-threaded: plain loads and stores.
+    fn atomic_cas(&mut self, size: i64, old: lm::Reg, new: lm::Reg, addr: lm::Reg) {
+        let o = self.addr(addr, 0);
+        self.mem(Wasm::load_op(size), o);
+        self.lset(L_T0);
+        self.lget(L_T0);
+        self.get(old);
+        self.op(0x51);
+        self.op(0x04);
+        self.op(0x40);
+        let o2 = self.addr(addr, 0);
+        self.get(new);
+        self.mem(Wasm::store_op(size), o2);
+        self.op(0x0b);
+        self.lget(L_T0);
+        self.set(old);
+    }
+
+    fn atomic_add(&mut self, size: i64, dst: lm::Reg, delta: lm::Reg, addr: lm::Reg) {
+        let o = self.addr(addr, 0);
+        self.mem(Wasm::load_op(size), o);
+        self.lset(L_T0);
+        let o2 = self.addr(addr, 0);
+        self.lget(L_T0);
+        self.get(delta);
+        self.op(0x7c);
+        self.mem(Wasm::store_op(size), o2);
+        self.lget(L_T0);
+        self.set(dst);
+    }
+
+    fn atomic_load(&mut self, size: i64, dst: lm::Reg, addr: lm::Reg) {
+        self.load(size, dst, addr, 0);
+    }
+
+    fn atomic_store(&mut self, size: i64, src: lm::Reg, addr: lm::Reg) {
+        self.store(size, src, addr, 0);
+    }
+
+    // (One thread: nothing to order.)
+    fn fence(&mut self) {}
+
+    fn memory_copy(&mut self, dst: lm::Reg, src: lm::Reg, n: lm::Reg) {
+        self.get(dst);
+        self.op(0xa7);
+        self.get(src);
+        self.op(0xa7);
+        self.get(n);
+        self.op(0xa7);
+        self.op(0xfc);
+        self.u(10);
+        self.op(0);
+        self.op(0);
+    }
+
+    fn memory_fill(&mut self, dst: lm::Reg, val: lm::Reg, n: lm::Reg) {
+        self.get(dst);
+        self.op(0xa7);
+        self.get(val);
+        self.op(0xa7);
+        self.get(n);
+        self.op(0xa7);
+        self.op(0xfc);
+        self.u(11);
+        self.op(0);
+    }
+}
+
+impl RtRoutines for Wasm {
+    // [SP] = buf: the G at 72, FP at 80, the return PC at 88, SP at 96
+    // (arm64's x28, x29, x30 and sp); returns 0.
+    fn set_jmp(&mut self) {
+        self.gload(G_SP, 0);
+        self.lset(L_T0);
+        let og = self.laddr(L_T0, 72);
+        self.gget(G_G);
+        self.mem(0x37, og);
+        let o = self.laddr(L_T0, 80);
+        self.gget(G_FP);
+        self.mem(0x37, o);
+        let o2 = self.laddr(L_T0, 88);
+        self.gget(G_RA);
+        self.mem(0x37, o2);
+        let o3 = self.laddr(L_T0, 96);
+        self.gget(G_SP);
+        self.mem(0x37, o3);
+        self.i64c(0);
+        self.gset(G_RV);
+        self.gget(G_RA);
+        self.gset(G_RA_OUT);
+        self.return0();
+    }
+
+    // [SP] = buf, [SP + 8] = the value set_jmp returns again.
+    fn long_jmp(&mut self) {
+        self.gload(G_SP, 0);
+        self.lset(L_T0);
+        self.gload(G_SP, 8);
+        self.gset(G_RV);
+        let o = self.laddr(L_T0, 80);
+        self.mem(0x29, o);
+        self.gset(G_FP);
+        let o2 = self.laddr(L_T0, 88);
+        self.mem(0x29, o2);
+        self.gset(G_TARGET);
+        let o3 = self.laddr(L_T0, 96);
+        self.mem(0x29, o3);
+        self.gset(G_SP);
+        let og = self.laddr(L_T0, 72);
+        self.mem(0x29, og);
+        self.gset(G_G);
+        self.i64c(0);
+        self.gset(G_REASON);
+        self.return1();
+    }
+
+    // [SP] = pc, [SP + 8] = fp, [SP + 16] = sp: unwinds to the run loop,
+    // which continues at pc with that frame and stack pointer.
+    fn unw_jump(&mut self) {
+        self.gload(G_SP, 0);
+        self.gset(G_TARGET);
+        self.gload(G_SP, 8);
+        self.gset(G_FP);
+        self.gload(G_SP, 16);
+        self.gset(G_SP);
+        self.i64c(0);
+        self.gset(G_REASON);
+        self.return1();
+    }
+
+    // _fero_idle([SP] = milliseconds): back to JS until resume().
+    fn idle(&mut self) {
+        self.gload(G_SP, 0);
+        self.gset(G_WAIT);
+        self.gget(G_SP);
+        self.gset(G_IDLE_SP);
+        self.gget(G_FP);
+        self.gset(G_IDLE_FP);
+        self.gget(G_RA);
+        self.gset(G_IDLE_PC);
+        self.i64c(1);
+        self.gset(G_REASON);
+        self.return1();
+    }
+}
+
+impl Wasm {
+    // The segments and their loops. A segment starts at the function's
+    // entry points (its start, where calls return, entry_point) and where
+    // a jump from another segment lands; a jump back within one makes a
+    // loop (to its target, from the last block jumping there). A jump into
+    // a loop other than to its header (from outside it, or into loops that
+    // overlap) makes its target start a segment too, until none does.
+    fn shape(&self, jumps: &Vec<(usize, usize)>) -> Shape {
+        let k = self.blks.len();
+        let mut head: Vec<bool> = Vec::new();
+        head.resize(k, false);
+        head[0] = true;
+        for e in self.entries.iter() {
+            head[*e] = true;
+        }
+        for c in self.calls.iter() {
+            head[(*c >> 32) as usize] = true;
+        }
+        let mut start: Vec<usize> = Vec::new();
+        start.resize(k, 0);
+        let mut lend: Vec<i64> = Vec::new();
+        lend.resize(k, -1);
+        let mut hdrs: Vec<usize> = Vec::new();
+        loop {
+            let mut i = 0;
+            while i < k {
+                start[i] = if head[i] { i } else { start[i - 1] };
+                lend[i] = -1;
+                i += 1;
+            }
+            for j in jumps.iter() {
+                let (s, t) = *j;
+                if start[s] == start[t] && t <= s && lend[t] < s as i64 {
+                    lend[t] = s as i64;
+                }
+            }
+            hdrs = Vec::new();
+            i = 0;
+            while i < k {
+                if lend[i] >= 0 {
+                    hdrs.push(i);
+                }
+                i += 1;
+            }
+            let mut changed = false;
+            for j in jumps.iter() {
+                let (s, t) = *j;
+                if head[t] {
+                    continue;
+                }
+                let mut bad = start[s] != start[t];
+                for h in hdrs.iter() {
+                    let e = lend[*h];
+                    if !bad && start[*h] == start[t] && *h < t && e >= t as i64 {
+                        bad = s < *h || s as i64 > e;
+                    }
+                }
+                if bad {
+                    head[t] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut seg: Vec<usize> = Vec::new();
+        let mut nseg = 0;
+        let mut i = 0;
+        while i < k {
+            if head[i] {
+                nseg += 1;
+            }
+            seg.push(nseg - 1);
+            i += 1;
+        }
+        let mut fwd: Vec<bool> = Vec::new();
+        fwd.resize(k, false);
+        for j in jumps.iter() {
+            let (s, t) = *j;
+            if start[s] == start[t] && t > s {
+                fwd[t] = true;
+            }
+        }
+        let mut owner: Vec<i64> = Vec::new();
+        owner.resize(k, -1);
+        i = 0;
+        while i < k {
+            if fwd[i] {
+                for h in hdrs.iter() {
+                    if start[*h] == start[i] && *h < i && lend[*h] >= i as i64 {
+                        owner[i] = *h as i64;
+                    }
+                }
+            }
+            i += 1;
+        }
+        Shape {
+            start,
+            seg,
+            nseg,
+            lend,
+            fwd,
+            owner,
+        }
+    }
+
+    // dst = the high 64 bits of the unsigned 128-bit a * b (from 32-bit
+    // halves).
+    fn mulhi(&mut self, dst: lm::Reg, a: lm::Reg, b: lm::Reg) {
+        // T0 = a_lo * b_lo, T1 = a_hi * b_lo + (T0 >> 32), T2 = a_lo * b_hi
+        // + (T1 & mask), hi = a_hi * b_hi + (T1 >> 32) + (T2 >> 32).
+        let m = 0xffffffffi64;
+        self.get(a);
+        self.i64c(m);
+        self.op(0x83);
+        self.get(b);
+        self.i64c(m);
+        self.op(0x83);
+        self.op(0x7e);
+        self.lset(L_T0);
+        self.get(a);
+        self.i64c(32);
+        self.op(0x88);
+        self.get(b);
+        self.i64c(m);
+        self.op(0x83);
+        self.op(0x7e);
+        self.lget(L_T0);
+        self.i64c(32);
+        self.op(0x88);
+        self.op(0x7c);
+        self.lset(L_T1);
+        self.get(a);
+        self.i64c(m);
+        self.op(0x83);
+        self.get(b);
+        self.i64c(32);
+        self.op(0x88);
+        self.op(0x7e);
+        self.lget(L_T1);
+        self.i64c(m);
+        self.op(0x83);
+        self.op(0x7c);
+        self.lset(L_T2);
+        self.get(a);
+        self.i64c(32);
+        self.op(0x88);
+        self.get(b);
+        self.i64c(32);
+        self.op(0x88);
+        self.op(0x7e);
+        self.lget(L_T1);
+        self.i64c(32);
+        self.op(0x88);
+        self.op(0x7c);
+        self.lget(L_T2);
+        self.i64c(32);
+        self.op(0x88);
+        self.op(0x7c);
+        self.set(dst);
+    }
+}

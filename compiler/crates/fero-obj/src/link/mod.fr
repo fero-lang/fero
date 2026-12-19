@@ -1,0 +1,335 @@
+//! fero's own linkers: macho (macOS), elf (Linux and Android), pe
+//! (Windows) and wasm (js-wasm32) turn the object model into an
+//! executable. What they share is here: little-endian byte helpers, the
+//! imports, each symbol's address once the format has placed the
+//! sections, the code's relocations (patched in place through enc's
+//! instruction fields), the data's pointers handed to the format (to
+//! rebase or bind, as dynamic or base relocations), the import stubs and
+//! the DWARF sections.
+
+pub mod elf;
+pub mod macho;
+pub mod pe;
+pub mod wasm;
+
+use std::collections::HashMap;
+
+pub use crate::bits::{put_cstr, put_uleb, put16, put32, put64, set32};
+use crate::{
+    enc::{amd64 as x86, arm64},
+    obj::{self, Object},
+};
+
+// --- Bytes -------------------------------------------------------------------
+
+pub fn align_up(x: u64, a: u64) -> u64 {
+    (x + a - 1) / a * a
+}
+
+/// Big-endian (Mach-O's code signature).
+pub fn put_be32(b: &mut Vec<u8>, v: u32) {
+    for i in 0..4 {
+        b.push((v >> (24 - 8 * i) as u32) as u8);
+    }
+}
+
+pub fn put_be64(b: &mut Vec<u8>, v: u64) {
+    put_be32(b, (v >> 32) as u32);
+    put_be32(b, v as u32);
+}
+
+/// s in a field of n bytes (cut, or padded with zeros).
+pub fn put_name(b: &mut Vec<u8>, s: &[u8], n: usize) {
+    for i in 0..n {
+        b.push(if i < s.len() { s[i] } else { 0 });
+    }
+}
+
+/// Zeros up to length n.
+pub fn pad(b: &mut Vec<u8>, n: u64) {
+    while (b.len() as u64) < n {
+        b.push(0);
+    }
+}
+
+pub fn get32(b: &Vec<u8>, at: usize) -> u32 {
+    (b[at] as u32) | (b[at + 1] as u32) << 8 | (b[at + 2] as u32) << 16 | (b[at + 3] as u32) << 24
+}
+
+pub fn get64(b: &Vec<u8>, at: usize) -> u64 {
+    (get32(b, at) as u64) | (get32(b, at + 4) as u64) << 32
+}
+
+pub fn set64(b: &mut Vec<u8>, at: usize, v: u64) {
+    set32(b, at, v as u32);
+    set32(b, at + 4, (v >> 32) as u32);
+}
+
+// Writes bytes over b[at..].
+fn set_bytes(b: &mut Vec<u8>, at: usize, bytes: &Vec<u8>) {
+    for i in 0..bytes.len() {
+        b[at + i] = bytes[i];
+    }
+}
+
+// --- Symbols -----------------------------------------------------------------
+
+/// The imported functions in the format's order, and each one's index.
+pub struct Imports {
+    pub names: Vec<String>,
+    pub index: HashMap<String, usize>,
+}
+
+pub fn imports(names: Vec<String>) -> Imports {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for i in 0..names.len() {
+        index.insert(names[i].clone(), i);
+    }
+    Imports { names, index }
+}
+
+/// o's undefined symbols, sorted.
+pub fn undefined(o: &Object) -> Vec<String> {
+    let mut names: Vec<String> = o.undef.keys().map(|k| k.clone()).collect();
+    names.sort();
+    names
+}
+
+/// Each symbol (by number): defined or imported, and where references to
+/// it go once the format has laid out the sections and the import stubs.
+pub struct Syms {
+    pub defined: Vec<bool>,
+    /// The import's index, -1 if none.
+    pub import: Vec<i64>,
+    /// A defined symbol's address (see place).
+    pub addr: Vec<u64>,
+    /// The import stubs: import i's at stubs + i * stub_size.
+    pub stubs: u64,
+    pub stub_size: u64,
+}
+
+pub fn syms(o: &Object, imps: &Imports, stub_size: u64) -> Syms {
+    let n = o.names.len();
+    let mut defined: Vec<bool> = Vec::with_capacity(n);
+    let mut import: Vec<i64> = Vec::with_capacity(n);
+    let mut addr: Vec<u64> = Vec::with_capacity(n);
+    for _ in 0..n {
+        defined.push(false);
+        import.push(-1);
+        addr.push(0);
+    }
+    for sy in o.syms.iter() {
+        defined[sy.id as usize] = true;
+    }
+    for (name, ix) in imps.index.iter() {
+        if let Some(id) = o.ids.get(name) {
+            import[*id as usize] = *ix as i64;
+        }
+    }
+    Syms {
+        defined,
+        import,
+        addr,
+        stubs: 0,
+        stub_size,
+    }
+}
+
+impl Syms {
+    /// The defined symbols' addresses, given each obj::Section's (in the
+    /// format's address space: PE's are RVAs) and where the stubs are.
+    pub fn place(&mut self, o: &Object, sect_addr: &[u64; 4], stubs: u64) {
+        for sy in o.syms.iter() {
+            self.addr[sy.id as usize] = sect_addr[sy.sec] + sy.off;
+        }
+        self.stubs = stubs;
+    }
+
+    /// Import i's stub.
+    pub fn stub(&self, i: u64) -> u64 {
+        self.stubs + i * self.stub_size
+    }
+
+    /// Where a reference to symbol id goes: the symbol, or its import's
+    /// stub.
+    pub fn target(&self, o: &Object, id: u32) -> Result<u64, String> {
+        let k = id as usize;
+        if self.defined[k] {
+            Ok(self.addr[k])
+        } else if self.import[k] >= 0 {
+            Ok(self.stub(self.import[k] as u64))
+        } else {
+            Err(format!("link: undefined symbol {}", o.names[k]))
+        }
+    }
+}
+
+/// The address of the defined symbol name (the last of that name), given
+/// each obj::Section's.
+pub fn sym_addr(o: &Object, sect_addr: &[u64; 4], name: &str) -> Option<u64> {
+    let mut a: Option<u64> = None;
+    for sy in o.syms.iter() {
+        if sy.name == name {
+            a = Some(sect_addr[sy.sec] + sy.off);
+        }
+    }
+    a
+}
+
+// --- Relocations -------------------------------------------------------------
+
+/// Patches a reference in code at code[at] (at address pc) to target.
+pub fn patch(
+    code: &mut Vec<u8>,
+    at: usize,
+    pc: u64,
+    kind: obj::RelocKind,
+    target: u64,
+) -> Result<(), String> {
+    match kind {
+        obj::BRANCH26 => match arm64::patch_branch26(get32(code, at), target as i64 - pc as i64) {
+            Some(w) => set32(code, at, w),
+            None => return Err("link: branch out of range".to_string()),
+        },
+        obj::PAGE21 => {
+            let pages = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+            match arm64::patch_page21(get32(code, at), pages) {
+                Some(w) => set32(code, at, w),
+                None => return Err("link: adrp out of range".to_string()),
+            }
+        }
+        obj::PAGE_OFF12 | obj::PAGE_OFF12_LD64 => {
+            let w = arm64::patch_pageoff12(get32(code, at), (target & 0xfff) as u32);
+            set32(code, at, w);
+        }
+        obj::CALL32 | obj::PC32 => {
+            // Relative to the field's end.
+            let delta = target as i64 - (pc as i64 + 4);
+            if delta >= 1 << 31 || delta < -(1 << 31) {
+                return Err("link: rel32 out of range".to_string());
+            }
+            set32(code, at, delta as u32);
+        }
+        _ => return Err("link: unsupported code relocation".to_string()),
+    }
+    Ok(())
+}
+
+/// A pointer in data: the format writes it (and has the loader rebase it)
+/// or has the loader bind it to an import.
+pub struct DataPtr {
+    /// DATA_CONST or DATA, and the offset in it.
+    pub sec: obj::Section,
+    pub off: u64,
+    /// Where it points (an import's stub for an import).
+    pub target: u64,
+    /// The import it is, -1 if none.
+    pub import: i64,
+}
+
+/// Patches the code's relocations in text (at text_addr) and returns the
+/// data's pointers, in o's order.
+pub fn relocate(
+    o: &Object,
+    syms: &Syms,
+    text: &mut Vec<u8>,
+    text_addr: u64,
+) -> Result<Vec<DataPtr>, String> {
+    let mut ptrs: Vec<DataPtr> = Vec::new();
+    for r in o.relocs.iter() {
+        let target = syms.target(o, r.sym)?;
+        if r.sec == obj::TEXT {
+            patch(
+                text,
+                r.off as usize,
+                text_addr + r.off as u64,
+                r.kind,
+                target,
+            )?;
+            continue;
+        }
+        if r.kind != obj::ABS64 {
+            return Err("link: unsupported data relocation".to_string());
+        }
+        if r.sec != obj::DATA_CONST && r.sec != obj::DATA {
+            return Err("link: relocation in read-only data".to_string());
+        }
+        let sid = r.sym as usize;
+        ptrs.push(DataPtr {
+            sec: r.sec,
+            off: r.off as u64,
+            target,
+            import: if syms.defined[sid] {
+                -1
+            } else {
+                syms.import[sid]
+            },
+        });
+    }
+    Ok(ptrs)
+}
+
+// --- Code the linkers write --------------------------------------------------
+
+/// The size of an import stub without padding: arm64 adrp/ldr/br, x86-64
+/// jmp [rip + slot].
+pub fn stub_len(x64: bool) -> u64 {
+    if x64 { 6 } else { 12 }
+}
+
+/// Writes the import stub at code[at] (address pc) that jumps to the
+/// address in slot (the import's GOT or IAT entry), then int3s up to size.
+pub fn put_stub(
+    code: &mut Vec<u8>,
+    at: usize,
+    pc: u64,
+    slot: u64,
+    x64: bool,
+    size: u64,
+) -> Result<(), String> {
+    let mut b: Vec<u8> = Vec::new();
+    if x64 {
+        x86::jmp_rip(0).put(&mut b);
+        set_bytes(code, at, &b);
+        patch(code, at + 2, pc + 2, obj::CALL32, slot)?;
+        let mut k = stub_len(true);
+        while k < size {
+            code[at + k as usize] = x86::INT3 as u8;
+            k += 1;
+        }
+        return Ok(());
+    }
+    // adrp x16, slot; ldr x16, [x16, slot's low 12 bits]; br x16
+    put32(&mut b, arm64::adrp(0, 16));
+    put32(&mut b, arm64::ldst_uimm(3, false, 1, 0, 16, 16));
+    put32(&mut b, arm64::br(16));
+    set_bytes(code, at, &b);
+    patch(code, at, pc, obj::PAGE21, slot)?;
+    patch(code, at + 4, pc + 4, obj::PAGE_OFF12_LD64, slot)?;
+    Ok(())
+}
+
+/// A reference in code a linker writes (an entry point): the field's
+/// offset, its kind and the name of what it refers to.
+pub struct Ref {
+    pub at: usize,
+    pub kind: obj::RelocKind,
+    pub to: String,
+}
+
+/// The DWARF sections (abbrev, info, line) of o's code at text_addr, the
+/// compilation directory the project's (its files' paths are relative to
+/// it: util::display_path), else the working one.
+pub fn dwarf(o: &Object, text_addr: u64, text_len: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let root = fero_base::util::display_root();
+    let pwd = if root.len() > 0 {
+        root
+    } else {
+        match std::env::var("PWD") {
+            Ok(p) => p,
+            Err(_) => ".".to_string(),
+        }
+    };
+    let ds = crate::dwarf::sections(o, text_addr, text_len, pwd.as_str());
+    (ds.abbrev, ds.info, ds.line)
+}

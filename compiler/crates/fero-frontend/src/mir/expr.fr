@@ -1,0 +1,2966 @@
+//! Lowering expressions to MIR.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc},
+    mir::{build::*, *},
+    resolve::{self, Def},
+    syntax::{
+        ast::{self, Expr, ExprKind, FieldInit, LitKind, Name, Stmt as AStmt},
+        lexer::Lexer,
+        source::{Errors, File, Pos},
+        token,
+    },
+    types::{self, TraitRef, Type, collect::Info},
+};
+
+fn unit_const(ctx: Mut<types::Ctx>) -> Operand {
+    const_op(cnst(C_UNIT, Some(ctx.unit)).as_ref())
+}
+
+pub fn zero_const(t: Ref<Type>) -> Operand {
+    const_op(cnst(C_ZERO, Some(t)).as_ref())
+}
+
+pub fn is_prim(t: Ref<Type>) -> bool {
+    t.kind == types::K_INT
+        || t.kind == types::K_FLOAT
+        || t.kind == types::K_BOOL
+        || t.kind == types::K_CHAR
+}
+
+// Whether t is a shared reference to a primitive.
+fn is_prim_ref(t: Ref<Type>) -> bool {
+    t.kind == types::K_REF && !t.is_mut && is_prim(t.el())
+}
+
+pub fn variant_index(info: Mut<Info>, d: Mut<Def>) -> usize {
+    let ai = info.adt_of(d.parent.unwrap());
+    for i in 0..ai.variants.len() {
+        if ai.variants[i].def.id == d.id {
+            return i;
+        }
+    }
+    0xFFFFFFFF
+}
+
+fn bin_op_of(k: token::Kind) -> BinOp {
+    match k {
+        token::PLUS => ADD,
+        token::MINUS => SUB,
+        token::STAR => MUL,
+        token::SLASH => DIV,
+        token::PERCENT => REM,
+        token::AND => BIT_AND,
+        token::OR => BIT_OR,
+        token::CARET => BIT_XOR,
+        token::SHL => SHL,
+        token::SHR => SHR,
+        token::EQ_EQ => EQ,
+        token::NE => NE,
+        token::LT => LT,
+        token::LE => LE,
+        token::GT => GT,
+        token::GE => GE,
+        _ => ADD,
+    }
+}
+
+/// The operator trait and method of a binary operator token.
+fn op_trait(k: token::Kind) -> (&'static str, &'static str) {
+    match k {
+        token::PLUS => ("Add", "add"),
+        token::MINUS => ("Sub", "sub"),
+        token::STAR => ("Mul", "mul"),
+        token::SLASH => ("Div", "div"),
+        token::PERCENT => ("Rem", "rem"),
+        token::AND => ("BitAnd", "bitand"),
+        token::OR => ("BitOr", "bitor"),
+        token::CARET => ("BitXor", "bitxor"),
+        token::SHL => ("Shl", "shl"),
+        token::SHR => ("Shr", "shr"),
+        _ => ("", ""),
+    }
+}
+
+fn assign_base(op: token::Kind) -> token::Kind {
+    match op {
+        token::PLUS_EQ => token::PLUS,
+        token::MINUS_EQ => token::MINUS,
+        token::STAR_EQ => token::STAR,
+        token::SLASH_EQ => token::SLASH,
+        token::PERCENT_EQ => token::PERCENT,
+        token::AND_EQ => token::AND,
+        token::OR_EQ => token::OR,
+        token::CARET_EQ => token::CARET,
+        token::SHL_EQ => token::SHL,
+        token::SHR_EQ => token::SHR,
+        _ => token::EOF,
+    }
+}
+
+pub fn is_unsized(t: Ref<Type>) -> bool {
+    t.kind == types::K_SLICE || t.kind == types::K_STR || t.kind == types::K_DYN
+}
+
+fn is_place_expr(x: Ref<Expr>) -> bool {
+    match &x.kind {
+        ExprKind::Path(_)
+        | ExprKind::Field { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::Paren { .. }
+        | ExprKind::Unary { .. } => true,
+        _ => false,
+    }
+}
+
+// Serializes constant evaluation from MIR's threads (known_int_const).
+static CONST_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Builder {
+    // Whether x is a place expression: a path only if it names a local, a
+    // static or a constant (which lives in its static); a unit struct or
+    // variant is a value (&M borrows a temporary, extended or promoted).
+    fn names_place(&self, x: Ref<Expr>) -> bool {
+        if let ExprKind::Path(p) = &x.kind {
+            if let Some(r) = self.info.res.get_path(p.id) {
+                if r.kind == resolve::RES_LOCAL {
+                    return true;
+                }
+            }
+            return match self.body.callees.get(&x.id) {
+                Some(cl) => {
+                    let k = cl.def.kind;
+                    k == resolve::DEF_STATIC
+                        || k == resolve::DEF_EXTERN_STATIC
+                        || k == resolve::DEF_CONST
+                        || k == resolve::DEF_ASSOC_CONST
+                }
+                None => true,
+            };
+        }
+        is_place_expr(x)
+    }
+
+    /// Lowers x to a value, applying recorded coercions.
+    pub fn operand(&mut self, x: Ref<Expr>) -> Operand {
+        let op = self.raw_operand(x);
+        self.coerce(x, op)
+    }
+
+    /// Applies the implicit conversion recorded for x.
+    pub fn coerce(&mut self, x: Ref<Expr>, op: Operand) -> Operand {
+        let a = match self.body.adjust.get(&x.id) {
+            Some(a) => *a,
+            None => return op,
+        };
+        if a.autoref == 0 && !a.unsize && a.to_dyn.is_none() {
+            return op;
+        }
+        let t = self.type_of(x);
+        // A &mut a variable holds is reborrowed, as Rust's coercions do:
+        // the variable stays usable.
+        let mut op = op;
+        let reborrow = t.kind == types::K_REF
+            && t.is_mut
+            && op.is_place()
+            && (op.place().proj.len() > 0 || self.fn_.locals[op.place().local].name.len() > 0);
+        if a.autoref > 0 && a.derefs > 0 {
+            // Deref coercion: &T -> &U through Deref.
+            let mut p = if reborrow {
+                op.place().deref()
+            } else {
+                let tmp = self.temp(t);
+                self.assign(tmp.clone(), Rvalue::Use(op));
+                tmp.deref()
+            };
+            let mut pt = t.el();
+            for _ in 1..a.derefs {
+                let (np, nt) = self.deref_place(p, pt, a.autoref == 2, x.pos());
+                p = np;
+                pt = nt;
+            }
+            let rt = self.ctx().reference(a.autoref == 2, pt);
+            let out = self.temp(rt);
+            self.assign(
+                out.clone(),
+                Rvalue::Ref {
+                    is_mut: a.autoref == 2,
+                    place: p,
+                    kind: BK_PLAIN,
+                },
+            );
+            return copy(out);
+        }
+        if reborrow && (a.unsize || a.to_dyn.is_some()) {
+            let r = self.temp(t);
+            self.assign(
+                r.clone(),
+                Rvalue::Ref {
+                    is_mut: true,
+                    place: op.place().deref(),
+                    kind: BK_PLAIN,
+                },
+            );
+            op = Operand::Move(r);
+        }
+        if a.unsize {
+            if t.kind == types::K_REF && t.el().kind == types::K_ARRAY {
+                let s = self.ctx().slice(t.el().el());
+                let to = self.ctx().reference(t.is_mut, s);
+                let out = self.temp(to);
+                self.assign(
+                    out.clone(),
+                    Rvalue::Unsize {
+                        x: op,
+                        len: if t.el().ret.is_some() { -1 } else { t.el().len },
+                        to,
+                    },
+                );
+                return copy(out);
+            }
+            return op;
+        }
+        if let Some(td) = a.to_dyn {
+            let out = self.temp(td);
+            self.assign(
+                out.clone(),
+                Rvalue::MakeDyn {
+                    x: op,
+                    concrete: pointee(t),
+                    to: td,
+                },
+            );
+            return copy(out);
+        }
+        op
+    }
+
+    /// Dereferences p of type t once: through a reference or raw pointer, or
+    /// by calling Deref::deref (DerefMut::deref_mut if is_mut).
+    pub fn deref_place(
+        &mut self,
+        p: Place,
+        t: Ref<Type>,
+        is_mut: bool,
+        pos: Pos,
+    ) -> (Place, Ref<Type>) {
+        if t.kind == types::K_REF || t.kind == types::K_PTR {
+            return (p.deref(), t.el());
+        }
+        let target = match self.info.deref_target(Some(self.body.owner), t) {
+            Some(x) => x,
+            None => self.ctx().err,
+        };
+        let (trait_name, method) = if is_mut {
+            ("DerefMut", "deref_mut")
+        } else {
+            ("Deref", "deref")
+        };
+        let m = self.info.trait_item(trait_name, method).unwrap();
+        let rt = self.ctx().reference(is_mut, t);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
+        let ot = self.ctx().reference(is_mut, target);
+        let out = self.temp(ot);
+        let mut args = Vec::new();
+        args.push(copy(r));
+        self.call(self.trait_fn(m, t, Vec::new()), args, out.clone(), pos);
+        (out.deref(), target)
+    }
+
+    pub fn trait_fn(&self, method: Mut<Def>, self_ty: Ref<Type>, args: Vec<Ref<Type>>) -> Operand {
+        fn_op(fn_ref(method, args, Some(self_ty)), None)
+    }
+
+    pub fn fn_const(&self, def: Mut<Def>, args: Vec<Ref<Type>>) -> Operand {
+        fn_op(fn_ref(def, args, None), None)
+    }
+
+    /// Lowers x without coercion.
+    // Whether x is *b of a Box<T> whose T is not Copy: by value it moves
+    // the value out, Rust's builtin Box deref.
+    fn box_move(&mut self, x: Ref<Expr>) -> bool {
+        if let ExprKind::Unary { op, x: inner, .. } = &x.r().kind {
+            if *op == token::STAR {
+                let bt = self.type_of(*inner);
+                return bt.kind == types::K_ADT
+                    && self.info.lang_name(bt.d()) == "Box"
+                    && bt.args.len() == 1
+                    && !self.info.is_copy(Some(self.body.owner), bt.args[0]);
+            }
+        }
+        false
+    }
+
+    // dest = *b (box_move): Box::into_inner(b), which frees the box.
+    fn box_move_into(&mut self, x: Ref<Expr>, dest: Place) {
+        if let ExprKind::Unary { x: inner, .. } = &x.r().kind {
+            let bt = self.type_of(*inner);
+            let b = self.operand(*inner);
+            let d = self.p.std_fn(&["boxed", "into_inner"]);
+            let mut targs = Vec::new();
+            targs.push(bt.args[0]);
+            let mut args = Vec::new();
+            args.push(b);
+            self.call(self.fn_const(d, targs), args, dest, x.pos());
+        }
+    }
+
+    pub fn raw_operand(&mut self, x: Ref<Expr>) -> Operand {
+        // (Ownership semantics: *b of a Box<T> by value moves the value out
+        // and frees the box, Rust's builtin Box deref: Box::into_inner.)
+        if self.box_move(x) {
+            let t = self.temp(self.type_of(x));
+            self.box_move_into(x, t.clone());
+            return Operand::Move(t);
+        }
+        match &x.r().kind {
+            ExprKind::Lit { kind, value, .. } => {
+                return self.literal(x, *kind, value.as_str());
+            }
+            ExprKind::Paren { x: inner, .. } => return self.raw_operand(*inner),
+            ExprKind::Path(p) => {
+                if let Some(r) = self.info.res.get_path(p.id) {
+                    if r.kind == resolve::RES_LOCAL {
+                        let loc = r.local.unwrap();
+                        return copy(self.local_place_of(loc));
+                    }
+                }
+                if let Some(clr) = self.body.callees.get(&x.id) {
+                    let cl = *clr;
+                    let d = cl.def;
+                    let k = d.kind;
+                    match k {
+                        resolve::DEF_FN | resolve::DEF_EXTERN_FN | resolve::DEF_ASSOC_FN => {
+                            return fn_op(
+                                fn_ref(d, cl.args.clone(), cl.self_ty),
+                                Some(self.type_of(x)),
+                            );
+                        }
+                        resolve::DEF_TYPE_PARAM => {
+                            // A const generic parameter: known per instance.
+                            let mut c = cnst(C_PARAM, Some(self.type_of(x)));
+                            c.param = Some(self.ctx().param(d));
+                            return const_op(c.as_ref());
+                        }
+                        resolve::DEF_CONST => {
+                            // An integer constant known now (consteval) is an
+                            // immediate, as its literal would be: code that
+                            // runs before statics are initialized (the
+                            // runtime's) may use it. Other free constants are
+                            // computed once, like statics.
+                            let t = self.info.consts[&d.id].ty;
+                            if let Some(v) = self.known_int_const(d, t) {
+                                return int_const(C_INT, v, t);
+                            }
+                            return copy(self.static_place(d));
+                        }
+                        resolve::DEF_ASSOC_CONST => {
+                            // An integer one known now is an immediate (as a
+                            // constant's), else its instance's static
+                            // (docs/staticdata.md, part 3), read as a
+                            // constant's.
+                            let t = self.type_of(x);
+                            if let Some(v) = self.known_assoc_int(d, &cl.args, cl.self_ty, t) {
+                                return int_const(C_INT, v, t);
+                            }
+                            return copy(self.assoc_place(d, cl.args.clone(), cl.self_ty, t));
+                        }
+                        resolve::DEF_STATIC | resolve::DEF_EXTERN_STATIC => {
+                            return copy(self.static_place(d));
+                        }
+                        resolve::DEF_STRUCT | resolve::DEF_VARIANT => {
+                            let t = self.type_of(x);
+                            if t.kind == types::K_FN {
+                                let r = alloc(FnRef {
+                                    def: Some(d),
+                                    args: cl.args.clone(),
+                                    self_ty: None,
+                                    closure: None,
+                                    ctor: true,
+                                    inst: None,
+                                });
+                                return fn_op(r, Some(t));
+                            }
+                            let out = self.temp(t);
+                            self.aggregate_ctor(d, t, Vec::new(), out.clone());
+                            return copy(out);
+                        }
+                        _ => {}
+                    }
+                }
+                let t = self.type_of(x);
+                if t.kind == types::K_ADT {
+                    // Self as a unit struct value.
+                    let out = self.temp(t);
+                    self.assign(out.clone(), aggregate(AGG_ADT, t, 0, Vec::new()));
+                    return copy(out);
+                }
+                return zero_const(t);
+            }
+            _ => {}
+        }
+        let t = self.type_of(x);
+        if t.kind == types::K_NEVER {
+            let tmp = self.temp(t);
+            self.expr_into_raw(x, tmp);
+            return zero_const(t);
+        }
+        let tmp = self.temp(t);
+        self.expr_into_raw(x, tmp.clone());
+        copy(tmp)
+    }
+
+    // The value of integer constant d of type t if consteval knows it and
+    // it is one of t (as its static would hold it).
+    // An associated integer constant's value, if known now: one with no
+    // type parameters, read through a concrete type when it is a trait's
+    // (its impl's, or the trait's default).
+    fn known_assoc_int(
+        &mut self,
+        d: Mut<Def>,
+        args: &Vec<Ref<Type>>,
+        self_ty: Option<Ref<Type>>,
+        t: Ref<Type>,
+    ) -> Option<i64> {
+        if t.kind != types::K_INT {
+            return None;
+        }
+        let mut item = d;
+        if let Some(p) = d.parent {
+            if p.kind == resolve::DEF_TRAIT {
+                let s = self_ty?;
+                if !crate::mir::inline::concrete(s)
+                    || !args.iter().all(|a| crate::mir::inline::concrete(*a))
+                {
+                    return None;
+                }
+                let res = self.info.resolve_method(d, s, args)?;
+                if res.is_virtual || res.builtin.len() > 0 {
+                    return None;
+                }
+                item = res.def;
+            }
+        }
+        if self.info.generics_of(item).all().len() > 0 {
+            return None;
+        }
+        self.known_int_const(item, t)
+    }
+
+    fn known_int_const(&mut self, d: Mut<Def>, t: Ref<Type>) -> Option<i64> {
+        if t.kind != types::K_INT || t.int == types::I128 || t.int == types::U128 {
+            return None;
+        }
+        let mut c = self.info.c?;
+        // (MIR is built on several threads; the evaluation's state is
+        // shared.)
+        let (v, ok) = {
+            let _g = CONST_MU.lock().unwrap();
+            c.const_value(d)
+        };
+        if !ok {
+            // (A u64 literal past i64::MAX, which consteval's signed
+            // arithmetic leaves out: its bits.)
+            if t.int != types::U64 && t.int != types::USIZE {
+                return None;
+            }
+            resolve::ensure_loaded(self.info.res, d);
+            if let resolve::Node::Item(ast::Item::Const(n)) = d.node {
+                if let Some(x) = n.value {
+                    if let ExprKind::Lit { kind, value, .. } = &x.kind {
+                        if *kind == LitKind::Int {
+                            let (u, ok2) = types::consteval::parse_int_bits(value.as_str(), false);
+                            if ok2 {
+                                return Some(u as i64);
+                            }
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let bits = match t.int {
+            types::I8 | types::U8 => 8,
+            types::I16 | types::U16 => 16,
+            types::I32 | types::U32 => 32,
+            _ => 64,
+        };
+        let signed = t.int <= types::ISIZE;
+        // (64 bits: the same bits either way.)
+        let fits = if bits == 64 {
+            true
+        } else if signed {
+            let lim = 1i64 << (bits - 1) as u32;
+            v >= -lim && v < lim
+        } else {
+            v >= 0 && v < (1i64 << bits as u32)
+        };
+        if fits { Some(v) } else { None }
+    }
+
+    // The static of associated constant d for these type arguments and
+    // self type (codegen::Static: one per instance), of type t.
+    fn assoc_place(
+        &mut self,
+        d: Mut<Def>,
+        args: Vec<Ref<Type>>,
+        self_ty: Option<Ref<Type>>,
+        t: Ref<Type>,
+    ) -> Place {
+        let rt = self.ctx().reference(true, t);
+        let ptr = self.temp(rt);
+        let mut c = cnst(C_STATIC, Some(rt));
+        c.static_def = Some(d);
+        c.fn_ref = Some(fn_ref(d, args, self_ty));
+        self.assign(ptr.clone(), Rvalue::Use(const_op(c.as_ref())));
+        ptr.deref()
+    }
+
+    // (An associated constant's static_place, in its initializer, is the
+    // static of the instance being initialized: codegen::Plan::
+    // static_key.)
+    pub fn static_place(&mut self, d: Mut<Def>) -> Place {
+        let t = self.info.consts[&d.id].ty;
+        let rt = self.ctx().reference(true, t);
+        let ptr = self.temp(rt);
+        let mut c = cnst(C_STATIC, Some(rt));
+        c.static_def = Some(d);
+        self.assign(ptr.clone(), Rvalue::Use(const_op(c.as_ref())));
+        ptr.deref()
+    }
+
+    // A 128-bit literal wider than 64 bits: (high << 64) | low (lowered to
+    // std::rt::int128 with the function's other 128-bit operations).
+    fn wide_literal(&mut self, value: &str, t: Ref<Type>) -> Operand {
+        let (hi, lo, _) = types::consteval::parse_int_bits128(value);
+        self.wide_bits(hi, lo, t)
+    }
+
+    fn wide_bits(&mut self, hi: u64, lo: u64, t: Ref<Type>) -> Operand {
+        let u64_ = self.ctx().int(types::U64);
+        let h = self.temp(t);
+        self.assign(
+            h.clone(),
+            Rvalue::Cast {
+                kind: CAST_NUMERIC,
+                x: int_const(C_INT, hi as i64, u64_),
+                from: u64_,
+                to: t,
+            },
+        );
+        let sh = self.temp(t);
+        self.assign(
+            sh.clone(),
+            Rvalue::Bin {
+                op: SHL,
+                x: copy(h),
+                y: int_const(C_INT, 64, u64_),
+                ty: t,
+                pos: 0,
+                checked: false,
+            },
+        );
+        let l = self.temp(t);
+        self.assign(
+            l.clone(),
+            Rvalue::Cast {
+                kind: CAST_NUMERIC,
+                x: int_const(C_INT, lo as i64, u64_),
+                from: u64_,
+                to: t,
+            },
+        );
+        let r = self.temp(t);
+        self.assign(
+            r.clone(),
+            Rvalue::Bin {
+                op: BIT_OR,
+                x: copy(sh),
+                y: copy(l),
+                ty: t,
+                pos: 0,
+                checked: false,
+            },
+        );
+        copy(r)
+    }
+
+    fn literal(&mut self, x: Ref<Expr>, kind: LitKind, value: &str) -> Operand {
+        let t = self.type_of(x);
+        match kind {
+            LitKind::Int => {
+                let (v, ok) = parse_int(value);
+                if !ok && t.kind == types::K_INT && (t.int == types::I128 || t.int == types::U128) {
+                    return self.wide_literal(value, t);
+                }
+                if t.kind == types::K_FLOAT {
+                    let mut c = cnst(C_FLOAT, Some(t));
+                    c.float = v as f64;
+                    return const_op(c.as_ref());
+                }
+                int_const(C_INT, v, t)
+            }
+            LitKind::Float => {
+                let mut s = value.replace("_", "");
+                if s.ends_with("f64") || s.ends_with("f32") {
+                    s = s[0..s.len() - 3].to_string();
+                }
+                let mut c = cnst(C_FLOAT, Some(t));
+                c.float = match s.parse::<f64>() {
+                    Ok(f) => f,
+                    Err(_) => 0.0,
+                };
+                const_op(c.as_ref())
+            }
+            LitKind::Bool => int_const(C_BOOL, if value == "true" { 1 } else { 0 }, t),
+            LitKind::Char => int_const(C_CHAR, char_lit(value), t),
+            LitKind::Byte => int_const(C_INT, char_lit(&value[1..]), t),
+            LitKind::Str => {
+                let mut c = cnst(C_STR, Some(t));
+                c.bytes = unquote(value);
+                const_op(c.as_ref())
+            }
+            LitKind::ByteStr => {
+                let mut c = cnst(C_BYTES, Some(t));
+                c.bytes = unquote(&value[1..]);
+                const_op(c.as_ref())
+            }
+        }
+    }
+
+    /// Lowers a place expression. is_mut requests a place that will be
+    /// mutated or mutably borrowed (selecting DerefMut/IndexMut).
+    pub fn place(&mut self, x: Ref<Expr>, is_mut: bool) -> Place {
+        // (A path a closure of ownership semantics captured: its
+        // environment's.)
+        if self.cap_env.is_some() {
+            if let Some((l, fs)) = self.expr_path(x) {
+                if let Some(p) = self.capture_place(l, &fs) {
+                    return p;
+                }
+            }
+        }
+        match &x.r().kind {
+            ExprKind::Paren { x: inner, .. } => return self.place(*inner, is_mut),
+            ExprKind::Path(p) => {
+                if let Some(r) = self.info.res.get_path(p.id) {
+                    if r.kind == resolve::RES_LOCAL {
+                        let loc = r.local.unwrap();
+                        return self.local_place_of(loc);
+                    }
+                }
+                if let Some(clr) = self.body.callees.get(&x.id) {
+                    let cl = *clr;
+                    if cl.def.kind == resolve::DEF_STATIC
+                        || cl.def.kind == resolve::DEF_EXTERN_STATIC
+                    {
+                        return self.static_place(cl.def);
+                    }
+                    // A free constant lives in its static: read it in place
+                    // (CONST[i] would copy the whole array otherwise).
+                    if cl.def.kind == resolve::DEF_CONST && !is_mut {
+                        return self.static_place(cl.def);
+                    }
+                    // An associated constant too: its instance's static.
+                    if cl.def.kind == resolve::DEF_ASSOC_CONST && !is_mut {
+                        let t = self.type_of(x);
+                        return self.assoc_place(cl.def, cl.args.clone(), cl.self_ty, t);
+                    }
+                }
+            }
+            ExprKind::Field { x: base, .. } => {
+                let (bp, _) = self.autoderef_base(*base, is_mut);
+                let idx = match self.body.fields.get(&x.id) {
+                    Some(i) => *i,
+                    None => {
+                        panic!("internal error: no field for {} in {}", crate::syntax::print::expr(x), self.fn_.name)
+                    }
+                };
+                return bp.field(idx as usize);
+            }
+            ExprKind::Index {
+                x: base,
+                lbrack,
+                index,
+            } => return self.index_place(x, *base, *lbrack, *index, is_mut),
+            ExprKind::Unary {
+                op,
+                op_pos,
+                x: inner,
+            } => {
+                if *op == token::STAR {
+                    let deref1 = match self.body.adjust.get(&x.id) {
+                        Some(a) => a.derefs == 1,
+                        None => false,
+                    };
+                    if deref1 {
+                        let ip = self.place(*inner, is_mut);
+                        let (p, _) = self.deref_place(ip, self.type_of(*inner), is_mut, *op_pos);
+                        return p;
+                    }
+                    let t = self.type_of(*inner);
+                    if t.kind == types::K_REF || t.kind == types::K_PTR {
+                        return self.place_or_temp(*inner).deref();
+                    }
+                    panic!("internal error: *{} of type {} in {}", crate::syntax::print::expr(*inner), t, self.fn_.name);
+                }
+            }
+            _ => {}
+        }
+        let t = self.type_of(x);
+        let tmp = self.temp(t);
+        self.expr_into(x, tmp.clone());
+        tmp
+    }
+
+    /// The place of x if it is a place expression, else a temporary holding
+    /// its value.
+    pub fn place_or_temp(&mut self, x: Ref<Expr>) -> Place {
+        if is_place_expr(x) {
+            return self.place(x, false);
+        }
+        let tmp = self.temp(self.type_of(x));
+        self.expr_into(x, tmp.clone());
+        tmp
+    }
+
+    /// The place a pattern is matched against, scrutinee x: x's place, or
+    /// a temporary of x's value. (Ownership semantics: *b of a Box a part
+    /// of which the pattern moves out (moves, pat_moves): the value moved
+    /// out of the box first, Box::into_inner, as Rust's builtin Box deref
+    /// allows; the rest of it is dropped with the temporary.)
+    pub fn scrutinee_place(&mut self, x: Ref<Expr>, moves: bool) -> Place {
+        if moves && self.box_move(x) {
+            let tmp = self.temp(self.type_of(x));
+            self.box_move_into(x, tmp.clone());
+            return tmp;
+        }
+        self.place_or_temp(x)
+    }
+
+    // Whether pat binds a part by value whose type is not Copy (a move).
+    pub fn pat_moves(&mut self, pat: Ref<crate::syntax::ast::Pat>) -> bool {
+        let mut ids: Vec<(u32, bool)> = Vec::new();
+        crate::syntax::walk::inspect_pat(pat, |v: crate::syntax::walk::Visit| -> bool {
+            if let crate::syntax::walk::Visit::Pat(p) = v {
+                if let crate::syntax::ast::PatKind::Ident { by_ref, .. } = &p.kind {
+                    ids.push((p.id, *by_ref));
+                }
+            }
+            true
+        });
+        for (id, by_ref) in ids.iter() {
+            if *by_ref || self.body.ref_bindings.contains_key(id) {
+                continue;
+            }
+            if let Some(l) = self.info.res.get_binding(*id) {
+                let t = self.body.locals[&l.id];
+                if !self.info.is_copy(Some(self.body.owner), t) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Lowers the base of a field or index expression, applying the
+    /// autoderef steps recorded by the type checker.
+    pub fn autoderef_base(&mut self, x: Ref<Expr>, is_mut: bool) -> (Place, Ref<Type>) {
+        let mut p = self.place_or_temp_mut(x, is_mut);
+        let mut t = self.type_of(x);
+        let derefs = match self.body.adjust.get(&x.id) {
+            Some(a) if a.autoref == 0 => a.derefs,
+            _ => 0,
+        };
+        for _ in 0..derefs {
+            let (np, nt) = self.deref_place(p, t, is_mut, x.pos());
+            p = np;
+            t = nt;
+        }
+        (p, t)
+    }
+
+    pub fn place_or_temp_mut(&mut self, x: Ref<Expr>, is_mut: bool) -> Place {
+        if is_place_expr(x) {
+            return self.place(x, is_mut);
+        }
+        let tmp = self.temp(self.type_of(x));
+        self.expr_into(x, tmp.clone());
+        tmp
+    }
+
+    fn index_place(
+        &mut self,
+        x: Ref<Expr>,
+        base_x: Ref<Expr>,
+        lbrack: Pos,
+        index_x: Ref<Expr>,
+        is_mut: bool,
+    ) -> Place {
+        let (base, bt) = self.autoderef_base(base_x, is_mut);
+        let it = self.type_of(index_x);
+        let usize_ = self.ctx().usize_();
+        if (bt.kind == types::K_ARRAY || bt.kind == types::K_SLICE) && it.kind == types::K_INT {
+            let idx = self.temp(usize_);
+            let iv = self.operand(index_x);
+            self.assign(idx.clone(), Rvalue::Use(iv));
+            let n = self.temp(usize_);
+            self.assign(n.clone(), Rvalue::Len(base.clone()));
+            let b = self.ctx().bool_;
+            let ok = self.temp(b);
+            self.assign(
+                ok.clone(),
+                Rvalue::Bin {
+                    op: LT,
+                    x: copy(idx.clone()),
+                    y: copy(n.clone()),
+                    ty: usize_,
+                    pos: 0,
+                    checked: false,
+                },
+            );
+            let next = self.new_block();
+            self.terminate(Term::Assert {
+                cond: copy(ok),
+                msg: "index out of bounds".to_string(),
+                target: next,
+                pos: lbrack,
+                bounds: Some((copy(n), copy(idx.clone()))),
+            });
+            self.cur = next as i64;
+            return base.index(idx.local);
+        }
+        // Overloaded (or builtin range) indexing: *Index::index(&base, idx).
+        let (trait_name, method) = if is_mut {
+            ("IndexMut", "index_mut")
+        } else {
+            ("Index", "index")
+        };
+        let m = self.info.trait_item(trait_name, method).unwrap();
+        let rt = self.ctx().reference(is_mut, bt);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut,
+                place: base,
+                kind: BK_PLAIN,
+            },
+        );
+        let ot = self.ctx().reference(is_mut, self.type_of(x));
+        let out = self.temp(ot);
+        let mut targs = Vec::new();
+        targs.push(it);
+        let iv = self.operand(index_x);
+        let mut args = Vec::new();
+        args.push(copy(r));
+        args.push(iv);
+        self.call(self.trait_fn(m, bt, targs), args, out.clone(), lbrack);
+        out.deref()
+    }
+
+    /// Builds a struct/variant value from positional operands.
+    pub fn aggregate_ctor(&mut self, d: Mut<Def>, t: Ref<Type>, ops: Vec<Operand>, dest: Place) {
+        if d.kind == resolve::DEF_VARIANT {
+            let vi = variant_index(self.info, d);
+            self.assign(dest, aggregate(AGG_ADT, t, vi, ops));
+            return;
+        }
+        self.assign(dest, aggregate(AGG_ADT, t, 0, ops));
+    }
+
+    /// Lowers x (with its recorded coercion) and stores the value in dest.
+    pub fn expr_into(&mut self, x: Ref<Expr>, dest: Place) {
+        if self.cur < 0 {
+            return;
+        }
+        // (A temporary's value is made now: dropped before those made for
+        // it.)
+        if dest.proj.len() == 0 && self.fn_.locals[dest.local].name.len() == 0 {
+            let l = dest.local;
+            self.expr_into_adjusted(x, dest);
+            self.rescope_local(l);
+            return;
+        }
+        self.expr_into_adjusted(x, dest);
+    }
+
+    fn expr_into_adjusted(&mut self, x: Ref<Expr>, dest: Place) {
+        let has_adj = match self.body.adjust.get(&x.id) {
+            Some(a) => a.autoref > 0 || a.unsize || a.to_dyn.is_some(),
+            None => false,
+        };
+        if has_adj {
+            // (A place's value coerced where it is: a &mut reborrowed.)
+            if is_place_expr(x) && !self.box_move(x) {
+                let v = self.operand(x);
+                self.assign(dest, Rvalue::Use(v));
+                return;
+            }
+            let tmp = self.temp(self.type_of(x));
+            self.expr_into_raw(x, tmp.clone());
+            let v = self.coerce(x, copy(tmp));
+            self.assign(dest, Rvalue::Use(v));
+            return;
+        }
+        self.expr_into_raw(x, dest);
+    }
+
+    /// Lowers x without its coercion.
+    pub fn expr_into_raw(&mut self, x: Ref<Expr>, dest: Place) {
+        if self.cur < 0 {
+            return;
+        }
+        let old_pos = self.pos;
+        self.pos = x.pos();
+        self.expr_into_raw_at(x, dest);
+        self.pos = old_pos;
+    }
+
+    fn expr_into_raw_at(&mut self, x: Ref<Expr>, dest: Place) {
+        let unit = unit_const(self.info.ctx);
+        match &x.r().kind {
+            ExprKind::Lit { .. } | ExprKind::Path(_) => {
+                let v = self.raw_operand(x);
+                self.assign(dest, Rvalue::Use(v));
+            }
+            ExprKind::Paren { x: inner, .. } => self.expr_into(*inner, dest),
+            ExprKind::FormatArgs { args, pieces, pos } => {
+                self.own_format_args(args, pieces, *pos, dest)
+            }
+            ExprKind::Unary { .. } if self.box_move(x) => self.box_move_into(x, dest),
+            ExprKind::Unary {
+                op,
+                op_pos,
+                x: inner,
+            } => self.unary(x, *op, *op_pos, *inner, dest),
+            ExprKind::Ref {
+                is_mut, x: inner, ..
+            } if !*is_mut && !self.names_place(*inner) && self.promotable_ref(*inner) => {
+                // (A constant's: a static, crate::mir::promote.)
+                self.promote(*inner, dest);
+            }
+            ExprKind::Ref {
+                is_mut, x: inner, ..
+            } => {
+                let p = if self.extend_refs.contains(&x.id) && !self.names_place(*inner) {
+                    // (Its operand's temporary lives as long as the block.)
+                    self.extend = true;
+                    let tmp = self.temp(self.type_of(*inner));
+                    self.extend = false;
+                    self.expr_into(*inner, tmp.clone());
+                    tmp
+                } else {
+                    self.place(*inner, *is_mut)
+                };
+                self.assign(
+                    dest,
+                    Rvalue::Ref {
+                        is_mut: *is_mut,
+                        place: p,
+                        kind: BK_PLAIN,
+                    },
+                );
+            }
+            ExprKind::Binary {
+                op,
+                op_pos,
+                x: l,
+                y,
+            } => self.binary(*op, *op_pos, *l, *y, dest),
+            ExprKind::Assign {
+                op,
+                op_pos,
+                x: l,
+                y,
+            } => {
+                self.assign_expr(*op, *op_pos, *l, *y);
+                self.assign(dest, Rvalue::Use(unit));
+            }
+            ExprKind::Cast { x: inner, .. } => self.cast(x, *inner, dest),
+            ExprKind::Range { lo, hi, .. } => {
+                let mut ops = Vec::new();
+                if let Some(l) = lo {
+                    ops.push(self.operand(*l));
+                }
+                if let Some(h) = hi {
+                    ops.push(self.operand(*h));
+                }
+                // (A field more: RangeInclusive's exhausted, as Rust's.)
+                let rt = self.type_of(x);
+                let nf = self.info.adt_of(rt.d()).fields.len();
+                if ops.len() < nf {
+                    let b = self.ctx().bool_;
+                    ops.push(int_const(C_BOOL, 0, b));
+                }
+                self.assign(dest, aggregate(AGG_ADT, rt, 0, ops));
+            }
+            ExprKind::Call { fun, lparen, args } => self.call_expr(x, *fun, *lparen, args, dest),
+            ExprKind::MethodCall {
+                recv, name, args, ..
+            } => self.method_call(x, *recv, *name, args, dest),
+            ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                let p = self.place(x, false);
+                self.assign(dest, Rvalue::Use(copy(p)));
+            }
+            ExprKind::Try { x: inner, question } => self.try_expr(*inner, *question, dest),
+            ExprKind::StructLit { path, fields, base } => {
+                self.struct_lit(x, *path, fields, *base, dest)
+            }
+            ExprKind::Tuple { elems, .. } => {
+                let mut ops = Vec::new();
+                for e in elems.iter() {
+                    ops.push(self.operand(*e));
+                }
+                self.assign(dest, aggregate(AGG_TUPLE, self.type_of(x), 0, ops));
+            }
+            ExprKind::Array { elems, .. } => {
+                let mut ops = Vec::new();
+                for e in elems.iter() {
+                    ops.push(self.operand(*e));
+                }
+                self.assign(dest, aggregate(AGG_ARRAY, self.type_of(x), 0, ops));
+            }
+            ExprKind::ArrayRepeat { value, .. } => {
+                let t = self.type_of(x);
+                let v = self.temp(t.el());
+                self.expr_into(*value, v.clone());
+                if t.ret.is_some() || t.len > 16 {
+                    let mut ops = Vec::new();
+                    ops.push(copy(v));
+                    self.assign(dest, aggregate(AGG_REPEAT, t, 0, ops));
+                    return;
+                }
+                let mut ops = Vec::new();
+                for _ in 0..t.len {
+                    ops.push(copy(v.clone()));
+                }
+                self.assign(dest, aggregate(AGG_ARRAY, t, 0, ops));
+            }
+            ExprKind::Block(_) => self.block(x, dest),
+            ExprKind::If {
+                cond, then, els, ..
+            } => self.if_expr(*cond, *then, *els, dest),
+            ExprKind::Match { x: scrut, arms, .. } => self.match_expr(*scrut, arms, dest),
+            ExprKind::Loop { body, .. } => self.loop_expr(x, *body, dest),
+            ExprKind::While { cond, body, .. } => {
+                self.while_expr(x, *cond, *body);
+                self.assign(dest, Rvalue::Use(unit));
+            }
+            ExprKind::For {
+                pos,
+                pat,
+                iter,
+                body,
+                ..
+            } => {
+                self.for_expr(x, *pos, *pat, *iter, *body);
+                self.assign(dest, Rvalue::Use(unit));
+            }
+            ExprKind::Break { label, value, .. } => self.break_expr(x, *label, *value),
+            ExprKind::Continue { label, .. } => {
+                if let Some(i) = self.loop_for(x, *label) {
+                    let c = self.loops[i].cont;
+                    let dd = self.loops[i].drop_depth;
+                    self.exit_scopes_to(dd);
+                    self.terminate(Term::Goto(c));
+                }
+            }
+            ExprKind::Return { value, .. } => {
+                match value {
+                    Some(v) => self.expr_into(*v, local_place(0)),
+                    None => self.assign(local_place(0), Rvalue::Use(unit)),
+                }
+                self.return_();
+            }
+            ExprKind::Closure { .. } => self.own_closure(x, dest),
+            ExprKind::Async { .. } => self.own_async(x, dest),
+            ExprKind::Await { x: inner, pos } => self.await_expr(x, *inner, *pos, dest),
+            ExprKind::Select {
+                pos,
+                arms,
+                else_body,
+                ..
+            } => self.select_expr(*pos, arms, *else_body, dest),
+            _ => {
+                let z = zero_const(self.type_of(x));
+                self.assign(dest, Rvalue::Use(z));
+            }
+        }
+    }
+
+    // --- Operators -----------------------------------------------------------
+
+    fn unary(&mut self, x: Ref<Expr>, op: token::Kind, op_pos: Pos, inner: Ref<Expr>, dest: Place) {
+        let t = self.type_of(inner);
+        if op == token::STAR {
+            let p = self.place(x, false);
+            self.assign(dest, Rvalue::Use(copy(p)));
+            return;
+        }
+        if op == token::MINUS && t.kind == types::K_INT {
+            // A negated literal is a constant (-128i8 does not overflow).
+            if let ExprKind::Lit {
+                kind: LitKind::Int,
+                value,
+                ..
+            } = &inner.r().kind
+            {
+                let (hi, lo, _) = types::consteval::parse_int_bits128(value.as_str());
+                let nlo = (!lo).wrapping_add(1);
+                let nhi = (!hi).wrapping_add(if nlo == 0 { 1 } else { 0 });
+                let v = if t.int == types::I128 || t.int == types::U128 {
+                    self.wide_bits(nhi, nlo, t)
+                } else {
+                    int_const(C_INT, nlo as i64, t)
+                };
+                self.assign(dest, Rvalue::Use(v));
+                return;
+            }
+        }
+        if op == token::MINUS || op == token::NOT {
+            let (uop, trait_name, method) = if op == token::NOT {
+                (NOT, "Not", "not")
+            } else {
+                (NEG, "Neg", "neg")
+            };
+            let v = self.operand(inner);
+            if is_prim(t) {
+                self.assign(
+                    dest,
+                    Rvalue::Un {
+                        op: uop,
+                        x: v,
+                        ty: t,
+                        pos: op_pos,
+                        checked: uop == NEG && crate::dflags::on("overflow"),
+                    },
+                );
+                return;
+            }
+            let m = self.info.trait_item(trait_name, method).unwrap();
+            let mut args = Vec::new();
+            args.push(v);
+            self.call(self.trait_fn(m, t, Vec::new()), args, dest, op_pos);
+        }
+    }
+
+    fn binary(&mut self, op: token::Kind, op_pos: Pos, xl: Ref<Expr>, xr: Ref<Expr>, dest: Place) {
+        let b = self.ctx().bool_;
+        if op == token::AND_AND || op == token::OR_OR {
+            // Short-circuit: if x is false (&&) or true (||) dest is that,
+            // else y. (dest is assigned once on each path: it may be an
+            // immutable binding.)
+            let x = self.operand(xl);
+            if self.cur < 0 {
+                return;
+            }
+            let rhs = self.new_block();
+            let short = self.new_block();
+            let join = self.new_block();
+            let mut vals = Vec::new();
+            vals.push(0i64);
+            let mut targets = Vec::new();
+            let and = op == token::AND_AND;
+            targets.push(if and { short } else { rhs });
+            self.terminate(Term::Switch {
+                x,
+                ty: b,
+                vals,
+                targets,
+                els: if and { rhs } else { short },
+            });
+            self.cur = short as i64;
+            let v = if and { 0 } else { 1 };
+            self.assign(dest.clone(), Rvalue::Use(int_const(C_BOOL, v, b)));
+            self.goto_block(join);
+            self.cur = rhs as i64;
+            self.expr_into(xr, dest);
+            self.goto_block(join);
+            return;
+        }
+        let lt = self.type_of(xl);
+        let rt = self.type_of(xr);
+        let is_cmp = op == token::EQ_EQ
+            || op == token::NE
+            || op == token::LT
+            || op == token::LE
+            || op == token::GT
+            || op == token::GE;
+        let prim = is_prim(lt) || lt.kind == types::K_PTR;
+        if is_cmp && (is_unsized(lt) || is_unsized(rt) || !prim) {
+            // An unsized or non-primitive side is compared through a reference
+            // to its place (Rust's autoref): a == b borrows them.
+            let lref = self.cmp_ref(xl, lt);
+            let rref = self.cmp_ref(xr, rt);
+            self.compare_call(op, op_pos, lt, rt, lref, rref, dest);
+            return;
+        }
+        let l = self.operand(xl);
+        let r = self.operand(xr);
+        if is_cmp {
+            self.assign(
+                dest,
+                Rvalue::Bin {
+                    op: bin_op_of(op),
+                    x: l,
+                    y: r,
+                    ty: lt,
+                    pos: 0,
+                    checked: false,
+                },
+            );
+            return;
+        }
+        if is_prim(lt) && is_prim(rt) {
+            self.prim_bin(bin_op_of(op), l, r, lt, dest, op_pos);
+            return;
+        }
+        // &i64 * i64, f64 + &f64 (Rust's forward_ref impls): the operation
+        // on what the references point to, not a call of the builtin impl.
+        if (is_prim(lt) || is_prim_ref(lt)) && (is_prim(rt) || is_prim_ref(rt)) {
+            let x = self.prim_val(l, lt);
+            let y = self.prim_val(r, rt);
+            let t = if is_prim(lt) { lt } else { lt.el() };
+            self.prim_bin(bin_op_of(op), x, y, t, dest, op_pos);
+            return;
+        }
+        let (tn, mn) = op_trait(op);
+        let m = self.info.trait_item(tn, mn).unwrap();
+        let mut targs = Vec::new();
+        targs.push(rt);
+        let mut args = Vec::new();
+        args.push(l);
+        args.push(r);
+        self.call(self.trait_fn(m, lt, targs), args, dest, op_pos);
+    }
+
+    // The primitive value of op (of type t): op, or what it points to if
+    // t is a reference.
+    fn prim_val(&mut self, op: Operand, t: Ref<Type>) -> Operand {
+        if is_prim(t) {
+            return op;
+        }
+        if op.is_place() {
+            return copy(op.place().deref());
+        }
+        let tmp = self.temp(t);
+        self.assign(tmp.clone(), Rvalue::Use(op));
+        copy(tmp.deref())
+    }
+
+    // A reference to x for a comparison: to its place, else to a
+    // temporary holding its value.
+    fn cmp_ref(&mut self, x: Ref<Expr>, t: Ref<Type>) -> Operand {
+        // A place is borrowed where it is, as Rust's a == b is
+        // PartialEq::eq(&a, &b): it is not moved.
+        let p = self.place_or_temp(x);
+        let rt = self.ctx().reference(false, t);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut: false,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
+        copy(r)
+    }
+
+    // dest = PartialEq/PartialOrd's method for op on the two references.
+    fn compare_call(
+        &mut self,
+        op: token::Kind,
+        op_pos: Pos,
+        lt: Ref<Type>,
+        rt: Ref<Type>,
+        lref: Operand,
+        rref: Operand,
+        dest: Place,
+    ) {
+        let (trait_name, method) = if op == token::NE {
+            ("PartialEq", "ne")
+        } else if op == token::LT {
+            ("PartialOrd", "lt")
+        } else if op == token::LE {
+            ("PartialOrd", "le")
+        } else if op == token::GT {
+            ("PartialOrd", "gt")
+        } else if op == token::GE {
+            ("PartialOrd", "ge")
+        } else {
+            ("PartialEq", "eq")
+        };
+        let m = self.info.trait_item(trait_name, method).unwrap();
+        let mut targs = Vec::new();
+        targs.push(rt);
+        let mut args = Vec::new();
+        args.push(lref);
+        args.push(rref);
+        self.call(self.trait_fn(m, lt, targs), args, dest, op_pos);
+    }
+
+    /// A primitive arithmetic operation with the checks Rust performs:
+    /// division by zero always, overflow in debug builds.
+    fn prim_bin(&mut self, op: BinOp, l: Operand, r: Operand, t: Ref<Type>, dest: Place, pos: Pos) {
+        if (op == DIV || op == REM) && t.kind == types::K_INT {
+            let b = self.ctx().bool_;
+            let nz = self.temp(b);
+            self.assign(
+                nz.clone(),
+                Rvalue::Bin {
+                    op: NE,
+                    x: r.clone(),
+                    y: int_const(C_INT, 0, t),
+                    ty: t,
+                    pos: 0,
+                    checked: false,
+                },
+            );
+            let next = self.new_block();
+            self.terminate(Term::Assert {
+                cond: copy(nz),
+                msg: "attempt to divide by zero".to_string(),
+                target: next,
+                pos,
+                bounds: None,
+            });
+            self.cur = next as i64;
+        }
+        self.assign(
+            dest,
+            Rvalue::Bin {
+                op,
+                x: l,
+                y: r,
+                ty: t,
+                pos,
+                // (Wrapping by default as Go / Rust release; checked under -d overflow.)
+                checked: crate::dflags::on("overflow"),
+            },
+        );
+    }
+
+    /// Stores an operand in a temporary and returns a reference to it.
+    pub fn ref_to(&mut self, op: Operand, t: Ref<Type>) -> Operand {
+        let p = if op.is_place() {
+            op.place().clone()
+        } else {
+            let tmp = self.temp(t);
+            self.assign(tmp.clone(), Rvalue::Use(op));
+            tmp
+        };
+        let rt = self.ctx().reference(false, t);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut: false,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
+        copy(r)
+    }
+
+    fn assign_expr(&mut self, op: token::Kind, op_pos: Pos, xl: Ref<Expr>, xr: Ref<Expr>) {
+        if op == token::EQ {
+            let v = self.operand(xr);
+            let p = self.place(xl, true);
+            // The value it held is dropped first.
+            let lt = self.type_of(xl);
+            if self.info.needs_drop(Some(self.body.owner), lt) {
+                self.drop_place(p.clone());
+            }
+            self.assign(p, Rvalue::Use(v));
+            return;
+        }
+        let base = assign_base(op);
+        let lt = self.type_of(xl);
+        let rt = self.type_of(xr);
+        let r = self.operand(xr);
+        let p = self.place(xl, true);
+        if is_prim(lt) && is_prim(rt) {
+            self.prim_bin(bin_op_of(base), copy(p.clone()), r, lt, p, op_pos);
+            return;
+        }
+        let (tn, mn) = op_trait(base);
+        let m = self
+            .info
+            .trait_item(
+                format!("{}Assign", tn).as_str(),
+                format!("{}_assign", mn).as_str(),
+            )
+            .unwrap();
+        let mrt = self.ctx().reference(true, lt);
+        let rf = self.temp(mrt);
+        self.assign(
+            rf.clone(),
+            Rvalue::Ref {
+                is_mut: true,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
+        let mut targs = Vec::new();
+        targs.push(rt);
+        let mut args = Vec::new();
+        args.push(copy(rf));
+        args.push(r);
+        let unit = self.ctx().unit;
+        let d = self.temp(unit);
+        self.call(self.trait_fn(m, lt, targs), args, d, op_pos);
+    }
+
+    fn cast(&mut self, x: Ref<Expr>, inner: Ref<Expr>, dest: Place) {
+        let from = self.type_of(inner);
+        let to = self.type_of(x);
+        let v = self.operand(inner);
+        // (A cast to a trait object is the coercion its operand has.)
+        let is_coerce = match self.body.adjust.get(&inner.id) {
+            Some(a) => a.to_dyn.is_some() || a.unsize,
+            None => false,
+        };
+        if is_coerce {
+            self.assign(dest, Rvalue::Use(v));
+            return;
+        }
+        let kind = if (from.kind == types::K_REF || from.kind == types::K_PTR)
+            && to.kind == types::K_PTR
+        {
+            CAST_PTR
+        } else if from.kind == types::K_PTR && to.kind == types::K_INT {
+            CAST_PTR_INT
+        } else if from.kind == types::K_INT && to.kind == types::K_PTR {
+            CAST_INT_PTR
+        } else if from.kind == types::K_ADT {
+            CAST_ENUM
+        } else if from.kind == types::K_FN {
+            CAST_FN_PTR
+        } else {
+            CAST_NUMERIC
+        };
+        self.assign(
+            dest,
+            Rvalue::Cast {
+                kind,
+                x: v,
+                from,
+                to,
+            },
+        );
+    }
+
+    // --- Calls ---------------------------------------------------------------
+
+    // The contents of the file an include_str or include_bytes call names
+    // (type checking reported a call it could not read: empty then).
+    fn included(&mut self, args: &Vec<Ref<Expr>>, text: bool) -> Vec<u8> {
+        if args.len() != 1 {
+            return Vec::new();
+        }
+        let (Some(f), ExprKind::Lit { value, .. }) = (self.fn_.file, &args[0].r().kind) else {
+            return Vec::new();
+        };
+        let Ok(path) = String::from_utf8(unquote(value.as_str())) else {
+            return Vec::new();
+        };
+        crate::include::read(f.name.as_str(), path.as_str(), text).unwrap_or(Vec::new())
+    }
+
+    fn call_expr(
+        &mut self,
+        x: Ref<Expr>,
+        fun: Ref<Expr>,
+        lparen: Pos,
+        call_args: &Vec<Ref<Expr>>,
+        dest: Place,
+    ) {
+        // Constructors build the value directly.
+        if let ExprKind::Path(_) = &fun.r().kind {
+            if let Some(clr) = self.body.callees.get(&fun.id) {
+                let cl = *clr;
+                // include_str / include_bytes: the file's contents, a
+                // constant as a literal's (crate::include).
+                if let Some(text) = crate::include::kind(cl.def) {
+                    let mut c = cnst(if text { C_STR } else { C_BYTES }, Some(self.type_of(x)));
+                    c.bytes = self.included(call_args, text);
+                    self.assign(dest, Rvalue::Use(const_op(c.as_ref())));
+                    return;
+                }
+                if cl.def.kind == resolve::DEF_STRUCT || cl.def.kind == resolve::DEF_VARIANT {
+                    let mut ops = Vec::new();
+                    for a in call_args.iter() {
+                        ops.push(self.operand(*a));
+                    }
+                    self.aggregate_ctor(cl.def, self.type_of(x), ops, dest);
+                    return;
+                }
+                if call_args.len() == 1 && crate::mir::coroutine::is_pin_fn(cl.def) {
+                    self.pin_call(x, call_args[0], dest);
+                    return;
+                }
+            }
+        }
+        // (*r)(...) with r a reference to dyn Fn: as r(...) (the dyn value
+        // is behind r, not a function value of its own).
+        let mut fun = fun;
+        if self.type_of(fun).kind == types::K_DYN {
+            let mut e = fun;
+            while let ExprKind::Paren { x: inner, .. } = &e.r().kind {
+                e = *inner;
+            }
+            if let ExprKind::Unary { op, x: inner, .. } = &e.r().kind {
+                if *op == token::STAR && self.type_of(*inner).kind == types::K_REF {
+                    fun = *inner;
+                }
+            }
+        }
+        // A #[caller_args] function's call: the Location passed for it
+        // carries the arguments' source (assert's message).
+        if let ExprKind::Path(_) = &fun.r().kind {
+            let caller_args = match self.body.callees.get(&fun.id) {
+                Some(clr) => crate::mir::build::fn_has_attr(clr.def, "caller_args"),
+                None => false,
+            };
+            if caller_args {
+                if let (Some(file), Some(t)) =
+                    (self.fn_.file, call_args_text(self.fn_.file, lparen))
+                {
+                    self.fn_.arg_texts.push((file, lparen, t));
+                }
+            }
+        }
+        // A dyn Fn or FnMut value, behind references or a Box, is called
+        // through its vtable.
+        if self.own_dyn_call(fun, call_args, dest.clone(), lparen) {
+            return;
+        }
+        // A lending async closure or a generic F: AsyncFn* is called through
+        // AsyncFn::async_call / AsyncFnMut::async_call_mut /
+        // AsyncFnOnce::async_call_once so NLL tracks CallRefFuture's borrow.
+        if self.own_async_fn_call(fun, call_args, dest.clone(), lparen) {
+            return;
+        }
+        // A callee that is a place, (self.f)(x), is called where it is:
+        // borrowed for Fn and FnMut, not copied out.
+        let mut f = if is_place_expr(fun) && !matches_path(fun) {
+            copy(self.place(fun, false))
+        } else {
+            self.operand(fun)
+        };
+        // Calling through &F or &mut F (F: Fn, docs/mono.md): the function
+        // value is the referent (through all the references: &&dyn Fn).
+        let mut fun_t = self.type_of(fun);
+        while fun_t.kind == types::K_REF && fun_t.el().kind == types::K_REF {
+            let r = self.temp(fun_t);
+            self.assign(r.clone(), Rvalue::Use(f));
+            f = copy(r.deref());
+            fun_t = fun_t.el();
+        }
+        if fun_t.kind == types::K_REF {
+            let r = self.temp(fun_t);
+            if f.is_place() {
+                // The reference reborrowed, not moved.
+                self.assign(
+                    r.clone(),
+                    Rvalue::Ref {
+                        is_mut: fun_t.is_mut,
+                        place: f.place().deref(),
+                        kind: BK_PLAIN,
+                    },
+                );
+            } else {
+                self.assign(r.clone(), Rvalue::Use(f));
+            }
+            if fun_t.el().kind == types::K_DYN {
+                // &dyn Fn(A) -> B: the data pointer points at a function
+                // value (every Fn type is one).
+                let ft = self.dyn_fn_type(fun_t.el());
+                let pt = self.ctx().reference(fun_t.is_mut, ft);
+                let p = self.temp(pt);
+                self.assign(
+                    p.clone(),
+                    Rvalue::Cast {
+                        kind: CAST_PTR,
+                        x: copy(r),
+                        from: fun_t,
+                        to: pt,
+                    },
+                );
+                f = copy(p.deref());
+            } else {
+                f = copy(r.deref());
+            }
+        }
+        let mut args = Vec::new();
+        for a in call_args.iter() {
+            args.push(self.operand(*a));
+        }
+        if self.type_of(x).kind == types::K_NEVER {
+            self.call_diverging(f, args, lparen);
+            return;
+        }
+        // A C function may block or run long: the G counts as blocked
+        // meanwhile, so that a collector does not wait for it (as Go's cgo
+        // calls enter a system call), unless it is marked #[nonblocking].
+        // enter_blocked is called from this function (as Go's cgocall calls
+        // entersyscall): the collector scans the G from the frame that
+        // called it, which must be there until the call is over.
+        let ft = self.type_of(fun);
+        if blocking_call(&f) || (f.is_place() && ft.kind == types::K_FN && ft.abi == "C") {
+            if let (Some(enter), Some(exit)) = (
+                self.p.lang_fn("enter_blocked"),
+                self.p.lang_fn("exit_blocked"),
+            ) {
+                let unit = self.ctx().unit;
+                let t = self.temp(unit);
+                if let Some(prep) = self.p.lang_fn("prepare_c") {
+                    self.call(
+                        self.fn_const(prep, Vec::new()),
+                        Vec::new(),
+                        t.clone(),
+                        lparen,
+                    );
+                }
+                self.call(
+                    self.fn_const(enter, Vec::new()),
+                    Vec::new(),
+                    t.clone(),
+                    lparen,
+                );
+                self.call(f, args, dest, lparen);
+                self.call(self.fn_const(exit, Vec::new()), Vec::new(), t, lparen);
+                return;
+            }
+        }
+        self.call(f, args, dest, lparen);
+    }
+
+    // Ownership semantics: a call of a dyn Fn or dyn FnMut value fun (behind
+    // references or what Deref reaches: Box<dyn Fn(..)>) as Rust's:
+    // Fn::call(&f, (args..)) or FnMut::call_mut(&mut f, (args..)), a call
+    // through its vtable (the closure's shim untuples the arguments);
+    // whether fun is one.
+    fn own_dyn_call(
+        &mut self,
+        fun: Ref<Expr>,
+        call_args: &Vec<Ref<Expr>>,
+        dest: Place,
+        pos: Pos,
+    ) -> bool {
+        let t0 = self.type_of(fun);
+        let mut t = t0;
+        let mut n = 0;
+        while t.kind != types::K_DYN && n < 8 {
+            t = if t.kind == types::K_REF || t.kind == types::K_PTR {
+                t.el()
+            } else if t.kind == types::K_ADT {
+                match self.info.deref_target(Some(self.body.owner), t) {
+                    Some(x) => x,
+                    None => return false,
+                }
+            } else {
+                return false;
+            };
+            n += 1;
+        }
+        if t.kind != types::K_DYN {
+            return false;
+        }
+        let mut how = "";
+        let mut args_ty: Option<Ref<Type>> = None;
+        for b in t.bounds.iter() {
+            let bn = self.info.lang_name(b.trait_def());
+            if (bn == "Fn" || bn == "FnMut" && how != "Fn") && b.args.len() == 1 {
+                how = if bn == "Fn" { "Fn" } else { "FnMut" };
+                args_ty = Some(b.args[0]);
+            }
+        }
+        let at = match args_ty {
+            Some(a) => a,
+            None => return false,
+        };
+        let is_mut = how == "FnMut";
+        let mut p = self.place_or_temp(fun);
+        let mut pt = t0;
+        while pt.kind != types::K_DYN {
+            let (np, nt) = self.deref_place(p, pt, is_mut, pos);
+            p = np;
+            pt = nt;
+        }
+        let mut ops = Vec::new();
+        for a in call_args.iter() {
+            ops.push(self.operand(*a));
+        }
+        let tup = self.temp(at);
+        self.assign(tup.clone(), aggregate(AGG_TUPLE, at, 0, ops));
+        let rt = self.ctx().reference(is_mut, t);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
+        let m = if is_mut {
+            self.info.trait_item("FnMut", "call_mut").unwrap()
+        } else {
+            self.info.trait_item("Fn", "call").unwrap()
+        };
+        let mut targs = Vec::new();
+        targs.push(at);
+        let mut args = Vec::new();
+        args.push(Operand::Move(r));
+        args.push(Operand::Move(tup));
+        self.call(self.trait_fn(m, t, targs), args, dest, pos);
+        true
+    }
+
+    // Ownership semantics: a call of a lending async closure (K_CLOSURE int==4)
+    // or a generic F: AsyncFn / AsyncFnMut / AsyncFnOnce (without Fn* bounds)
+    // lowered to AsyncFn::async_call(&f, (args..)) / async_call_mut /
+    // async_call_once.
+    fn own_async_fn_call(
+        &mut self,
+        fun: Ref<Expr>,
+        call_args: &Vec<Ref<Expr>>,
+        dest: Place,
+        pos: Pos,
+    ) -> bool {
+        let t0 = self.type_of(fun);
+        let mut t = t0;
+        let mut n = 0;
+        while t.kind == types::K_REF && n < 8 {
+            t = t.el();
+            n += 1;
+        }
+        let mut how = "";
+        let mut args_ty: Option<Ref<Type>> = None;
+        if t.kind == types::K_CLOSURE && t.int == 4 {
+            how = if t.is_mut { "AsyncFnMut" } else { "AsyncFn" };
+            args_ty = Some(self.ctx().tuple(t.el().elems.clone()));
+        } else if t.kind == types::K_PARAM || t.kind == types::K_OPAQUE {
+            let mut bounds: Vec<Ref<types::TraitRef>> = Vec::new();
+            if t.kind == types::K_PARAM {
+                if let Some(d) = self.fn_.owner.or(self.fn_.def) {
+                    for p in self.info.generics_of(d).all_preds().iter() {
+                        if let Some(st) = p.trait_ref.self_ty {
+                            if types::same(st, t) {
+                                bounds.push(p.trait_ref);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for b in t.bounds.iter() {
+                    bounds.push(*b);
+                }
+            }
+            for b in bounds.iter() {
+                let bn = self.info.lang_name(b.trait_def());
+                if bn == "Fn" || bn == "FnMut" || bn == "FnOnce" {
+                    return false;
+                }
+                if (bn == "AsyncFn" || bn == "AsyncFnMut" || bn == "AsyncFnOnce")
+                    && b.args.len() == 1
+                {
+                    let better = how.len() == 0
+                        || bn == "AsyncFn"
+                        || (bn == "AsyncFnMut" && how == "AsyncFnOnce");
+                    if better {
+                        how = if bn == "AsyncFn" {
+                            "AsyncFn"
+                        } else if bn == "AsyncFnMut" {
+                            "AsyncFnMut"
+                        } else {
+                            "AsyncFnOnce"
+                        };
+                        args_ty = Some(b.args[0]);
+                    }
+                }
+            }
+        }
+        let at = match args_ty {
+            Some(a) => a,
+            None => return false,
+        };
+        let mut ops = Vec::new();
+        for a in call_args.iter() {
+            ops.push(self.operand(*a));
+        }
+        let tup = self.temp(at);
+        self.assign(tup.clone(), aggregate(AGG_TUPLE, at, 0, ops));
+        let mut targs = Vec::new();
+        targs.push(at);
+        if how == "AsyncFnOnce" {
+            let m = self
+                .info
+                .trait_item("AsyncFnOnce", "async_call_once")
+                .unwrap();
+            let fop = self.operand(fun);
+            let mut args = Vec::new();
+            args.push(fop);
+            args.push(Operand::Move(tup));
+            self.call(self.trait_fn(m, t, targs), args, dest, pos);
+            return true;
+        }
+        let is_mut = how == "AsyncFnMut";
+        let mut p = self.place_or_temp(fun);
+        let mut pt = t0;
+        while pt.kind == types::K_REF {
+            p = p.deref();
+            pt = pt.el();
+        }
+        let rt = self.ctx().reference(is_mut, t);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
+        let m = if is_mut {
+            self.info
+                .trait_item("AsyncFnMut", "async_call_mut")
+                .unwrap()
+        } else {
+            self.info.trait_item("AsyncFn", "async_call").unwrap()
+        };
+        let mut args = Vec::new();
+        args.push(Operand::Move(r));
+        args.push(Operand::Move(tup));
+        self.call(self.trait_fn(m, t, targs), args, dest, pos);
+        true
+    }
+
+    // The function type of dyn Fn(A) -> B (or FnMut).
+    fn dyn_fn_type(&mut self, d: Ref<Type>) -> Ref<Type> {
+        let mut ps: Vec<Ref<Type>> = Vec::new();
+        let mut ret = self.ctx().unit;
+        for b in d.bounds.iter() {
+            let td = b.trait_def();
+            let n = td.name.as_str();
+            if (n == "Fn" || n == "FnMut" || n == "FnOnce")
+                && b.args.len() == 1
+                && b.args[0].kind == types::K_TUPLE
+            {
+                ps = b.args[0].elems.clone();
+                for bd in b.bindings.iter() {
+                    if bd.name == "Output" {
+                        ret = bd.ty;
+                    }
+                }
+            }
+        }
+        self.ctx().func(ps, ret, "")
+    }
+
+    fn method_call(
+        &mut self,
+        x: Ref<Expr>,
+        recv_x: Ref<Expr>,
+        name: Ref<Name>,
+        call_args: &Vec<Ref<Expr>>,
+        dest: Place,
+    ) {
+        let cl = match self.body.callees.get(&x.id) {
+            Some(c) => *c,
+            None => {
+                let z = zero_const(self.type_of(x));
+                self.assign(dest, Rvalue::Use(z));
+                return;
+            }
+        };
+        let recv = self.method_recv(recv_x, cl, name.pos);
+        let mut args = Vec::new();
+        args.push(recv);
+        for a in call_args.iter() {
+            args.push(self.operand(*a));
+        }
+        let f = fn_op(fn_ref(cl.def, cl.args.clone(), cl.self_ty), None);
+        if self.type_of(x).kind == types::K_NEVER {
+            self.call_diverging(f, args, name.pos);
+            return;
+        }
+        self.call(f, args, dest, name.pos);
+    }
+
+    /// A method call's receiver, evaluated with its adjustments.
+    fn method_recv(
+        &mut self,
+        recv_x: Ref<Expr>,
+        cl: Mut<types::body::Callee>,
+        pos: Pos,
+    ) -> Operand {
+        let adj = cl.recv;
+        let is_mut = match adj {
+            Some(a) => a.autoref == 2,
+            None => false,
+        };
+        let rt = self.type_of(recv_x);
+        let plain = match adj {
+            None => true,
+            Some(a) => a.derefs == 0 && a.autoref == 0 && !a.unsize,
+        };
+        if plain && rt.kind == types::K_REF && rt.is_mut {
+            // A &mut receiver is reborrowed, as Rust's &mut *r: r stays usable.
+            let p = self.place_or_temp(recv_x);
+            let r = self.temp(rt);
+            self.assign(
+                r.clone(),
+                Rvalue::Ref {
+                    is_mut: true,
+                    place: p.deref(),
+                    kind: BK_TWO_PHASE,
+                },
+            );
+            Operand::Move(r)
+        } else if plain {
+            self.operand(recv_x)
+        } else {
+            let a = adj.unwrap();
+            let mut p = self.place_or_temp_mut(recv_x, is_mut);
+            let mut t = rt;
+            for _ in 0..a.derefs {
+                let (np, nt) = self.deref_place(p, t, is_mut, pos);
+                p = np;
+                t = nt;
+            }
+            if a.unsize {
+                // The receiver is an array reached by autoderef: borrow it as a
+                // slice.
+                let art = self.ctx().reference(is_mut, t);
+                let arr_ref = self.temp(art);
+                self.assign(
+                    arr_ref.clone(),
+                    Rvalue::Ref {
+                        is_mut,
+                        place: p,
+                        kind: BK_PLAIN,
+                    },
+                );
+                let s = self.ctx().slice(t.el());
+                let st = if a.autoref == 0 {
+                    self.ctx().reference(false, s)
+                } else {
+                    self.ctx().reference(is_mut, s)
+                };
+                let sl = self.temp(st);
+                self.assign(
+                    sl.clone(),
+                    Rvalue::Unsize {
+                        x: copy(arr_ref),
+                        len: if t.ret.is_some() { -1 } else { t.len },
+                        to: st,
+                    },
+                );
+                copy(sl)
+            } else if a.autoref > 0 {
+                let r_t = self.ctx().reference(is_mut, t);
+                let r = self.temp(r_t);
+                // (A &mut receiver is a two-phase borrow: v.push(v.len()).)
+                let kind = if is_mut { BK_TWO_PHASE } else { BK_PLAIN };
+                self.assign(
+                    r.clone(),
+                    Rvalue::Ref {
+                        is_mut,
+                        place: p,
+                        kind,
+                    },
+                );
+                copy(r)
+            } else {
+                copy(p)
+            }
+        }
+    }
+
+    // --- Aggregates ----------------------------------------------------------
+
+    fn struct_lit(
+        &mut self,
+        x: Ref<Expr>,
+        path: Ref<ast::Path>,
+        fis: &Vec<Ref<FieldInit>>,
+        base_x: Option<Ref<Expr>>,
+        dest: Place,
+    ) {
+        let t = self.type_of(x);
+        if t.kind != types::K_ADT {
+            return;
+        }
+        let ai = self.info.adt_of(t.d());
+        let mut variant: i64 = -1;
+        let mut fields: &[Mut<types::Field>] = ai.r().fields.as_slice();
+        if ai.is_enum {
+            let mut name = String::new();
+            if let Some(res) = self.info.res.get_path(path.id) {
+                if res.kind == resolve::RES_DEF && res.def.unwrap().kind == resolve::DEF_VARIANT {
+                    name = res.def.unwrap().name.clone();
+                } else if res.rest.len() == 1 {
+                    name = res.rest[0].name.value.clone();
+                }
+            }
+            for i in 0..ai.variants.len() {
+                if ai.variants[i].def.name == name {
+                    variant = i as i64;
+                    fields = ai.r().variants[i].r().fields.as_slice();
+                }
+            }
+        }
+        let mut given: HashMap<String, Operand> = HashMap::new();
+        for f in fis.iter() {
+            let v = self.operand(f.value);
+            given.insert(f.name.value.clone(), v);
+        }
+        let base = match base_x {
+            Some(b) => self.place_or_temp(b),
+            None => local_place(0),
+        };
+        let mut ops = Vec::new();
+        for i in 0..fields.len() {
+            match given.get(&fields[i].name) {
+                Some(op) => ops.push(op.clone()),
+                None => ops.push(copy(base.field(i))),
+            }
+        }
+        if variant >= 0 {
+            self.assign(dest, aggregate(AGG_ADT, t, variant as usize, ops));
+            return;
+        }
+        self.assign(dest, aggregate(AGG_ADT, t, 0, ops));
+    }
+
+    // --- Control flow --------------------------------------------------------
+
+    fn block(&mut self, x: Ref<Expr>, dest: Place) {
+        self.push_scope(true);
+        self.block_body(x, dest);
+        // (Its tail's temporaries first, then its locals, last first: Rust
+        // 2024's order; at its closing brace.)
+        self.pos = x.block().rbrace;
+        self.pop_scope();
+    }
+
+    // Records the & expressions of extending expression e (a let's
+    // initializer, and within it: the operand of an extending &; the parts
+    // of an extending array, tuple, struct literal, tuple struct or variant
+    // constructor and cast; an extending block's tail, if's and match's
+    // branches): Rust's temporary lifetime extension.
+    fn extending(&mut self, e: Ref<Expr>) {
+        match &e.r().kind {
+            ExprKind::Paren { x, .. } | ExprKind::Cast { x, .. } => self.extending(*x),
+            ExprKind::Ref { x, .. } => {
+                self.extend_refs.push(e.id);
+                self.extending(*x);
+            }
+            ExprKind::Array { elems, .. } | ExprKind::Tuple { elems, .. } => {
+                for x in elems.iter() {
+                    self.extending(*x);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for f in fields.iter() {
+                    self.extending(f.value);
+                }
+            }
+            ExprKind::Call { fun, args, .. } => {
+                if let Some(clr) = self.body.callees.get(&fun.id) {
+                    let def = clr.def;
+                    let k = def.kind;
+                    if k == resolve::DEF_STRUCT || k == resolve::DEF_VARIANT {
+                        for x in args.iter() {
+                            self.extending(*x);
+                        }
+                    }
+                    // (pin::pin(x) as Rust's pin!: Pin { &mut { x } }.)
+                    if args.len() == 1 && crate::mir::coroutine::is_pin_fn(def) {
+                        self.extend_refs.push(e.id);
+                        self.extending(args[0]);
+                    }
+                }
+            }
+            ExprKind::Block(b) => {
+                if let Some(t) = b.tail {
+                    self.extending(t);
+                }
+            }
+            ExprKind::If { then, els, .. } => {
+                self.extending(*then);
+                if let Some(x) = els {
+                    self.extending(*x);
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for a in arms.iter() {
+                    self.extending(a.body);
+                }
+            }
+            ExprKind::Select {
+                arms, else_body, ..
+            } => {
+                for a in arms.iter() {
+                    self.extending(a.body);
+                }
+                if let Some(b) = else_body {
+                    self.extending(*b);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn block_body(&mut self, x: Ref<Expr>, dest: Place) {
+        let b = x.block();
+        for st in b.r().stmts.iter() {
+            if self.cur < 0 {
+                return;
+            }
+            // (Each statement's temporaries end with it.)
+            self.push_scope(false);
+            match st.r() {
+                AStmt::Let(l) => {
+                    let saved = std::mem::replace(&mut self.extend_refs, Vec::new());
+                    let saved_scope = self.extend_scope;
+                    // (The block's scope: below the statement's.)
+                    let mut k = self.drops.len();
+                    while k > 0 {
+                        k -= 1;
+                        if self.drops[k].block {
+                            break;
+                        }
+                    }
+                    self.extend_scope = k;
+                    if let Some(i) = l.init {
+                        self.extending(i);
+                    }
+                    self.let_stmt(*l);
+                    self.extend_refs = saved;
+                    self.extend_scope = saved_scope;
+                }
+                AStmt::Expr { x: e, .. } => {
+                    let tmp = self.temp(self.type_of(*e));
+                    self.expr_into(*e, tmp);
+                }
+                _ => {}
+            }
+            self.pop_scope();
+        }
+        if self.cur < 0 {
+            return;
+        }
+        if let Some(tail) = b.tail {
+            self.expr_into(tail, dest);
+            return;
+        }
+        let unit = unit_const(self.info.ctx);
+        self.assign(dest, Rvalue::Use(unit));
+    }
+
+    /// Evaluates the receiver (with adjustments) and arguments of a method
+    /// call.
+    pub fn method_args(&mut self, x: Ref<Expr>) -> Vec<Operand> {
+        let (recv_x, name, call_args) = match &x.r().kind {
+            ExprKind::MethodCall {
+                recv, name, args, ..
+            } => (*recv, *name, args.clone()),
+            _ => panic!("not a method call"),
+        };
+        let cl = self.body.callees[&x.id];
+        let adj = cl.recv;
+        let is_mut = match adj {
+            Some(a) => a.autoref == 2,
+            None => false,
+        };
+        let plain = match adj {
+            None => true,
+            Some(a) => a.derefs == 0 && a.autoref == 0,
+        };
+        let recv = if plain {
+            self.operand(recv_x)
+        } else {
+            let a = adj.unwrap();
+            let mut p = self.place_or_temp_mut(recv_x, is_mut);
+            let mut t = self.type_of(recv_x);
+            for _ in 0..a.derefs {
+                let (np, nt) = self.deref_place(p, t, is_mut, name.pos);
+                p = np;
+                t = nt;
+            }
+            if a.autoref > 0 {
+                let rt = self.ctx().reference(is_mut, t);
+                let r = self.temp(rt);
+                self.assign(
+                    r.clone(),
+                    Rvalue::Ref {
+                        is_mut,
+                        place: p,
+                        kind: BK_PLAIN,
+                    },
+                );
+                copy(r)
+            } else {
+                copy(p)
+            }
+        };
+        let mut args = Vec::new();
+        args.push(recv);
+        for a in call_args.iter() {
+            args.push(self.operand(*a));
+        }
+        args
+    }
+
+    fn bool_switch(&mut self, c: Operand, zero: usize, els: usize) {
+        let b = self.ctx().bool_;
+        let mut vals = Vec::new();
+        vals.push(0i64);
+        let mut targets = Vec::new();
+        targets.push(zero);
+        self.terminate(Term::Switch {
+            x: c,
+            ty: b,
+            vals,
+            targets,
+            els,
+        });
+    }
+
+    fn if_expr(&mut self, cond: Ref<Expr>, then: Ref<Expr>, els: Option<Ref<Expr>>, dest: Place) {
+        let else_blk = self.new_block();
+        let join = self.new_block();
+        // (if let's bindings and its scrutinee's temporaries end with the
+        // then branch: Rust 2024.)
+        self.push_scope(true);
+        self.cond_into(cond, else_blk);
+        self.expr_into(then, dest.clone());
+        let ls = self.pop_scope_keep();
+        if self.cur >= 0 {
+            self.terminate(Term::Goto(join));
+        }
+        self.cur = else_blk as i64;
+        self.leave_locals(&ls);
+        match els {
+            Some(e) => self.expr_into(e, dest),
+            None => {
+                let unit = unit_const(self.info.ctx);
+                self.assign(dest, Rvalue::Use(unit));
+            }
+        }
+        if self.cur >= 0 {
+            self.terminate(Term::Goto(join));
+        }
+        self.cur = join as i64;
+    }
+
+    // Continues if the condition holds (its lets matched, binding), else
+    // jumps to fail: a let chain part by part.
+    fn cond_into(&mut self, cond: Ref<Expr>, fail: usize) {
+        if let ExprKind::Let { pat, x: scrut, .. } = &cond.r().kind {
+            let mv = self.pat_moves(*pat);
+            let sp = self.scrutinee_place(*scrut, mv);
+            self.test_pat(*pat, sp, fail);
+            return;
+        }
+        if ast::has_let(cond) {
+            if let ExprKind::Binary { x, y, .. } = &cond.r().kind {
+                self.cond_into(*x, fail);
+                if self.cur >= 0 {
+                    self.cond_into(*y, fail);
+                }
+                return;
+            }
+        }
+        let c = self.operand(cond);
+        let next = self.new_block();
+        self.bool_switch(c, fail, next);
+        self.cur = next as i64;
+    }
+
+    fn loop_for(&self, x: Ref<Expr>, label: Option<Ref<Name>>) -> Option<usize> {
+        if label.is_some() {
+            let node = match self.info.res.get_label(x.id) {
+                Some(n) => n.id(),
+                None => 0,
+            };
+            let mut i = self.loops.len() as i64 - 1;
+            while i >= 0 {
+                if self.loops[i as usize].node == node {
+                    return Some(i as usize);
+                }
+                i -= 1;
+            }
+            return None;
+        }
+        if self.loops.len() == 0 {
+            return None;
+        }
+        Some(self.loops.len() - 1)
+    }
+
+    fn loop_expr(&mut self, x: Ref<Expr>, body: Ref<Expr>, dest: Place) {
+        let exit = self.new_block();
+        self.ldepth += 1;
+        let head = self.new_block();
+        self.goto_block(head);
+        self.loops.push(LoopScope {
+            node: x.id,
+            drop_depth: self.drops.len(),
+            brk: exit,
+            cont: head,
+            dest,
+            has_value: true,
+        });
+        self.push_scope(true);
+        let unit = self.ctx().unit;
+        let tmp = self.temp(unit);
+        self.expr_into(body, tmp);
+        self.pop_scope();
+        self.loops.pop();
+        if self.cur >= 0 {
+            self.terminate(Term::Goto(head));
+        }
+        self.ldepth -= 1;
+        self.cur = exit as i64;
+    }
+
+    fn while_expr(&mut self, x: Ref<Expr>, cond: Ref<Expr>, body: Ref<Expr>) {
+        let exit = self.new_block();
+        self.ldepth += 1;
+        let head = self.new_block();
+        let body_blk = self.new_block();
+        self.goto_block(head);
+        // (A round's scope: the condition's bindings and temporaries, the
+        // body.)
+        let outer = self.drops.len();
+        self.push_scope(true);
+        let fail = self.new_block();
+        if ast::has_let(cond) {
+            self.cond_into(cond, fail);
+            self.goto_block(body_blk);
+        } else {
+            let c = self.operand(cond);
+            self.bool_switch(c, fail, body_blk);
+            self.cur = body_blk as i64;
+        }
+        self.loops.push(LoopScope {
+            node: x.id,
+            drop_depth: outer,
+            brk: exit,
+            cont: head,
+            dest: local_place(0),
+            has_value: false,
+        });
+        let unit = self.ctx().unit;
+        let tmp = self.temp(unit);
+        self.expr_into(body, tmp);
+        let ls = self.pop_scope_keep();
+        self.loops.pop();
+        if self.cur >= 0 {
+            self.terminate(Term::Goto(head));
+        }
+        // (The condition failing leaves the round's scope too.)
+        self.cur = fail as i64;
+        self.leave_locals(&ls);
+        self.terminate(Term::Goto(exit));
+        self.ldepth -= 1;
+        self.cur = exit as i64;
+    }
+
+    fn for_expr(
+        &mut self,
+        x: Ref<Expr>,
+        for_pos: Pos,
+        pat: Ref<ast::Pat>,
+        iter_x: Ref<Expr>,
+        body: Ref<Expr>,
+    ) {
+        let mut iter_ty = self.type_of(iter_x);
+        let unsize = match self.body.adjust.get(&iter_x.id) {
+            Some(a) => a.unsize,
+            None => false,
+        };
+        if unsize && iter_ty.kind == types::K_REF {
+            let s = self.ctx().slice(iter_ty.el().el());
+            iter_ty = self.ctx().reference(iter_ty.is_mut, s);
+        }
+        // Fast path: `for pat in a..b` and `for pat in a..=b` over a primitive
+        // integer Range<T> / RangeInclusive<T> lower directly to a counted
+        // loop, avoiding IntoIterator / Iterator::next / Step::forward
+        // / Option overhead.
+        if !unsize
+            && iter_ty.kind == types::K_ADT
+            && iter_ty.args.len() == 1
+            && iter_ty.args[0].kind == types::K_INT
+        {
+            if let Some(rdef) = self.info.lang_def("Range") {
+                if iter_ty.d().is_same(rdef) {
+                    self.for_int_range(x, for_pos, pat, iter_x, body, iter_ty, iter_ty.args[0]);
+                    return;
+                }
+            }
+            if let Some(rdef) = self.info.lang_def("RangeInclusive") {
+                if iter_ty.d().is_same(rdef) {
+                    self.for_int_range_inclusive(
+                        x,
+                        for_pos,
+                        pat,
+                        iter_x,
+                        body,
+                        iter_ty,
+                        iter_ty.args[0],
+                    );
+                    return;
+                }
+            }
+        }
+        let into_iter = self.info.trait_item("IntoIterator", "into_iter").unwrap();
+        let next = self.info.trait_item("Iterator", "next").unwrap();
+        let ii_def = self.info.lang_def("IntoIterator").unwrap();
+        let tr1 = alloc(TraitRef {
+            tdef: Some(ii_def),
+            self_ty: Some(iter_ty),
+            args: Vec::new(),
+            bindings: Vec::new(),
+        });
+        let p1 = self
+            .ctx()
+            .proj(self.assoc_type("IntoIterator", "IntoIter"), tr1);
+        let it_ty = self.info.normalize(Some(self.body.owner), p1);
+        let tr2 = alloc(TraitRef {
+            tdef: Some(ii_def),
+            self_ty: Some(iter_ty),
+            args: Vec::new(),
+            bindings: Vec::new(),
+        });
+        let p2 = self
+            .ctx()
+            .proj(self.assoc_type("IntoIterator", "Item"), tr2);
+        let item_ty = self.info.normalize(Some(self.body.owner), p2);
+        let mut oargs = Vec::new();
+        oargs.push(item_ty);
+        let opt_def = self.info.lang_def("Option").unwrap();
+        let opt_ty = self.ctx().adt(opt_def, oargs);
+        let iter = self.temp(it_ty);
+        let mut args = Vec::new();
+        args.push(self.operand(iter_x));
+        self.call(
+            self.trait_fn(into_iter, iter_ty, Vec::new()),
+            args,
+            iter.clone(),
+            iter_x.pos(),
+        );
+        let exit = self.new_block();
+        self.ldepth += 1;
+        let head = self.new_block();
+        let body_blk = self.new_block();
+        self.goto_block(head);
+        // (A round's scope: the next() call's temporaries, the pattern's
+        // bindings, the body.)
+        let outer = self.drops.len();
+        self.push_scope(true);
+        let rt = self.ctx().reference(true, it_ty);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut: true,
+                place: iter,
+                kind: BK_PLAIN,
+            },
+        );
+        let opt = self.temp(opt_ty);
+        let mut nargs = Vec::new();
+        nargs.push(copy(r));
+        self.call(
+            self.trait_fn(next, it_ty, Vec::new()),
+            nargs,
+            opt.clone(),
+            for_pos,
+        );
+        let isize_ = self.ctx().int(types::ISIZE);
+        let d = self.temp(isize_);
+        self.assign(d.clone(), Rvalue::Discr(opt.clone()));
+        let some_def = self.some_def();
+        let some_idx = variant_index(self.info, some_def);
+        let mut vals = Vec::new();
+        vals.push(some_idx as i64);
+        let mut targets = Vec::new();
+        targets.push(body_blk);
+        let done = self.new_block();
+        self.terminate(Term::Switch {
+            x: copy(d),
+            ty: isize_,
+            vals,
+            targets,
+            els: done,
+        });
+        self.cur = body_blk as i64;
+        let item = opt.downcast(some_idx).field(0);
+        self.bind_pattern(pat, item);
+        self.loops.push(LoopScope {
+            node: x.id,
+            drop_depth: outer,
+            brk: exit,
+            cont: head,
+            dest: local_place(0),
+            has_value: false,
+        });
+        let unit = self.ctx().unit;
+        let tmp = self.temp(unit);
+        self.expr_into(body, tmp);
+        let ls = self.pop_scope_keep();
+        self.loops.pop();
+        if self.cur >= 0 {
+            self.terminate(Term::Goto(head));
+        }
+        // (next() giving None leaves the round's scope too.)
+        self.cur = done as i64;
+        self.leave_locals(&ls);
+        self.terminate(Term::Goto(exit));
+        self.ldepth -= 1;
+        self.cur = exit as i64;
+    }
+
+    fn for_int_range(
+        &mut self,
+        x: Ref<Expr>,
+        for_pos: Pos,
+        pat: Ref<ast::Pat>,
+        iter_x: Ref<Expr>,
+        body: Ref<Expr>,
+        range_ty: Ref<Type>,
+        elem_ty: Ref<Type>,
+    ) {
+        let cur = self.temp(elem_ty);
+        let end = self.temp(elem_ty);
+        let direct = match &iter_x.kind {
+            ExprKind::Range {
+                lo: Some(l),
+                hi: Some(h),
+                inclusive: false,
+                ..
+            } => Some((*l, *h)),
+            _ => None,
+        };
+        if let Some((l, h)) = direct {
+            let lo_op = self.operand(l);
+            let hi_op = self.operand(h);
+            self.assign(cur.clone(), Rvalue::Use(lo_op));
+            self.assign(end.clone(), Rvalue::Use(hi_op));
+        } else {
+            let r = self.temp(range_ty);
+            self.expr_into(iter_x, r.clone());
+            self.assign(cur.clone(), Rvalue::Use(copy(r.clone().field(0))));
+            self.assign(end.clone(), Rvalue::Use(copy(r.field(1))));
+        }
+        let bool_ = self.ctx().bool_;
+        let exit = self.new_block();
+        self.ldepth += 1;
+        let head = self.new_block();
+        let body_blk = self.new_block();
+        self.goto_block(head);
+        let cond = self.temp(bool_);
+        self.assign(
+            cond.clone(),
+            Rvalue::Bin {
+                op: LT,
+                x: copy(cur.clone()),
+                y: copy(end),
+                ty: elem_ty,
+                pos: for_pos,
+                checked: false,
+            },
+        );
+        let mut vals = Vec::new();
+        vals.push(0i64);
+        let mut targets = Vec::new();
+        targets.push(exit);
+        self.terminate(Term::Switch {
+            x: copy(cond),
+            ty: bool_,
+            vals,
+            targets,
+            els: body_blk,
+        });
+        self.cur = body_blk as i64;
+        let outer = self.drops.len();
+        self.push_scope(true);
+        let val = self.temp(elem_ty);
+        self.assign(val.clone(), Rvalue::Use(copy(cur.clone())));
+        // Since cur < end and end <= elem_ty::MAX, cur + 1 cannot overflow.
+        self.assign(
+            cur.clone(),
+            Rvalue::Bin {
+                op: ADD,
+                x: copy(cur),
+                y: int_const(C_INT, 1, elem_ty),
+                ty: elem_ty,
+                pos: for_pos,
+                checked: false,
+            },
+        );
+        self.bind_pattern(pat, val);
+        self.loops.push(LoopScope {
+            node: x.id,
+            drop_depth: outer,
+            brk: exit,
+            cont: head,
+            dest: local_place(0),
+            has_value: false,
+        });
+        let unit = self.ctx().unit;
+        let tmp = self.temp(unit);
+        self.expr_into(body, tmp);
+        self.pop_scope();
+        self.loops.pop();
+        if self.cur >= 0 {
+            self.terminate(Term::Goto(head));
+        }
+        self.ldepth -= 1;
+        self.cur = exit as i64;
+    }
+
+    fn for_int_range_inclusive(
+        &mut self,
+        x: Ref<Expr>,
+        for_pos: Pos,
+        pat: Ref<ast::Pat>,
+        iter_x: Ref<Expr>,
+        body: Ref<Expr>,
+        range_ty: Ref<Type>,
+        elem_ty: Ref<Type>,
+    ) {
+        let cur = self.temp(elem_ty);
+        let end = self.temp(elem_ty);
+        let bool_ = self.ctx().bool_;
+        let exit = self.new_block();
+        let direct = match &iter_x.kind {
+            ExprKind::Range {
+                lo: Some(l),
+                hi: Some(h),
+                inclusive: true,
+                ..
+            } => Some((*l, *h)),
+            _ => None,
+        };
+        if let Some((l, h)) = direct {
+            let lo_op = self.operand(l);
+            let hi_op = self.operand(h);
+            self.assign(cur.clone(), Rvalue::Use(lo_op));
+            self.assign(end.clone(), Rvalue::Use(hi_op));
+        } else {
+            let r = self.temp(range_ty);
+            self.expr_into(iter_x, r.clone());
+            self.assign(cur.clone(), Rvalue::Use(copy(r.clone().field(0))));
+            self.assign(end.clone(), Rvalue::Use(copy(r.field(1))));
+            let exh = self.temp(bool_);
+            self.assign(exh.clone(), Rvalue::Use(copy(r.field(2))));
+            let not_exh = self.new_block();
+            let mut evals = Vec::new();
+            evals.push(0i64);
+            let mut etargets = Vec::new();
+            etargets.push(not_exh);
+            self.terminate(Term::Switch {
+                x: copy(exh),
+                ty: bool_,
+                vals: evals,
+                targets: etargets,
+                els: exit,
+            });
+            self.cur = not_exh as i64;
+        }
+        // Enter the loop only if cur <= end.
+        let body_blk = self.new_block();
+        let latch = self.new_block();
+        let step_blk = self.new_block();
+        let enter_cond = self.temp(bool_);
+        self.assign(
+            enter_cond.clone(),
+            Rvalue::Bin {
+                op: LE,
+                x: copy(cur.clone()),
+                y: copy(end.clone()),
+                ty: elem_ty,
+                pos: for_pos,
+                checked: false,
+            },
+        );
+        let mut vals0 = Vec::new();
+        vals0.push(0i64);
+        let mut targets0 = Vec::new();
+        targets0.push(exit);
+        self.terminate(Term::Switch {
+            x: copy(enter_cond),
+            ty: bool_,
+            vals: vals0,
+            targets: targets0,
+            els: body_blk,
+        });
+        self.ldepth += 1;
+        self.cur = body_blk as i64;
+        let outer = self.drops.len();
+        self.push_scope(true);
+        let val = self.temp(elem_ty);
+        self.assign(val.clone(), Rvalue::Use(copy(cur.clone())));
+        self.bind_pattern(pat, val);
+        self.loops.push(LoopScope {
+            node: x.id,
+            drop_depth: outer,
+            brk: exit,
+            cont: latch,
+            dest: local_place(0),
+            has_value: false,
+        });
+        let unit = self.ctx().unit;
+        let tmp = self.temp(unit);
+        self.expr_into(body, tmp);
+        self.pop_scope();
+        self.loops.pop();
+        if self.cur >= 0 {
+            self.terminate(Term::Goto(latch));
+        }
+        // Bottom-tested exit check: avoids overflow when end == elem_ty::MAX.
+        self.cur = latch as i64;
+        let done = self.temp(bool_);
+        self.assign(
+            done.clone(),
+            Rvalue::Bin {
+                op: EQ,
+                x: copy(cur.clone()),
+                y: copy(end),
+                ty: elem_ty,
+                pos: for_pos,
+                checked: false,
+            },
+        );
+        let mut vals1 = Vec::new();
+        vals1.push(0i64);
+        let mut targets1 = Vec::new();
+        targets1.push(step_blk);
+        self.terminate(Term::Switch {
+            x: copy(done),
+            ty: bool_,
+            vals: vals1,
+            targets: targets1,
+            els: exit,
+        });
+        self.cur = step_blk as i64;
+        self.assign(
+            cur.clone(),
+            Rvalue::Bin {
+                op: ADD,
+                x: copy(cur),
+                y: int_const(C_INT, 1, elem_ty),
+                ty: elem_ty,
+                pos: for_pos,
+                checked: false,
+            },
+        );
+        self.terminate(Term::Goto(body_blk));
+        self.ldepth -= 1;
+        self.cur = exit as i64;
+    }
+
+    pub fn assoc_type(&self, trait_name: &str, name: &str) -> Mut<Def> {
+        let ti = self.info.traits[&self.info.lang_def(trait_name).unwrap().id];
+        ti.items[&name.to_string()]
+    }
+
+    pub fn some_def(&self) -> Mut<Def> {
+        let ai = self.info.adt_of(self.info.lang_def("Option").unwrap());
+        for v in ai.variants.iter() {
+            if v.def.name == "Some" {
+                return v.def;
+            }
+        }
+        panic!("no Some")
+    }
+
+    fn break_expr(&mut self, x: Ref<Expr>, label: Option<Ref<Name>>, value: Option<Ref<Expr>>) {
+        let i = match self.loop_for(x, label) {
+            Some(i) => i,
+            None => return,
+        };
+        let ls = self.loops[i].clone();
+        if value.is_some() && ls.has_value {
+            self.expr_into(value.unwrap(), ls.dest.clone());
+        } else if ls.has_value {
+            let unit = unit_const(self.info.ctx);
+            self.assign(ls.dest.clone(), Rvalue::Use(unit));
+        }
+        self.exit_scopes_to(ls.drop_depth);
+        self.terminate(Term::Goto(ls.brk));
+    }
+
+    /// Lowers x?: Ok(v)/Some(v) continue with v; Err(e) returns
+    /// Err(From::from(e)); None returns None.
+    fn try_expr(&mut self, inner: Ref<Expr>, question: Pos, dest: Place) {
+        let t = self.type_of(inner);
+        let v = self.place_or_temp(inner);
+        let is_option = t.d().id == self.info.lang_def("Option").unwrap().id;
+        let ai = self.info.adt_of(t.d());
+        let mut ok_idx = 0;
+        let mut err_idx = 1;
+        for i in 0..ai.variants.len() {
+            match ai.variants[i].def.name.as_str() {
+                "Ok" | "Some" => ok_idx = i,
+                "Err" | "None" => err_idx = i,
+                _ => {}
+            }
+        }
+        let isize_ = self.ctx().int(types::ISIZE);
+        let d = self.temp(isize_);
+        self.assign(d.clone(), Rvalue::Discr(v.clone()));
+        let ok_blk = self.new_block();
+        let err_blk = self.new_block();
+        let mut vals = Vec::new();
+        vals.push(ok_idx as i64);
+        let mut targets = Vec::new();
+        targets.push(ok_blk);
+        self.terminate(Term::Switch {
+            x: copy(d),
+            ty: isize_,
+            vals,
+            targets,
+            els: err_blk,
+        });
+        self.cur = err_blk as i64;
+        let ret_ty = self.fn_.locals[0].ty;
+        if is_option {
+            self.assign(
+                local_place(0),
+                aggregate(AGG_ADT, ret_ty, err_idx, Vec::new()),
+            );
+        } else {
+            let err_val = copy(v.downcast(err_idx).field(0));
+            let from_ty = t.args[1];
+            let to_ty = ret_ty.args[1];
+            let mut conv = err_val.clone();
+            if !types::same(from_ty, to_ty) {
+                let tmp = self.temp(to_ty);
+                let from = self.info.trait_item("From", "from").unwrap();
+                let mut targs = Vec::new();
+                targs.push(from_ty);
+                let mut args = Vec::new();
+                args.push(err_val);
+                self.call(
+                    self.trait_fn(from, to_ty, targs),
+                    args,
+                    tmp.clone(),
+                    question,
+                );
+                conv = copy(tmp);
+            }
+            let mut ret_err = 1;
+            let rai = self.info.adt_of(ret_ty.d());
+            for j in 0..rai.variants.len() {
+                if rai.variants[j].def.name == "Err" {
+                    ret_err = j;
+                }
+            }
+            let mut ops = Vec::new();
+            ops.push(conv);
+            self.assign(local_place(0), aggregate(AGG_ADT, ret_ty, ret_err, ops));
+        }
+        self.return_();
+        self.cur = ok_blk as i64;
+        self.assign(dest, Rvalue::Use(copy(v.downcast(ok_idx).field(0))));
+    }
+}
+
+// --- Literal helpers ---------------------------------------------------------
+
+pub fn parse_int(lit: &str) -> (i64, bool) {
+    let (u, ok) = types::consteval::parse_int_bits(lit, true);
+    (u as i64, ok)
+}
+
+pub use crate::syntax::lexer::{decode_escapes, unquote};
+
+pub fn char_lit(lit: &str) -> i64 {
+    let s = &lit[1..lit.len() - 1];
+    if !s.starts_with('\\') {
+        return match s.chars().next() {
+            Some(c) => c as i64,
+            None => 0,
+        };
+    }
+    let d = decode_escapes(s);
+    let (c, _) = crate::util::decode_rune(d.as_slice(), 0);
+    c as i64
+}
+
+// Whether f is an extern function not marked #[nonblocking]. (Calls
+// through extern "C" fn pointers are wrapped too.)
+// The source of a call's arguments: what is between the parenthesis at
+// lparen and the one closing it, each run of white space one space (as
+// Rust's assert! prints its condition); None without the source (a crate
+// read from its export data has none).
+fn call_args_text(file: Option<Ref<File>>, lparen: Pos) -> Option<String> {
+    let f = file?;
+    let start = lparen as usize;
+    if start >= f.src.len() || f.src.as_bytes()[start] != b'(' {
+        return None;
+    }
+    let mut lx = Lexer::new(&f.r().src[start..], lparen, Errors::new(f));
+    let mut depth = 0;
+    loop {
+        let t = lx.next();
+        if t.kind == token::EOF {
+            return None;
+        }
+        if t.kind == token::L_PAREN {
+            depth += 1;
+        } else if t.kind == token::R_PAREN {
+            depth -= 1;
+            if depth == 0 {
+                let raw = &f.src[start + 1..t.pos as usize];
+                let words: Vec<&str> = raw.split_whitespace().collect();
+                return Some(words.join(" "));
+            }
+        }
+    }
+}
+
+fn blocking_call(f: &Operand) -> bool {
+    if f.is_place() {
+        return false;
+    }
+    let c = f.constant();
+    if c.kind != C_FN {
+        return false;
+    }
+    match c.fn_ref.unwrap().def {
+        Some(d) => d.kind == resolve::DEF_EXTERN_FN && !d.nonblocking,
+        None => false,
+    }
+}
+
+// Whether x is a path (a function, a local: operand's own handling).
+fn matches_path(x: Ref<Expr>) -> bool {
+    let mut e = x;
+    while let ExprKind::Paren { x: inner, .. } = &e.r().kind {
+        e = *inner;
+    }
+    match &e.kind {
+        ExprKind::Path(_) => true,
+        _ => false,
+    }
+}

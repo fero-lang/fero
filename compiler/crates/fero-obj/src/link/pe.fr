@@ -1,0 +1,699 @@
+//! The linker for Windows x64: turns the object model into a PE32+
+//! executable without a C runtime's startup code (as Go's internal
+//! linker). It replaces `clang` for fero's own output.
+//!
+//! Sections: .text (code, the import stubs and the entry point), .rdata,
+//! .data (the object's read-only data with pointers, then its data),
+//! .idata (import descriptors, lookup and address tables, names), .pdata
+//! and .xdata (unwind tables: debuggers and Windows walk the stack
+//! through them), the DWARF sections (unless fero build -s) and .reloc
+//! (base relocations: the image may load anywhere). As Go's linker it also
+//! writes a COFF symbol table (no PDB): gdb, lldb and nm read the names
+//! and lines. Win32 functions (capitalized names) come from kernel32.dll,
+//! the C library's from ucrtbase.dll; calls go through stubs that jump via
+//! the import address table. The entry point asks ucrtbase for argc and
+//! argv, calls main and exits with its result.
+
+use std::collections::HashMap;
+
+use fero_base::arena::{Mut, alloc_mut};
+
+use crate::{
+    enc::amd64 as x86,
+    link::{self as l, align_up, pad, put_name, put16, put32, put64, set32, set64},
+    obj::{self, Object},
+};
+
+const IMAGE_BASE: u64 = 0x140000000;
+const SECT_ALIGN: u64 = 0x1000;
+const FILE_ALIGN: u64 = 0x200;
+const STUB_SIZE: u64 = 8;
+
+struct Sec {
+    name: String,
+    data: Vec<u8>,
+    rva: u64,
+    off: u64,
+    flags: u32,
+}
+
+fn sec(name: &str, flags: u32) -> Mut<Sec> {
+    alloc_mut(Sec {
+        name: name.to_string(),
+        data: Vec::new(),
+        rva: 0,
+        off: 0,
+        flags,
+    })
+}
+
+const CODE: u32 = 0x20;
+const IDATA: u32 = 0x40;
+const EXEC: u32 = 0x20000000;
+const READ: u32 = 0x40000000;
+const WRITE: u32 = 0x80000000;
+const DISCARDABLE: u32 = 0x02000000;
+
+/// What the entry point imports.
+const ENTRY_IMPORTS: [&'static str; 5] = [
+    "_configure_narrow_argv",
+    "_initialize_narrow_environment",
+    "__p___argc",
+    "__p___argv",
+    "exit",
+];
+
+/// The DLL an imported function comes from.
+fn dll_of(name: &str) -> &'static str {
+    let c = name.as_bytes()[0];
+    if c >= 0x41 && c <= 0x5a {
+        "kernel32.dll"
+    } else {
+        "ucrtbase.dll"
+    }
+}
+
+/// Links o (amd64) into an executable.
+pub fn link(o: &Object) -> Result<Vec<u8>, String> {
+    if o.arch != "amd64" {
+        return Err("link: Windows executables are x64 only".to_string());
+    }
+    let mut p = new_pe(o)?;
+    p.text_and_data();
+    p.idata();
+    p.unwind();
+    p.lay_out();
+    p.import_tables();
+    p.relocate()?;
+    p.base_relocs();
+    p.lay_out_file();
+    p.symbols();
+    Ok(p.write())
+}
+
+// The linker's state, filled in phase by phase.
+struct Pe<'a> {
+    o: &'a Object,
+    /// The imports sorted by DLL, then name.
+    imps: l::Imports,
+    dll: HashMap<String, String>,
+    dlls: Vec<String>,
+    syms: l::Syms,
+    // The sections.
+    text: Mut<Sec>,
+    rdata: Mut<Sec>,
+    data: Mut<Sec>,
+    idata: Mut<Sec>,
+    pdata: Mut<Sec>,
+    xdata: Mut<Sec>,
+    debug: Vec<Mut<Sec>>,
+    reloc: Mut<Sec>,
+    /// All of them in order (.pdata and .xdata if not empty).
+    secs: Vec<Mut<Sec>>,
+    // Offsets in .text: the stubs and the entry point; in .data, DATA's
+    // (after DATA_CONST).
+    stubs_off: u64,
+    entry_off: u64,
+    entry_refs: Vec<l::Ref>,
+    data_off: u64,
+    // .idata: the descriptors' size, the lookup and address tables (and
+    // their size), each import's slot in them, each DLL's first slot,
+    // the hint/name entries and the DLL names.
+    desc_size: u64,
+    ilt_off: u64,
+    iat_off: u64,
+    table_size: u64,
+    slot: Vec<u64>,
+    dll_first: Vec<u64>,
+    hint_off: Vec<u64>,
+    dll_name_off: Vec<u64>,
+    /// RUNTIME_FUNCTIONs: start and end in .text, UNWIND_INFO in .xdata.
+    runtime_fns: Vec<(u64, u64, u64)>,
+    /// The RVAs of the data's pointers (sorted).
+    based: Vec<u64>,
+    /// The headers' size, the image's, where the COFF symbol table is.
+    headers: u64,
+    image_size: u64,
+    symtab_off: u64,
+    /// The COFF symbol table and string table, the sections' names.
+    symtab: Vec<u8>,
+    nsym: u32,
+    strtab: Vec<u8>,
+    sec_names: Vec<Vec<u8>>,
+}
+
+// The imports (with the entry point's), sorted by DLL, then name.
+fn new_pe<'a>(o: &'a Object) -> Result<Pe<'a>, String> {
+    let mut names: Vec<String> = o.undef.keys().map(|k| k.clone()).collect();
+    for f in ENTRY_IMPORTS.iter() {
+        if !o.undef.contains_key(&f.to_string()) {
+            names.push(f.to_string());
+        }
+    }
+    // Each import's DLL: its #[link] library, else by its name.
+    let mut dll: HashMap<String, String> = HashMap::new();
+    for n in names.iter() {
+        let d = match o.libs.get(n) {
+            Some(lib) => obj::lib_file(lib.as_str(), "windows")?,
+            None => dll_of(n.as_str()).to_string(),
+        };
+        dll.insert(n.clone(), d);
+    }
+    names.sort_by(|a, b| {
+        let da = dll[a].as_str();
+        let db = dll[b].as_str();
+        if da != db { da.cmp(db) } else { a.cmp(b) }
+    });
+    let mut dlls: Vec<String> = Vec::new();
+    for n in names.iter() {
+        let d = dll[n].clone();
+        if dlls.len() == 0 || dlls[dlls.len() - 1] != d {
+            dlls.push(d);
+        }
+    }
+    let imps = l::imports(names);
+    let syms = l::syms(o, &imps, STUB_SIZE);
+    Ok(Pe {
+        o,
+        imps,
+        dll,
+        dlls,
+        syms,
+        text: sec(".text", CODE | EXEC | READ),
+        rdata: sec(".rdata", IDATA | READ),
+        data: sec(".data", IDATA | READ | WRITE),
+        idata: sec(".idata", IDATA | READ | WRITE),
+        pdata: sec(".pdata", IDATA | READ),
+        xdata: sec(".xdata", IDATA | READ),
+        debug: Vec::new(),
+        reloc: sec(".reloc", IDATA | READ | DISCARDABLE),
+        secs: Vec::new(),
+        stubs_off: 0,
+        entry_off: 0,
+        entry_refs: Vec::new(),
+        data_off: 0,
+        desc_size: 0,
+        ilt_off: 0,
+        iat_off: 0,
+        table_size: 0,
+        slot: Vec::new(),
+        dll_first: Vec::new(),
+        hint_off: Vec::new(),
+        dll_name_off: Vec::new(),
+        runtime_fns: Vec::new(),
+        based: Vec::new(),
+        headers: 0,
+        image_size: 0,
+        symtab_off: 0,
+        symtab: Vec::new(),
+        nsym: 0,
+        strtab: Vec::new(),
+        sec_names: Vec::new(),
+    })
+}
+
+impl<'a> Pe<'a> {
+    // .text: the code, the stubs, the entry point; .rdata; .data:
+    // DATA_CONST, then DATA.
+    fn text_and_data(&mut self) {
+        let o = self.o;
+        let nimp = self.imps.names.len() as u64;
+        self.text.data = o.sects[obj::TEXT].clone();
+        self.stubs_off = align_up(self.text.data.len() as u64, 16);
+        pad(&mut self.text.data, self.stubs_off + nimp * STUB_SIZE);
+        self.entry_off = align_up(self.text.data.len() as u64, 16);
+        pad(&mut self.text.data, self.entry_off);
+        self.entry_refs = entry_code(&mut self.text.data);
+        self.rdata.data = o.sects[obj::RO_DATA].clone();
+        self.data.data = o.sects[obj::DATA_CONST].clone();
+        self.data_off = align_up(self.data.data.len() as u64, 16);
+        pad(&mut self.data.data, self.data_off);
+        self.data
+            .data
+            .extend_from_slice(o.sects[obj::DATA].as_slice());
+    }
+
+    // .idata: descriptors (one per DLL and a null one), then per DLL its
+    // lookup table, then the address tables (one block, each DLL's ending
+    // in 0), then the hint/name entries and the DLL names. (The tables'
+    // RVAs are written by import_tables.)
+    fn idata(&mut self) {
+        let nimp = self.imps.names.len() as u64;
+        let ndll = self.dlls.len() as u64;
+        self.desc_size = 20 * (ndll + 1);
+        self.ilt_off = align_up(self.desc_size, 8);
+        self.table_size = 8 * (nimp + ndll);
+        self.iat_off = self.ilt_off + self.table_size;
+        let idata = &mut self.idata.data;
+        pad(idata, self.iat_off + self.table_size);
+        // Each import's slot in the tables (DLLs end with a null entry).
+        let mut k = 0u64;
+        let mut cur = String::new();
+        for n in self.imps.names.iter() {
+            let d = self.dll[n].clone();
+            if d != cur {
+                if cur.len() > 0 {
+                    k += 1;
+                }
+                self.dll_first.push(k);
+                cur = d;
+            }
+            self.slot.push(k);
+            k += 1;
+        }
+        for n in self.imps.names.iter() {
+            let at = align_up(idata.len() as u64, 2);
+            pad(idata, at);
+            self.hint_off.push(at);
+            put16(idata, 0);
+            l::put_cstr(idata, n.as_str());
+        }
+        for d in self.dlls.iter() {
+            self.dll_name_off.push(idata.len() as u64);
+            l::put_cstr(idata, d.as_str());
+        }
+    }
+
+    // .pdata and .xdata: a RUNTIME_FUNCTION for each function with a frame
+    // (see obj::Object::frames), its UNWIND_INFO saying that the prologue
+    // pushes rbp and makes it the frame pointer (rsp is rbp's then; the
+    // functions whose prologue is at the same offset share one). The
+    // runtime's assembly and the stubs have none (leaf functions to
+    // Windows). (.pdata is written by lay_out.)
+    fn unwind(&mut self) {
+        let mut frames = self.o.frames.clone();
+        frames.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut unwind_at: HashMap<u64, u64> = HashMap::new();
+        for f in frames.iter() {
+            let push = f.2;
+            if push + 4 > 255 {
+                continue;
+            }
+            let x = match unwind_at.get(&push) {
+                Some(x) => *x,
+                None => {
+                    let x = self.xdata.data.len() as u64;
+                    // Version 1; the prologue's size; 2 codes; rbp (5) the
+                    // frame register at offset 0. The codes, last first:
+                    // SET_FPREG after mov rbp, rsp; PUSH_NONVOL rbp after
+                    // push rbp.
+                    let info = [
+                        1u8,
+                        (push + 4) as u8,
+                        2,
+                        5,
+                        (push + 4) as u8,
+                        0x03,
+                        (push + 1) as u8,
+                        0x50,
+                    ];
+                    self.xdata.data.extend_from_slice(&info);
+                    unwind_at.insert(push, x);
+                    x
+                }
+            };
+            self.runtime_fns.push((f.0, f.0 + f.1, x));
+        }
+        pad(&mut self.pdata.data, 12 * self.runtime_fns.len() as u64);
+    }
+
+    // The sections' RVAs in order, .reloc last (sized once the others are
+    // placed); the DWARF sections need .text's RVA, known first. The
+    // symbols' RVAs; .pdata.
+    fn lay_out(&mut self) {
+        self.secs.push(self.text);
+        self.secs.push(self.rdata);
+        self.secs.push(self.data);
+        self.secs.push(self.idata);
+        if self.runtime_fns.len() > 0 {
+            self.secs.push(self.pdata);
+            self.secs.push(self.xdata);
+        }
+        let debug_names = [".debug_abbrev", ".debug_info", ".debug_line"];
+        if self.o.lines.len() > 0 {
+            for n in debug_names.iter() {
+                let d = sec(*n, IDATA | READ | DISCARDABLE);
+                self.debug.push(d);
+                self.secs.push(d);
+            }
+        }
+        self.secs.push(self.reloc);
+        let nsec = self.secs.len() as u64;
+        self.headers = align_up(0x80 + 4 + 20 + 240 + 40 * nsec, FILE_ALIGN);
+        let mut rva = align_up(self.headers, SECT_ALIGN);
+        self.text.rva = rva;
+        if self.debug.len() > 0 {
+            let (ab, info, line) = l::dwarf(
+                self.o,
+                IMAGE_BASE + self.text.rva,
+                self.text.data.len() as u64,
+            );
+            self.debug[0].data = ab;
+            self.debug[1].data = info;
+            self.debug[2].data = line;
+        }
+        let mut j = 0;
+        while j + 1 < self.secs.len() {
+            self.secs[j].rva = rva;
+            rva = align_up(rva + self.secs[j].data.len() as u64, SECT_ALIGN);
+            j += 1;
+        }
+        self.reloc.rva = rva;
+        let mut k = 0;
+        for f in self.runtime_fns.iter() {
+            set32(&mut self.pdata.data, k, (self.text.rva + f.0) as u32);
+            set32(&mut self.pdata.data, k + 4, (self.text.rva + f.1) as u32);
+            set32(&mut self.pdata.data, k + 8, (self.xdata.rva + f.2) as u32);
+            k += 12;
+        }
+        let sect_rva = self.sect_rva();
+        let stubs_rva = self.text.rva + self.stubs_off;
+        self.syms.place(self.o, &sect_rva, stubs_rva);
+    }
+
+    // Each obj::Section's RVA.
+    fn sect_rva(&self) -> [u64; 4] {
+        [
+            self.text.rva,
+            self.rdata.rva,
+            self.data.rva,
+            self.data.rva + self.data_off,
+        ]
+    }
+
+    // The import tables, now that .idata's RVA is known.
+    fn import_tables(&mut self) {
+        let rva = self.idata.rva;
+        let idata = &mut self.idata.data;
+        let mut j = 0;
+        while j < self.dlls.len() {
+            let at = (20 * j) as usize;
+            set32(
+                idata,
+                at,
+                (rva + self.ilt_off + 8 * self.dll_first[j]) as u32,
+            );
+            set32(idata, at + 12, (rva + self.dll_name_off[j]) as u32);
+            set32(
+                idata,
+                at + 16,
+                (rva + self.iat_off + 8 * self.dll_first[j]) as u32,
+            );
+            j += 1;
+        }
+        j = 0;
+        while j < self.imps.names.len() {
+            let hn = rva + self.hint_off[j];
+            set64(idata, (self.ilt_off + 8 * self.slot[j]) as usize, hn);
+            set64(idata, (self.iat_off + 8 * self.slot[j]) as usize, hn);
+            j += 1;
+        }
+    }
+
+    // The stubs (jmp [rip + iat]), the entry point's calls, the code's
+    // relocations; the data's pointers are written (at the preferred base)
+    // and get base relocations (.reloc, by base_relocs).
+    fn relocate(&mut self) -> Result<(), String> {
+        let o = self.o;
+        let sect_rva = self.sect_rva();
+        let main_rva = match l::sym_addr(o, &sect_rva, "main") {
+            Some(a) if a != 0 => a,
+            _ => return Err("link: no main".to_string()),
+        };
+        self.link_map(&sect_rva);
+        for i in 0usize..self.imps.names.len() {
+            let at = (self.stubs_off + i as u64 * STUB_SIZE) as usize;
+            let pc = self.text.rva + at as u64;
+            let slot = self.idata.rva + self.iat_off + 8 * self.slot[i];
+            l::put_stub(&mut self.text.data, at, pc, slot, true, STUB_SIZE)?;
+        }
+        let entry = self.text.rva + self.entry_off;
+        for r in self.entry_refs.iter() {
+            let target = if r.to == "main" {
+                main_rva
+            } else {
+                self.syms.stub(self.imps.index[&r.to] as u64)
+            };
+            let at = self.entry_off as usize + r.at;
+            l::patch(&mut self.text.data, at, entry + r.at as u64, r.kind, target)?;
+        }
+        let text_rva = self.text.rva;
+        let ptrs = l::relocate(o, &self.syms, &mut self.text.data, text_rva)?;
+        let mut based: Vec<u64> = Vec::new();
+        for p in ptrs.iter() {
+            let at = if p.sec == obj::DATA_CONST {
+                p.off
+            } else {
+                self.data_off + p.off
+            };
+            set64(&mut self.data.data, at as usize, IMAGE_BASE + p.target);
+            based.push(self.data.rva + at);
+        }
+        based.sort();
+        self.based = based;
+        Ok(())
+    }
+
+    // -d linkmap=file: each symbol's RVA, for reading crash addresses
+    // without a tool that reads the symbol table.
+    fn link_map(&self, sect_rva: &[u64; 4]) {
+        if let Some(path) = fero_base::dflags::value("linkmap") {
+            let mut lines: Vec<(u64, String)> = Vec::new();
+            for sy in self.o.syms.iter() {
+                lines.push((sect_rva[sy.sec] + sy.off, sy.name.clone()));
+            }
+            lines.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = String::new();
+            for (a, n) in lines.iter() {
+                let _ = std::fmt::write(&mut out, format_args!("{} {}\n", a, n));
+            }
+            let _ = std::fs::write(path.as_str(), out.as_bytes());
+        }
+    }
+
+    // .reloc: blocks per 4 KiB page of IMAGE_REL_BASED_DIR64 entries.
+    fn base_relocs(&mut self) {
+        let based = &self.based;
+        let reloc_rva = self.reloc.rva;
+        let reloc = &mut self.reloc.data;
+        let mut bi = 0;
+        while bi < based.len() {
+            let page = based[bi] & !0xfff;
+            let start = reloc.len();
+            put32(reloc, page as u32);
+            put32(reloc, 0);
+            let mut n = 0;
+            while bi < based.len() && based[bi] & !0xfff == page {
+                put16(reloc, (10 << 12 | (based[bi] & 0xfff)) as u16);
+                n += 1;
+                bi += 1;
+            }
+            if n % 2 == 1 {
+                put16(reloc, 0);
+            }
+            let size = (reloc.len() - start) as u32;
+            set32(reloc, start + 4, size);
+        }
+        self.image_size = align_up(reloc_rva + reloc.len() as u64, SECT_ALIGN);
+    }
+
+    // The sections' file offsets; the COFF symbol table after them.
+    fn lay_out_file(&mut self) {
+        let mut off = self.headers;
+        for j in 0..self.secs.len() {
+            self.secs[j].off = off;
+            off += align_up(self.secs[j].data.len() as u64, FILE_ALIGN);
+        }
+        self.symtab_off = off;
+    }
+
+    // The COFF symbol table, then its string table (which also holds
+    // section names longer than 8 bytes, as "/offset").
+    fn symbols(&mut self) {
+        let strtab = &mut self.strtab;
+        put32(strtab, 0);
+        for s in self.secs.iter() {
+            let nm = s.name.as_bytes();
+            if nm.len() <= 8 {
+                self.sec_names.push(nm.to_vec());
+            } else {
+                self.sec_names
+                    .push(format!("/{}", strtab.len()).as_bytes().to_vec());
+                strtab.extend_from_slice(nm);
+                strtab.push(0);
+            }
+        }
+        let symtab = &mut self.symtab;
+        for sy in self.o.syms.iter() {
+            // The PE section (1-based) and the offset in it.
+            let (sn, v) = if sy.sec == obj::TEXT {
+                (1, sy.off)
+            } else if sy.sec == obj::RO_DATA {
+                (2, sy.off)
+            } else if sy.sec == obj::DATA_CONST {
+                (3, sy.off)
+            } else {
+                (3, self.data_off + sy.off)
+            };
+            let nm = sy.name.as_bytes();
+            if nm.len() <= 8 {
+                put_name(symtab, nm, 8);
+            } else {
+                put32(symtab, 0);
+                put32(symtab, strtab.len() as u32);
+                strtab.extend_from_slice(nm);
+                strtab.push(0);
+            }
+            put32(symtab, v as u32);
+            put16(symtab, sn);
+            put16(symtab, if sy.sec == obj::TEXT { 0x20 } else { 0 }); // a function
+            symtab.push(2); // IMAGE_SYM_CLASS_EXTERNAL
+            symtab.push(0);
+            self.nsym += 1;
+        }
+        let total = strtab.len() as u32;
+        set32(strtab, 0, total);
+    }
+
+    // The file: a minimal DOS header pointing at the PE header at 0x80,
+    // the COFF header, the optional header, the section headers, the
+    // sections, the symbol table.
+    fn write(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        {
+            let b = &mut out;
+            b.push(0x4d);
+            b.push(0x5a);
+            pad(b, 0x3c);
+            put32(b, 0x80);
+            pad(b, 0x80);
+            put32(b, 0x4550); // PE\0\0
+            put16(b, 0x8664);
+            put16(b, self.secs.len() as u16);
+            put32(b, 0); // timestamp
+            put32(b, self.symtab_off as u32);
+            put32(b, self.nsym);
+            put16(b, 240);
+            put16(b, 0x22); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+            // Optional header (PE32+).
+            put16(b, 0x20b);
+            b.push(14);
+            b.push(0);
+            put32(b, align_up(self.text.data.len() as u64, FILE_ALIGN) as u32);
+            let mut init_data = 0u64;
+            for s in self.secs.iter() {
+                if s.flags & CODE == 0 {
+                    init_data += align_up(s.data.len() as u64, FILE_ALIGN);
+                }
+            }
+            put32(b, init_data as u32);
+            put32(b, 0);
+            put32(b, (self.text.rva + self.entry_off) as u32);
+            put32(b, self.text.rva as u32);
+            put64(b, IMAGE_BASE);
+            put32(b, SECT_ALIGN as u32);
+            put32(b, FILE_ALIGN as u32);
+            put16(b, 6); // OS version
+            put16(b, 0);
+            put16(b, 0); // image version
+            put16(b, 0);
+            put16(b, 6); // subsystem version
+            put16(b, 0);
+            put32(b, 0);
+            put32(b, self.image_size as u32);
+            put32(b, self.headers as u32);
+            put32(b, 0); // checksum
+            put16(b, 3); // console
+            put16(b, 0x8160); // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+            put64(b, 0x200000); // stack reserve (the main thread soon leaves it)
+            put64(b, 0x1000);
+            put64(b, 0x100000); // heap
+            put64(b, 0x1000);
+            put32(b, 0);
+            put32(b, 16);
+            // Data directories: import (1), exception (3), base relocation (5),
+            // IAT (12).
+            for d in 0..16 {
+                if d == 1 {
+                    put32(b, self.idata.rva as u32);
+                    put32(b, self.desc_size as u32);
+                } else if d == 3 && self.runtime_fns.len() > 0 {
+                    put32(b, self.pdata.rva as u32);
+                    put32(b, self.pdata.data.len() as u32);
+                } else if d == 5 {
+                    put32(b, self.reloc.rva as u32);
+                    put32(b, self.reloc.data.len() as u32);
+                } else if d == 12 {
+                    put32(b, (self.idata.rva + self.iat_off) as u32);
+                    put32(b, self.table_size as u32);
+                } else {
+                    put64(b, 0);
+                }
+            }
+            let mut k = 0;
+            for s in self.secs.iter() {
+                put_name(b, self.sec_names[k].as_slice(), 8);
+                k += 1;
+                put32(b, s.data.len() as u32);
+                put32(b, s.rva as u32);
+                put32(b, align_up(s.data.len() as u64, FILE_ALIGN) as u32);
+                put32(b, s.off as u32);
+                put32(b, 0);
+                put32(b, 0);
+                put16(b, 0);
+                put16(b, 0);
+                put32(b, s.flags);
+            }
+            for s in self.secs.iter() {
+                pad(b, s.off);
+                b.extend_from_slice(s.data.as_slice());
+                pad(b, s.off + align_up(s.data.len() as u64, FILE_ALIGN));
+            }
+            pad(b, self.symtab_off);
+            b.extend_from_slice(self.symtab.as_slice());
+            b.extend_from_slice(self.strtab.as_slice());
+        }
+        out
+    }
+}
+
+/// The entry point (no C runtime startup): Windows calls it with nothing.
+///
+///   sub rsp, 40; mov ecx, 1; call _configure_narrow_argv;
+///   call _initialize_narrow_environment; call __p___argc;
+///   mov ebx, [rax]; call __p___argv; mov rdx, [rax]; mov ecx, ebx;
+///   call main; mov ecx, eax; call exit; ud2
+///
+/// Its calls (offsets from its start), patched by relocate.
+fn entry_code(b: &mut Vec<u8>) -> Vec<l::Ref> {
+    let start = b.len();
+    let mut refs: Vec<l::Ref> = Vec::new();
+    let call = |b: &mut Vec<u8>, refs: &mut Vec<l::Ref>, to: &str| {
+        let i = x86::rel32(x86::CALL_REL32, 0);
+        refs.push(l::Ref {
+            at: b.len() - start + i.imm_at(),
+            kind: obj::CALL32,
+            to: to.to_string(),
+        });
+        i.put(b);
+    };
+    let mut i = x86::rr(true, x86::GROUP1_IMM8, x86::SUB, x86::RSP);
+    i.imm(40, 1);
+    i.put(b);
+    i = x86::inst(x86::MOV_R_IMM);
+    i.opreg(x86::RCX);
+    i.imm(1, 4);
+    i.put(b);
+    call(&mut *b, &mut refs, "_configure_narrow_argv");
+    call(&mut *b, &mut refs, "_initialize_narrow_environment");
+    call(&mut *b, &mut refs, "__p___argc");
+    x86::rm(false, x86::MOV_R_RM, x86::RBX, &x86::mem(x86::RAX, 0)).put(b);
+    call(&mut *b, &mut refs, "__p___argv");
+    x86::rm(true, x86::MOV_R_RM, x86::RDX, &x86::mem(x86::RAX, 0)).put(b);
+    x86::rr(false, x86::MOV_RM_R, x86::RBX, x86::RCX).put(b);
+    call(&mut *b, &mut refs, "main");
+    x86::rr(false, x86::MOV_RM_R, x86::RAX, x86::RCX).put(b);
+    call(&mut *b, &mut refs, "exit");
+    x86::inst(x86::UD2).put(b);
+    refs
+}

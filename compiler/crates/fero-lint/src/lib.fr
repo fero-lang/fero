@@ -1,0 +1,442 @@
+//! Static analysis and lint engine for `fero check` and `fero lsp`.
+//!
+//! Runs after frontend type checking and MIR borrow checking (with zero
+//! impact on `fero build` compile times), combining fast frontend checks with
+//! correctness, unused/dead-code, style, performance, and async lints.
+
+pub use fero_base::arena;
+pub use fero_frontend::{layout, mir, resolve, types};
+pub use fero_syntax::{diag, syntax};
+
+pub mod ast_lints;
+pub mod mir_lints;
+pub mod type_lints;
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, free_box},
+    diag::{self, Error, Note},
+    syntax::{
+        ast::Attr,
+        source::{File, Pos, Position},
+        token,
+    },
+    types::collect::Info,
+};
+
+/// Returns true if `attrs` contains a single-segment attribute named `name`.
+pub fn has_attr(attrs: &Vec<Ref<Attr>>, name: &str) -> bool {
+    for a in attrs.iter() {
+        if a.path.segments.len() == 1 && a.path.segments[0].name.value == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// Effective severity of a lint rule.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Allow,
+    Warn,
+    Deny,
+}
+
+/// Lint configuration passed from CLI flags (`-A`, `-W`, `-D`).
+#[derive(Clone, Default)]
+pub struct Config {
+    pub deny_warnings: bool,
+    pub overrides: Vec<(String, Level)>,
+}
+
+impl Config {
+    pub fn from_flags(allow: &Vec<String>, warn: &Vec<String>, deny: &Vec<String>) -> Config {
+        let mut cfg = Config::default();
+        for a in allow.iter() {
+            let name = normalize_lint_name(a.as_str());
+            cfg.overrides.push((name, Level::Allow));
+        }
+        for w in warn.iter() {
+            let name = normalize_lint_name(w.as_str());
+            cfg.overrides.push((name, Level::Warn));
+        }
+        for d in deny.iter() {
+            let name = normalize_lint_name(d.as_str());
+            if name == "warnings" {
+                cfg.deny_warnings = true;
+            } else {
+                cfg.overrides.push((name, Level::Deny));
+            }
+        }
+        cfg
+    }
+}
+
+/// Strips optional `fero::` or `clippy::` namespace prefixes and normalizes
+/// dashes to underscores.
+pub fn normalize_lint_name(raw: &str) -> String {
+    let s = raw.trim();
+    let stripped = s
+        .strip_prefix("fero::")
+        .or_else(|| s.strip_prefix("clippy::"))
+        .unwrap_or(s);
+    stripped.replace("-", "_")
+}
+
+/// Metadata for a registered lint rule (used by `fero check --list`).
+pub struct LintDesc {
+    pub name: &'static str,
+    pub group: &'static str,
+    pub default: Level,
+    pub summary: &'static str,
+}
+
+/// Returns every lint rule supported by `fero check`.
+pub fn all_lints() -> Vec<LintDesc> {
+    vec![
+        // unused
+        LintDesc { name: "unused_variables", group: "unused", default: Level::Warn, summary: "variables and parameters that are never read" },
+        LintDesc { name: "unused_mut", group: "unused", default: Level::Warn, summary: "bindings declared `mut` that are never mutated" },
+        LintDesc { name: "unused_imports", group: "unused", default: Level::Warn, summary: "private `use` imports that are never referenced" },
+        LintDesc { name: "unused_assignments", group: "unused", default: Level::Warn, summary: "values assigned to a variable that are never read" },
+        LintDesc { name: "dead_code", group: "unused", default: Level::Warn, summary: "private functions, structs, enums, consts, statics, and type aliases never used" },
+        LintDesc { name: "unreachable_code", group: "unused", default: Level::Warn, summary: "statements or expressions after a diverging expression" },
+        LintDesc { name: "unused_must_use", group: "unused", default: Level::Warn, summary: "discarded `Result`, `Future`, or `#[must_use]` values" },
+        LintDesc { name: "unused_parens", group: "unused", default: Level::Warn, summary: "unnecessary parentheses around conditions, scrutinees, or return values" },
+        // naming
+        LintDesc { name: "non_snake_case", group: "naming", default: Level::Warn, summary: "functions, modules, variables, and struct fields not in snake_case" },
+        LintDesc { name: "non_camel_case_types", group: "naming", default: Level::Warn, summary: "structs, enums, variants, traits, and type aliases not in UpperCamelCase" },
+        LintDesc { name: "non_upper_case_globals", group: "naming", default: Level::Warn, summary: "constants and statics not in UPPER_CASE" },
+        // correctness
+        LintDesc { name: "eq_op", group: "correctness", default: Level::Warn, summary: "equal expressions on both sides of a comparison or binary operator" },
+        LintDesc { name: "almost_swapped", group: "correctness", default: Level::Warn, summary: "adjacent `a = b; b = a;` assignments that likely meant `std::mem::swap`" },
+        LintDesc { name: "ifs_same_cond", group: "correctness", default: Level::Warn, summary: "`if` / `else if` branches with identical conditions" },
+        LintDesc { name: "if_same_then_else", group: "correctness", default: Level::Warn, summary: "`if` / `else` with identical bodies" },
+        LintDesc { name: "erasing_op", group: "correctness", default: Level::Warn, summary: "operations like `x * 0`, `x & 0`, or `0 / x` that always yield zero" },
+        LintDesc { name: "reversed_empty_ranges", group: "correctness", default: Level::Warn, summary: "constant ranges whose start is greater than or equal to the end" },
+        LintDesc { name: "never_loop", group: "correctness", default: Level::Warn, summary: "loops that unconditionally break or return on the first iteration" },
+        LintDesc { name: "while_immutable_condition", group: "correctness", default: Level::Warn, summary: "`while` loop whose condition variables never change inside the body" },
+        LintDesc { name: "bad_bit_mask", group: "correctness", default: Level::Warn, summary: "bitmask comparisons `(x & m) == c` that are always true or always false" },
+        LintDesc { name: "drop_copy", group: "correctness", default: Level::Warn, summary: "calling `std::mem::drop` on a `Copy` value" },
+        LintDesc { name: "empty_loop", group: "correctness", default: Level::Warn, summary: "empty `loop {}` busy-spinning CPU" },
+        LintDesc { name: "irrefutable_let_patterns", group: "correctness", default: Level::Warn, summary: "`if let` / `while let` patterns that always match" },
+        // style
+        LintDesc { name: "collapsible_if", group: "style", default: Level::Warn, summary: "nested `if` blocks that can be combined with `&&`" },
+        LintDesc { name: "collapsible_else_if", group: "style", default: Level::Warn, summary: "`else { if .. }` blocks that can be written `else if ..`" },
+        LintDesc { name: "needless_return", group: "style", default: Level::Warn, summary: "explicit `return expr;` as the final statement of a function" },
+        LintDesc { name: "needless_bool", group: "style", default: Level::Warn, summary: "redundant boolean comparisons (`== true`, `!!x`, `if c { true } else { false }`)" },
+        LintDesc { name: "single_match", group: "style", default: Level::Warn, summary: "two-arm `match` with an empty catch-all arm better written as `if let`" },
+        LintDesc { name: "redundant_closure", group: "style", default: Level::Warn, summary: "closures like `|x| f(x)` that simply forward arguments to a function" },
+        LintDesc { name: "len_zero", group: "style", default: Level::Warn, summary: "`.len() == 0` / `.len() > 0` on types providing `.is_empty()`" },
+        LintDesc { name: "double_comparisons", group: "style", default: Level::Warn, summary: "compound comparisons like `a < b || a == b` simplifiable to `<=`" },
+        LintDesc { name: "manual_unwrap_or", group: "style", default: Level::Warn, summary: "`if let` / `match` reimplementing `Option::unwrap_or`" },
+        LintDesc { name: "manual_map", group: "style", default: Level::Warn, summary: "`if let` / `match` reimplementing `Option::map`" },
+        LintDesc { name: "redundant_pattern_matching", group: "style", default: Level::Warn, summary: "`if let Some(_) = x` / `if let Ok(_) = x` replaceable with `.is_some()` etc." },
+        LintDesc { name: "if_let_some_result", group: "style", default: Level::Warn, summary: "`if let Some(x) = res.ok()` better written as `if let Ok(x) = res`" },
+        LintDesc { name: "too_many_arguments", group: "style", default: Level::Allow, summary: "functions taking more than 7 arguments" },
+        // perf
+        LintDesc { name: "clone_on_copy", group: "perf", default: Level::Warn, summary: "calling `.clone()` on a `Copy` type" },
+        LintDesc { name: "redundant_clone", group: "perf", default: Level::Warn, summary: "cloning an owned value that is never used afterwards" },
+        LintDesc { name: "ptr_arg", group: "perf", default: Level::Warn, summary: "`&String` or `&Vec<T>` parameters that can accept `&str` or `&[T]`" },
+        LintDesc { name: "single_char_pattern", group: "perf", default: Level::Warn, summary: "single-character string literal passed to `str` pattern methods instead of `char`" },
+        LintDesc { name: "format_push_string", group: "perf", default: Level::Warn, summary: "`s.push_str(format!(...))` allocating a temporary `String`" },
+        LintDesc { name: "needless_collect", group: "perf", default: Level::Warn, summary: "`.collect::<Vec<_>>()` immediately followed by `.len()`, `.is_empty()`, or `.iter()`" },
+        LintDesc { name: "large_enum_variant", group: "perf", default: Level::Warn, summary: "enum variants with a large size disparity (>= 256B and >= 200B gap)" },
+        // async
+        LintDesc { name: "await_holding_lock", group: "async", default: Level::Warn, summary: "`MutexGuard` / `RwLock*Guard` held across an `.await` point" },
+        LintDesc { name: "unused_async", group: "async", default: Level::Warn, summary: "`async fn` containing no `.await` or `select!`" },
+    ]
+}
+
+/// Formats a human-readable table of all lint rules and groups (`fero check
+/// --list`).
+pub fn format_lint_list() -> String {
+    let mut out = String::new();
+    out.push_str(
+        "Lint checks supported by `fero check`, `fero build --check`, and `fero test --check`:\n\n",
+    );
+    out.push_str("  NAME                        DEFAULT  GROUP        DESCRIPTION\n");
+    out.push_str("  --------------------------  -------  -----------  --------------------------------------------------\n");
+    for d in all_lints().iter() {
+        let lv = match d.default {
+            Level::Allow => "allow",
+            Level::Warn => "warn",
+            Level::Deny => "deny",
+        };
+        let _ = std::fmt::write(
+            &mut out,
+            format_args!(
+                "  {:<26}  {:<7}  {:<11}  {}\n",
+                d.name, lv, d.group, d.summary
+            ),
+        );
+    }
+    out.push_str(
+        "\nLint groups (use with -A / -W / -D or #[allow(...)] / #[warn(...)] / #[deny(...)]):\n",
+    );
+    out.push_str("  all          All lint checks\n");
+    out.push_str(
+        "  warnings     All enabled warnings (e.g. -D warnings treats every warning as an error)\n",
+    );
+    out.push_str(
+        "  unused       Unused code, imports, variables, mutability, assignments, must_use\n",
+    );
+    out.push_str("  naming       Naming conventions (snake_case, UpperCamelCase, UPPER_CASE)\n");
+    out.push_str("  correctness  Likely bugs and nonsensical code\n");
+    out.push_str("  style        Idiomatic Fero style and simplifications\n");
+    out.push_str("  perf         Avoidable allocations, copies, and size bloat\n");
+    out.push_str("  async        Async/await hazards and deadlocks\n");
+    out
+}
+
+/// Group category of a lint rule (used for `#[allow(group)]` and `-A group`).
+pub fn lint_group(name: &str) -> &'static str {
+    match name {
+        "unused_variables"
+        | "unused_mut"
+        | "unused_imports"
+        | "unused_assignments"
+        | "dead_code"
+        | "unreachable_code"
+        | "unreachable_patterns"
+        | "unused_must_use"
+        | "unused_parens" => "unused",
+        "non_snake_case" | "non_camel_case_types" | "non_upper_case_globals" => "naming",
+        "eq_op"
+        | "almost_swapped"
+        | "ifs_same_cond"
+        | "if_same_then_else"
+        | "erasing_op"
+        | "reversed_empty_ranges"
+        | "never_loop"
+        | "while_immutable_condition"
+        | "bad_bit_mask"
+        | "drop_copy"
+        | "empty_loop"
+        | "irrefutable_let_patterns" => "correctness",
+        "collapsible_if"
+        | "collapsible_else_if"
+        | "needless_return"
+        | "needless_bool"
+        | "single_match"
+        | "redundant_closure"
+        | "len_zero"
+        | "double_comparisons"
+        | "manual_unwrap_or"
+        | "manual_map"
+        | "redundant_pattern_matching"
+        | "if_let_some_result"
+        | "too_many_arguments" => "style",
+        "clone_on_copy"
+        | "redundant_clone"
+        | "ptr_arg"
+        | "single_char_pattern"
+        | "format_push_string"
+        | "needless_collect"
+        | "large_enum_variant" => "perf",
+        "await_holding_lock" | "unused_async" => "async",
+        _ => "other",
+    }
+}
+
+/// Default level of a lint rule when no attribute or CLI override applies.
+pub fn default_level(name: &str) -> Level {
+    match name {
+        // Opt-in noisy style rules default to Allow unless enabled, or Warn
+        // if high-signal. Keep all our curated high-signal rules at Warn.
+        "too_many_arguments" => Level::Allow,
+        _ => Level::Warn,
+    }
+}
+
+/// Lexical scope stack tracking `#[allow(...)]`, `#[warn(...)]`,
+/// `#[deny(...)]`.
+pub struct LintScope {
+    stack: Vec<Vec<(String, Level)>>,
+    deny_warnings: bool,
+}
+
+impl LintScope {
+    pub fn new(cfg: &Config) -> LintScope {
+        let mut stack: Vec<Vec<(String, Level)>> = Vec::new();
+        stack.push(cfg.overrides.clone());
+        LintScope {
+            stack,
+            deny_warnings: cfg.deny_warnings,
+        }
+    }
+
+    pub fn push_attrs(&mut self, attrs: &Vec<Ref<Attr>>) {
+        let mut entries: Vec<(String, Level)> = Vec::new();
+        for a in attrs.iter() {
+            collect_attr_overrides(*a, &mut entries);
+        }
+        self.stack.push(entries);
+    }
+
+    pub fn pop(&mut self) {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+        }
+    }
+
+    pub fn level(&self, lint_name: &str) -> Level {
+        let group = lint_group(lint_name);
+        let mut cur = default_level(lint_name);
+        let mut deny_w = self.deny_warnings;
+        for frame in self.stack.iter() {
+            for (k, lv) in frame.iter() {
+                if k == "warnings" {
+                    match *lv {
+                        Level::Deny => deny_w = true,
+                        Level::Allow => {
+                            deny_w = false;
+                            if cur == Level::Warn {
+                                cur = Level::Allow;
+                            }
+                        }
+                        Level::Warn => deny_w = false,
+                    }
+                } else if k == "all" || k == group || k == lint_name {
+                    cur = *lv;
+                }
+            }
+        }
+        if cur == Level::Warn && deny_w {
+            Level::Deny
+        } else {
+            cur
+        }
+    }
+}
+
+fn collect_attr_overrides(a: Ref<Attr>, out: &mut Vec<(String, Level)>) {
+    if a.path.segments.len() != 1 {
+        return;
+    }
+    let lv = match a.path.segments[0].name.value.as_str() {
+        "allow" => Level::Allow,
+        "warn" => Level::Warn,
+        "deny" | "forbid" => Level::Deny,
+        _ => return,
+    };
+    let args = &a.args;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].kind == token::IDENT {
+            let mut full = args[i].text.to_string();
+            i += 1;
+            while i + 1 < args.len()
+                && args[i].kind == token::PATH_SEP
+                && args[i + 1].kind == token::IDENT
+            {
+                full.push_str("::");
+                full.push_str(args[i + 1].text);
+                i += 2;
+            }
+            out.push((normalize_lint_name(full.as_str()), lv));
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Shared lint context passed through AST, type, and MIR lint passes.
+pub struct LintCtx {
+    pub info: Mut<Info>,
+    pub crate_name: String,
+    pub scope: LintScope,
+    pub sink: Mut<diag::Sink>,
+    pub emitted: HashMap<String, bool>,
+}
+
+impl LintCtx {
+    pub fn new(info: Mut<Info>, crate_name: &str, cfg: &Config) -> LintCtx {
+        LintCtx {
+            info,
+            crate_name: crate_name.to_string(),
+            scope: LintScope::new(cfg),
+            sink: diag::Sink::new(),
+            emitted: HashMap::new(),
+        }
+    }
+
+    /// True if `pos` came from a macro expansion rather than user source.
+    pub fn is_macro_pos(file: Option<Ref<File>>, pos: Pos) -> bool {
+        match file {
+            Some(f) => f.origin_note(pos).len() > 0,
+            None => false,
+        }
+    }
+
+    /// Emits a lint diagnostic if not suppressed by `#[allow(...)]` or CLI.
+    pub fn emit(
+        &mut self,
+        lint_name: &str,
+        file: Option<Ref<File>>,
+        pos: Pos,
+        msg: String,
+        help: Option<String>,
+    ) {
+        let lv = self.scope.level(lint_name);
+        if lv == Level::Allow {
+            return;
+        }
+        let p = match file {
+            Some(f) => f.position(pos),
+            None => Position {
+                file: String::new(),
+                line: 0,
+                col: 0,
+            },
+        };
+        // Deduplicate identical (lint, file, line, col) findings across passes.
+        let dedup = format!("{}:{}:{}:{}", lint_name, p.file, p.line, p.col);
+        if self.emitted.contains_key(&dedup) {
+            return;
+        }
+        self.emitted.insert(dedup, true);
+        let mut notes: Vec<Note> = Vec::new();
+        if let Some(h) = help {
+            if h.len() > 0 {
+                notes.push(Note {
+                    pos: p.clone(),
+                    msg: format!("help: {}", h),
+                });
+            }
+        }
+        self.sink.add(Error {
+            pos: p,
+            msg: format!("{} [{}]", msg, lint_name),
+            warning: lv != Level::Deny,
+            notes,
+        });
+    }
+
+    /// Same as `emit`, but skips positions originating inside macro expansions.
+    pub fn emit_user(
+        &mut self,
+        lint_name: &str,
+        file: Option<Ref<File>>,
+        pos: Pos,
+        msg: String,
+        help: Option<String>,
+    ) {
+        if LintCtx::is_macro_pos(file, pos) {
+            return;
+        }
+        self.emit(lint_name, file, pos, msg, help);
+    }
+}
+
+/// Runs all static lint passes on the target crate `crate_name` in `info`.
+pub fn check_crate(info: Mut<Info>, crate_name: &str, cfg: &Config) -> Vec<Error> {
+    let mut cx = LintCtx::new(info, crate_name, cfg);
+    ast_lints::run(&mut cx);
+    type_lints::run(&mut cx);
+    mir_lints::run(&mut cx);
+    let out = cx.sink.sorted();
+    free_box(cx.sink);
+    out
+}

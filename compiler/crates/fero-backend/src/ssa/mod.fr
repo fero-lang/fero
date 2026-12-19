@@ -1,0 +1,960 @@
+//! The SSA form the backend optimizes and allocates registers on, after Go's
+//! cmd/compile/internal/ssa (see docs/ssa.md). A function is a list of
+//! blocks of values; a value is an operation on other values. The memory
+//! state is a value too: loads take one, stores and calls take one and make
+//! the next, so two loads with the same address and memory read the same.
+
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    mir,
+    syntax::source::Pos,
+    types::Type,
+};
+
+pub mod check;
+pub mod dom;
+pub mod greedy;
+pub mod opt;
+pub mod prep;
+pub mod regalloc;
+pub mod stacklive;
+pub mod vec;
+
+pub use crate::bits::{
+    T_BOOL, T_F32, T_F64, T_FLAGS, T_I8, T_I16, T_I32, T_I64, T_MEM, T_PTR, T_TUPLE, T_V128,
+    T_V256, T_VOID, Ty,
+};
+
+const TY_NAMES: [&'static str; 14] = [
+    "void", "bool", "i8", "i16", "i32", "i64", "f32", "f64", "ptr", "mem", "flags", "tuple",
+    "v128", "v256",
+];
+
+pub fn ty_name(t: Ty) -> &'static str {
+    TY_NAMES[t as usize]
+}
+
+/// The size in bytes of a value of type t in memory.
+pub fn ty_size(t: Ty) -> i64 {
+    match t {
+        T_BOOL | T_I8 => 1,
+        T_I16 => 2,
+        T_I32 | T_F32 => 4,
+        T_I64 | T_F64 | T_PTR => 8,
+        T_V128 => 16,
+        T_V256 => 32,
+        _ => 0,
+    }
+}
+
+pub fn is_float(t: Ty) -> bool {
+    t == T_F32 || t == T_F64 || t == T_V128 || t == T_V256
+}
+
+pub fn is_vec(t: Ty) -> bool {
+    t == T_V128 || t == T_V256
+}
+
+pub fn vec_bytes(t: Ty) -> i64 {
+    if t == T_V256 {
+        32
+    } else if t == T_V128 {
+        16
+    } else {
+        0
+    }
+}
+
+pub type Op = u16;
+pub const OP_INVALID: Op = 0;
+/// The memory at entry.
+pub const OP_INITMEM: Op = 1;
+/// A word of an incoming argument: aux_int = local << 1 | word.
+pub const OP_ARG: Op = 2;
+/// A variable read before its definition in the block (construction only;
+/// aux_int = variable).
+pub const OP_FWDREF: Op = 3;
+pub const OP_PHI: Op = 4;
+pub const OP_COPY: Op = 5;
+/// An integer (or bool, or float bits) constant: aux_int.
+pub const OP_CONST: Op = 6;
+/// Word aux_int of a MIR constant that needs a symbol (strings, statics,
+/// function values).
+pub const OP_CONSTSYM: Op = 7;
+/// The frame address of a local kept in memory: aux_int = local.
+pub const OP_LOCALADDR: Op = 8;
+/// The address of the call result buffer.
+pub const OP_RESADDR: Op = 9;
+/// The address the caller wants the result at (from SLOT_RET).
+pub const OP_RETPTR: Op = 10;
+/// args[0] + aux_int.
+pub const OP_OFFPTR: Op = 11;
+/// args[0] + args[1] * aux_int.
+pub const OP_INDEXPTR: Op = 12;
+// Integer arithmetic on the type's width. aux_int bit 0: overflow checked
+// (panics at pos), bit 1: signed.
+pub const OP_ADD: Op = 13;
+pub const OP_SUB: Op = 14;
+pub const OP_MUL: Op = 15;
+pub const OP_DIV: Op = 16;
+pub const OP_REM: Op = 17;
+pub const OP_AND: Op = 18;
+pub const OP_OR: Op = 19;
+pub const OP_XOR: Op = 20;
+pub const OP_SHL: Op = 21;
+pub const OP_SHR: Op = 22;
+pub const OP_NEG: Op = 23;
+/// Bitwise not (bools: logical).
+pub const OP_NOT: Op = 24;
+// Comparisons (bool results); aux_int 1: signed. args[0] op args[1].
+pub const OP_EQ: Op = 25;
+pub const OP_NE: Op = 26;
+pub const OP_LT: Op = 27;
+pub const OP_LE: Op = 28;
+// Floating point (the type's width).
+pub const OP_FADD: Op = 29;
+pub const OP_FSUB: Op = 30;
+pub const OP_FMUL: Op = 31;
+pub const OP_FDIV: Op = 32;
+pub const OP_FREM: Op = 33;
+pub const OP_FNEG: Op = 34;
+pub const OP_FEQ: Op = 35;
+pub const OP_FNE: Op = 36;
+pub const OP_FLT: Op = 37;
+pub const OP_FLE: Op = 38;
+// Conversions; aux_int: the source's size (and for float ones bit 8:
+// signed integer side).
+pub const OP_SEXT: Op = 39;
+pub const OP_ZEXT: Op = 40;
+pub const OP_TRUNC: Op = 41;
+pub const OP_ITOF: Op = 42;
+pub const OP_FTOI: Op = 43;
+pub const OP_FCONV: Op = 44;
+/// Bits of a float as an integer and back (same width).
+pub const OP_FBITS: Op = 45;
+pub const OP_FFROMBITS: Op = 46;
+/// load args[0] (mem args[1]).
+pub const OP_LOAD: Op = 47;
+/// store args[1] at args[0] (mem args[2]); the value's type gives the size.
+pub const OP_STORE: Op = 48;
+/// copy aux_int bytes from args[1] to args[0] (mem args[2]).
+pub const OP_MOVE: Op = 49;
+/// zero aux_int bytes at args[0] (mem args[1]).
+pub const OP_ZERO: Op = 50;
+/// The variant index of the enum (aux type) at args[0] (mem args[1]).
+pub const OP_DISCR: Op = 51;
+/// Sets the variant aux_int of the enum (aux type) at args[0] (mem
+/// args[1]).
+pub const OP_SETDISCR: Op = 52;
+/// A fero call (aux: its abi::CallDesc): args are the argument words or
+/// addresses, a slot of the descriptor each, then the memory; makes the
+/// memory, the result in the result buffer. A direct call with a result
+/// of one or two words makes (words, mem) instead, the words returned in
+/// registers.
+pub const OP_CALL: Op = 53;
+/// The code pointer of a closure (aux_str: its symbol).
+pub const OP_CLOSURECODE: Op = 54;
+/// The vtable of a MakeDyn (aux_str: its symbol; aux_int: the MIR
+/// statement's block << 32 | its index).
+pub const OP_VTABLE: Op = 55;
+/// Result aux_int of a tuple.
+pub const OP_SELECT: Op = 56;
+/// The same bits as another type (pointers and integers).
+pub const OP_RETYPE: Op = 57;
+/// Panics (aux_str message; for bounds checks args are len, index), then
+/// mem; ends an exit block.
+pub const OP_PANIC: Op = 58;
+/// The value of a const generic parameter (aux: the MIR constant).
+pub const OP_CONSTPARAM: Op = 59;
+/// Returns args (the result's words; none if the result is in its frame
+/// slot), then mem; ends a return block.
+pub const OP_RETURN: Op = 60;
+/// The high 64 bits of the unsigned product of two 64-bit integers.
+pub const OP_MULHI: Op = 61;
+/// args[0] + args[1] + args[2] (a bool carry in): (sum, carry out: bool),
+/// as Go's bits.Add64; a carry straight from the previous one stays in the
+/// flags (adds/adcs chains).
+pub const OP_ADDC: Op = 62;
+/// args[0] - args[1] - args[2] (a bool borrow in): (difference, borrow
+/// out: bool), as Go's bits.Sub64.
+pub const OP_SUBB: Op = 63;
+/// Stores args[0]'s register to its stack slot (register allocation's
+/// spill; the slot is the StoreReg's).
+pub const OP_STOREREG: Op = 64;
+/// Loads a register from the slot of args[0] (a StoreReg, or a phi or an
+/// argument that lives in a slot).
+pub const OP_LOADREG: Op = 65;
+/// The address of the symbol (aux_str: a location, the runtime's data, a
+/// type descriptor).
+pub const OP_SYMADDR: Op = 66;
+/// The caller's location a #[track_caller] function received (its
+/// SLOT_LOC).
+pub const OP_CALLERLOC: Op = 67;
+/// A call under the C ABI (Machine::call_c): args the function pointer
+/// (a call through one), the arguments (a word each, integers extended to
+/// 64 bits, a variadic float a double), then mem; (result, mem). aux: its
+/// abi::CallDesc (the arguments' C types, the extern fn or runtime
+/// routine; aux_int: a runtime routine's result size).
+pub const OP_CCALL: Op = 68;
+/// The frame pointer (std::rt::frame_address).
+pub const OP_FRAMEADDR: Op = 69;
+/// The stack pointer (std::rt::stack_pointer).
+pub const OP_STACKPTR: Op = 70;
+/// wasm's memory.copy of args[2] bytes from args[1] to args[0]
+/// (std::rt::mem_copy): mem -> mem.
+pub const OP_MEMCOPY: Op = 71;
+/// wasm's memory.fill of args[2] bytes at args[0] with the byte
+/// args[1] (std::rt::mem_fill): mem -> mem.
+pub const OP_MEMFILL: Op = 72;
+/// Stores the saved registers (S0 on) at args[0] (std::rt::spill_registers):
+/// mem -> mem.
+pub const OP_SPILLREGS: Op = 73;
+/// Atomic (sequentially consistent) operations on the word at args[0]:
+/// a load (args[0], mem): (word, mem).
+pub const OP_ATOMICLOAD: Op = 74;
+/// Stores args[1] (args[0], args[1], mem): mem.
+pub const OP_ATOMICSTORE: Op = 75;
+/// Adds args[1] (args[0], args[1], mem): (the old word, mem).
+pub const OP_ATOMICADD: Op = 76;
+/// Compare and swap: args[2] where args[1] was (args[0], args[1], args[2],
+/// mem): (bool: swapped, mem).
+pub const OP_ATOMICCAS: Op = 77;
+/// Runtime CPU feature check: true iff x86-64 AVX2 + FMA + OSXSAVE are present.
+pub const OP_HASAVX2: Op = 78;
+/// Unaligned SIMD vector load from args[0] + aux_int (mem args[1]).
+pub const OP_VLOAD: Op = 79;
+/// Unaligned SIMD vector store of args[1] to args[0] + aux_int (mem args[2]).
+pub const OP_VSTORE: Op = 80;
+/// Broadcast scalar args[0] to all lanes (aux_int = elem Ty).
+pub const OP_VSPLAT: Op = 81;
+/// SIMD lane-wise add/sub/mul/div (aux_int = elem Ty).
+pub const OP_VADD: Op = 82;
+pub const OP_VSUB: Op = 83;
+pub const OP_VMUL: Op = 84;
+pub const OP_VDIV: Op = 85;
+/// SIMD fused multiply-add: args[0] + args[1] * args[2] (aux_int = elem Ty).
+pub const OP_VFMA: Op = 86;
+/// Horizontal sum of all lanes of args[0] to scalar (aux_int = elem Ty).
+pub const OP_VREDUCE_ADD: Op = 87;
+/// Clear upper 128 bits of YMM registers after an AVX2 loop (mem -> mem).
+pub const OP_VZEROUPPER: Op = 88;
+/// Hardware IEEE-754 floating-point square root (f64 -> f64 or f32 -> f32).
+pub const OP_FSQRT: Op = 89;
+/// 64-bit rotate left by constant aux_int in 1..64 (args[0] rotated left).
+pub const OP_ROTL: Op = 90;
+/// Conditional select: args[0] (bool) ? args[1] : args[2] (cmov/csel/select).
+pub const OP_CONDSEL: Op = 91;
+/// Count trailing zeros of 64-bit integer (64 for 0).
+pub const OP_CTZ: Op = 92;
+/// Count leading zeros of 64-bit integer (64 for 0).
+pub const OP_CLZ: Op = 93;
+pub const NUM_OPS: usize = 94;
+
+const OP_NAMES: [&'static str; 94] = [
+    "invalid",
+    "InitMem",
+    "Arg",
+    "FwdRef",
+    "Phi",
+    "Copy",
+    "Const",
+    "ConstSym",
+    "LocalAddr",
+    "ResAddr",
+    "RetPtr",
+    "OffPtr",
+    "IndexPtr",
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Rem",
+    "And",
+    "Or",
+    "Xor",
+    "Shl",
+    "Shr",
+    "Neg",
+    "Not",
+    "Eq",
+    "Ne",
+    "Lt",
+    "Le",
+    "FAdd",
+    "FSub",
+    "FMul",
+    "FDiv",
+    "FRem",
+    "FNeg",
+    "FEq",
+    "FNe",
+    "FLt",
+    "FLe",
+    "SExt",
+    "ZExt",
+    "Trunc",
+    "IToF",
+    "FToI",
+    "FConv",
+    "FBits",
+    "FFromBits",
+    "Load",
+    "Store",
+    "Move",
+    "Zero",
+    "Discr",
+    "SetDiscr",
+    "Call",
+    "ClosureCode",
+    "VTable",
+    "Select",
+    "Retype",
+    "Panic",
+    "ConstParam",
+    "Return",
+    "MulHi",
+    "AddC",
+    "SubB",
+    "StoreReg",
+    "LoadReg",
+    "SymAddr",
+    "CallerLoc",
+    "CCall",
+    "FrameAddr",
+    "StackPtr",
+    "MemCopy",
+    "MemFill",
+    "SpillRegs",
+    "AtomicLoad",
+    "AtomicStore",
+    "AtomicAdd",
+    "AtomicCas",
+    "HasAvx2",
+    "VLoad",
+    "VStore",
+    "VSplat",
+    "VAdd",
+    "VSub",
+    "VMul",
+    "VDiv",
+    "VFma",
+    "VReduceAdd",
+    "VZeroUpper",
+    "FSqrt",
+    "Rotl",
+    "CondSel",
+    "Ctz",
+    "Clz",
+];
+
+// --- What each operation is (Go's opcodeTable) ---------------------------
+
+/// Two values with the same operation and arguments are equal (CSE).
+pub const I_PURE: u32 = 1;
+/// It may run where it was not going to (no panic, no memory); one with
+/// I_CHECKED only when it does not check overflow.
+pub const I_SAFE: u32 = 2;
+/// Checks overflow when aux_int & 1 (then it may panic, and stays when
+/// unused).
+pub const I_CHECKED: u32 = 4;
+/// Made where used instead of held in a register.
+pub const I_REMAT: u32 = 8;
+/// A call: registers calls clobber do not survive it.
+pub const I_CALL: u32 = 16;
+/// Has an effect besides its result (kept when unused).
+pub const I_EFFECT: u32 = 32;
+/// arm64 code for it leaves the flags alone (integers; with I_CHECKED only
+/// unchecked).
+pub const I_KEEPS_FLAGS: u32 = 64;
+
+/// By operation (OP_*, in order; a new operation must be added here).
+const OP_INFO: [u32; 94] = [
+    0,                                           // INVALID
+    I_EFFECT,                                    // INITMEM
+    0,                                           // ARG
+    0,                                           // FWDREF
+    0,                                           // PHI
+    I_KEEPS_FLAGS,                               // COPY
+    I_PURE | I_SAFE | I_REMAT | I_KEEPS_FLAGS,   // CONST
+    I_PURE | I_SAFE | I_REMAT | I_KEEPS_FLAGS,   // CONSTSYM
+    I_PURE | I_SAFE | I_REMAT | I_KEEPS_FLAGS,   // LOCALADDR
+    I_PURE | I_SAFE | I_REMAT,                   // RESADDR
+    I_PURE | I_SAFE,                             // RETPTR
+    I_PURE | I_SAFE | I_KEEPS_FLAGS,             // OFFPTR
+    I_PURE | I_SAFE | I_KEEPS_FLAGS,             // INDEXPTR
+    I_PURE | I_SAFE | I_CHECKED | I_KEEPS_FLAGS, // ADD
+    I_PURE | I_SAFE | I_CHECKED | I_KEEPS_FLAGS, // SUB
+    I_PURE | I_SAFE | I_CHECKED | I_KEEPS_FLAGS, // MUL
+    I_PURE,                                      // DIV
+    I_PURE,                                      // REM
+    I_PURE | I_SAFE | I_KEEPS_FLAGS,             // AND
+    I_PURE | I_SAFE | I_KEEPS_FLAGS,             // OR
+    I_PURE | I_SAFE | I_KEEPS_FLAGS,             // XOR
+    I_PURE | I_CHECKED,                          // SHL
+    I_PURE | I_CHECKED,                          // SHR
+    I_PURE | I_SAFE | I_CHECKED,                 // NEG
+    I_PURE | I_SAFE,                             // NOT
+    I_PURE,                                      // EQ
+    I_PURE,                                      // NE
+    I_PURE,                                      // LT
+    I_PURE,                                      // LE
+    I_PURE,                                      // FADD
+    I_PURE,                                      // FSUB
+    I_PURE,                                      // FMUL
+    I_PURE,                                      // FDIV
+    I_CALL,                                      // FREM
+    I_PURE,                                      // FNEG
+    I_PURE,                                      // FEQ
+    I_PURE,                                      // FNE
+    I_PURE,                                      // FLT
+    I_PURE,                                      // FLE
+    I_PURE | I_SAFE | I_KEEPS_FLAGS,             // SEXT
+    I_PURE | I_SAFE | I_KEEPS_FLAGS,             // ZEXT
+    I_PURE | I_SAFE | I_KEEPS_FLAGS,             // TRUNC
+    I_PURE,                                      // ITOF
+    I_PURE,                                      // FTOI
+    I_PURE,                                      // FCONV
+    I_PURE,                                      // FBITS
+    I_PURE,                                      // FFROMBITS
+    I_PURE | I_KEEPS_FLAGS,                      // LOAD
+    I_EFFECT | I_KEEPS_FLAGS,                    // STORE
+    I_EFFECT,                                    // MOVE
+    I_EFFECT,                                    // ZERO
+    I_PURE,                                      // DISCR
+    I_EFFECT,                                    // SETDISCR
+    I_CALL | I_EFFECT,                           // CALL
+    I_PURE | I_SAFE | I_REMAT,                   // CLOSURECODE
+    I_PURE | I_SAFE | I_REMAT,                   // VTABLE
+    0,                                           // SELECT
+    I_PURE | I_SAFE | I_KEEPS_FLAGS,             // RETYPE
+    I_CALL | I_EFFECT,                           // PANIC
+    I_PURE | I_SAFE | I_REMAT,                   // CONSTPARAM
+    I_CALL | I_EFFECT,                           // RETURN
+    I_PURE | I_KEEPS_FLAGS,                      // MULHI
+    0,                                           // ADDC
+    0,                                           // SUBB
+    0,                                           // STOREREG
+    0,                                           // LOADREG
+    I_PURE | I_SAFE | I_REMAT | I_KEEPS_FLAGS,   // SYMADDR
+    I_PURE | I_SAFE | I_REMAT | I_KEEPS_FLAGS,   // CALLERLOC
+    I_CALL | I_EFFECT,                           // CCALL
+    I_PURE | I_SAFE | I_REMAT | I_KEEPS_FLAGS,   // FRAMEADDR
+    I_PURE | I_SAFE | I_REMAT | I_KEEPS_FLAGS,   // STACKPTR
+    I_EFFECT,                                    // MEMCOPY
+    I_EFFECT,                                    // MEMFILL
+    I_EFFECT,                                    // SPILLREGS
+    I_EFFECT,                                    // ATOMICLOAD
+    I_EFFECT,                                    // ATOMICSTORE
+    I_EFFECT,                                    // ATOMICADD
+    I_EFFECT,                                    // ATOMICCAS
+    I_PURE | I_SAFE,                             // HASAVX2
+    I_PURE | I_KEEPS_FLAGS,                      // VLOAD
+    I_EFFECT | I_KEEPS_FLAGS,                    // VSTORE
+    I_PURE | I_SAFE,                             // VSPLAT
+    I_PURE,                                      // VADD
+    I_PURE,                                      // VSUB
+    I_PURE,                                      // VMUL
+    I_PURE,                                      // VDIV
+    I_PURE,                                      // VFMA
+    I_PURE,                                      // VREDUCE_ADD
+    I_EFFECT,                                    // VZEROUPPER
+    I_PURE,                                      // FSQRT
+    I_PURE | I_SAFE,                             // ROTL
+    I_PURE | I_SAFE,                             // CONDSEL
+    I_PURE | I_SAFE,                             // CTZ
+    I_PURE | I_SAFE,                             // CLZ
+];
+
+/// The I_* properties of op.
+pub fn op_info(op: Op) -> u32 {
+    OP_INFO[op as usize]
+}
+
+pub fn op_name(op: Op) -> &'static str {
+    OP_NAMES[op as usize]
+}
+
+/// Whether the op has an effect besides its result (kept when unused).
+pub fn has_effect(op: Op) -> bool {
+    op_info(op) & I_EFFECT != 0
+}
+
+/// Whether v may panic: overflow-checked arithmetic and shifts, a division
+/// or remainder (by zero; signed: MIN / -1). Such a value stays even when
+/// its result is unused (let _ = x + 1 panics on overflow, as in Rust).
+pub fn may_panic(v: Mut<Value>) -> bool {
+    if op_info(v.op) & I_CHECKED != 0 {
+        return v.aux_int & 1 != 0;
+    }
+    match v.op {
+        OP_DIV | OP_REM => {
+            let b = v.args[1];
+            !(b.op == OP_CONST && b.aux_int != 0 && (v.aux_int & 2 == 0 || b.aux_int != -1))
+        }
+        _ => false,
+    }
+}
+
+/// Extra data of a value.
+#[derive(Clone)]
+pub enum Aux {
+    None,
+    Ty(Ref<Type>),
+    Cnst(Ref<mir::Const>),
+    /// A call's descriptor: its arguments' slots, its result, its callee.
+    Call(Mut<crate::backend::abi::CallDesc>),
+    Str(String),
+}
+
+pub struct Value {
+    /// Index in Func.values.
+    pub id: u32,
+    pub op: Op,
+    pub ty: Ty,
+    pub args: Vec<Mut<Value>>,
+    pub aux_int: i64,
+    pub aux: Aux,
+    pub block: Option<Mut<Block>>,
+    /// The source position (calls, panics, line tables).
+    pub pos: Pos,
+    pub uses: i32,
+}
+
+pub type BlockKind = u8;
+/// One successor.
+pub const B_PLAIN: BlockKind = 0;
+/// Two successors: control true, false.
+pub const B_IF: BlockKind = 1;
+/// Returns (control: the memory).
+pub const B_RET: BlockKind = 2;
+/// No successors: after a panic or a call that never returns, or
+/// unreachable (control: the memory).
+pub const B_EXIT: BlockKind = 3;
+
+const BLOCK_NAMES: [&'static str; 4] = ["Plain", "If", "Ret", "Exit"];
+
+pub struct Block {
+    /// Index in Func.blocks.
+    pub id: u32,
+    pub kind: BlockKind,
+    /// In order (after scheduling, emission order).
+    pub values: Vec<Mut<Value>>,
+    pub succs: Vec<Mut<Block>>,
+    pub preds: Vec<Mut<Block>>,
+    pub control: Option<Mut<Value>>,
+    pub pos: Pos,
+}
+
+pub struct Func {
+    pub name: String,
+    pub blocks: Vec<Mut<Block>>,
+    /// Every value made, by id (removed ones stay with OP_INVALID).
+    pub values: Vec<Mut<Value>>,
+    pub entry: Option<Mut<Block>>,
+    /// By MIR local: whether it is a variable (else it is in its frame
+    /// slot).
+    pub is_var: Vec<bool>,
+    /// Where values and blocks come from and go back to (Go's ssa.Cache).
+    pub cache: Option<Mut<Cache>>,
+    /// The dominator tree and loop depths, until the blocks change
+    /// (invalidate_cfg; as Go's Func.cachedIdom).
+    pub dom: Option<Mut<dom::Dom>>,
+    pub depths: Option<Vec<i32>>,
+}
+
+/// Values and blocks of finished functions, reused by the next ones (with
+/// their lists' buffers): one per thread, so that making a function
+/// allocates little.
+pub struct Cache {
+    values: Vec<Mut<Value>>,
+    blocks: Vec<Mut<Block>>,
+    /// CSE's buckets and entries.
+    pub cse_heads: Vec<u32>,
+    pub cse_entries: Vec<(u32, Mut<Value>, u32)>,
+}
+
+pub fn new_cache() -> Mut<Cache> {
+    alloc_mut(Cache {
+        values: Vec::new(),
+        blocks: Vec::new(),
+        cse_heads: Vec::new(),
+        cse_entries: Vec::new(),
+    })
+}
+
+pub fn new_func(name: String) -> Mut<Func> {
+    alloc_mut(Func {
+        name,
+        blocks: Vec::new(),
+        values: Vec::new(),
+        entry: None,
+        is_var: Vec::new(),
+        cache: None,
+        dom: None,
+        depths: None,
+    })
+}
+
+/// A function whose values and blocks come from c.
+pub fn new_func_in(name: String, c: Mut<Cache>) -> Mut<Func> {
+    let mut f = new_func(name);
+    f.cache = Some(c);
+    f
+}
+
+/// Gives f's values and blocks back to its cache (f is not used after).
+pub fn recycle(mut f: Mut<Func>) {
+    f.invalidate_cfg();
+    if let Some(mut c) = f.cache {
+        for vv in f.values.iter() {
+            let mut v = *vv;
+            v.args.clear();
+            if let Aux::Call(mut cd) = v.aux {
+                cd.slots = Vec::new();
+                cd.args = Vec::new();
+                cd.cargs = Vec::new();
+                cd.sym = String::new();
+            }
+            v.aux = Aux::None;
+            v.block = None;
+            c.values.push(v);
+        }
+        for bb in f.blocks.iter() {
+            let mut b = *bb;
+            b.values.clear();
+            b.succs.clear();
+            b.preds.clear();
+            b.control = None;
+            c.blocks.push(b);
+        }
+    }
+    f.name = String::new();
+    f.values = Vec::new();
+    f.blocks = Vec::new();
+    f.is_var = Vec::new();
+}
+
+impl Func {
+    /// Forgets what is known of the blocks' graph (after changing it).
+    pub fn invalidate_cfg(&mut self) {
+        if let Some(mut d) = self.dom.take() {
+            d.idom = Vec::new();
+            d.order = Vec::new();
+            d.rpo = Vec::new();
+        }
+        self.depths = None;
+    }
+
+    pub fn new_block(&mut self, kind: BlockKind) -> Mut<Block> {
+        self.invalidate_cfg();
+        let id = self.blocks.len() as u32;
+        let mut reused: Option<Mut<Block>> = None;
+        if let Some(mut c) = self.cache {
+            reused = c.blocks.pop();
+        }
+        let b = match reused {
+            Some(mut b) => {
+                b.id = id;
+                b.kind = kind;
+                b.control = None;
+                b.pos = 0;
+                b
+            }
+            None => alloc_mut(Block {
+                id,
+                kind,
+                values: Vec::new(),
+                succs: Vec::new(),
+                preds: Vec::new(),
+                control: None,
+                pos: 0,
+            }),
+        };
+        self.blocks.push(b);
+        b
+    }
+
+    /// A value not yet in a block.
+    pub fn new_value(&mut self, op: Op, ty: Ty, aux_int: i64) -> Mut<Value> {
+        let id = self.values.len() as u32;
+        let mut reused: Option<Mut<Value>> = None;
+        if let Some(mut c) = self.cache {
+            reused = c.values.pop();
+        }
+        let v = match reused {
+            Some(mut v) => {
+                v.id = id;
+                v.op = op;
+                v.ty = ty;
+                v.aux_int = aux_int;
+                v.pos = 0;
+                v.uses = 0;
+                v
+            }
+            None => alloc_mut(Value {
+                id,
+                op,
+                ty,
+                args: Vec::new(),
+                aux_int,
+                aux: Aux::None,
+                block: None,
+                pos: 0,
+                uses: 0,
+            }),
+        };
+        self.values.push(v);
+        v
+    }
+}
+
+impl Block {
+    /// Appends v.
+    pub fn add(&mut self, v: Mut<Value>) {
+        let me = Mut::from_mut(self);
+        v.m().block = Some(me);
+        self.values.push(v);
+    }
+
+    pub fn add_succ(&mut self, s: Mut<Block>) {
+        let me = Mut::from_mut(self);
+        self.succs.push(s);
+        s.m().preds.push(me);
+    }
+
+    pub fn set_control(&mut self, v: Mut<Value>) {
+        if let Some(c) = self.control {
+            c.m().uses -= 1;
+        }
+        v.m().uses += 1;
+        self.control = Some(v);
+    }
+}
+
+impl Value {
+    pub fn add_arg(&mut self, a: Mut<Value>) {
+        a.m().uses += 1;
+        self.args.push(a);
+    }
+
+    pub fn set_arg(&mut self, i: usize, a: Mut<Value>) {
+        self.args[i].m().uses -= 1;
+        a.m().uses += 1;
+        self.args[i] = a;
+    }
+
+    /// Makes v a copy of a (keeping its id; uses of v see a).
+    pub fn become_copy(&mut self, a: Mut<Value>) {
+        for x in self.args.iter() {
+            let x = *x;
+            x.m().uses -= 1;
+        }
+        self.args.clear();
+        self.op = OP_COPY;
+        self.aux_int = 0;
+        self.aux = Aux::None;
+        self.add_arg(a);
+    }
+}
+
+// --- Cleanup passes ----------------------------------------------------------
+
+/// The value v stands for after following copies.
+pub fn copy_source(v: Mut<Value>) -> Mut<Value> {
+    let mut w = v;
+    let mut n = 0;
+    while w.op == OP_COPY && n < 1000 {
+        w = w.args[0];
+        n += 1;
+    }
+    w
+}
+
+/// Removes phis whose inputs are all one value (or the phi itself) and
+/// copies (Go's phielim and copyelim): uses are pointed at the source.
+pub fn copyelim(f: Mut<Func>) {
+    // Phis made trivial by others becoming copies: repeat.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in f.blocks.iter() {
+            for vv in bb.values.iter() {
+                let mut v = *vv;
+                if v.op != OP_PHI {
+                    continue;
+                }
+                let mut same: Option<Mut<Value>> = None;
+                let mut trivial = true;
+                for a in v.args.iter() {
+                    let s = copy_source(*a);
+                    if s.id == v.id {
+                        continue;
+                    }
+                    match same {
+                        Some(x) => {
+                            if x.id != s.id {
+                                trivial = false;
+                                break;
+                            }
+                        }
+                        None => same = Some(s),
+                    }
+                }
+                if trivial {
+                    if let Some(s) = same {
+                        v.become_copy(s);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    for bb in f.blocks.iter() {
+        let mut b = *bb;
+        for vv in b.values.iter() {
+            let mut v = *vv;
+            for i in 0..v.args.len() {
+                let a = v.args[i];
+                if a.op == OP_COPY {
+                    v.set_arg(i, copy_source(a));
+                }
+            }
+        }
+        if let Some(c) = b.control {
+            if c.op == OP_COPY {
+                b.set_control(copy_source(c));
+            }
+        }
+    }
+}
+
+/// Removes values nothing needs (Go's deadcode, without unreachable blocks:
+/// construction makes none).
+pub fn deadcode(f: Mut<Func>) {
+    let mut live: Vec<bool> = Vec::new();
+    live.resize(f.values.len(), false);
+    let mut work: Vec<Mut<Value>> = Vec::new();
+    for b in f.blocks.iter() {
+        if let Some(c) = b.control {
+            if !live[c.id as usize] {
+                live[c.id as usize] = true;
+                work.push(c);
+            }
+        }
+        for v in b.values.iter() {
+            if (has_effect(v.op) || may_panic(*v)) && !live[v.id as usize] {
+                live[v.id as usize] = true;
+                work.push(*v);
+            }
+        }
+    }
+    while let Some(v) = work.pop() {
+        for a in v.args.iter() {
+            if !live[a.id as usize] {
+                live[a.id as usize] = true;
+                work.push(*a);
+            }
+        }
+    }
+    for bb in f.blocks.iter() {
+        let mut b = *bb;
+        let mut kept = 0;
+        for i in 0..b.values.len() {
+            let mut v = b.values[i];
+            if live[v.id as usize] {
+                b.values[kept] = v;
+                kept += 1;
+            } else {
+                for aa in v.args.iter() {
+                    let a = *aa;
+                    a.m().uses -= 1;
+                }
+                v.args.clear();
+                v.op = OP_INVALID;
+                v.block = None;
+            }
+        }
+        b.values.truncate(kept);
+    }
+}
+
+// --- Printing ----------------------------------------------------------------
+
+pub fn value_string(v: Mut<Value>) -> String {
+    let mut s = format!("v{} = {} <{}>", v.id, op_name(v.op), ty_name(v.ty));
+    if v.aux_int != 0 || v.op == OP_CONST {
+        let _ = std::fmt::write(&mut s, format_args!(" [{}]", v.aux_int));
+    }
+    match &v.aux {
+        Aux::Ty(t) => {
+            let _ = std::fmt::write(&mut s, format_args!(" {{{}}}", *t));
+        }
+        Aux::Cnst(c) => {
+            let _ = std::fmt::write(
+                &mut s,
+                format_args!(" {{{}}}", mir::operand_string(&mir::const_op(*c))),
+            );
+        }
+        Aux::Str(m) => {
+            let _ = std::fmt::write(&mut s, format_args!(" {{{}}}", m));
+        }
+        Aux::Call(_) => s.push_str(" {call}"),
+        Aux::None => {}
+    }
+    for a in v.args.iter() {
+        let _ = std::fmt::write(&mut s, format_args!(" v{}", a.id));
+    }
+    s
+}
+
+impl Func {
+    pub fn to_string(&self) -> String {
+        let mut s = format!("ssa {}\n", self.name);
+        for b in self.blocks.iter() {
+            let _ = std::fmt::write(
+                &mut s,
+                format_args!("  b{} ({})", b.id, BLOCK_NAMES[b.kind as usize]),
+            );
+            if b.preds.len() > 0 {
+                s.push_str(" <-");
+                for p in b.preds.iter() {
+                    let _ = std::fmt::write(&mut s, format_args!(" b{}", p.id));
+                }
+            }
+            s.push('\n');
+            for v in b.values.iter() {
+                s.push_str("    ");
+                s.push_str(value_string(*v).as_str());
+                s.push('\n');
+            }
+            s.push_str("    ");
+            match b.kind {
+                B_PLAIN => {
+                    let _ = std::fmt::write(&mut s, format_args!("goto b{}", b.succs[0].id));
+                }
+                B_IF => {
+                    let _ = std::fmt::write(
+                        &mut s,
+                        format_args!(
+                            "if v{} b{} b{}",
+                            b.control.unwrap().id,
+                            b.succs[0].id,
+                            b.succs[1].id
+                        ),
+                    );
+                }
+                B_RET => {
+                    let _ = std::fmt::write(&mut s, format_args!("ret v{}", b.control.unwrap().id));
+                }
+                _ => {
+                    s.push_str("exit");
+                    if let Some(c) = b.control {
+                        let _ = std::fmt::write(&mut s, format_args!(" v{}", c.id));
+                    }
+                }
+            }
+            s.push('\n');
+        }
+        s
+    }
+}

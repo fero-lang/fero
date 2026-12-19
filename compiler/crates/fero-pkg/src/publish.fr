@@ -1,0 +1,467 @@
+//! `fero publish`: validates a library package and opens a PR against
+//! `fero-lang/registry`.
+
+use std::{collections::HashSet, fs, path::Path, process::Command};
+
+use fero_base::{cli::PublishArgs, util};
+use json;
+
+use crate::{
+    project,
+    registry::{
+        CrateIndex, DepEntry, SemVer, VersionEntry, fetch_categories, fetch_crate_index, shard_path,
+    },
+};
+
+const DEFAULT_REGISTRY_REPO: &'static str = "fero-lang/registry";
+
+pub fn publish_command(a: &PublishArgs) -> i32 {
+    match run_publish(a) {
+        Ok(()) => 0,
+        Err(e) => {
+            let color = term::supports_color(term::Stream::Stderr);
+            let prefix = term::Style::new()
+                .red()
+                .bold()
+                .paint_if(color, "fero publish:");
+            eprintln!("{} {}", prefix, e);
+            1
+        }
+    }
+}
+
+fn run_publish(a: &PublishArgs) -> Result<(), String> {
+    let path = a.path.clone().unwrap_or(".".to_string());
+    let proj = project::find(path.as_str())?;
+    let member = select_member(proj, a.p.as_deref())?;
+
+    if !member.has_lib() {
+        return Err(format!(
+            "package '{}' has no library target (src/lib.fr); only libraries can be published",
+            member.name
+        ));
+    }
+    let pkg_name = member.manifest.name.clone();
+    if !valid_registry_name(pkg_name.as_str()) {
+        return Err(format!(
+            "invalid package name '{}': use lowercase ASCII letters, digits, '-' or '_'",
+            pkg_name
+        ));
+    }
+
+    let info = &member.info;
+    if info.version.len() == 0 {
+        return Err("missing [package] version in fero.toml".to_string());
+    }
+    SemVer::parse(info.version.as_str())?;
+    if info.description.trim().len() == 0 {
+        return Err("missing [package] description in fero.toml".to_string());
+    }
+    if info.license.trim().len() == 0 {
+        return Err("missing [package] license in fero.toml".to_string());
+    }
+    if !info.repository.starts_with("https://") {
+        return Err(
+            "missing or invalid [package] repository in fero.toml (must be an https:// URL)"
+                .to_string(),
+        );
+    }
+
+    // Validate categories against registry categories.toml
+    if info.categories.len() > 5 {
+        return Err(format!(
+            "at most 5 categories allowed, got {}",
+            info.categories.len()
+        ));
+    }
+    if info.categories.len() > 0 {
+        let allowed = fetch_categories()?;
+        let mut seen: HashSet<String> = HashSet::new();
+        for c in info.categories.iter() {
+            if !allowed.contains(c) {
+                return Err(format!(
+                    "unknown category '{}': see categories.toml in {}",
+                    c,
+                    a.registry.as_deref().unwrap_or(DEFAULT_REGISTRY_REPO)
+                ));
+            }
+            if !seen.insert(c.clone()) {
+                return Err(format!("duplicate category '{}'", c));
+            }
+        }
+    }
+
+    // Validate free-form keywords
+    if info.keywords.len() > 5 {
+        return Err(format!(
+            "at most 5 keywords allowed, got {}",
+            info.keywords.len()
+        ));
+    }
+    let mut kw_seen: HashSet<String> = HashSet::new();
+    for k in info.keywords.iter() {
+        if !valid_keyword(k.as_str()) {
+            return Err(format!(
+                "invalid keyword '{}': use 1..=20 lowercase ASCII letters, digits, '-' or '_'",
+                k
+            ));
+        }
+        if !kw_seen.insert(k.clone()) {
+            return Err(format!("duplicate keyword '{}'", k));
+        }
+    }
+
+    // Verify all [dependencies] are registry version dependencies (no path/git
+    // deps)
+    let mut dep_entries: Vec<DepEntry> = Vec::new();
+    for dd in member.manifest.deps.iter() {
+        let d = if dd.workspace {
+            resolve_ws_dep(member.dir.as_str(), *dd)?
+        } else {
+            *dd
+        };
+        if d.path.len() > 0 {
+            return Err(format!(
+                "dependency '{}' uses a local path; published crates may only depend on registry versions",
+                d.alias
+            ));
+        }
+        if d.git.len() > 0 {
+            return Err(format!(
+                "dependency '{}' uses a git URL; publish it to the registry and depend on its version",
+                d.alias
+            ));
+        }
+        let dep_name = if d.package.len() > 0 {
+            d.package.clone()
+        } else {
+            d.alias.clone()
+        };
+        dep_entries.push(DepEntry {
+            name: dep_name,
+            version: d.version.clone(),
+        });
+    }
+
+    // Inspect git repository state
+    if !a.allow_dirty {
+        let status = run_cmd("git", &["status", "--porcelain"], Some(member.dir.as_str()))?;
+        if status.trim().len() > 0 {
+            return Err(
+                "working directory has uncommitted changes (commit/push first, or pass --allow-dirty)"
+                    .to_string(),
+            );
+        }
+    }
+    let rev = run_cmd("git", &["rev-parse", "HEAD"], Some(member.dir.as_str()))?
+        .trim()
+        .to_lowercase();
+    if rev.len() != 40 {
+        return Err(format!("could not determine 40-char git HEAD SHA (got '{}')", rev));
+    }
+    let git_top = run_cmd(
+        "git",
+        &["rev-parse", "--show-toplevel"],
+        Some(member.dir.as_str()),
+    )?
+    .trim()
+    .replace('\\', "/");
+    let pkg_canon = member.dir.replace('\\', "/");
+    let subdir = if pkg_canon.to_lowercase() == git_top.to_lowercase() {
+        String::new()
+    } else if pkg_canon
+        .to_lowercase()
+        .starts_with(format!("{}/", git_top.to_lowercase()).as_str())
+    {
+        pkg_canon[git_top.len() + 1..].to_string()
+    } else {
+        String::new()
+    };
+    let tag = run_cmd(
+        "git",
+        &["tag", "--points-at", "HEAD"],
+        Some(member.dir.as_str()),
+    )
+    .ok()
+    .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+    .unwrap_or(String::new());
+
+    // Verify crate builds & documents cleanly unless --no-verify
+    if !a.no_verify {
+        let me = fero_base::env::exe_path().unwrap_or("fero".to_string());
+        eprintln!("fero publish: verifying {} {} with build & doc...", pkg_name, info.version);
+        run_cmd(me.as_str(), &["build", member.dir.as_str()], None)?;
+        let doc_tmp = util::path_join(
+            std::env::temp_dir().to_str().unwrap_or("."),
+            format!("fero-publish-doc-{}", std::process::id()).as_str(),
+        );
+        let _ = fs::remove_dir_all(doc_tmp.as_str());
+        let doc_res = run_cmd(
+            me.as_str(),
+            &[
+                "doc",
+                "--no-deps",
+                "-o",
+                doc_tmp.as_str(),
+                member.dir.as_str(),
+            ],
+            None,
+        );
+        let _ = fs::remove_dir_all(doc_tmp.as_str());
+        doc_res?;
+    }
+
+    // Build updated CrateIndex JSON (preserving any previously published
+    // versions)
+    let mut index = match fetch_crate_index(pkg_name.as_str()) {
+        Ok(mut existing) => {
+            for v in existing.versions.iter() {
+                if v.vers == info.version {
+                    return Err(format!(
+                        "{} {} is already published in the registry",
+                        pkg_name, info.version
+                    ));
+                }
+            }
+            existing.description = info.description.clone();
+            existing.repository = info.repository.clone();
+            existing.homepage = info.homepage.clone();
+            existing.license = info.license.clone();
+            existing.authors = info.authors.clone();
+            existing.categories = info.categories.clone();
+            existing.keywords = info.keywords.clone();
+            existing
+        }
+        Err(_) => CrateIndex {
+            name: pkg_name.clone(),
+            description: info.description.clone(),
+            repository: info.repository.clone(),
+            homepage: info.homepage.clone(),
+            license: info.license.clone(),
+            authors: info.authors.clone(),
+            categories: info.categories.clone(),
+            keywords: info.keywords.clone(),
+            versions: Vec::new(),
+        },
+    };
+    index.versions.push(VersionEntry {
+        vers: info.version.clone(),
+        git: info.repository.clone(),
+        tag,
+        rev: rev.clone(),
+        subdir,
+        archive: String::new(),
+        sha256: String::new(),
+        published_at: String::new(),
+        yanked: false,
+        deps: dep_entries,
+    });
+
+    let rel_path = shard_path(pkg_name.as_str());
+    let mut payload =
+        json::to_string_pretty(&index).map_err(|e| format!("serialize index JSON: {}", e))?;
+    payload.push('\n');
+
+    if a.dry_run {
+        println!("Target index path: {}", rel_path);
+        println!("{}", payload);
+        return Ok(());
+    }
+
+    // Open PR against registry repo via `gh` CLI
+    let reg_repo = a.registry.as_deref().unwrap_or(DEFAULT_REGISTRY_REPO);
+    let work = util::path_join(
+        std::env::temp_dir().to_str().unwrap_or("."),
+        format!("fero-publish-pr-{}", std::process::id()).as_str(),
+    );
+    let _ = fs::remove_dir_all(work.as_str());
+
+    eprintln!("fero publish: preparing PR against {}...", reg_repo);
+    let pr_res = open_registry_pr(
+        reg_repo,
+        work.as_str(),
+        pkg_name.as_str(),
+        info.version.as_str(),
+        rev.as_str(),
+        rel_path.as_str(),
+        payload.as_str(),
+    );
+    let _ = fs::remove_dir_all(work.as_str());
+    let pr_url = pr_res?;
+    println!("Opened registry PR: {}", pr_url.trim());
+    Ok(())
+}
+
+fn open_registry_pr(
+    reg_repo: &str,
+    work: &str,
+    pkg_name: &str,
+    vers: &str,
+    rev: &str,
+    rel_path: &str,
+    payload: &str,
+) -> Result<String, String> {
+    // Ensure `gh` is authenticated
+    let user = run_cmd("gh", &["api", "user", "--jq", ".login"], None)
+        .map_err(
+            |e| format!("GitHub CLI `gh` must be installed and logged in (`gh auth login`): {}", e),
+        )?
+        .trim()
+        .to_string();
+
+    // Clone registry repo shallowly
+    run_cmd(
+        "gh",
+        &["repo", "clone", reg_repo, work, "--", "--depth", "1"],
+        None,
+    )?;
+
+    // Ensure a fork exists if the user cannot push directly to upstream
+    let fork_slug = format!(
+        "{}/{}",
+        user,
+        reg_repo.split('/').last().unwrap_or("registry")
+    );
+    let push_remote = if reg_repo.starts_with(format!("{}/", user).as_str()) {
+        "origin".to_string()
+    } else {
+        let _ = run_cmd("gh", &["repo", "fork", reg_repo, "--clone=false"], None);
+        let fork_url = format!("https://github.com/{}.git", fork_slug);
+        let _ = run_cmd(
+            "git",
+            &["remote", "add", "fork", fork_url.as_str()],
+            Some(work),
+        );
+        "fork".to_string()
+    };
+
+    let branch = format!("publish/{}-{}", pkg_name, vers);
+    run_cmd("git", &["checkout", "-b", branch.as_str()], Some(work))?;
+
+    let target = util::path_join(work, rel_path);
+    if let Some(p) = Path::new(target.as_str()).parent() {
+        if let Some(ps) = p.to_str() {
+            fs::create_dir_all(ps).map_err(|e| format!("{}: {}", ps, e))?;
+        }
+    }
+    fs::write(target.as_str(), payload.as_bytes())
+        .map_err(|e| format!("{}: {}", target.as_str(), e))?;
+
+    run_cmd("git", &["add", rel_path], Some(work))?;
+    let msg = format!("publish: {} {}", pkg_name, vers);
+    run_cmd("git", &["commit", "-m", msg.as_str()], Some(work))?;
+    run_cmd(
+        "git",
+        &[
+            "push",
+            "-u",
+            push_remote.as_str(),
+            branch.as_str(),
+            "--force",
+        ],
+        Some(work),
+    )?;
+
+    let head = if push_remote == "origin" {
+        branch.clone()
+    } else {
+        format!("{}:{}", user, branch)
+    };
+    let body = format!(
+        "Publish `{}` `{}`.\n\n- Commit: `{}`\n- Index file: `{}`\n\nGenerated by `fero publish`.",
+        pkg_name, vers, rev, rel_path
+    );
+    run_cmd(
+        "gh",
+        &[
+            "pr",
+            "create",
+            "--repo",
+            reg_repo,
+            "--head",
+            head.as_str(),
+            "--title",
+            msg.as_str(),
+            "--body",
+            body.as_str(),
+        ],
+        Some(work),
+    )
+}
+
+fn select_member(
+    proj: fero_base::arena::Ref<project::Project>,
+    pkg: Option<&str>,
+) -> Result<fero_base::arena::Ref<project::Member>, String> {
+    if let Some(name) = pkg {
+        for m in proj.members.iter() {
+            if m.manifest.name == name || m.name == name {
+                return Ok(*m);
+            }
+        }
+        return Err(format!("no workspace member named '{}'", name));
+    }
+    if proj.members.len() == 1 {
+        return Ok(proj.members[0]);
+    }
+    Err(format!(
+        "workspace has {} members; pass -p <NAME> to select which package to publish",
+        proj.members.len()
+    ))
+}
+
+fn resolve_ws_dep(
+    dir: &str,
+    d: fero_base::arena::Ref<crate::manifest::Dep>,
+) -> Result<fero_base::arena::Ref<crate::manifest::Dep>, String> {
+    let (_, rm, w) = project::workspace_of(dir)?.ok_or_else(
+        || format!("dependency '{}': {{ workspace = true }} outside a workspace", d.alias),
+    )?;
+    for wd in w.deps.iter() {
+        if wd.alias == d.alias {
+            return Ok(*wd);
+        }
+    }
+    Err(format!(
+        "dependency '{}': not in [workspace.dependencies] of {}",
+        d.alias, rm.file
+    ))
+}
+
+fn valid_registry_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() == 0 || b.len() > 64 || !b[0].is_ascii_lowercase() {
+        return false;
+    }
+    b.iter().all(|c| {
+        (*c >= b'a' && *c <= b'z') || (*c >= b'0' && *c <= b'9') || *c == b'_' || *c == b'-'
+    })
+}
+
+fn valid_keyword(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() == 0 || b.len() > 20 || !b[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    b.iter().all(|c| {
+        (*c >= b'a' && *c <= b'z') || (*c >= b'0' && *c <= b'9') || *c == b'_' || *c == b'-'
+    })
+}
+
+fn run_cmd(prog: &str, args: &[&str], cwd: Option<&str>) -> Result<String, String> {
+    let mut cmd = Command::new(prog);
+    for a in args.iter() {
+        cmd.arg(*a);
+    }
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    let out = std::task::block_on(async { cmd.output().await })
+        .map_err(|e| format!("failed to run {}: {}", prog, e))?;
+    let stdout = String::from_utf8_lossy(out.stdout.as_slice()).into_owned();
+    let stderr = String::from_utf8_lossy(out.stderr.as_slice()).into_owned();
+    if !out.status.success() {
+        return Err(format!("{} {:?} failed:\n{}{}", prog, args, stdout, stderr));
+    }
+    Ok(stdout)
+}

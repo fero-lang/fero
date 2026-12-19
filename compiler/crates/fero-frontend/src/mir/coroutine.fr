@@ -1,0 +1,2311 @@
+//! async blocks (docs/async.md), as rustc's coroutines.
+//!
+//! Building: an async block's body is a function of its own (as a FnOnce
+//! closure's: it owns its environment, argument 1) that gets the task's
+//! Context (argument 2); its value is (state, environment), state 0 (not
+//! started). x.await is
+//!
+//! ```text
+//! let mut fut = IntoFuture::into_future(x);
+//! loop {
+//!     match Future::poll(Pin { pointer: &mut fut }, &mut *cx) {
+//!         Ready(v) => break v,
+//!         Pending => intrinsics::coroutine_yield(),
+//!     }
+//! }
+//! ```
+//!
+//! so moves, borrows (a borrow of a local may live across a suspension:
+//! the future is pinned) and drops are checked and elaborated as any
+//! body's.
+//!
+//! Then transform makes the body the future's poll function, fn(Pin<&mut
+//! Self>, &mut Context) -> Poll<T>: the locals that live across a
+//! suspension (their values used after it, or borrowed then, or dropped
+//! if the future is dropped there) live in the future, after its state and
+//! its environment; a suspension stores its number and returns Pending, a
+//! return stores "returned" and returns Ready; the entry goes on where the
+//! state says. While the body runs its state says "poisoned": a panic
+//! unwinding out of it drops what lives in the future there (the landing
+//! pads are planned before, on the locals) and leaves nothing to drop, and
+//! polling it again panics, as Rust's. The function dropping the future
+//! drops what each state holds: the environment, or what dropping the
+//! future at that suspension would (its landing pad's drops).
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc},
+    mir::{build::*, visit::Rewriter, *},
+    resolve,
+    syntax::{
+        ast::{Expr, ExprKind, SelectArm},
+        source::Pos,
+    },
+    types::{self, TraitRef, Type, collect::Info},
+};
+
+/// The state of an async block not started yet.
+pub const STATE_UNRESUMED: i64 = 0;
+/// Its state once it returned.
+pub const STATE_RETURNED: i64 = 1;
+/// Its state while it runs (and after a panic in it).
+pub const STATE_POISONED: i64 = 2;
+/// The state of suspension k: STATE_SUSPENDED + k.
+pub const STATE_SUSPENDED: i64 = 3;
+
+// --- Building ----------------------------------------------------------------
+
+impl Builder {
+    /// async { body } into dest: the body built as a function of its own,
+    /// the value the state and the captures.
+    pub fn own_async(&mut self, x: Ref<Expr>, dest: Place) {
+        let (body, at) = match &x.kind {
+            ExprKind::Async { body, pos, .. } => (*body, *pos),
+            _ => panic!("not an async block"),
+        };
+        // (An async fn's block is where the function is: resolve::expand.)
+        let is_fn = match self.fn_.def {
+            Some(d) => d.pos == at,
+            None => false,
+        };
+        let vt = self.type_of(x);
+        let out_ty = vt.el().ret.unwrap();
+        let caps = self.own_captures(x);
+        let mut env_tys: Vec<Ref<Type>> = Vec::new();
+        for c in caps.iter() {
+            env_tys.push(match c.mode {
+                crate::mir::ownclosure::CAP_VALUE => c.ty,
+                crate::mir::ownclosure::CAP_MUT => self.ctx().reference(true, c.ty),
+                _ => self.ctx().reference(false, c.ty),
+            });
+        }
+        let env_ty = self.ctx().tuple(env_tys);
+        let u32_ = self.ctx().int(types::U32);
+        // (The value as built; transform adds what lives across
+        // suspensions.)
+        let mut parts: Vec<Ref<Type>> = Vec::new();
+        parts.push(u32_);
+        parts.push(env_ty);
+        let par = self.ctx().shared();
+        let value_ty = self.ctx().tuple(parts.clone());
+        self.info.closure_envs.m().insert(x.id, value_ty, par);
+        let name =
+            format!("{}::{{async#{}}}", self.fn_.name, self.p.closure_base + self.p.closures.len());
+        let mut f = new_func(name, None, self.fn_.owner, self.fn_.file);
+        f.closure = true;
+        f.coroutine = Some((vt, at, is_fn));
+        f.closure_id = x.id;
+        f.captures = parts;
+        self.p.closures.push(f);
+        let cx_ty = self.context_ref_type();
+        let mut child = Builder {
+            p: self.p,
+            info: self.info,
+            body: self.body,
+            fn_: f,
+            cur: -1,
+            locals: HashMap::new(),
+            env_local: 0,
+            loops: Vec::new(),
+            ldepth: 0,
+            closure_node: Some(x),
+            or_bound: None,
+            drops: Vec::new(),
+            extend: false,
+            extend_refs: Vec::new(),
+            extend_scope: 0,
+            pos: x.pos(),
+            guard_alias: None,
+            pat_test_only: false,
+            cap_paths: caps.clone(),
+            cap_env: None,
+            async_cx: None,
+        };
+        child.new_local(out_ty, "");
+        child.env_local = child.new_local(env_ty, "env");
+        child.cap_env = Some(local_place(child.env_local));
+        child.async_cx = Some(child.new_local(cx_ty, "cx"));
+        f.nargs = 2;
+        child.cur = child.new_block() as i64;
+        child.push_scope(true);
+        child.scope_local(child.env_local, true);
+        child.expr_into(body, local_place(0));
+        child.return_();
+        child.drops.pop();
+        // (Moves marked, drops elaborated and the poll function made when
+        // it is built for code: build::finish_func.)
+        finish_func(self.p, f);
+        // The value: state 0 and the captures, taken here (the state's type
+        // transform's).
+        let st_ty = match self.info.closure_env(vt) {
+            Some(e) => e.elems[0],
+            None => u32_,
+        };
+        let ops = self.capture_ops(x, &caps);
+        let env = self.temp(env_ty);
+        self.assign(env.clone(), aggregate(AGG_TUPLE, env_ty, 0, ops));
+        let mut vops: Vec<Operand> = Vec::new();
+        vops.push(int_const(C_INT, STATE_UNRESUMED, st_ty));
+        vops.push(copy(env));
+        self.assign(
+            dest,
+            Rvalue::Aggregate {
+                kind: AGG_CLOSURE,
+                ty: vt,
+                variant: 0,
+                ops: vops,
+                closure: Some(f),
+            },
+        );
+    }
+
+    // &mut Context.
+    pub fn context_ref_type(&mut self) -> Ref<Type> {
+        let c = self.info.lang_def("Context").unwrap();
+        let ct = self.ctx().adt(c, Vec::new());
+        self.ctx().reference(true, ct)
+    }
+
+    /// aw (x.await) into dest, in an async block's body (see the module's
+    /// comment).
+    pub fn await_expr(&mut self, aw: Ref<Expr>, x: Ref<Expr>, pos: Pos, dest: Place) {
+        let cx = match self.async_cx {
+            Some(c) => c,
+            // (Not in an async block: an error already.)
+            None => {
+                self.terminate(Term::Unreachable);
+                return;
+            }
+        };
+        let ft = self.type_of(x);
+        let out_ty = self.type_of(aw);
+        let into_def = self.info.lang_def("IntoFuture").unwrap();
+        let tr = alloc(TraitRef {
+            tdef: Some(into_def),
+            self_ty: Some(ft),
+            args: Vec::new(),
+            bindings: Vec::new(),
+        });
+        let pr = self
+            .ctx()
+            .proj(self.assoc_type("IntoFuture", "IntoFuture"), tr);
+        let it_ty = self.info.normalize(Some(self.body.owner), pr);
+        let into_future = self.info.trait_item("IntoFuture", "into_future").unwrap();
+        let poll = self.info.trait_item("Future", "poll").unwrap();
+        let xv = self.operand(x);
+        // (The value, kept while the future polled ends: what it goes to
+        // does not then need its storage while the future does, rustc's
+        // `match into_future(x) { mut __awaitee => loop { .. } }`; where
+        // it lives across suspensions, it may share the future's.)
+        let out = self.temp(out_ty);
+        self.push_scope(false);
+        let fut = self.temp(it_ty);
+        let mut args = Vec::new();
+        args.push(xv);
+        self.call(
+            self.trait_fn(into_future, ft, Vec::new()),
+            args,
+            fut.clone(),
+            x.pos(),
+        );
+        let exit = self.new_block();
+        self.ldepth += 1;
+        let head = self.new_block();
+        let ready = self.new_block();
+        let pending = self.new_block();
+        self.goto_block(head);
+        // (A round's scope: the pin, the reborrow, the poll's result.)
+        self.push_scope(true);
+        let rt = self.ctx().reference(true, it_ty);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut: true,
+                place: fut,
+                kind: BK_PLAIN,
+            },
+        );
+        let mut pargs = Vec::new();
+        pargs.push(rt);
+        let pin_ty = self.ctx().adt(self.info.lang_def("Pin").unwrap(), pargs);
+        let pin = self.temp(pin_ty);
+        let mut pops = Vec::new();
+        pops.push(copy(r));
+        self.assign(pin.clone(), aggregate(AGG_ADT, pin_ty, 0, pops));
+        let cx_ty = self.context_ref_type();
+        let cxr = self.temp(cx_ty);
+        self.assign(
+            cxr.clone(),
+            Rvalue::Ref {
+                is_mut: true,
+                place: local_place(cx).deref(),
+                kind: BK_PLAIN,
+            },
+        );
+        let poll_ty = poll_type(self.info, out_ty);
+        let res = self.temp(poll_ty);
+        let mut cargs = Vec::new();
+        cargs.push(copy(pin));
+        cargs.push(copy(cxr));
+        self.call(
+            self.trait_fn(poll, it_ty, Vec::new()),
+            cargs,
+            res.clone(),
+            pos,
+        );
+        let isize_ = self.ctx().int(types::ISIZE);
+        let d = self.temp(isize_);
+        self.assign(d.clone(), Rvalue::Discr(res.clone()));
+        let ready_idx = poll_variant(self.info, "Ready");
+        let mut vals = Vec::new();
+        vals.push(ready_idx as i64);
+        let mut targets = Vec::new();
+        targets.push(ready);
+        self.terminate(Term::Switch {
+            x: copy(d),
+            ty: isize_,
+            vals,
+            targets,
+            els: pending,
+        });
+        // Ready: its value out, the round's scope left.
+        self.cur = ready as i64;
+        self.assign(
+            out.clone(),
+            Rvalue::Use(copy(res.downcast(ready_idx).field(0))),
+        );
+        let ls = self.pop_scope_keep();
+        self.terminate(Term::Goto(exit));
+        // Pending: the round's scope left, the suspension, the next round.
+        self.cur = pending as i64;
+        self.leave_locals(&ls);
+        let unit = self.ctx().unit;
+        let u = self.temp(unit);
+        let y = self.p.std_fn(&["intrinsics", "coroutine_yield"]);
+        self.call(self.fn_const(y, Vec::new()), Vec::new(), u, pos);
+        if self.cur >= 0 {
+            self.terminate(Term::Goto(head));
+        }
+        self.ldepth -= 1;
+        self.cur = exit as i64;
+        // (The future dropped.)
+        self.pop_scope();
+        self.assign(dest, Rvalue::Use(copy(out)));
+    }
+
+    /// select { pat = fut, if guard => body, ..., else => else_body } into
+    /// dest.
+    pub fn select_expr(
+        &mut self,
+        pos: Pos,
+        arms: &Vec<Ref<SelectArm>>,
+        else_body: Option<Ref<Expr>>,
+        dest: Place,
+    ) {
+        let cx = match self.async_cx {
+            Some(c) => c,
+            None => {
+                self.terminate(Term::Unreachable);
+                return;
+            }
+        };
+        let n = arms.len();
+        if n == 0 {
+            match else_body {
+                Some(eb) => self.expr_into(eb, dest),
+                None => {
+                    let ad = self.p.std_fn(&["rt", "lang", "select_all_disabled"]);
+                    let nev = self.temp(self.ctx().never);
+                    self.call(self.fn_const(ad, Vec::new()), Vec::new(), nev, pos);
+                    if self.cur >= 0 {
+                        self.terminate(Term::Unreachable);
+                    }
+                }
+            }
+            return;
+        }
+        let usize_ = self.ctx().usize_();
+        let isize_ = self.ctx().int(types::ISIZE);
+        let bool_ = self.ctx().bool_;
+        let into_def = self.info.lang_def("IntoFuture").unwrap();
+        let into_future = self.info.trait_item("IntoFuture", "into_future").unwrap();
+        let poll = self.info.trait_item("Future", "poll").unwrap();
+        let opt_def = self.info.lang_def("Option").unwrap();
+        let pin_def = self.info.lang_def("Pin").unwrap();
+        let some_idx = option_variant(self.info, "Some");
+        let none_idx = option_variant(self.info, "None");
+        let ready_idx = poll_variant(self.info, "Ready");
+        let cx_ty = self.context_ref_type();
+
+        let mut fts: Vec<Ref<Type>> = Vec::new();
+        let mut it_tys: Vec<Ref<Type>> = Vec::new();
+        let mut out_tys: Vec<Ref<Type>> = Vec::new();
+        let mut opt_tys: Vec<Ref<Type>> = Vec::new();
+        for a in arms.iter() {
+            let ft = self.type_of(a.fut);
+            let tr = alloc(TraitRef {
+                tdef: Some(into_def),
+                self_ty: Some(ft),
+                args: Vec::new(),
+                bindings: Vec::new(),
+            });
+            let pr_it = self
+                .ctx()
+                .proj(self.assoc_type("IntoFuture", "IntoFuture"), tr);
+            let it_ty = self.info.normalize(Some(self.body.owner), pr_it);
+            let pr_out = self.ctx().proj(self.assoc_type("IntoFuture", "Output"), tr);
+            let out_ty = self.info.normalize(Some(self.body.owner), pr_out);
+            let mut oargs = Vec::new();
+            oargs.push(it_ty);
+            let opt_ty = self.ctx().adt(opt_def, oargs);
+            fts.push(ft);
+            it_tys.push(it_ty);
+            out_tys.push(out_ty);
+            opt_tys.push(opt_ty);
+        }
+
+        // Outer scope holds the winning value slots so they outlive the futures
+        // scope and can be bound into arm bodies after all futures are dropped.
+        self.push_scope(false);
+        let mut wins: Vec<Option<Place>> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            if arms[i].pat.is_some() {
+                wins.push(Some(self.temp(out_tys[i])));
+            } else {
+                wins.push(None);
+            }
+            i += 1;
+        }
+
+        // Futures scope: guards, active futures, loop counters.
+        self.push_scope(false);
+
+        // 1. Evaluate all preconditions first, in order, before any future is
+        // constructed (matching tokio::select!).
+        let mut guards: Vec<Option<Place>> = Vec::new();
+        i = 0;
+        while i < n {
+            match arms[i].guard {
+                Some(g) => {
+                    let gp = self.temp(bool_);
+                    self.push_scope(false);
+                    self.expr_into(g, gp.clone());
+                    self.pop_scope();
+                    guards.push(Some(gp));
+                    if self.cur < 0 {
+                        let _ = self.pop_scope_keep();
+                        let _ = self.pop_scope_keep();
+                        return;
+                    }
+                }
+                None => guards.push(None),
+            }
+            i += 1;
+        }
+
+        // 2. Construct Option<Fut_i> for enabled arms and count remaining.
+        let remaining = self.temp(usize_);
+        self.assign(remaining.clone(), Rvalue::Use(int_const(C_INT, 0, usize_)));
+        let mut futs: Vec<Place> = Vec::new();
+        i = 0;
+        while i < n {
+            let fp = self.temp(opt_tys[i]);
+            futs.push(fp);
+            i += 1;
+        }
+        i = 0;
+        while i < n {
+            let fp = futs[i].clone();
+            match &guards[i] {
+                Some(gp) => {
+                    let en_blk = self.new_block();
+                    let dis_blk = self.new_block();
+                    let done_blk = self.new_block();
+                    let mut vals = Vec::new();
+                    vals.push(0i64);
+                    let mut targets = Vec::new();
+                    targets.push(dis_blk);
+                    self.terminate(Term::Switch {
+                        x: copy(gp.clone()),
+                        ty: bool_,
+                        vals,
+                        targets,
+                        els: en_blk,
+                    });
+                    // Enabled: evaluate arm.fut -> IntoFuture::into_future ->
+                    // Some(it)
+                    self.cur = en_blk as i64;
+                    self.push_scope(false);
+                    let xv = self.operand(arms[i].fut);
+                    if self.cur >= 0 {
+                        let it_loc = self.temp(it_tys[i]);
+                        let mut cargs = Vec::new();
+                        cargs.push(xv);
+                        self.call(
+                            self.trait_fn(into_future, fts[i], Vec::new()),
+                            cargs,
+                            it_loc.clone(),
+                            arms[i].fut.pos(),
+                        );
+                        if self.cur >= 0 {
+                            let mut sops = Vec::new();
+                            sops.push(copy(it_loc));
+                            self.assign(fp.clone(), aggregate(AGG_ADT, opt_tys[i], some_idx, sops));
+                            let inc = self.temp(usize_);
+                            self.assign(
+                                inc.clone(),
+                                Rvalue::Bin {
+                                    op: ADD,
+                                    x: copy(remaining.clone()),
+                                    y: int_const(C_INT, 1, usize_),
+                                    ty: usize_,
+                                    pos: arms[i].pos,
+                                    checked: false,
+                                },
+                            );
+                            self.assign(remaining.clone(), Rvalue::Use(copy(inc)));
+                        }
+                    }
+                    self.pop_scope();
+                    let en_done = self.cur >= 0;
+                    if en_done {
+                        self.terminate(Term::Goto(done_blk));
+                    }
+                    // Disabled: None
+                    self.cur = dis_blk as i64;
+                    self.assign(fp, aggregate(AGG_ADT, opt_tys[i], none_idx, Vec::new()));
+                    self.terminate(Term::Goto(done_blk));
+                    self.cur = done_blk as i64;
+                }
+                None => {
+                    self.push_scope(false);
+                    let xv = self.operand(arms[i].fut);
+                    if self.cur >= 0 {
+                        let it_loc = self.temp(it_tys[i]);
+                        let mut cargs = Vec::new();
+                        cargs.push(xv);
+                        self.call(
+                            self.trait_fn(into_future, fts[i], Vec::new()),
+                            cargs,
+                            it_loc.clone(),
+                            arms[i].fut.pos(),
+                        );
+                        if self.cur >= 0 {
+                            let mut sops = Vec::new();
+                            sops.push(copy(it_loc));
+                            self.assign(fp, aggregate(AGG_ADT, opt_tys[i], some_idx, sops));
+                            let inc = self.temp(usize_);
+                            self.assign(
+                                inc.clone(),
+                                Rvalue::Bin {
+                                    op: ADD,
+                                    x: copy(remaining.clone()),
+                                    y: int_const(C_INT, 1, usize_),
+                                    ty: usize_,
+                                    pos: arms[i].pos,
+                                    checked: false,
+                                },
+                            );
+                            self.assign(remaining.clone(), Rvalue::Use(copy(inc)));
+                        }
+                    }
+                    self.pop_scope();
+                    if self.cur < 0 {
+                        let _ = self.pop_scope_keep();
+                        let _ = self.pop_scope_keep();
+                        return;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        // 3. Random starting branch (fairness, no starvation).
+        let start = self.temp(usize_);
+        if n > 1 {
+            let ss = self.p.std_fn(&["rt", "lang", "select_start"]);
+            let mut sargs = Vec::new();
+            sargs.push(int_const(C_INT, n as i64, usize_));
+            self.call(self.fn_const(ss, Vec::new()), sargs, start.clone(), pos);
+        } else {
+            self.assign(start.clone(), Rvalue::Use(int_const(C_INT, 0, usize_)));
+        }
+
+        let step = self.temp(usize_);
+        let cur_idx = self.temp(usize_);
+        let cmp = self.temp(bool_);
+        let disc = self.temp(isize_);
+        let s1 = self.temp(usize_);
+        let c1 = self.temp(usize_);
+
+        // 4. Poll loop.
+        let mut win_exits: Vec<usize> = Vec::new();
+        i = 0;
+        while i < n {
+            win_exits.push(self.new_block());
+            i += 1;
+        }
+        let all_disabled_exit = self.new_block();
+        let join = self.new_block();
+
+        self.ldepth += 1;
+        let head = self.new_block();
+        let pass_start = self.new_block();
+        let step_head = self.new_block();
+        let step_dispatch = self.new_block();
+        let step_next = self.new_block();
+        let after_pass = self.new_block();
+        let do_yield = self.new_block();
+        let mut poll_blks: Vec<usize> = Vec::new();
+        i = 0;
+        while i < n {
+            poll_blks.push(self.new_block());
+            i += 1;
+        }
+
+        self.goto_block(head);
+        // head: if remaining == 0 -> all_disabled_exit else pass_start
+        {
+            let mut vals = Vec::new();
+            vals.push(0i64);
+            let mut targets = Vec::new();
+            targets.push(all_disabled_exit);
+            self.terminate(Term::Switch {
+                x: copy(remaining.clone()),
+                ty: usize_,
+                vals,
+                targets,
+                els: pass_start,
+            });
+        }
+
+        // pass_start: step = 0; cur_idx = start; goto step_head
+        self.cur = pass_start as i64;
+        self.assign(step.clone(), Rvalue::Use(int_const(C_INT, 0, usize_)));
+        self.assign(cur_idx.clone(), Rvalue::Use(copy(start)));
+        self.terminate(Term::Goto(step_head));
+
+        // step_head: if step < n -> step_dispatch else after_pass
+        self.cur = step_head as i64;
+        {
+            self.assign(
+                cmp.clone(),
+                Rvalue::Bin {
+                    op: LT,
+                    x: copy(step.clone()),
+                    y: int_const(C_INT, n as i64, usize_),
+                    ty: usize_,
+                    pos,
+                    checked: false,
+                },
+            );
+            let mut vals = Vec::new();
+            vals.push(0i64);
+            let mut targets = Vec::new();
+            targets.push(after_pass);
+            self.terminate(Term::Switch {
+                x: copy(cmp),
+                ty: bool_,
+                vals,
+                targets,
+                els: step_dispatch,
+            });
+        }
+
+        // step_dispatch: switch cur_idx { 0 => poll_0, ..., n-1 => poll_{n-1} }
+        self.cur = step_dispatch as i64;
+        {
+            let mut vals = Vec::new();
+            let mut targets = Vec::new();
+            i = 0;
+            while i < n {
+                vals.push(i as i64);
+                targets.push(poll_blks[i]);
+                i += 1;
+            }
+            self.terminate(Term::Switch {
+                x: copy(cur_idx.clone()),
+                ty: usize_,
+                vals,
+                targets,
+                els: step_next,
+            });
+        }
+
+        // poll_i blocks
+        i = 0;
+        while i < n {
+            self.cur = poll_blks[i] as i64;
+            let active_blk = self.new_block();
+            self.assign(disc.clone(), Rvalue::Discr(futs[i].clone()));
+            {
+                let mut vals = Vec::new();
+                vals.push(some_idx as i64);
+                let mut targets = Vec::new();
+                targets.push(active_blk);
+                self.terminate(Term::Switch {
+                    x: copy(disc.clone()),
+                    ty: isize_,
+                    vals,
+                    targets,
+                    els: step_next,
+                });
+            }
+
+            // active_blk: poll Pin { pointer: &mut (fut_i as Some).0 }
+            self.cur = active_blk as i64;
+            self.push_scope(true);
+            let rt = self.ctx().reference(true, it_tys[i]);
+            let r = self.temp(rt);
+            self.assign(
+                r.clone(),
+                Rvalue::Ref {
+                    is_mut: true,
+                    place: futs[i].downcast(some_idx).field(0),
+                    kind: BK_PLAIN,
+                },
+            );
+            let mut pargs = Vec::new();
+            pargs.push(rt);
+            let pin_ty = self.ctx().adt(pin_def, pargs);
+            let pin = self.temp(pin_ty);
+            let mut pops = Vec::new();
+            pops.push(copy(r));
+            self.assign(pin.clone(), aggregate(AGG_ADT, pin_ty, 0, pops));
+            let cxr = self.temp(cx_ty);
+            self.assign(
+                cxr.clone(),
+                Rvalue::Ref {
+                    is_mut: true,
+                    place: local_place(cx).deref(),
+                    kind: BK_PLAIN,
+                },
+            );
+            let poll_ty = poll_type(self.info, out_tys[i]);
+            let res = self.temp(poll_ty);
+            let mut cargs = Vec::new();
+            cargs.push(copy(pin));
+            cargs.push(copy(cxr));
+            self.call(
+                self.trait_fn(poll, it_tys[i], Vec::new()),
+                cargs,
+                res.clone(),
+                arms[i].pos,
+            );
+
+            let ready_blk = self.new_block();
+            let pending_blk = self.new_block();
+            let pdisc = self.temp(isize_);
+            self.assign(pdisc.clone(), Rvalue::Discr(res.clone()));
+            {
+                let mut vals = Vec::new();
+                vals.push(ready_idx as i64);
+                let mut targets = Vec::new();
+                targets.push(ready_blk);
+                self.terminate(Term::Switch {
+                    x: copy(pdisc),
+                    ty: isize_,
+                    vals,
+                    targets,
+                    els: pending_blk,
+                });
+            }
+
+            // Ready(v): extract v, immediately drop & disable fut_i, test
+            // pattern.
+            self.cur = ready_blk as i64;
+            let v = self.temp(out_tys[i]);
+            self.assign(
+                v.clone(),
+                Rvalue::Use(copy(res.downcast(ready_idx).field(0))),
+            );
+            if self.info.needs_drop(Some(self.body.owner), opt_tys[i]) {
+                self.drop_place(futs[i].clone());
+            }
+            self.assign(
+                futs[i].clone(),
+                aggregate(AGG_ADT, opt_tys[i], none_idx, Vec::new()),
+            );
+            let dec = self.temp(usize_);
+            self.assign(
+                dec.clone(),
+                Rvalue::Bin {
+                    op: SUB,
+                    x: copy(remaining.clone()),
+                    y: int_const(C_INT, 1, usize_),
+                    ty: usize_,
+                    pos: arms[i].pos,
+                    checked: false,
+                },
+            );
+            self.assign(remaining.clone(), Rvalue::Use(copy(dec)));
+
+            let mut mismatch_blk: Option<usize> = None;
+            if let Some(p) = arms[i].pat {
+                let mb = self.new_block();
+                mismatch_blk = Some(mb);
+                let saved_test_only = self.pat_test_only;
+                self.pat_test_only = true;
+                self.test_pat(p, v.clone(), mb);
+                self.pat_test_only = saved_test_only;
+                if self.cur >= 0 {
+                    self.assign(wins[i].clone().unwrap(), Rvalue::Use(copy(v)));
+                }
+            }
+            let ls_round = self.pop_scope_keep();
+            if self.cur >= 0 {
+                self.terminate(Term::Goto(win_exits[i]));
+            }
+
+            if let Some(mb) = mismatch_blk {
+                self.cur = mb as i64;
+                self.leave_locals(&ls_round);
+                self.terminate(Term::Goto(step_next));
+            }
+
+            self.cur = pending_blk as i64;
+            self.leave_locals(&ls_round);
+            self.terminate(Term::Goto(step_next));
+
+            i += 1;
+        }
+
+        // step_next: step += 1; cur_idx += 1; if cur_idx == n { cur_idx = 0; }
+        self.cur = step_next as i64;
+        {
+            self.assign(
+                s1.clone(),
+                Rvalue::Bin {
+                    op: ADD,
+                    x: copy(step.clone()),
+                    y: int_const(C_INT, 1, usize_),
+                    ty: usize_,
+                    pos,
+                    checked: false,
+                },
+            );
+            self.assign(step, Rvalue::Use(copy(s1)));
+            self.assign(
+                c1.clone(),
+                Rvalue::Bin {
+                    op: ADD,
+                    x: copy(cur_idx.clone()),
+                    y: int_const(C_INT, 1, usize_),
+                    ty: usize_,
+                    pos,
+                    checked: false,
+                },
+            );
+            self.assign(cur_idx.clone(), Rvalue::Use(copy(c1)));
+            let wrap = self.new_block();
+            let mut vals = Vec::new();
+            vals.push(n as i64);
+            let mut targets = Vec::new();
+            targets.push(wrap);
+            self.terminate(Term::Switch {
+                x: copy(cur_idx.clone()),
+                ty: usize_,
+                vals,
+                targets,
+                els: step_head,
+            });
+            self.cur = wrap as i64;
+            self.assign(cur_idx, Rvalue::Use(int_const(C_INT, 0, usize_)));
+            self.terminate(Term::Goto(step_head));
+        }
+
+        // after_pass: if remaining == 0 -> head (do not yield!) else do_yield
+        self.cur = after_pass as i64;
+        {
+            let mut vals = Vec::new();
+            vals.push(0i64);
+            let mut targets = Vec::new();
+            targets.push(head);
+            self.terminate(Term::Switch {
+                x: copy(remaining),
+                ty: usize_,
+                vals,
+                targets,
+                els: do_yield,
+            });
+        }
+
+        // do_yield: suspend until woken, then re-poll
+        self.cur = do_yield as i64;
+        {
+            let unit = self.ctx().unit;
+            let u = self.temp(unit);
+            let y = self.p.std_fn(&["intrinsics", "coroutine_yield"]);
+            self.call(self.fn_const(y, Vec::new()), Vec::new(), u, pos);
+            if self.cur >= 0 {
+                self.terminate(Term::Goto(head));
+            }
+        }
+        self.ldepth -= 1;
+
+        // Pop futures scope without emitting yet; each exit path leaves it
+        // BEFORE running the arm/else body so losing futures are dropped first.
+        self.cur = -1;
+        let fut_ls = self.pop_scope_keep();
+
+        // 5. Arm bodies (all futures already dropped).
+        let mut joined = false;
+        i = 0;
+        while i < n {
+            self.cur = win_exits[i] as i64;
+            self.leave_locals(&fut_ls);
+            self.push_scope(true);
+            if let Some(p) = arms[i].pat {
+                self.bind_pattern(p, wins[i].clone().unwrap());
+            }
+            self.expr_into(arms[i].body, dest.clone());
+            self.pop_scope();
+            if self.cur >= 0 {
+                self.terminate(Term::Goto(join));
+                joined = true;
+            }
+            i += 1;
+        }
+
+        // 6. All-disabled exit: else arm or panic.
+        self.cur = all_disabled_exit as i64;
+        self.leave_locals(&fut_ls);
+        match else_body {
+            Some(eb) => {
+                self.push_scope(true);
+                self.expr_into(eb, dest);
+                self.pop_scope();
+                if self.cur >= 0 {
+                    self.terminate(Term::Goto(join));
+                    joined = true;
+                }
+            }
+            None => {
+                let ad = self.p.std_fn(&["rt", "lang", "select_all_disabled"]);
+                let nev = self.temp(self.ctx().never);
+                self.call(self.fn_const(ad, Vec::new()), Vec::new(), nev, pos);
+                if self.cur >= 0 {
+                    self.terminate(Term::Unreachable);
+                }
+            }
+        }
+
+        if joined {
+            self.cur = join as i64;
+            self.pop_scope();
+        } else {
+            self.cur = join as i64;
+            self.terminate(Term::Unreachable);
+            self.cur = -1;
+            let _ = self.pop_scope_keep();
+        }
+    }
+}
+
+/// Whether d is std's pin::pin (Rust's pin!): made by the builder
+/// (Builder::pin_call), its argument's temporary extended as a borrowed
+/// one's.
+pub fn is_pin_fn(d: Mut<resolve::Def>) -> bool {
+    d.krate.is_std && d.name == "pin" && d.is_intrinsic()
+}
+
+impl Builder {
+    /// pin::pin(arg) (x) into dest: arg's value in a temporary (extended as
+    /// an extending &'s operand: Builder::extending), and a Pin of a &mut
+    /// to it.
+    pub fn pin_call(&mut self, x: Ref<Expr>, arg: Ref<Expr>, dest: Place) {
+        let vt = self.type_of(arg);
+        let tmp = if self.extend_refs.contains(&x.id) {
+            self.extend = true;
+            let t = self.temp(vt);
+            self.extend = false;
+            t
+        } else {
+            self.temp(vt)
+        };
+        self.expr_into(arg, tmp.clone());
+        let rt = self.ctx().reference(true, vt);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut: true,
+                place: tmp,
+                kind: BK_PLAIN,
+            },
+        );
+        let mut ops = Vec::new();
+        ops.push(copy(r));
+        self.assign(dest, aggregate(AGG_ADT, self.type_of(x), 0, ops));
+    }
+}
+
+// Poll<t>.
+fn poll_type(mut info: Mut<Info>, t: Ref<Type>) -> Ref<Type> {
+    let mut args = Vec::new();
+    args.push(t);
+    let poll = info.lang_def("Poll").unwrap();
+    info.ctx.adt(poll, args)
+}
+
+// The index of Poll's variant name.
+fn poll_variant(info: Mut<Info>, name: &str) -> usize {
+    let ai = info.adt_of(info.lang_def("Poll").unwrap());
+    for i in 0..ai.variants.len() {
+        if ai.variants[i].def.name == name {
+            return i;
+        }
+    }
+    panic!("Poll has no {}", name)
+}
+
+// The index of Option's variant name.
+fn option_variant(info: Mut<Info>, name: &str) -> usize {
+    let ai = info.adt_of(info.lang_def("Option").unwrap());
+    for i in 0..ai.variants.len() {
+        if ai.variants[i].def.name == name {
+            return i;
+        }
+    }
+    panic!("Option has no {}", name)
+}
+
+// --- What lives across suspensions -------------------------------------------
+
+type Bits = Vec<u64>;
+
+fn bits(n: usize) -> Bits {
+    let mut b: Bits = Vec::new();
+    b.resize((n + 63) / 64, 0);
+    b
+}
+
+fn has(b: &Bits, i: usize) -> bool {
+    b[i / 64] & (1u64 << (i % 64) as u64) != 0
+}
+
+fn set(b: &mut Bits, i: usize) {
+    b[i / 64] |= 1u64 << (i % 64) as u64;
+}
+
+fn clear(b: &mut Bits, i: usize) {
+    b[i / 64] &= !(1u64 << (i % 64) as u64);
+}
+
+// a |= b; whether a changed.
+fn union(a: &mut Bits, b: &Bits) -> bool {
+    let mut changed = false;
+    for i in 0..a.len() {
+        let v = a[i] | b[i];
+        if v != a[i] {
+            a[i] = v;
+            changed = true;
+        }
+    }
+    changed
+}
+
+// The locals a statement or terminator uses (reads, borrows, drops, writes
+// through or into part of) and those it writes whole.
+struct Uses {
+    used: Vec<usize>,
+    killed: Vec<usize>,
+    borrowed: Vec<usize>,
+}
+
+impl crate::mir::visit::Visitor for Uses {
+    fn place(&mut self, p: &Place, how: crate::mir::visit::Access) {
+        for x in p.proj.iter() {
+            if x.kind == P_INDEX {
+                self.used.push(x.index);
+            }
+        }
+        let deref = p.proj.iter().any(|x| x.kind == P_DEREF);
+        if how == crate::mir::visit::WRITE && !deref {
+            if p.proj.len() == 0 {
+                self.killed.push(p.local);
+            }
+            return;
+        }
+        if (how == crate::mir::visit::BORROW || how == crate::mir::visit::BORROW_MUT) && !deref {
+            self.borrowed.push(p.local);
+        }
+        self.used.push(p.local);
+    }
+
+    fn storage_live(&mut self, l: usize) {
+        self.killed.push(l);
+    }
+
+    fn storage_dead(&mut self, l: usize) {
+        self.killed.push(l);
+    }
+}
+
+fn stmt_uses(s: &Stmt) -> Uses {
+    let mut u = Uses {
+        used: Vec::new(),
+        killed: Vec::new(),
+        borrowed: Vec::new(),
+    };
+    crate::mir::visit::walk_stmt(&mut u, s);
+    u
+}
+
+fn term_uses(t: &Term) -> Uses {
+    let mut u = Uses {
+        used: Vec::new(),
+        killed: Vec::new(),
+        borrowed: Vec::new(),
+    };
+    crate::mir::visit::walk_term(&mut u, t);
+    u
+}
+
+// Postorder covering every block (starting from entry = nb - 1 first,
+// since coroutine::transform moved block 0 there).
+fn postorder_all(nb: usize, succs: &Vec<Vec<usize>>) -> Vec<usize> {
+    let mut seen: Vec<bool> = Vec::new();
+    seen.resize(nb, false);
+    let mut post: Vec<usize> = Vec::new();
+    let mut stk: Vec<(usize, usize)> = Vec::new();
+    let mut visit = |start: usize,
+    seen: &mut Vec<bool>,
+    post: &mut Vec<usize>,
+    stk: &mut Vec<(usize, usize)>| {
+        if seen[start] {
+            return;
+        }
+        seen[start] = true;
+        stk.push((start, 0));
+        while let Some((cur, si)) = stk.pop() {
+            let ss = &succs[cur];
+            if si < ss.len() {
+                stk.push((cur, si + 1));
+                let nx = ss[si];
+                if nx < nb && !seen[nx] {
+                    seen[nx] = true;
+                    stk.push((nx, 0));
+                }
+            } else {
+                post.push(cur);
+            }
+        }
+    };
+    if nb > 0 {
+        visit(nb - 1, &mut seen, &mut post, &mut stk);
+        for b in 0..nb {
+            visit(b, &mut seen, &mut post, &mut stk);
+        }
+    }
+    post
+}
+
+fn any_set(b: &Bits) -> bool {
+    for w in b.iter() {
+        if *w != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// By suspension, by local: whether it must live in the future there (see
+// the module's comment): live after it, or borrowed (and not dead since)
+// at it.
+fn saved_locals(f: Mut<Func>, yields: &Vec<(usize, usize)>) -> Vec<Vec<bool>> {
+    let n = f.locals.len();
+    let nb = f.blocks.len();
+    let mut succs: Vec<Vec<usize>> = Vec::new();
+    let mut preds: Vec<Vec<usize>> = Vec::new();
+    preds.resize(nb, Vec::new());
+    let mut b = 0;
+    while b < nb {
+        let ss = crate::mir::cfg::successors(&f.blocks[b].term);
+        for s in ss.iter() {
+            preds[*s].push(b);
+        }
+        succs.push(ss);
+        b += 1;
+    }
+    let post = postorder_all(nb, &succs);
+
+    // Index landing-pad uses by block once: O(|unwinds|) instead of O(nb *
+    // |unwinds|).
+    let mut unwind_by_block: Vec<Vec<usize>> = Vec::new();
+    unwind_by_block.resize(nb, Vec::new());
+    for u in f.unwinds.iter() {
+        if u.block < nb {
+            let dst = &mut unwind_by_block[u.block];
+            for d in u.drops.iter() {
+                dst.push(d.place.local);
+                for x in d.place.proj.iter() {
+                    if x.kind == P_INDEX {
+                        dst.push(x.index);
+                    }
+                }
+                if let Some(fl) = d.flag {
+                    dst.push(fl);
+                }
+            }
+        }
+    }
+
+    // Precompute per-block transfer summaries (gen, kill) in a single pass
+    // over each block's statements and terminator:
+    //   live_in[b] = (union_{s in succs[b]} live_in[s] & !live_kill[b]) |
+    // live_gen[b] bor_out[b] = (union_{p in preds[b]} bor_out[p] &
+    // !bor_kill[b]) | bor_gen[b]
+    let mut live_in: Vec<Bits> = Vec::new();
+    let mut live_kill: Vec<Bits> = Vec::new();
+    let mut bor_out: Vec<Bits> = Vec::new();
+    let mut bor_kill: Vec<Bits> = Vec::new();
+    let mut live_dirty: Vec<bool> = Vec::new();
+    let mut bor_dirty: Vec<bool> = Vec::new();
+    live_dirty.resize(nb, false);
+    bor_dirty.resize(nb, false);
+    b = 0;
+    while b < nb {
+        let blk = f.blocks[b];
+        let mut lg = bits(n);
+        let mut lk = bits(n);
+        let mut bg = bits(n);
+        let mut bk = bits(n);
+        // Forward scan for borrows (and collect per-stmt uses once for backward
+        // liveness).
+        let ns = blk.stmts.len();
+        let mut sus: Vec<Uses> = Vec::new();
+        let mut i = 0;
+        while i < ns {
+            let s = &blk.stmts[i];
+            let su = stmt_uses(s);
+            match s {
+                Stmt::StorageDead(l) => {
+                    clear(&mut bg, *l);
+                    set(&mut bk, *l);
+                }
+                _ => {
+                    for l in su.borrowed.iter() {
+                        set(&mut bg, *l);
+                    }
+                }
+            }
+            sus.push(su);
+            i += 1;
+        }
+        let tu = term_uses(&blk.term);
+        for l in tu.borrowed.iter() {
+            set(&mut bg, *l);
+        }
+        // Backward transfer summary for liveness.
+        for l in unwind_by_block[b].iter() {
+            set(&mut lg, *l);
+        }
+        for l in tu.killed.iter() {
+            clear(&mut lg, *l);
+            set(&mut lk, *l);
+        }
+        for l in tu.used.iter() {
+            set(&mut lg, *l);
+        }
+        i = ns;
+        while i > 0 {
+            i -= 1;
+            let su = &sus[i];
+            for l in su.killed.iter() {
+                clear(&mut lg, *l);
+                set(&mut lk, *l);
+            }
+            for l in su.used.iter() {
+                set(&mut lg, *l);
+            }
+        }
+        if any_set(&lg) {
+            for p in preds[b].iter() {
+                live_dirty[*p] = true;
+            }
+        }
+        if any_set(&bg) {
+            for s in succs[b].iter() {
+                bor_dirty[*s] = true;
+            }
+        }
+        live_in.push(lg);
+        live_kill.push(lk);
+        bor_out.push(bg);
+        bor_kill.push(bk);
+        b += 1;
+    }
+
+    // Backward liveness fixpoint in postorder (zero allocations).
+    let mut again = true;
+    while again {
+        again = false;
+        for bi in post.iter() {
+            let b = *bi;
+            if !live_dirty[b] {
+                continue;
+            }
+            live_dirty[b] = false;
+            let mut changed = false;
+            for s in succs[b].iter() {
+                if *s == b {
+                    continue;
+                }
+                // Split borrow via index: copy word-by-word without aliasing
+                // &mut/&.
+                let mut w = 0;
+                let nwords = live_in[b].len();
+                while w < nwords {
+                    let v = live_in[b][w] | (live_in[*s][w] & !live_kill[b][w]);
+                    if v != live_in[b][w] {
+                        live_in[b][w] = v;
+                        changed = true;
+                    }
+                    w += 1;
+                }
+            }
+            if changed {
+                for p in preds[b].iter() {
+                    live_dirty[*p] = true;
+                }
+                again = true;
+            }
+        }
+    }
+
+    // Forward borrows fixpoint in reverse postorder (zero allocations).
+    again = true;
+    while again {
+        again = false;
+        let mut pi = post.len();
+        while pi > 0 {
+            pi -= 1;
+            let b = post[pi];
+            if !bor_dirty[b] {
+                continue;
+            }
+            bor_dirty[b] = false;
+            let mut changed = false;
+            for p in preds[b].iter() {
+                if *p == b {
+                    continue;
+                }
+                let mut w = 0;
+                let nwords = bor_out[b].len();
+                while w < nwords {
+                    let v = bor_out[b][w] | (bor_out[*p][w] & !bor_kill[b][w]);
+                    if v != bor_out[b][w] {
+                        bor_out[b][w] = v;
+                        changed = true;
+                    }
+                    w += 1;
+                }
+            }
+            if changed {
+                for s in succs[b].iter() {
+                    bor_dirty[*s] = true;
+                }
+                again = true;
+            }
+        }
+    }
+
+    let mut out: Vec<Vec<bool>> = Vec::new();
+    for (yb, target) in yields.iter() {
+        let mut saved: Vec<bool> = Vec::new();
+        saved.resize(n, false);
+        let at = &live_in[*target];
+        let bo = &bor_out[*yb];
+        for l in 0..n {
+            if has(at, l) || has(bo, l) {
+                saved[l] = true;
+            }
+        }
+        out.push(saved);
+    }
+    out
+}
+
+// The pairs of locals of different suspensions (var: each one's, -1:
+// none) whose storage may be needed at once, which therefore cannot share
+// it: as rustc's MaybeRequiresStorage, a local needs it from a write or a
+// borrow on until it is moved out whole, dropped or dead.
+fn storage_conflicts(f: Mut<Func>, var: &Vec<i64>) -> Vec<(usize, usize)> {
+    let n = f.locals.len();
+    // Only locals with var[l] >= 0 can ever conflict with one another; map them
+    // to compact indices 0..m (and skip completely if < 2 suspensions appear).
+    let mut compact: Vec<i64> = Vec::new();
+    compact.resize(n, -1);
+    let mut orig: Vec<usize> = Vec::new();
+    let mut first_var: i64 = -1;
+    let mut multi_var = false;
+    for l in 0..n {
+        if var[l] >= 0 {
+            if first_var < 0 {
+                first_var = var[l];
+            } else if var[l] != first_var {
+                multi_var = true;
+            }
+            compact[l] = orig.len() as i64;
+            orig.push(l);
+        }
+    }
+    if !multi_var {
+        return Vec::new();
+    }
+    let m = orig.len();
+    let nb = f.blocks.len();
+    let mut succs: Vec<Vec<usize>> = Vec::new();
+    let mut preds: Vec<Vec<usize>> = Vec::new();
+    preds.resize(nb, Vec::new());
+    let mut b = 0;
+    while b < nb {
+        let ss = crate::mir::cfg::successors(&f.blocks[b].term);
+        for s in ss.iter() {
+            preds[*s].push(b);
+        }
+        succs.push(ss);
+        b += 1;
+    }
+    let post = postorder_all(nb, &succs);
+
+    // Precompute per-block (gen, kill) summaries over compact indices 0..m.
+    let mut outs: Vec<Bits> = Vec::new();
+    let mut kills: Vec<Bits> = Vec::new();
+    let mut has_gen: Vec<bool> = Vec::new();
+    let mut dirty: Vec<bool> = Vec::new();
+    dirty.resize(nb, false);
+    b = 0;
+    while b < nb {
+        let blk = f.blocks[b];
+        let mut sg = bits(m);
+        let mut sk = bits(m);
+        let mut any_g = false;
+        for s in blk.stmts.iter() {
+            let mut su = StorageUses {
+                gen: Vec::new(),
+                kill: Vec::new(),
+            };
+            match s {
+                Stmt::StorageDead(loc) => su.kill.push(*loc),
+                _ => crate::mir::visit::walk_stmt(&mut su, s),
+            }
+            for g in su.gen.iter() {
+                let c = compact[*g];
+                if c >= 0 {
+                    set(&mut sg, c as usize);
+                    any_g = true;
+                }
+            }
+            for k in su.kill.iter() {
+                let c = compact[*k];
+                if c >= 0 {
+                    clear(&mut sg, c as usize);
+                    set(&mut sk, c as usize);
+                }
+            }
+        }
+        let mut su = StorageUses {
+            gen: Vec::new(),
+            kill: Vec::new(),
+        };
+        crate::mir::visit::walk_term(&mut su, &blk.term);
+        if let Term::Drop { place, .. } = &blk.term {
+            if place.proj.len() == 0 {
+                su.kill.push(place.local);
+            }
+        }
+        for g in su.gen.iter() {
+            let c = compact[*g];
+            if c >= 0 {
+                set(&mut sg, c as usize);
+                any_g = true;
+            }
+        }
+        for k in su.kill.iter() {
+            let c = compact[*k];
+            if c >= 0 {
+                clear(&mut sg, c as usize);
+                set(&mut sk, c as usize);
+            }
+        }
+        if any_set(&sg) {
+            for s in succs[b].iter() {
+                dirty[*s] = true;
+            }
+        }
+        outs.push(sg);
+        kills.push(sk);
+        has_gen.push(any_g);
+        b += 1;
+    }
+
+    // Forward fixpoint in RPO over compact bitsets (zero allocations).
+    let mut again = true;
+    while again {
+        again = false;
+        let mut pi = post.len();
+        while pi > 0 {
+            pi -= 1;
+            let b = post[pi];
+            if !dirty[b] {
+                continue;
+            }
+            dirty[b] = false;
+            let mut changed = false;
+            for p in preds[b].iter() {
+                if *p == b {
+                    continue;
+                }
+                let mut w = 0;
+                let nwords = outs[b].len();
+                while w < nwords {
+                    let v = outs[b][w] | (outs[*p][w] & !kills[b][w]);
+                    if v != outs[b][w] {
+                        outs[b][w] = v;
+                        changed = true;
+                    }
+                    w += 1;
+                }
+            }
+            if changed {
+                for s in succs[b].iter() {
+                    dirty[*s] = true;
+                }
+                again = true;
+            }
+        }
+    }
+
+    // Single final pass recording conflict pairs.
+    let mut seen: HashMap<u64, bool> = HashMap::new();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let nwords = (m + 63) / 64;
+    let mut st = bits(m);
+    let mut live: Vec<usize> = Vec::new();
+    b = 0;
+    while b < nb {
+        let mut w = 0;
+        while w < nwords {
+            st[w] = 0;
+            w += 1;
+        }
+        for p in preds[b].iter() {
+            union(&mut st, &outs[*p]);
+        }
+        live.clear();
+        w = 0;
+        while w < nwords {
+            let mut bits_w = st[w];
+            while bits_w != 0 {
+                let tz = bits_w.trailing_zeros() as usize;
+                live.push(orig[w * 64 + tz]);
+                bits_w &= bits_w - 1;
+            }
+            w += 1;
+        }
+        for i in 0..live.len() {
+            let mut j = i + 1;
+            while j < live.len() {
+                note_conflict(live[i], live[j], var, &mut seen, &mut out);
+                j += 1;
+            }
+        }
+        if has_gen[b] {
+            let blk = f.blocks[b];
+            for s in blk.stmts.iter() {
+                let mut su = StorageUses {
+                    gen: Vec::new(),
+                    kill: Vec::new(),
+                };
+                match s {
+                    Stmt::StorageDead(loc) => su.kill.push(*loc),
+                    _ => crate::mir::visit::walk_stmt(&mut su, s),
+                }
+                storage_step_compact(&mut st, &su, &compact, &orig, var, &mut seen, &mut out);
+            }
+            let mut su = StorageUses {
+                gen: Vec::new(),
+                kill: Vec::new(),
+            };
+            crate::mir::visit::walk_term(&mut su, &blk.term);
+            if let Term::Drop { place, .. } = &blk.term {
+                if place.proj.len() == 0 {
+                    su.kill.push(place.local);
+                }
+            }
+            storage_step_compact(&mut st, &su, &compact, &orig, var, &mut seen, &mut out);
+        }
+        b += 1;
+    }
+    out
+}
+
+// What a statement or terminator does to the storage needed: writes and
+// borrows need it, moves of a whole local end it.
+struct StorageUses {
+    gen: Vec<usize>,
+    kill: Vec<usize>,
+}
+
+impl crate::mir::visit::Visitor for StorageUses {
+    fn place(&mut self, p: &Place, how: crate::mir::visit::Access) {
+        if p.proj.iter().any(|x| x.kind == P_DEREF) {
+            return;
+        }
+        if how == crate::mir::visit::WRITE
+            || how == crate::mir::visit::BORROW
+            || how == crate::mir::visit::BORROW_MUT
+        {
+            self.gen.push(p.local);
+        }
+    }
+
+    fn operand(&mut self, o: &Operand) {
+        if o.is_move() && o.place().proj.len() == 0 {
+            self.kill.push(o.place().local);
+        }
+    }
+}
+
+// st after su (over compact indices 0..orig.len()): what it needs conflicts
+// with what is needed then, then what it ends.
+fn storage_step_compact(
+    st: &mut Bits,
+    su: &StorageUses,
+    compact: &Vec<i64>,
+    orig: &Vec<usize>,
+    var: &Vec<i64>,
+    seen: &mut HashMap<u64, bool>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let nwords = st.len();
+    for g in su.gen.iter() {
+        let cg = compact[*g];
+        if cg >= 0 {
+            let cu = cg as usize;
+            if !has(st, cu) {
+                for w in 0..nwords {
+                    let mut bits_w = st[w];
+                    while bits_w != 0 {
+                        let tz = bits_w.trailing_zeros() as usize;
+                        let other = orig[w * 64 + tz];
+                        if other != *g {
+                            note_conflict(other, *g, var, seen, out);
+                        }
+                        bits_w &= bits_w - 1;
+                    }
+                }
+            }
+            set(st, cu);
+        }
+    }
+    for k in su.kill.iter() {
+        let ck = compact[*k];
+        if ck >= 0 {
+            clear(st, ck as usize);
+        }
+    }
+}
+
+fn note_conflict(
+    a: usize,
+    b: usize,
+    var: &Vec<i64>,
+    seen: &mut HashMap<u64, bool>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if var[a] == var[b] {
+        return;
+    }
+    let (x, y) = if a < b { (a, b) } else { (b, a) };
+    let key = (x as u64) << 32 | y as u64;
+    if !seen.contains_key(&key) {
+        seen.insert(key, true);
+        out.push((x, y));
+    }
+}
+
+// --- The transform -----------------------------------------------------------
+
+// Places of local from as places of local to.
+struct Rename {
+    from: usize,
+    to: usize,
+}
+
+impl Rewriter for Rename {
+    fn place(&mut self, p: &Place) -> Place {
+        if p.local != self.from {
+            return p.clone();
+        }
+        Place {
+            local: self.to,
+            proj: p.proj.clone(),
+        }
+    }
+}
+
+// Jumps to block from go to block to.
+struct Retarget {
+    from: usize,
+    to: usize,
+}
+
+impl Rewriter for Retarget {
+    fn block(&mut self, b: usize) -> usize {
+        if b == self.from { self.to } else { b }
+    }
+}
+
+// Index locals by others (map).
+struct Reindex {
+    map: HashMap<usize, usize>,
+}
+
+impl Rewriter for Reindex {
+    fn place(&mut self, p: &Place) -> Place {
+        let mut ps = Vec::new();
+        for x in p.proj.iter() {
+            let mut y = x.clone();
+            if y.kind == P_INDEX {
+                if let Some(t) = self.map.get(&y.index) {
+                    y.index = *t;
+                }
+            }
+            ps.push(y);
+        }
+        Place {
+            local: p.local,
+            proj: ps,
+        }
+    }
+}
+
+// The places of the locals that live in the future as places in it (base
+// is the future): by local, its field there (-1: none) and in that its
+// field (a suspension's own locals; -1: none).
+struct Saver {
+    slot: Vec<i64>,
+    sub: Vec<i64>,
+    base: Place,
+}
+
+impl Saver {
+    fn slot_place(&self, k: usize) -> Place {
+        let mut ps = self.base.proj.clone();
+        let mut fp = proj(P_FIELD);
+        fp.field = k;
+        ps.push(fp);
+        Place {
+            local: self.base.local,
+            proj: ps,
+        }
+    }
+}
+
+impl Rewriter for Saver {
+    fn place(&mut self, p: &Place) -> Place {
+        if self.slot[p.local] < 0 {
+            return p.clone();
+        }
+        let q = self.slot_place(self.slot[p.local] as usize);
+        let mut ps = q.proj.clone();
+        if self.sub[p.local] >= 0 {
+            let mut fp = proj(P_FIELD);
+            fp.field = self.sub[p.local] as usize;
+            ps.push(fp);
+        }
+        for x in p.proj.iter() {
+            ps.push(x.clone());
+        }
+        Place {
+            local: q.local,
+            proj: ps,
+        }
+    }
+}
+
+// Statements of block b: each place indexed by a local that lives in the
+// future gets it from a local of its own read just before (an index is a
+// local).
+fn split_indexes(mut f: Mut<Func>, slot: &Vec<i64>, usize_: Ref<Type>) {
+    for b in 0..f.blocks.len() {
+        let mut blk = f.blocks[b];
+        let mut out: Vec<Stmt> = Vec::new();
+        let mut pos: Vec<Pos> = Vec::new();
+        let mut changed = false;
+        let mut i = 0;
+        while i <= blk.stmts.len() {
+            let is_term = i == blk.stmts.len();
+            let mut idx: Vec<usize> = Vec::new();
+            {
+                let mut v = IndexUses { out: Vec::new() };
+                if is_term {
+                    crate::mir::visit::walk_term(&mut v, &blk.term);
+                } else {
+                    crate::mir::visit::walk_stmt(&mut v, &blk.stmts[i]);
+                }
+                for l in v.out.iter() {
+                    if slot[*l] >= 0 && !idx.contains(l) {
+                        idx.push(*l);
+                    }
+                }
+            }
+            let p = if is_term {
+                f.term_pos_of(b)
+            } else {
+                f.pos_of(b, i)
+            };
+            let mut map: HashMap<usize, usize> = HashMap::new();
+            for l in idx.iter() {
+                let t = f.add_local(usize_, "", blk.depth);
+                out.push(Stmt::Assign {
+                    place: local_place(t),
+                    rv: Rvalue::Use(copy(local_place(*l))),
+                });
+                pos.push(p);
+                map.insert(*l, t);
+                changed = true;
+            }
+            let mut rw = Reindex { map };
+            if is_term {
+                if rw.map.len() > 0 {
+                    blk.term = crate::mir::visit::rewrite_term(&mut rw, &blk.term);
+                }
+            } else {
+                out.push(if rw.map.len() > 0 {
+                    crate::mir::visit::rewrite_stmt(&mut rw, &blk.stmts[i])
+                } else {
+                    blk.stmts[i].clone()
+                });
+                pos.push(p);
+            }
+            i += 1;
+        }
+        if changed {
+            blk.stmts = out;
+            f.stmt_pos[b] = pos;
+        }
+    }
+}
+
+struct IndexUses {
+    out: Vec<usize>,
+}
+
+impl crate::mir::visit::Visitor for IndexUses {
+    fn place(&mut self, p: &Place, _how: crate::mir::visit::Access) {
+        for x in p.proj.iter() {
+            if x.kind == P_INDEX {
+                self.out.push(x.index);
+            }
+        }
+    }
+}
+
+/// Ownership semantics, after drop elaboration: makes async block f's body
+/// its future's poll function, and the function dropping the future
+/// (f.coroutine_drop; see the module's comment).
+pub fn transform(p: Mut<Program>, mut f: Mut<Func>) {
+    let (vt, at, is_fn) = f.coroutine.unwrap();
+    let what = if is_fn { "`async fn`" } else { "`async block`" };
+    let info = p.info;
+    let mut ctx = info.ctx;
+    let bool_ = ctx.bool_;
+    // The landing pads, on the locals (those living in the future are
+    // dropped in it).
+    crate::mir::mono::own_split_checks(f);
+    f.unwinds = crate::mir::movecheck::plan_unwinds(info, f);
+    f.fill_pos();
+    // The entry's block moves, for the dispatch on the state.
+    let stmts0 = f.blocks[0].stmts.clone();
+    let term0 = f.blocks[0].term.clone();
+    let entry = f.add_block(stmts0, term0, 0);
+    f.stmt_pos[entry] = f.stmt_pos[0].clone();
+    f.term_pos[entry] = f.term_pos[0];
+    f.blocks[0].stmts = Vec::new();
+    f.blocks[0].term = Term::Unreachable;
+    f.stmt_pos[0] = Vec::new();
+    {
+        let mut rt = Retarget { from: 0, to: entry };
+        for b in 1..f.blocks.len() {
+            f.blocks[b].term = crate::mir::visit::rewrite_term(&mut rt, &f.blocks[b].term);
+        }
+        for u in f.unwinds.iter_mut() {
+            if u.block == 0 {
+                u.block = entry;
+            }
+        }
+    }
+    // The result, a local of its own (_0 is the Poll).
+    let out_ty = f.locals[0].ty;
+    let res = f.add_local(out_ty, "", 0);
+    rewrite_all(f, &mut Rename { from: 0, to: res }, false);
+    // The suspensions: (block, where it goes on).
+    let yd = p.std_fn(&["intrinsics", "coroutine_yield"]);
+    let mut yields: Vec<(usize, usize)> = Vec::new();
+    let mut b = 0;
+    while b < f.blocks.len() {
+        if let Term::Call { fn_op, target, .. } = &f.blocks[b].term {
+            if !fn_op.is_place() {
+                let c = fn_op.constant();
+                if c.kind == C_FN {
+                    if let Some(r) = c.fn_ref {
+                        if let Some(d) = r.def {
+                            if d.is_same(yd) && *target >= 0 {
+                                yields.push((b, *target as usize));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b += 1;
+    }
+    // What lives in the future: the environment, what lives across a
+    // suspension, what dropping the future at one drops.
+    let st_ty = state_type(ctx, yields.len());
+    let mut per = saved_locals(f, &yields);
+    let mut pads: Vec<Vec<UnwindDrop>> = Vec::new();
+    let mut k = 0;
+    while k < yields.len() {
+        let mut ds: Vec<UnwindDrop> = Vec::new();
+        for u in f.unwinds.iter() {
+            if u.block == yields[k].0 {
+                for d in u.drops.iter() {
+                    per[k][d.place.local] = true;
+                    if let Some(fl) = d.flag {
+                        per[k][fl] = true;
+                    }
+                    ds.push(d.clone());
+                }
+            }
+        }
+        pads.push(ds);
+        k += 1;
+    }
+    // The layout, as rustc's: the state, the environment, the locals kept
+    // at more than one suspension (or whose storage may be live with
+    // another's), then per suspension the locals only it keeps, those of
+    // different suspensions in the same place.
+    let n = f.locals.len();
+    let mut count: Vec<usize> = Vec::new();
+    count.resize(n, 0);
+    let mut var: Vec<i64> = Vec::new();
+    var.resize(n, -1);
+    k = 0;
+    while k < yields.len() {
+        for l in 3..n {
+            if per[k][l] {
+                count[l] += 1;
+                var[l] = k as i64;
+            }
+        }
+        k += 1;
+    }
+    let mut l = 0;
+    while l < n {
+        if count[l] != 1 {
+            var[l] = -1;
+        }
+        l += 1;
+    }
+    // (Of two conflicting, the one with more conflicts is kept in the
+    // prefix: rustc's greedy choice.)
+    let conflicts = storage_conflicts(f, &var);
+    let mut nconf: Vec<usize> = Vec::new();
+    nconf.resize(n, 0);
+    for (a, b) in conflicts.iter() {
+        nconf[*a] += 1;
+        nconf[*b] += 1;
+    }
+    for (a, b) in conflicts.iter() {
+        if var[*a] >= 0 && var[*b] >= 0 && var[*a] != var[*b] {
+            if nconf[*a] > nconf[*b] {
+                var[*a] = -1;
+            } else {
+                var[*b] = -1;
+            }
+        }
+    }
+    let mut slot: Vec<i64> = Vec::new();
+    slot.resize(n, -1);
+    let mut sub: Vec<i64> = Vec::new();
+    sub.resize(n, -1);
+    let mut tys: Vec<Ref<Type>> = Vec::new();
+    tys.push(st_ty);
+    tys.push(f.locals[1].ty);
+    slot[1] = 1;
+    l = 3;
+    while l < n {
+        if count[l] > 0 && var[l] < 0 {
+            slot[l] = tys.len() as i64;
+            tys.push(f.locals[l].ty);
+        }
+        l += 1;
+    }
+    let prefix = tys.len();
+    let mut vtys: Vec<Vec<Ref<Type>>> = Vec::new();
+    vtys.resize(yields.len(), Vec::new());
+    l = 3;
+    while l < n {
+        if var[l] >= 0 {
+            let v = var[l] as usize;
+            slot[l] = (prefix + v) as i64;
+            sub[l] = vtys[v].len() as i64;
+            vtys[v].push(f.locals[l].ty);
+        }
+        l += 1;
+    }
+    for vt in vtys.iter() {
+        tys.push(ctx.tuple(vt.clone()));
+    }
+    let value_ty = ctx.tuple_overlap(tys.clone(), yields.len() as i64);
+    if let Some(w) = crate::dflags::value("asyncdump") {
+        if f.name.contains(w.as_str()) {
+            let mut s = format!("{} (expression {}): {} suspensions; keeps state, env: {}", f.name, f.closure_id, yields.len(), tys[1]);
+            l = 3;
+            while l < n {
+                if slot[l] >= 0 && var[l] < 0 {
+                    let _ = std::fmt::write(
+                        &mut s,
+                        format_args!(", _{} {}: {}", l, f.locals[l].name, f.locals[l].ty),
+                    );
+                }
+                l += 1;
+            }
+            k = 0;
+            while k < yields.len() {
+                let _ = std::fmt::write(&mut s, format_args!("; at {}:", k));
+                l = 3;
+                while l < n {
+                    if var[l] == k as i64 {
+                        let _ = std::fmt::write(
+                            &mut s,
+                            format_args!(" _{} {}: {}", l, f.locals[l].name, f.locals[l].ty),
+                        );
+                    }
+                    l += 1;
+                }
+                k += 1;
+            }
+            eprintln!("{}", s);
+        }
+    }
+    info.closure_envs
+        .m()
+        .insert(f.closure_id, value_ty, ctx.shared());
+    // (Suspensions are not points that panic.)
+    let mut keep: Vec<Mut<Unwind>> = Vec::new();
+    for u in f.unwinds.iter() {
+        if !yields.iter().any(|y| y.0 == u.block) {
+            keep.push(*u);
+        }
+    }
+    f.unwinds = keep;
+    split_indexes(f, &slot, ctx.usize_());
+    // The future: *self.pointer.
+    let mut bp = Vec::new();
+    bp.push(proj(P_FIELD));
+    bp.push(proj(P_DEREF));
+    let mut sv = Saver {
+        slot: slot.clone(),
+        sub: sub.clone(),
+        base: Place { local: 1, proj: bp },
+    };
+    rewrite_all(f, &mut sv, true);
+    // A landing pad's flags living in the future: read into locals before
+    // the point.
+    for ui in 0..f.unwinds.len() {
+        let mut u = f.unwinds[ui];
+        let mut blk = f.blocks[u.block];
+        let n = blk.stmts.len();
+        let at = if n > 0 && stmt_panics(&blk.stmts[n - 1]) {
+            n - 1
+        } else {
+            n
+        };
+        for di in 0..u.drops.len() {
+            if let Some(fl) = u.drops[di].flag {
+                if slot[fl] >= 0 {
+                    let t = f.add_local(bool_, "", blk.depth);
+                    blk.stmts.insert(
+                        at,
+                        Stmt::Assign {
+                            place: local_place(t),
+                            rv: Rvalue::Use(copy(sv.place(&local_place(fl)))),
+                        },
+                    );
+                    if at <= f.stmt_pos[u.block].len() {
+                        let p = f.term_pos_of(u.block);
+                        f.stmt_pos[u.block].insert(at, p);
+                    }
+                    u.drops[di].flag = Some(t);
+                }
+            }
+        }
+    }
+    let poll_ty = poll_type(info, out_ty);
+    let state = sv.slot_place(0);
+    // Returns: Ready.
+    let ready = poll_variant(info, "Ready");
+    b = 0;
+    while b < f.blocks.len() {
+        if let Term::Return = f.blocks[b].term {
+            if b != 0 {
+                let mut blk = f.blocks[b];
+                blk.stmts.push(Stmt::Assign {
+                    place: state.clone(),
+                    rv: Rvalue::Use(int_const(C_INT, STATE_RETURNED, st_ty)),
+                });
+                let mut ops = Vec::new();
+                ops.push(Operand::Move(sv.place(&local_place(res))));
+                blk.stmts.push(Stmt::Assign {
+                    place: local_place(0),
+                    rv: aggregate(AGG_ADT, poll_ty, ready, ops),
+                });
+            }
+        }
+        b += 1;
+    }
+    // Suspensions: Pending.
+    let pending = poll_variant(info, "Pending");
+    let mut k = 0;
+    while k < yields.len() {
+        let mut blk = f.blocks[yields[k].0];
+        blk.stmts.push(Stmt::Assign {
+            place: state.clone(),
+            rv: Rvalue::Use(int_const(C_INT, STATE_SUSPENDED + k as i64, st_ty)),
+        });
+        blk.stmts.push(Stmt::Assign {
+            place: local_place(0),
+            rv: aggregate(AGG_ADT, poll_ty, pending, Vec::new()),
+        });
+        blk.term = Term::Return;
+        k += 1;
+    }
+    // The entry: on where the state says, poisoned meanwhile.
+    let st = f.add_local(st_ty, "", 0);
+    let mut vals: Vec<i64> = Vec::new();
+    let mut targets: Vec<usize> = Vec::new();
+    vals.push(STATE_UNRESUMED);
+    targets.push(resume_block(f, &state, entry, st_ty));
+    vals.push(STATE_RETURNED);
+    targets.push(panic_block(
+        f,
+        format!("{} resumed after completion", what).as_str(),
+        at,
+        bool_,
+    ));
+    k = 0;
+    while k < yields.len() {
+        vals.push(STATE_SUSPENDED + k as i64);
+        targets.push(resume_block(f, &state, yields[k].1, st_ty));
+        k += 1;
+    }
+    let els = panic_block(
+        f,
+        format!("{} resumed after panicking", what).as_str(),
+        at,
+        bool_,
+    );
+    f.blocks[0].stmts.push(Stmt::Assign {
+        place: local_place(st),
+        rv: Rvalue::Use(copy(state.clone())),
+    });
+    f.blocks[0].term = Term::Switch {
+        x: copy(local_place(st)),
+        ty: st_ty,
+        vals,
+        targets,
+        els,
+    };
+    // fn(self: Pin<&mut Self>, cx: &mut Context) -> Poll<T>.
+    f.locals[0].ty = poll_ty;
+    let mut pargs = Vec::new();
+    pargs.push(ctx.reference(true, vt));
+    f.locals[1].ty = ctx.adt(info.lang_def("Pin").unwrap(), pargs);
+    f.locals[1].name = "self".to_string();
+    f.fill_pos();
+    f.coroutine_drop = Some(drop_func(p, f, vt, &slot, &sub, &pads));
+}
+
+// The type of the state of a future with n suspensions: u8 while it fits,
+// as rustc's.
+fn state_type(ctx: Mut<types::Ctx>, n: usize) -> Ref<Type> {
+    if n + (STATE_SUSPENDED as usize) <= 256 {
+        ctx.int(types::U8)
+    } else {
+        ctx.int(types::U32)
+    }
+}
+
+// Each statement, terminator and landing pad of f rewritten by rw (saving:
+// the StorageLive and StorageDead of what lives in the future go).
+fn rewrite_all<R: Rewriter>(mut f: Mut<Func>, rw: &mut R, saving: bool) {
+    for b in 0..f.blocks.len() {
+        let mut blk = f.blocks[b];
+        let mut out: Vec<Stmt> = Vec::new();
+        let mut pos: Vec<Pos> = Vec::new();
+        for i in 0..blk.stmts.len() {
+            let s = &blk.stmts[i];
+            let drop_it = saving
+                && match s {
+                    Stmt::StorageLive(l) | Stmt::StorageDead(l) => {
+                        rw.place(&local_place(*l)).proj.len() > 0
+                    }
+                    _ => false,
+                };
+            if !drop_it {
+                out.push(crate::mir::visit::rewrite_stmt(rw, s));
+                pos.push(f.pos_of(b, i));
+            }
+        }
+        blk.stmts = out;
+        f.stmt_pos[b] = pos;
+        blk.term = crate::mir::visit::rewrite_term(rw, &blk.term);
+    }
+    for u in f.unwinds.iter_mut() {
+        let mut ds: Vec<UnwindDrop> = Vec::new();
+        for d in u.drops.iter() {
+            ds.push(UnwindDrop {
+                place: rw.place(&d.place),
+                flag: d.flag,
+                glue: d.glue.clone(),
+            });
+        }
+        u.drops = ds;
+    }
+}
+
+// A block making the state poisoned and going to target.
+fn resume_block(mut f: Mut<Func>, state: &Place, target: usize, st_ty: Ref<Type>) -> usize {
+    let mut stmts = Vec::new();
+    stmts.push(Stmt::Assign {
+        place: state.clone(),
+        rv: Rvalue::Use(int_const(C_INT, STATE_POISONED, st_ty)),
+    });
+    f.add_block(stmts, Term::Goto(target), 0)
+}
+
+// A block panicking with msg (at: the async block).
+fn panic_block(mut f: Mut<Func>, msg: &str, at: Pos, bool_: Ref<Type>) -> usize {
+    let dead = f.add_block(Vec::new(), Term::Unreachable, 0);
+    f.add_block(
+        Vec::new(),
+        Term::Assert {
+            cond: int_const(C_BOOL, 0, bool_),
+            msg: msg.to_string(),
+            target: dead,
+            pos: at,
+            bounds: None,
+        },
+        0,
+    )
+}
+
+// The function dropping a future of async block f (of type vt): by its
+// state, its environment (not started) or what a suspension's landing pad
+// drops (pads, on the locals; slot: where they live in the future).
+fn drop_func(
+    mut p: Mut<Program>,
+    f: Mut<Func>,
+    vt: Ref<Type>,
+    slot: &Vec<i64>,
+    sub: &Vec<i64>,
+    pads: &Vec<Vec<UnwindDrop>>,
+) -> Mut<Func> {
+    let mut ctx = p.info.ctx;
+    let st_ty = state_type(ctx, pads.len());
+    let bool_ = ctx.bool_;
+    let mut d = new_func(format!("{}::{{drop}}", f.name), None, f.owner, f.file);
+    d.closure = true;
+    d.closure_id = f.closure_id;
+    d.add_local(ctx.unit, "", 0);
+    d.add_local(ctx.reference(true, vt), "self", 0);
+    d.nargs = 1;
+    let mut bp = Vec::new();
+    bp.push(proj(P_DEREF));
+    let mut sv = Saver {
+        slot: slot.clone(),
+        sub: sub.clone(),
+        base: Place { local: 1, proj: bp },
+    };
+    let st = d.add_local(st_ty, "", 0);
+    let entry = d.add_block(Vec::new(), Term::Unreachable, 0);
+    let ret = d.add_block(Vec::new(), Term::Return, 0);
+    let mut vals: Vec<i64> = Vec::new();
+    let mut targets: Vec<usize> = Vec::new();
+    // Not started: the environment.
+    vals.push(STATE_UNRESUMED);
+    targets.push(d.add_block(
+        Vec::new(),
+        Term::Drop {
+            place: sv.slot_place(1),
+            target: ret,
+            unwind: None,
+        },
+        0,
+    ));
+    for k in 0..pads.len() {
+        // (Built from the last drop back.)
+        let mut next = ret;
+        let mut i = pads[k].len();
+        while i > 0 {
+            i -= 1;
+            let dr = &pads[k][i];
+            let db = d.add_block(
+                Vec::new(),
+                Term::Drop {
+                    place: sv.place(&dr.place),
+                    target: next,
+                    unwind: None,
+                },
+                0,
+            );
+            next = match dr.flag {
+                Some(fl) => {
+                    let mut vs = Vec::new();
+                    vs.push(0i64);
+                    let mut ts = Vec::new();
+                    ts.push(next);
+                    d.add_block(
+                        Vec::new(),
+                        Term::Switch {
+                            x: copy(sv.place(&local_place(fl))),
+                            ty: bool_,
+                            vals: vs,
+                            targets: ts,
+                            els: db,
+                        },
+                        0,
+                    )
+                }
+                None => db,
+            };
+        }
+        vals.push(STATE_SUSPENDED + k as i64);
+        targets.push(next);
+    }
+    let mut stmts = Vec::new();
+    stmts.push(Stmt::Assign {
+        place: local_place(st),
+        rv: Rvalue::Use(copy(sv.slot_place(0))),
+    });
+    d.blocks[entry].stmts = stmts;
+    d.blocks[entry].term = Term::Switch {
+        x: copy(local_place(st)),
+        ty: st_ty,
+        vals,
+        targets,
+        els: ret,
+    };
+    d.fill_pos();
+    p.closures.push(d);
+    d
+}
