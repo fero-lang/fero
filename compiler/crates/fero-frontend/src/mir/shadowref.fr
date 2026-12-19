@@ -1,0 +1,169 @@
+//! Shadow slots for shared borrows of scalars: a scalar local (integer,
+//! float, bool, char, reference, raw or function pointer) whose address is
+//! taken only by plain shared borrows of the whole local gets one shadow
+//! local, and each `d = &x` becomes `s = x; d = &s`. The backend
+//! (backend/ssagen) keeps a local whose address is taken in its frame slot
+//! for its whole life; after this pass only the shadow is, and x can live
+//! in a register. The common case is `println!("{}", sum)` after a loop:
+//! format arguments borrow their values, which kept the loop's accumulator
+//! in memory, loaded and stored on every iteration.
+//!
+//! Sound because a shared borrow of x forbids writing x while it is live:
+//! every live borrow sees the value x had when the newest one was taken,
+//! which is x's value now, and so the shadow's. Borrows of the same local
+//! all get the shadow's one address, so they still compare equal.
+//! Scalars have no interior mutability and no drop glue (they are in no
+//! landing pad), and a plain borrow only (not a mutable, two-phase or fake
+//! one) is rewritten. It runs before sroa, while every local has its
+//! declared type: sroa makes the field of a Cell (UnsafeCell) a local of the
+//! field's type, which Cell::set writes through a shared borrow cast to
+//! *mut.
+
+use crate::{
+    arena::{Mut, Ref},
+    mir::*,
+    types::{self, Type},
+};
+
+/// Whether a t value is a scalar without interior mutability that the
+/// backend keeps in registers (one or two words).
+fn scalar(t: Ref<Type>) -> bool {
+    match t.kind {
+        types::K_BOOL
+        | types::K_CHAR
+        | types::K_INT
+        | types::K_FLOAT
+        | types::K_REF
+        | types::K_PTR
+        | types::K_FN => true,
+        _ => false,
+    }
+}
+
+/// Gives f's shared-borrowed scalar locals shadow slots; whether it changed
+/// anything.
+pub fn shadow_refs(mut f: Mut<Func>) -> bool {
+    let n = f.locals.len();
+    if n == 0 {
+        return false;
+    }
+    let mut ok: Vec<bool> = Vec::new();
+    ok.resize(n, false);
+    for l in 1..n {
+        ok[l] = scalar(f.locals[l].ty);
+    }
+    // (Landing pads read their locals in the frame.)
+    for u in f.unwinds.iter() {
+        for d in u.drops.iter() {
+            ok[d.place.local] = false;
+            if let Some(fl) = d.flag {
+                ok[fl] = false;
+            }
+        }
+    }
+    let mut borrowed: Vec<bool> = Vec::new();
+    borrowed.resize(n, false);
+    let mut any = false;
+    for b in f.blocks.iter() {
+        for st in b.stmts.iter() {
+            match st {
+                Stmt::Assign { place, rv } => {
+                    if place.proj.len() > 0 && place.proj[0].kind != P_DEREF {
+                        ok[place.local] = false;
+                    }
+                    if let Rvalue::Ref {
+                        is_mut,
+                        place: p,
+                        kind,
+                    } = rv
+                    {
+                        if p.proj.len() == 0 {
+                            if *is_mut || *kind != BK_PLAIN {
+                                ok[p.local] = false;
+                            } else {
+                                borrowed[p.local] = true;
+                                any = true;
+                            }
+                        } else if p.proj[0].kind != P_DEREF {
+                            ok[p.local] = false;
+                        }
+                    }
+                }
+                Stmt::SetDiscr { place, .. } => {
+                    ok[place.local] = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any {
+        return false;
+    }
+    // By local: its shadow (0: none; local 0 is the result, never one).
+    let mut shadow: Vec<usize> = Vec::new();
+    shadow.resize(n, 0);
+    let mut changed = false;
+    for l in 1..n {
+        if ok[l] && borrowed[l] {
+            let t = f.locals[l].ty;
+            let depth = f.locals[l].depth;
+            shadow[l] = f.add_local(t, "", depth);
+            changed = true;
+        }
+    }
+    if !changed {
+        return false;
+    }
+    let mut bi = 0;
+    while bi < f.blocks.len() {
+        let mut b = f.blocks[bi];
+        bi += 1;
+        let mut hit = false;
+        for st in b.stmts.iter() {
+            if let Stmt::Assign {
+                rv: Rvalue::Ref { place: p, .. },
+                ..
+            } = st
+            {
+                if p.proj.len() == 0 && p.local < n && shadow[p.local] > 0 {
+                    hit = true;
+                }
+            }
+        }
+        if !hit {
+            continue;
+        }
+        let mut out: Vec<Stmt> = Vec::new();
+        for st in b.stmts.iter() {
+            if let Stmt::Assign {
+                place,
+                rv: Rvalue::Ref {
+                    is_mut,
+                    place: p,
+                    kind,
+                },
+            } = st
+            {
+                if p.proj.len() == 0 && p.local < n && shadow[p.local] > 0 {
+                    let s = shadow[p.local];
+                    out.push(Stmt::Assign {
+                        place: local_place(s),
+                        rv: Rvalue::Use(copy(local_place(p.local))),
+                    });
+                    out.push(Stmt::Assign {
+                        place: place.clone(),
+                        rv: Rvalue::Ref {
+                            is_mut: *is_mut,
+                            place: local_place(s),
+                            kind: *kind,
+                        },
+                    });
+                    continue;
+                }
+            }
+            out.push(st.clone());
+        }
+        b.stmts = out;
+    }
+    true
+}
