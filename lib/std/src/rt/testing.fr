@@ -35,6 +35,8 @@ struct Options {
     timeout: u64,
     // 0 not them, 1 only them, 2 all
     ignored: u8,
+    // Target measurement time per benchmark in nanoseconds (0: default).
+    bench_time: u64,
 }
 
 // A duration as Go's time.ParseDuration takes it (numbers with units ns,
@@ -86,6 +88,7 @@ fn options() -> Options {
         capture: true,
         timeout: 0,
         ignored: 0,
+        bench_time: 0,
     };
     for a in crate::env::args().skip(1) {
         if let Some(v) = a.strip_prefix("--test-threads=") {
@@ -104,6 +107,13 @@ fn options() -> Options {
                 Some(ns) => o.timeout = ns,
                 None => usage_error(
                     crate::format!("--timeout: not a duration (as 90s, 10m or 1h30m): {}", v),
+                ),
+            }
+        } else if let Some(v) = a.strip_prefix("--benchtime=") {
+            match parse_duration(v) {
+                Some(ns) if ns > 0 => o.bench_time = ns,
+                _ => usage_error(
+                    crate::format!("--benchtime: not a duration (as 200ms or 1s): {}", v),
                 ),
             }
         } else if o.filter.is_none() {
@@ -411,4 +421,186 @@ fn watchdog(
         crate::eprint!("{}", text);
         crate::process::exit(2);
     });
+}
+
+fn format_latency(ns: f64, spread: f64) -> String {
+    if ns < 1000.0 {
+        crate::format!("{:8.2} ns/iter (+/- {:.2})", ns, spread)
+    } else if ns < 1_000_000.0 {
+        crate::format!("{:8.2} us/iter (+/- {:.2})", ns / 1000.0, spread / 1000.0)
+    } else if ns < 1_000_000_000.0 {
+        crate::format!(
+            "{:8.2} ms/iter (+/- {:.2})",
+            ns / 1_000_000.0,
+            spread / 1_000_000.0
+        )
+    } else {
+        crate::format!(
+            "{:8.2} s/iter  (+/- {:.2})",
+            ns / 1_000_000_000.0,
+            spread / 1_000_000_000.0
+        )
+    }
+}
+
+fn format_throughput(bytes: u64, ns: f64) -> String {
+    if bytes == 0 || ns <= 0.0 {
+        return String::new();
+    }
+    let bps = (bytes as f64) * 1_000_000_000.0 / ns;
+    if bps >= 1_000_000_000.0 {
+        crate::format!("  [{:.2} GB/s]", bps / 1_000_000_000.0)
+    } else if bps >= 1_000_000.0 {
+        crate::format!("  [{:.2} MB/s]", bps / 1_000_000.0)
+    } else if bps >= 1000.0 {
+        crate::format!("  [{:.2} KB/s]", bps / 1000.0)
+    } else {
+        crate::format!("  [{:.0} B/s]", bps)
+    }
+}
+
+fn run_one_bench<F: crate::ops::FnOnce(&mut crate::bench::Bencher)>(
+    name: &str,
+    spec: &str,
+    o: &Options,
+    color: bool,
+    target_ns: u64,
+    f: F,
+    passed: &mut usize,
+    failed: &mut usize,
+    ignored: &mut usize,
+) {
+    if let Some(flt) = &o.filter {
+        if !name.contains(flt.as_str()) {
+            return;
+        }
+    }
+    let why = ignored_spec(spec).0;
+    if o.ignored == 1 && why.is_none() {
+        return;
+    }
+    if let Some(reason) = why {
+        if o.ignored == 0 {
+            let tag = if color {
+                "\x1b[1;33mignored\x1b[0m"
+            } else {
+                "ignored"
+            };
+            if !reason.is_empty() {
+                crate::println!("{} {}, {}", tag, name, reason);
+            } else {
+                crate::println!("{} {}", tag, name);
+            }
+            crate::io::flush_stdout();
+            *ignored += 1;
+            return;
+        }
+    }
+    let cap: Option<Capture> = if o.capture {
+        Some(Arc::new(Mutex::new(Vec::new())))
+    } else {
+        None
+    };
+    crate::io::set_output_capture(cap.clone());
+    let r = crate::panic::catch_unwind(|| {
+        let mut bencher = crate::bench::Bencher::new(target_ns);
+        f(&mut bencher);
+        bencher.stats()
+    });
+    crate::io::set_output_capture(None);
+    let out = taken(&cap);
+    match r {
+        Ok((ran, ns, spread, iters, bytes)) => {
+            let tag = if color {
+                "\x1b[1;36mbench\x1b[0m"
+            } else {
+                "bench"
+            };
+            if ran {
+                let lat = format_latency(ns, spread);
+                let tp = format_throughput(bytes, ns);
+                crate::println!("{} {} ... {} ({} iters){}", tag, name, lat, iters, tp);
+            } else {
+                crate::println!("{} {} ... (no Bencher::iter call)", tag, name);
+            }
+            *passed += 1;
+        }
+        Err(p) => {
+            let msg = payload_message(&p);
+            if color {
+                crate::println!("\x1b[1;31m--- FAIL:\x1b[0m {}", name);
+            } else {
+                crate::println!("--- FAIL: {}", name);
+            }
+            for line in String::from_utf8_lossy(&out).lines() {
+                crate::println!("    {}", line);
+            }
+            if !msg.is_empty() {
+                crate::println!("    note: {}", msg);
+            }
+            *failed += 1;
+        }
+    }
+    crate::io::flush_stdout();
+}
+
+/// Runs the `#[bench]` functions sequentially and reports median latency
+/// (and optional throughput) per iteration. Returns 1 if any benchmark panics.
+pub fn bench_main(
+    names: &[&str],
+    plain: &[fn()],
+    specs: &[&str],
+    bnames: &[&str],
+    with_bencher: &[fn(&mut crate::bench::Bencher)],
+    bspecs: &[&str],
+) -> i32 {
+    crate::sys::init();
+    let o = options();
+    let color = stdout_color();
+    let target_ns = if o.bench_time > 0 {
+        o.bench_time
+    } else {
+        220_000_000
+    };
+    let (mut passed, mut failed, mut ignored) = (0usize, 0usize, 0usize);
+    for i in 0..plain.len() {
+        let f = plain[i];
+        run_one_bench(
+            names[i],
+            specs[i],
+            &o,
+            color,
+            target_ns,
+            |b| b.iter(f),
+            &mut passed,
+            &mut failed,
+            &mut ignored,
+        );
+    }
+    for i in 0..with_bencher.len() {
+        let f = with_bencher[i];
+        run_one_bench(
+            bnames[i],
+            bspecs[i],
+            &o,
+            color,
+            target_ns,
+            |b| f(b),
+            &mut passed,
+            &mut failed,
+            &mut ignored,
+        );
+    }
+    if ignored > 0 {
+        crate::println!(
+            "{} benchmarked, {} failed, {} ignored",
+            passed,
+            failed,
+            ignored
+        );
+    } else {
+        crate::println!("{} benchmarked, {} failed", passed, failed);
+    }
+    crate::io::flush_stdout();
+    if failed > 0 { 1 } else { 0 }
 }

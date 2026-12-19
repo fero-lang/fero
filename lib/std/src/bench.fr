@@ -1,0 +1,202 @@
+//! Microbenchmarking support for `fero bench`.
+//!
+//! Functions marked with `#[bench]` may have signature `fn()` or
+//! `fn(&mut std::bench::Bencher)`. Plain `fn()` benchmarks are timed
+//! automatically inside a default [`Bencher::iter`] loop; functions taking
+//! `&mut Bencher` can perform one-time setup outside [`Bencher::iter`] and
+//! optionally report byte throughput with [`Bencher::set_bytes`].
+//!
+//! # Examples
+//!
+//! ```ignore
+//! use std::bench::{Bencher, black_box};
+//!
+//! #[bench]
+//! fn bench_sum(b: &mut Bencher) {
+//!     let data: Vec<u64> = (0..1024).collect();
+//!     b.set_bytes((data.len() * 8) as u64);
+//!     b.iter(|| {
+//!         let mut s = 0u64;
+//!         for x in data.iter() {
+//!             s += *x;
+//!         }
+//!         black_box(s)
+//!     });
+//! }
+//! ```
+
+pub use crate::hint::black_box;
+use crate::{cmp::Ordering, ops::FnMut, time::Instant, vec::Vec};
+
+const MAX_BATCH_ITERS: u64 = 1_000_000_000;
+const DEFAULT_SAMPLES: usize = 11;
+const SLOW_SAMPLES: usize = 5;
+
+/// Harness passed to `#[bench]` functions of type `fn(&mut Bencher)`.
+pub struct Bencher {
+    target_ns: u64,
+    bytes: u64,
+    ran: bool,
+    ns_per_iter: f64,
+    spread_ns: f64,
+    iters: u64,
+}
+
+impl Bencher {
+    /// Creates a bencher targeting approximately `target_ns` total measurement
+    /// time across samples.
+    pub(crate) fn new(target_ns: u64) -> Bencher {
+        Bencher {
+            target_ns,
+            bytes: 0,
+            ran: false,
+            ns_per_iter: 0.0,
+            spread_ns: 0.0,
+            iters: 0,
+        }
+    }
+
+    /// Returns `(ran, median_ns_per_iter, spread_ns, total_iters, bytes)`.
+    pub(crate) fn stats(&self) -> (bool, f64, f64, u64, u64) {
+        (
+            self.ran,
+            self.ns_per_iter,
+            self.spread_ns,
+            self.iters,
+            self.bytes,
+        )
+    }
+
+    /// Sets the number of bytes processed per iteration so `fero bench` reports
+    /// throughput alongside latency.
+    pub fn set_bytes(&mut self, bytes: u64) {
+        self.bytes = bytes;
+    }
+
+    /// Repeatedly invokes `f`, adaptively choosing an iteration count and
+    /// recording the median latency and interquartile spread per iteration.
+    ///
+    /// The return value of `f` is passed to [`black_box`] so the optimizer
+    /// cannot eliminate the benchmarked computation.
+    pub fn iter<T, F: FnMut() -> T>(&mut self, mut f: F) {
+        // Warmup run to populate caches and lazy state.
+        let _ = black_box(f());
+
+        let sample_target = if self.target_ns >= (DEFAULT_SAMPLES as u64) * 1_000_000 {
+            self.target_ns / (DEFAULT_SAMPLES as u64)
+        } else {
+            1_000_000
+        };
+
+        // Adaptively grow the batch size until a single batch takes at least
+        // `sample_target` nanoseconds.
+        let mut n: u64 = 1;
+        let mut elapsed = run_batch(&mut f, n);
+        while elapsed < sample_target && n < MAX_BATCH_ITERS {
+            let mut next = if elapsed == 0 {
+                n.saturating_mul(10)
+            } else {
+                let scaled = (n as f64) * ((sample_target as f64) / (elapsed as f64));
+                let est = scaled as u64;
+                let lo = n.saturating_mul(2);
+                let hi = n.saturating_mul(10);
+                if est < lo {
+                    lo
+                } else if est > hi {
+                    hi
+                } else {
+                    est
+                }
+            };
+            if next > MAX_BATCH_ITERS {
+                next = MAX_BATCH_ITERS;
+            }
+            if next <= n {
+                break;
+            }
+            n = next;
+            elapsed = run_batch(&mut f, n);
+        }
+
+        let mut samples: Vec<f64> = Vec::new();
+        let mut total_iters: u64 = 0;
+
+        if n == 1 && elapsed >= sample_target.saturating_mul(2) {
+            // Very slow benchmark: keep the probe run as sample 0 and take a
+            // smaller number of total samples so it completes promptly.
+            samples.push(elapsed as f64);
+            total_iters += 1;
+            let mut k = 1;
+            while k < SLOW_SAMPLES {
+                let ns = run_batch(&mut f, 1);
+                samples.push(ns as f64);
+                total_iters += 1;
+                k += 1;
+            }
+        } else {
+            let mut k = 0;
+            while k < DEFAULT_SAMPLES {
+                let ns = run_batch(&mut f, n);
+                samples.push((ns as f64) / (n as f64));
+                total_iters = total_iters.saturating_add(n);
+                k += 1;
+            }
+        }
+
+        samples.sort_by(|a, b| {
+            if *a < *b {
+                Ordering::Less
+            } else if *a > *b {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        });
+
+        let len = samples.len();
+        let median = samples[len / 2];
+        let q1 = samples[len / 4];
+        let q3 = samples[len - 1 - len / 4];
+        let spread = (q3 - q1) * 0.5;
+
+        self.ran = true;
+        self.ns_per_iter = median;
+        self.spread_ns = spread;
+        self.iters = total_iters;
+    }
+}
+
+#[inline(never)]
+fn run_batch<T, F: FnMut() -> T>(f: &mut F, n: u64) -> u64 {
+    let start = Instant::now();
+    let mut i: u64 = 0;
+    while i < n {
+        let _ = black_box(f());
+        i += 1;
+    }
+    start.elapsed().as_nanos() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bencher_records_stats() {
+        let mut b = Bencher::new(20_000_000);
+        b.set_bytes(64);
+        b.iter(|| {
+            let mut s = 0u64;
+            for i in 0..32u64 {
+                s += i;
+            }
+            s
+        });
+        let (ran, ns, spread, iters, bytes) = b.stats();
+        crate::assert!(ran);
+        crate::assert!(ns >= 0.0);
+        crate::assert!(spread >= 0.0);
+        crate::assert!(iters > 0);
+        crate::assert_eq!(bytes, 64);
+    }
+}
