@@ -11,10 +11,13 @@
 //! closure's environment, RET the address of the result slot, LOC the
 //! caller location for #[track_caller]; the arguments are in the caller's
 //! outgoing area at sp+off, each rounded up to 8 bytes (the callee sees
-//! them at FP+16+off). A direct call (to the function's register entry,
-//! .r) passes the arguments of one or two words in TargetInfo.arg_regs, in
-//! order, while registers last (their stack slots stay reserved), and gets
-//! a result of up to TargetInfo.ret_regs words back in V1, V2.
+//! them at FP+16+off). A call at the function's register entry (.r): a
+//! direct call, and (but on wasm32) one through a fn value or a vtable,
+//! whose code addresses are register entries (code_sym), passes the
+//! arguments of one or two words in TargetInfo.arg_regs, in order, while
+//! registers last (their stack slots stay reserved), and gets a result of
+//! up to TargetInfo.ret_regs words back in V1, V2. The stack entry is
+//! for the runtime's calls (the entry point, C callbacks, landing pads).
 
 use crate::{
     arena::{Mut, Ref, alloc_mut},
@@ -121,9 +124,10 @@ pub fn class(fg: &mut FnGen, t: Ref<Type>) -> Class {
     res
 }
 
-/// The size of t if it is an enum whose variants have no fields (as
-/// std::cmp::Ordering), so that its value is its tag, the whole of it
-/// (its discriminant, as stored): one word, kept in registers; else 0.
+/// The size of t if it is an enum whose variants have no fields of a size
+/// (as std::cmp::Ordering, or Result<(), fmt::Error>), so that its value
+/// is its tag, the whole of it (its discriminant, as stored): one word,
+/// kept in registers; else 0.
 pub fn scalar_enum(fg: &mut FnGen, t: Ref<Type>) -> i64 {
     if t.kind != types::K_ADT {
         return 0;
@@ -132,9 +136,15 @@ pub fn scalar_enum(fg: &mut FnGen, t: Ref<Type>) -> i64 {
     if !ai.is_enum || ai.is_union || ai.variants.len() < 2 {
         return 0;
     }
-    for v in ai.variants.iter() {
-        if v.fields.len() > 0 {
-            return 0;
+    for vi in 0..ai.variants.len() {
+        if ai.variants[vi].fields.len() == 0 {
+            continue;
+        }
+        let fts = fg.g.field_types(t, vi as i64);
+        for ft in fts.iter() {
+            if fg.size(*ft) != 0 {
+                return 0;
+            }
         }
     }
     let l = fg.g.lay_of(t);
@@ -171,14 +181,22 @@ pub struct Param {
     pub off: i64,
 }
 
-/// The parameters of types ts as passed: in registers (regs: a direct
-/// call's, else none) the values of one or two words, in order, while
-/// registers last; every one at its offset (thin_first: the first, if of
-/// two words, is a trait object's data pointer alone, 8 bytes, the
-/// callee's receiver).
+/// The parameters of types ts as passed: in registers (regs: a call at the
+/// register entry, else none) the values of one or two words, in order,
+/// while registers last; every one at its offset (thin_first: the first,
+/// if of two words, is a trait object's data pointer alone, 8 bytes and
+/// one register, the callee's receiver; thin_mem: and on the stack only,
+/// as a receiver of a struct holding the pointer, Pin<&mut Self> or
+/// Box<Self>, is passed).
 /// Callers and callees agree (classes are the same for every type of a
 /// shape).
-pub fn params(fg: &mut FnGen, ts: &Vec<Ref<Type>>, regs: bool, thin_first: bool) -> Vec<Param> {
+pub fn params(
+    fg: &mut FnGen,
+    ts: &Vec<Ref<Type>>,
+    regs: bool,
+    thin_first: bool,
+    thin_mem: bool,
+) -> Vec<Param> {
     let n = if regs {
         fg.g.ti.arg_regs.len() as i64
     } else {
@@ -192,10 +210,12 @@ pub fn params(fg: &mut FnGen, ts: &Vec<Ref<Type>>, regs: bool, thin_first: bool)
         let c = class(fg, t);
         let size = fg.size(t);
         let w = c.words();
+        let thin = i == 0 && thin_first && w == 2;
+        let rw = if thin { 1 } else { w };
         let mut reg = -1i64;
-        if w > 0 && k + w <= n {
+        if w > 0 && k + rw <= n && !(thin && thin_mem) {
             reg = k;
-            k += w;
+            k += rw;
         }
         out.push(Param {
             class: c,
@@ -264,7 +284,7 @@ pub fn sig(fg: &mut FnGen) -> Sig {
         ts.push(fg.ltypes[l]);
         l += 1;
     }
-    let params = params(fg, &ts, true, false);
+    let params = params(fg, &ts, true, false, false);
     let ret_words = ret_words(fg, fg.ltypes[0]);
     Sig { params, ret_words }
 }
@@ -422,14 +442,34 @@ pub fn call(
     for a in args.iter() {
         ts.push(fg.operand_type(a));
     }
-    let direct = kind == K_DIRECT;
-    let ps = params(fg, &ts, direct, kind == K_VIRTUAL);
+    // (At the register entry: direct calls, and indirect ones as
+    // code_sym's addresses are.)
+    let regs = kind == K_DIRECT || ((kind == K_CLOSURE || kind == K_VIRTUAL) && !fg.g.ti.wasm);
+    // A dyn method's receiver, declared a reference or pointer to Self,
+    // is the callee's word in a register; a struct holding one (Pin<&mut
+    // Self>, Box<Self>) is held in memory, so passed on the stack.
+    let mut thin_mem = false;
+    if kind == K_VIRTUAL {
+        if let Some(t) = site {
+            let fs = fg.g.fn_sig_of(t.def);
+            if let Some(st) = fs.self_ty {
+                thin_mem = st.kind != types::K_REF && st.kind != types::K_PTR;
+            }
+        }
+    }
+    let ps = params(fg, &ts, regs, kind == K_VIRTUAL, thin_mem);
     for i in 0..ps.len() {
         let p = &ps[i];
         let words = p.class.words();
         if p.class.kind == C_MEM {
             let k = if args[i].is_place() { S_COPY } else { S_ZERO };
             d.slots.push(slot(k, p.off, p.size));
+        } else if p.reg >= 0 && i == 0 && kind == K_VIRTUAL && words == 2 {
+            // The receiver's data pointer, its vtable the callee's.
+            let mut s = slot(S_REG, 0, 8);
+            s.reg = fg.g.ti.arg_regs[p.reg as usize];
+            d.slots.push(s);
+            d.slots.push(slot(S_VTABLE, 0, 8));
         } else if p.reg >= 0 {
             for w in 0..words {
                 let mut s = slot(S_REG, 0, 8);
@@ -449,10 +489,22 @@ pub fn call(
         }
         d.args.push(p.class.clone());
     }
-    if direct {
+    if regs {
         d.ret_words = ret_words(fg, dt);
     }
     alloc_mut(d)
+}
+
+/// The code address of a function group as a value (a fn value's, a
+/// closure's, a vtable slot's): its register entry, which indirect calls
+/// make (call), but on wasm32, where code addresses are table indices of
+/// the functions' stack entries.
+pub fn code_sym(wasm: bool, g: Mut<codegen::Group>) -> String {
+    if wasm {
+        g.sym.clone()
+    } else {
+        g.rsym.clone()
+    }
 }
 
 // --- C calls
