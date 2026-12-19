@@ -35,9 +35,25 @@ try {
     Write-Host "Downloading $pkg"
     $zip = Join-Path $tmp "$pkg.zip"
     $sums = Join-Path $tmp "SHA256SUMS"
+    $pkgUrl = "$repo/releases/download/$Version/$pkg.zip"
+    $sumsUrl = "$repo/releases/download/$Version/SHA256SUMS"
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     try {
-        Invoke-WebRequest -Uri "$repo/releases/download/$Version/$pkg.zip" -OutFile $zip -UseBasicParsing
-        Invoke-WebRequest -Uri "$repo/releases/download/$Version/SHA256SUMS" -OutFile $sums -UseBasicParsing
+        if ($curl) {
+            $curlArgs = @("-fL", "--retry", "5", "--retry-delay", "3", "-o", $zip, $pkgUrl)
+            if (-not [Console]::IsErrorRedirected -and -not $env:CI) {
+                $curlArgs = @("-fL", "--progress-bar", "--retry", "5", "--retry-delay", "3", "-o", $zip, $pkgUrl)
+            } else {
+                $curlArgs = @("-fsSL", "--retry", "5", "--retry-delay", "3", "-o", $zip, $pkgUrl)
+            }
+            & $curl.Source @curlArgs
+            if ($LASTEXITCODE -ne 0) { throw "curl failed with exit code $LASTEXITCODE" }
+            & $curl.Source -fsSL --retry 5 --retry-delay 3 -o $sums $sumsUrl
+            if ($LASTEXITCODE -ne 0) { throw "curl failed with exit code $LASTEXITCODE" }
+        } else {
+            Invoke-WebRequest -Uri $pkgUrl -OutFile $zip -UseBasicParsing
+            Invoke-WebRequest -Uri $sumsUrl -OutFile $sums -UseBasicParsing
+        }
     } catch {
         throw "fero install: no package $pkg in release $Version"
     }
