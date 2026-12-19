@@ -83,6 +83,7 @@ use crate::{
     string::String,
     sync::Arc,
     task::{Context, JoinHandle, Poll},
+    time::Duration,
     vec::Vec,
 };
 
@@ -197,6 +198,27 @@ fn platform_signal_name(s: i32) -> Option<&'static str> {
 #[cfg(target_os = "js")]
 fn platform_signal_name(_s: i32) -> Option<&'static str> {
     None
+}
+
+/// Resource usage statistics collected when a child process exits.
+///
+/// `max_rss_bytes` is the child's peak resident set size in bytes (from
+/// `GetProcessMemoryInfo` on Windows and `wait4`'s `ru_maxrss` on Unix).
+/// `user_time` and `system_time` report the child's user-mode and kernel-mode
+/// CPU time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ResourceUsage {
+    pub max_rss_bytes: u64,
+    pub user_time: Duration,
+    pub system_time: Duration,
+}
+
+fn usage_from_sys(u: crate::sys::ProcessUsage) -> ResourceUsage {
+    ResourceUsage {
+        max_rss_bytes: u.max_rss_bytes,
+        user_time: Duration::new(u.user_secs, u.user_nanos),
+        system_time: Duration::new(u.system_secs, u.system_nanos),
+    }
 }
 
 /// A finished child's status and what it wrote.
@@ -483,6 +505,7 @@ impl Command {
             pid,
             handle: Arc::new(ProcHandle(handle)),
             status: None,
+            usage: None,
             waiting: None,
             kill_on_drop: self.kill_on_drop,
             stdin: None,
@@ -517,6 +540,13 @@ impl Command {
     pub async fn output(&mut self) -> io::Result<Output> {
         let c = self.spawn_with([NULL, PIPED, PIPED])?;
         c.wait_with_output().await
+    }
+
+    /// Runs it to its end, returning both its captured output and its
+    /// [`ResourceUsage`] (stdin nothing, stdout and stderr piped, unless set).
+    pub async fn output_with_usage(&mut self) -> io::Result<(Output, ResourceUsage)> {
+        let c = self.spawn_with([NULL, PIPED, PIPED])?;
+        c.wait_with_output_and_usage().await
     }
 
     #[cfg(target_os = "windows")]
@@ -574,7 +604,8 @@ pub struct Child {
     pid: i64,
     handle: Arc<ProcHandle>,
     status: Option<ExitStatus>,
-    waiting: Option<JoinHandle<io::Result<Option<i32>>>>,
+    usage: Option<ResourceUsage>,
+    waiting: Option<JoinHandle<io::Result<Option<(i32, crate::sys::ProcessUsage)>>>>,
     kill_on_drop: bool,
     /// Its standard input, if piped (dropping it closes it).
     pub stdin: Option<ChildStdin>,
@@ -600,6 +631,12 @@ impl Child {
         }
     }
 
+    /// Resource usage collected once the child has been waited on (`None`
+    /// while still running).
+    pub fn resource_usage(&self) -> Option<ResourceUsage> {
+        self.usage
+    }
+
     // wait's poll: a blocking wait on the blocking pool.
     fn poll_wait(&mut self, cx: &mut Context) -> Poll<io::Result<ExitStatus>> {
         if let Some(s) = self.status {
@@ -618,9 +655,10 @@ impl Child {
         };
         self.waiting = None;
         match r {
-            Ok(Ok(Some(raw))) => {
+            Ok(Ok(Some((raw, u)))) => {
                 let s = ExitStatus { raw };
                 self.status = Some(s);
+                self.usage = Some(usage_from_sys(u));
                 Poll::Ready(Ok(s))
             }
             Ok(Ok(None)) => Poll::Ready(Err(io::Error::new(
@@ -641,6 +679,13 @@ impl Child {
         poll_fn(|cx: &mut Context| self.poll_wait(cx)).await
     }
 
+    /// Waits for the child process to exit and returns its [`ExitStatus`]
+    /// together with its [`ResourceUsage`].
+    pub async fn wait_with_usage(&mut self) -> io::Result<(ExitStatus, ResourceUsage)> {
+        let status = self.wait().await?;
+        Ok((status, self.usage.unwrap_or_default()))
+    }
+
     /// Its status if it has ended, else None (no waiting).
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if let Some(s) = self.status {
@@ -659,9 +704,10 @@ impl Child {
             };
         }
         match crate::sys::wait(self.pid, self.handle.0, false)? {
-            Some(raw) => {
+            Some((raw, u)) => {
                 let s = ExitStatus { raw };
                 self.status = Some(s);
+                self.usage = Some(usage_from_sys(u));
                 Ok(Some(s))
             }
             None => Ok(None),
@@ -687,7 +733,14 @@ impl Child {
     }
 
     /// Waits for it, what it writes to its piped stdout and stderr kept.
-    pub async fn wait_with_output(mut self) -> io::Result<Output> {
+    pub async fn wait_with_output(self) -> io::Result<Output> {
+        let (out, _) = self.wait_with_output_and_usage().await?;
+        Ok(out)
+    }
+
+    /// Waits for it, returning both its captured stdout/stderr and its
+    /// [`ResourceUsage`].
+    pub async fn wait_with_output_and_usage(mut self) -> io::Result<(Output, ResourceUsage)> {
         drop(self.stdin.take());
         let mut out_pipe = self.stdout.take();
         let mut err_pipe = self.stderr.take();
@@ -706,12 +759,15 @@ impl Child {
             Ok::<Vec<u8>, io::Error>(v)
         };
         let (o, e) = crate::future::join(read_out, read_err).await;
-        let status = self.wait().await?;
-        Ok(Output {
-            status,
-            stdout: o?,
-            stderr: e?,
-        })
+        let (status, usage) = self.wait_with_usage().await?;
+        Ok((
+            Output {
+                status,
+                stdout: o?,
+                stderr: e?,
+            },
+            usage,
+        ))
     }
 }
 
