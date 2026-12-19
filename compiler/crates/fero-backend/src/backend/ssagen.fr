@@ -143,6 +143,10 @@ struct Builder {
     head: Vec<Mut<Value>>,
     /// Why the function cannot be built ("" if it can).
     fail: String,
+    /// Local 0 is the caller's buffer itself (OP_RETPTR), written in place:
+    /// a static's initializer, which the entry point calls with RET the
+    /// static (rtgen), so that a large static is never built in the frame.
+    ret_in_place: bool,
 }
 
 static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -204,6 +208,7 @@ pub fn build(fg: &mut FnGen) -> Result<Mut<ssa::Func>, String> {
         fwd: Vec::new(),
         head: Vec::new(),
         fail: String::new(),
+        ret_in_place: false,
     };
     b.run();
     if b.fail.len() > 0 {
@@ -458,8 +463,34 @@ impl Builder {
         self.defs.resize(self.var_ty.len(), None);
         self.choose_aggs();
         let rd = self.ret_direct();
+        // (Not if a landing pad drops it: pads find locals in the frame.
+        // Nothing else reaches the static while its initializer runs.)
+        let mut in_place = rd
+            && n > 0
+            && self.var_of[0] < 0
+            && self.agg_of[0] < 0
+            && !self.mf.closure
+            && self.mf.nargs == 0
+            && match self.fg.inst.def {
+                Some(d) => d.kind == crate::resolve::DEF_STATIC,
+                None => false,
+            };
+        if in_place {
+            let t0 = self.fg.ltypes[0];
+            in_place = t0.kind != types::K_NEVER && self.fg.g.lay_of(t0).size > 0;
+            for u in mf.unwinds.iter() {
+                for d in u.drops.iter() {
+                    if d.place.local == 0 || d.flag == Some(0) {
+                        in_place = false;
+                    }
+                }
+            }
+        }
+        self.ret_in_place = in_place;
         for li in 0..n {
-            let v = self.var_of[li] >= 0 || (self.agg_of[li] >= 0 && (li != 0 || rd));
+            let v = self.var_of[li] >= 0
+                || (self.agg_of[li] >= 0 && (li != 0 || rd))
+                || (li == 0 && in_place);
             self.f.is_var.push(v);
         }
     }
@@ -676,6 +707,9 @@ impl Builder {
     }
 
     fn local_addr(&mut self, l: usize) -> Mut<Value> {
+        if l == 0 && self.ret_in_place {
+            return self.value0(ssa::OP_RETPTR, ssa::T_PTR, 0);
+        }
         self.value0(ssa::OP_LOCALADDR, ssa::T_PTR, l as i64)
     }
 
@@ -791,9 +825,20 @@ impl Builder {
                     off += fo;
                     ty = ft;
                     variant = -1;
-                    // (An unsized newtype's field has its metadata.)
+                    // (An unsized field has the struct's metadata; one
+                    // that ends in a dyn value starts at that value's
+                    // alignment, known at run time: RcBox<dyn Trait>'s.)
                     if !layout::is_fat(ft) {
                         meta = None;
+                    } else if layout::fat_kind(ft) == types::K_DYN {
+                        if let Some(m) = meta {
+                            let (_, a) = self.unsized_size_align(ft, m);
+                            let p = self.off_ptr(base, off);
+                            let pi = self.retype(p, ssa::T_I64);
+                            let q = self.align_up(pi, a);
+                            base = self.retype(q, ssa::T_PTR);
+                            off = 0;
+                        }
                     }
                 }
                 _ => {
@@ -823,7 +868,8 @@ impl Builder {
     }
 
     /// The fields' types of an aggregate type by variant (structs and
-    /// tuples: one), none if it cannot be split.
+    /// tuples: one), none if it cannot be split (a union: its fields share
+    /// their bytes, a variable each would not see the others' stores).
     fn agg_fields(&mut self, t: Ref<Type>) -> Option<(bool, Vec<Vec<Ref<Type>>>)> {
         let mut out: Vec<Vec<Ref<Type>>> = Vec::new();
         if t.kind == types::K_TUPLE {
@@ -838,6 +884,9 @@ impl Builder {
             return None;
         }
         let ai = self.fg.g.p.info.adt_of(t.d());
+        if ai.is_union {
+            return None;
+        }
         if ai.is_enum {
             for v in 0..ai.variants.len() {
                 let mut fs: Vec<Ref<Type>> = Vec::new();
@@ -1492,7 +1541,7 @@ impl Builder {
             return;
         }
         let lay = self.fg.g.lay_of(t);
-        if lay.tag == layout::TAG_INT {
+        if lay.tag == layout::TAG_INT || lay.tag == layout::TAG_NICHE {
             let vu = variant as usize;
             for w in lay.ptrs.iter() {
                 let mut inside = false;
@@ -1504,6 +1553,13 @@ impl Builder {
                         inside = true;
                     }
                     j += 1;
+                }
+                // (The niche's word the variant's value is written to.)
+                if lay.tag == layout::TAG_NICHE
+                    && *w >= lay.tag_off
+                    && *w < lay.tag_off + lay.tag_size
+                {
+                    inside = true;
                 }
                 if !inside {
                     let q = self.off_ptr(p, *w);
@@ -1745,16 +1801,14 @@ impl Builder {
     }
 
     /// The location a call at pos passes: the one received
-    /// (#[track_caller]), else pos's.
-    fn loc_ptr(
-        &mut self,
-        file: Option<Ref<crate::syntax::source::File>>,
-        pos: crate::syntax::source::Pos,
-    ) -> Mut<Value> {
-        if self.fg.inst.track_caller && !self.mf.closure {
+    /// (#[track_caller], in its own code rather than a callee's inlined:
+    /// docs/traceback.md), else pos's.
+    fn loc_ptr(&mut self, at: crate::syntax::source::Pos) -> Mut<Value> {
+        let mf = self.mf;
+        if self.fg.inst.track_caller && !mf.closure && mf.inl_of(at) < 0 {
             return self.value0(ssa::OP_CALLERLOC, ssa::T_PTR, 0);
         }
-        let mf = self.mf;
+        let (file, pos) = mf.file_pos(at);
         let l = self.fg.g.loc(file, pos, mf.arg_text(file, pos));
         let mut v = self.value0(ssa::OP_SYMADDR, ssa::T_PTR, 0);
         v.aux = ssa::Aux::Str(l);
@@ -1947,7 +2001,7 @@ impl Builder {
                         // the analyses take this as a write of all of it),
                         // and they held whatever was there before (docs/
                         // argslots.md).
-                        if l.tag == layout::TAG_INT {
+                        if l.tag == layout::TAG_INT || l.tag == layout::TAG_NICHE {
                             let fts = self.fg.g.field_types(aty, *variant as i64);
                             for w in l.ptrs.iter() {
                                 let mut inside = false;
@@ -1960,6 +2014,14 @@ impl Builder {
                                         inside = true;
                                     }
                                     fi += 1;
+                                }
+                                // (The niche's word the variant's value
+                                // is written to.)
+                                if l.tag == layout::TAG_NICHE
+                                    && *w >= l.tag_off
+                                    && *w < l.tag_off + l.tag_size
+                                {
+                                    inside = true;
                                 }
                                 if !inside {
                                     let q = self.off_ptr(p, *w);
@@ -2017,7 +2079,12 @@ impl Builder {
                 let n = if *len >= 0 {
                     *len
                 } else {
-                    self.op_type(x).el().len
+                    // (&[T; N], Box<[T; N]>, Rc<W<[T; N]>>: the array
+                    // the coercion makes a slice.)
+                    let ot = self.op_type(x);
+                    let pt = self.fg.place_type(place);
+                    let (from, _) = mir::unsize_pair(self.fg.g.p.info, ot, pt);
+                    from.len
                 };
                 let pc = Class {
                     kind: C_ONE,
@@ -2326,6 +2393,18 @@ impl Builder {
                         neg = true;
                     }
                 }
+                // (No tag: one variant, of no size, its discriminant.)
+                let l = self.fg.g.lay_of(from);
+                if l.tag != layout::TAG_INT {
+                    let d = if vs.len() > 0 {
+                        vs[l.untagged].discr
+                    } else {
+                        0
+                    };
+                    let r = self.cnst(dc.t0, canon(dc.t0, d));
+                    self.assign_words(place, dc, r, None);
+                    return;
+                }
                 if !x.is_place() || fc.kind != C_MEM {
                     let (w0, _) = self.operand(x, &fc);
                     let r = self.int_conv(w0, neg, ty_bytes(w0.ty), dc.t0);
@@ -2333,13 +2412,6 @@ impl Builder {
                     return;
                 }
                 let (p, _, _) = self.addr(x.place());
-                let l = self.fg.g.lay_of(from);
-                if l.tag != layout::TAG_INT {
-                    let d = if vs.len() > 0 { vs[0].discr } else { 0 };
-                    let r = self.cnst(dc.t0, canon(dc.t0, d));
-                    self.assign_words(place, dc, r, None);
-                    return;
-                }
                 let tp = self.off_ptr(p, l.tag_off);
                 let tag = self.load(int_ty(l.tag_size), tp);
                 let r = self.int_conv(tag, neg, l.tag_size, dc.t0);
@@ -2714,6 +2786,7 @@ impl Builder {
         // there: RET points at it (the callee copies its result there only
         // on returning, after every use of the arguments), no buffer, no
         // copy.
+        // (Local 0 written in place: RET is the caller's, aux_int -1.)
         let rvo = nw == 0
             && dc.kind == C_MEM
             && dest.proj.len() == 0
@@ -2722,7 +2795,13 @@ impl Builder {
         let mut v = self.f.new_value(
             ssa::OP_CALL,
             if nw > 0 { ssa::T_TUPLE } else { ssa::T_MEM },
-            if rvo { dest.local as i64 + 1 } else { 0 },
+            if !rvo {
+                0
+            } else if dest.local == 0 && self.ret_in_place {
+                -1
+            } else {
+                dest.local as i64 + 1
+            },
         );
         v.aux = ssa::Aux::Call(d);
         v.pos = pos;
@@ -2919,8 +2998,7 @@ impl Builder {
                 res = Some(self.sym_addr(dc.t0, d.sym.clone()));
             }
             "caller_location" => {
-                let (lf, lp) = self.mf.file_pos(pos);
-                let p = self.loc_ptr(lf, lp);
+                let p = self.loc_ptr(pos);
                 self.copy_to(dest, dt, dc, p);
             }
             // js-wasm32's bulk memory.
@@ -3087,32 +3165,12 @@ impl Builder {
             // its length's; a dyn value's in its vtable ([drop, size,
             // align, methods...]).
             "size_of_val" | "align_of_val" => {
-                let mut t = targ0.unwrap();
-                // (An unsized newtype: its field's.)
-                while t.kind == types::K_ADT && layout::dst_newtype(t.d().id) {
-                    let (_, ft) = self.fg.field_of(t, -1, 0);
-                    t = ft;
-                }
+                let t = targ0.unwrap();
                 let size = name == "size_of_val";
-                if t.kind == types::K_DYN {
+                if layout::is_fat(t) {
                     let (_, b) = self.operand(&args[0], &fat);
-                    let vt = self.retype(b.unwrap(), ssa::T_PTR);
-                    let p = self.off_ptr(vt, if size { 8 } else { 16 });
-                    res = Some(self.load(dc.t0, p));
-                } else if t.kind == types::K_SLICE || t.kind == types::K_STR {
-                    let el = if t.kind == types::K_STR {
-                        self.fg.g.p.info.ctx.int(types::U8)
-                    } else {
-                        t.el()
-                    };
-                    let l = self.fg.g.lay_of(el);
-                    if size {
-                        let (_, b) = self.operand(&args[0], &fat);
-                        let es = self.cnst(dc.t0, l.size);
-                        res = Some(self.value2(ssa::OP_MUL, dc.t0, 0, b.unwrap(), es));
-                    } else {
-                        res = Some(self.cnst(dc.t0, l.align));
-                    }
+                    let (sz, al) = self.unsized_size_align(t, b.unwrap());
+                    res = Some(self.retype(if size { sz } else { al }, dc.t0));
                 } else {
                     let l = self.fg.g.lay_of(t);
                     res = Some(self.cnst(dc.t0, if size { l.size } else { l.align }));
@@ -3163,6 +3221,76 @@ impl Builder {
     }
 
     /// x as type t (a pointer as an integer, or the same).
+    /// The size and alignment of the unsized value of type t a pointer
+    /// with metadata meta points to: a slice's from its length, a dyn
+    /// value's from its vtable ([drop, size, align, methods...]), a
+    /// struct's from its fields', its last (unsized) one's at run time
+    /// (where it starts: after the others, at its alignment).
+    fn unsized_size_align(&mut self, t: Ref<Type>, meta: Mut<Value>) -> (Mut<Value>, Mut<Value>) {
+        let w = ssa::T_I64;
+        match t.kind {
+            types::K_DYN => {
+                let vt = self.retype(meta, ssa::T_PTR);
+                let sp = self.off_ptr(vt, 8);
+                let sz = self.load(w, sp);
+                let ap = self.off_ptr(vt, 16);
+                let al = self.load(w, ap);
+                (sz, al)
+            }
+            types::K_SLICE | types::K_STR => {
+                let el = if t.kind == types::K_STR {
+                    self.fg.g.p.info.ctx.int(types::U8)
+                } else {
+                    t.el()
+                };
+                let l = self.fg.g.lay_of(el);
+                let m = self.retype(meta, w);
+                let es = self.cnst(w, l.size);
+                let sz = self.value2(ssa::OP_MUL, w, 0, m, es);
+                let al = self.cnst(w, l.align);
+                (sz, al)
+            }
+            types::K_ADT => {
+                let l = self.fg.g.lay_of(t);
+                let fts = self.fg.g.field_types(t, -1);
+                let n = fts.len() - 1;
+                let last = self.fg.reveal(fts[n]);
+                let (ts, ta) = self.unsized_size_align(last, meta);
+                let fo = self.cnst(w, l.fields[n]);
+                let off = self.align_up(fo, ta);
+                let sa = self.cnst(w, l.align);
+                let al = self.max_align(sa, ta);
+                let end = self.value2(ssa::OP_ADD, w, 0, off, ts);
+                let sz = self.align_up(end, al);
+                (sz, al)
+            }
+            _ => {
+                let l = self.fg.g.lay_of(t);
+                (self.cnst(w, l.size), self.cnst(w, l.align))
+            }
+        }
+    }
+
+    // x rounded up to alignment a (a power of two): (x + a - 1) & -a.
+    fn align_up(&mut self, x: Mut<Value>, a: Mut<Value>) -> Mut<Value> {
+        let w = ssa::T_I64;
+        let one = self.cnst(w, 1);
+        let am = self.value2(ssa::OP_SUB, w, 0, a, one);
+        let s = self.value2(ssa::OP_ADD, w, 0, x, am);
+        let na = self.value1(ssa::OP_NEG, w, 0, a);
+        self.value2(ssa::OP_AND, w, 0, s, na)
+    }
+
+    // The larger of alignments a and b (powers of two): ((a-1)|(b-1))+1.
+    fn max_align(&mut self, a: Mut<Value>, b: Mut<Value>) -> Mut<Value> {
+        let w = ssa::T_I64;
+        let one = self.cnst(w, 1);
+        let am = self.value2(ssa::OP_SUB, w, 0, a, one);
+        let bm = self.value2(ssa::OP_SUB, w, 0, b, one);
+        let o = self.value2(ssa::OP_OR, w, 0, am, bm);
+        self.value2(ssa::OP_ADD, w, 0, o, one)
+    }
+
     fn retype(&mut self, x: Mut<Value>, t: Ty) -> Mut<Value> {
         if x.ty == t {
             return x;

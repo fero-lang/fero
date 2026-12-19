@@ -161,8 +161,14 @@ pub fn instance(
     let f = crate::mir::inline::instantiate(p.info, tmpl, m, st, made);
     p.instances.insert(key, f);
     p.inst_depth.insert(f.id, depth);
+    let mut of = args.clone();
+    if let Some(s) = st {
+        of.push(s);
+    }
     for i in n..made.len() {
         p.inst_depth.insert(made[i].id, depth);
+        let mut c = made[i];
+        c.inst_of = of.clone();
     }
     Some(f)
 }
@@ -269,6 +275,9 @@ struct PendingInst {
     m: ParamMap,
     st: Option<Ref<Type>>,
     depth: usize,
+    // The instance's type arguments, then Self (Func::inst_of of its
+    // closures).
+    of: Vec<Ref<Type>>,
 }
 
 struct Mono {
@@ -377,6 +386,11 @@ impl Mono {
                     _ => None,
                 };
                 if let Some((t, to)) = make_dyn {
+                    // (An impl Trait value behind a dyn: its hidden type's
+                    // vtable, whose methods (a closure's Fn::call shim, an
+                    // iterator adapter's next) must be monomorphized here;
+                    // the code generator's, built after, would not be.)
+                    let t = self.p.info.m().reveal_all(t);
                     if concrete(t) {
                         self.vtable(t, pointee(to), depth);
                     }
@@ -394,7 +408,7 @@ impl Mono {
                 }
             }
         }
-        self.own_reify(f);
+        self.own_reify(f, depth);
         self.own_fn_trait_calls(f, depth);
         self.dyn_receivers(f);
         self.known_closures(f, depth);
@@ -676,8 +690,10 @@ impl Mono {
         while bi < f.blocks.len() {
             let b = f.blocks[bi];
             bi += 1;
-            let (fn_op, pos) = match &b.term {
-                Term::Call { fn_op, pos, .. } => (fn_op, *pos),
+            let (fn_op, pos, cargs) = match &b.term {
+                Term::Call {
+                    fn_op, pos, args, ..
+                } => (fn_op, *pos, args),
                 _ => continue,
             };
             if fn_op.is_place() || fn_op.constant().kind != C_FN {
@@ -751,8 +767,21 @@ impl Mono {
                     } else {
                         "cannot be shared between threads safely"
                     };
+                    // (At the argument holding it, as Rust's.)
+                    let mut arg_at = at;
+                    for (k, a) in cargs.iter().enumerate() {
+                        let has = self
+                            .op_type(f, a)
+                            .is_some_and(|t| holds_type(info.reveal_all(t), st));
+                        if has {
+                            if let Some(p) = crate::mir::expr::call_arg_pos(file, at, k) {
+                                arg_at = p;
+                            }
+                            break;
+                        }
+                    }
                     if let Some(mut col) = info.c {
-                        col.errorf(file, at, format!("{} {}{}", subject, what, why));
+                        col.errorf(file, arg_at, format!("{} {}{}", subject, what, why));
                     }
                 }
                 gg = gen.parent;
@@ -977,11 +1006,38 @@ impl Mono {
             && name != "forget"
             && name != "uninit"
             && name != "type_name"
+            && name != "transmute"
+            && name != "is_fused_iterator"
+            && name != "is_trusted_random_access"
         {
             return false;
         }
         let pos = f.term_pos_of(bi);
         let mut stmts: Vec<Stmt> = Vec::new();
+        // Whether T implements FusedIterator or std's TrustedRandomAccess: a
+        // constant, what std uses where Rust's specializes on them (Fuse
+        // keeps a fused iterator, Zip's Debug).
+        if name == "is_fused_iterator" || name == "is_trusted_random_access" {
+            let r = fn_op.constant().fn_ref.unwrap();
+            if r.args.len() != 1 {
+                return false;
+            }
+            let lang = if name == "is_fused_iterator" {
+                "FusedIterator"
+            } else {
+                "TrustedRandomAccess"
+            };
+            let mut info = self.p.info.m();
+            let yes = match info.lang_def(lang) {
+                Some(td) => info.implements(r.args[0], td),
+                None => false,
+            };
+            let bool_ = self.p.info.ctx.bool_;
+            stmts.push(Stmt::Assign {
+                place: dest.clone(),
+                rv: Rvalue::Use(int_const(C_BOOL, if yes { 1 } else { 0 }, bool_)),
+            });
+        }
         // std::any::type_name::<T>(): T's name, a string constant.
         if name == "type_name" {
             let r = fn_op.constant().fn_ref.unwrap();
@@ -997,7 +1053,71 @@ impl Mono {
                 rv: Rvalue::Use(const_op(c.as_ref())),
             });
         }
-        if name != "forget" && name != "uninit" && name != "type_name" {
+        // std::mem::transmute::<Src, Dst>(x): x's bytes read as a Dst
+        // (*(&x as *const Src as *const Dst)); an error if the two sizes
+        // differ (Rust's E0512, at the call).
+        if name == "transmute" {
+            let r = fn_op.constant().fn_ref.unwrap();
+            if r.args.len() != 2 {
+                return false;
+            }
+            let (src, dst) = (r.args[0], r.args[1]);
+            let (ss, ds) = (self.lay.of(src).size, self.lay.of(dst).size);
+            if ss != ds {
+                if let Some(mut col) = self.p.info.c {
+                    let (file, at) = f.file_pos(pos);
+                    col.errorf(
+                        file.or(f.file),
+                        at,
+                        format!(
+                            "cannot transmute between types of different sizes, or dependently-sized types: source type {} ({} bits), target type {} ({} bits)",
+                            src,
+                            ss * 8,
+                            dst,
+                            ds * 8
+                        ),
+                    );
+                }
+            }
+            let mut ctx = self.p.info.ctx;
+            let x = f.add_local(src, "", b.depth);
+            stmts.push(Stmt::Assign {
+                place: local_place(x),
+                rv: Rvalue::Use(args[0].clone()),
+            });
+            let rt = ctx.reference(false, src);
+            let pr = f.add_local(rt, "", b.depth);
+            stmts.push(Stmt::Assign {
+                place: local_place(pr),
+                rv: Rvalue::Ref {
+                    is_mut: false,
+                    place: local_place(x),
+                    kind: BK_PLAIN,
+                },
+            });
+            let pt = ctx.ptr(false, dst);
+            let pq = f.add_local(pt, "", b.depth);
+            stmts.push(Stmt::Assign {
+                place: local_place(pq),
+                rv: Rvalue::Cast {
+                    kind: CAST_PTR,
+                    x: copy(local_place(pr)),
+                    from: rt,
+                    to: pt,
+                },
+            });
+            stmts.push(Stmt::Assign {
+                place: dest.clone(),
+                rv: Rvalue::Use(copy(local_place(pq).deref())),
+            });
+        }
+        if name != "forget"
+            && name != "uninit"
+            && name != "type_name"
+            && name != "transmute"
+            && name != "is_fused_iterator"
+            && name != "is_trusted_random_access"
+        {
             // The pointer as a place (a constant one in a local).
             let p = if args[0].is_place() {
                 args[0].place().clone()
@@ -1045,8 +1165,11 @@ impl Mono {
     }
 
     // A closure converted to a fn pointer (it captures nothing) becomes its
-    // reify thunk's address.
-    fn own_reify(&mut self, f: Mut<Func>) {
+    // reify thunk's address: one made in place (a literal where a fn is
+    // expected) or a value of the closure's type moved into a place of the
+    // fn type (the coercion of a variable, a field, a call's result:
+    // crate::mir::expr's coerce).
+    fn own_reify(&mut self, f: Mut<Func>, depth: usize) {
         for bi in 0..f.blocks.len() {
             let mut b = f.blocks[bi];
             for si in 0..b.stmts.len() {
@@ -1057,17 +1180,43 @@ impl Mono {
                             Rvalue::Aggregate {
                                 closure: Some(cf), ..
                             },
-                    } => Some((place.clone(), *cf)),
+                    } => Some((place.clone(), Some(*cf), None)),
+                    // (Cheaply first: a whole local's type at hand.)
+                    Stmt::Assign {
+                        place,
+                        rv: Rvalue::Use(o),
+                    } if o.is_place()
+                        && (place.proj.len() > 0
+                            || f.locals[place.local].ty.kind == crate::types::K_FN) =>
+                    {
+                        Some((place.clone(), None, Some(o.place().clone())))
+                    }
                     _ => None,
                 };
-                if let Some((place, cf)) = hit {
+                if let Some((place, made, from)) = hit {
                     let dt = self.place_type(f, &place);
-                    if dt.is_some_and(|t| t.kind == crate::types::K_FN) {
+                    if !dt.is_some_and(|t| t.kind == crate::types::K_FN) {
+                        continue;
+                    }
+                    let cf = match (made, from) {
+                        (Some(c), _) => Some(c),
+                        (None, Some(fp)) => match self.place_type(f, &fp) {
+                            Some(t) if t.kind == crate::types::K_CLOSURE && !t.is_self => {
+                                self.closure_of(t, depth)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(cf) = cf {
                         let th = self.p.reify_thunk(cf);
-                        match self.reified.get_mut(&f.id) {
-                            Some(v) => v.push(cf),
-                            None => {
-                                self.reified.insert(f.id, vec![cf]);
+                        // (A literal made no more: closure_in's.)
+                        if made.is_some() {
+                            match self.reified.get_mut(&f.id) {
+                                Some(v) => v.push(cf),
+                                None => {
+                                    self.reified.insert(f.id, vec![cf]);
+                                }
                             }
                         }
                         let mut c = cnst(C_FN, dt);
@@ -1383,12 +1532,17 @@ impl Mono {
         let mut nf = new_func(tmpl.name.clone(), tmpl.def, tmpl.owner, tmpl.file);
         nf.closure = tmpl.closure;
         self.p.instances.insert(key, nf);
+        let mut of = args.clone();
+        if let Some(s) = st {
+            of.push(s);
+        }
         self.pending.push(PendingInst {
             tmpl,
             nf,
             m,
             st,
             depth,
+            of,
         });
         Some(nf)
     }
@@ -1437,6 +1591,8 @@ impl Mono {
             self.out.push(nf);
             self.work.push((nf, depth, true));
             for cf in made_all[i].iter() {
+                let mut c = *cf;
+                c.inst_of = pending[i].of.clone();
                 self.p.inst_depth.insert(cf.id, depth);
                 self.out.push(*cf);
                 self.work.push((*cf, depth, true));
@@ -1808,6 +1964,19 @@ fn has_closure(t: Ref<Type>) -> bool {
         }
     }
     t.args.iter().any(|a| has_closure(*a)) || t.elems.iter().any(|a| has_closure(*a))
+}
+
+// Whether t is u or has it in it.
+fn holds_type(t: Ref<Type>, u: Ref<Type>) -> bool {
+    if t.id == u.id {
+        return true;
+    }
+    if let Some(e) = t.elem {
+        if holds_type(e, u) {
+            return true;
+        }
+    }
+    t.args.iter().any(|a| holds_type(*a, u)) || t.elems.iter().any(|a| holds_type(*a, u))
 }
 
 // Whether t has the own type of a closure or async block made in host.

@@ -1044,6 +1044,10 @@ impl Interp {
         let f = fr.f;
         let mut bi = 0usize;
         loop {
+            if let Some(exit) = self.fill_loop(fr, bi)? {
+                bi = exit;
+                continue;
+            }
             let b = f.blocks[bi];
             for si in 0..b.stmts.len() {
                 self.step()?;
@@ -1102,6 +1106,144 @@ impl Interp {
         let ra = self.local_addr(fr, 0);
         let n = self.size(fr.types[0]);
         self.read(&ra, n)
+    }
+
+    // [v; N]'s loop (crate::mir::repeat) run at once, in one step: a
+    // static of a large array (`[0; 1 << 20]`) is data, not left to code
+    // as running too long. Block bi is the loop's body if it is
+    //     place[i] = v; i = i + 1; goto head
+    //   head: c = i < n; switch c (0: exit, else bi)
+    // with v not read through i or the place written: what is left of the
+    // array is filled, i set to n, c to false; the exit block (None: bi is
+    // no such body).
+    fn fill_loop(&mut self, fr: &Frame, bi: usize) -> Result<Option<usize>, String> {
+        let f = fr.f;
+        let b = f.blocks[bi];
+        if b.stmts.len() != 2 {
+            return Ok(None);
+        }
+        let head = match &b.term {
+            Term::Goto(h) => *h,
+            _ => return Ok(None),
+        };
+        let hb = f.blocks[head];
+        if hb.stmts.len() != 1 {
+            return Ok(None);
+        }
+        let (pl, v) = match &b.stmts[0] {
+            Stmt::Assign {
+                place,
+                rv: Rvalue::Use(v),
+            } => (place, v),
+            _ => return Ok(None),
+        };
+        let np = pl.proj.len();
+        if np == 0 || pl.proj[np - 1].kind != mir::P_INDEX {
+            return Ok(None);
+        }
+        let il = pl.proj[np - 1].index;
+        if pl.local == il {
+            return Ok(None);
+        }
+        for k in 0..np - 1 {
+            if pl.proj[k].kind == mir::P_INDEX && pl.proj[k].index == il {
+                return Ok(None);
+            }
+        }
+        if v.is_place() {
+            let vp = v.place();
+            if vp.local == il || vp.local == pl.local {
+                return Ok(None);
+            }
+            for pr in vp.proj.iter() {
+                if pr.kind == mir::P_DEREF || pr.kind == mir::P_INDEX {
+                    return Ok(None);
+                }
+            }
+        }
+        let is_local = |o: &Operand, l: usize| -> bool {
+            match o {
+                Operand::Copy(p) => p.local == l && p.proj.len() == 0,
+                _ => false,
+            }
+        };
+        match &b.stmts[1] {
+            Stmt::Assign {
+                place,
+                rv: Rvalue::Bin { op, x, y, .. },
+            } => {
+                if place.local != il || place.proj.len() > 0 || *op != mir::ADD || !is_local(x, il)
+                {
+                    return Ok(None);
+                }
+                match y {
+                    Operand::Const(c) if c.kind == mir::C_INT && c.int == 1 => {}
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        }
+        let (cl, nl) = match &hb.stmts[0] {
+            Stmt::Assign {
+                place,
+                rv: Rvalue::Bin { op, x, y, .. },
+            } => {
+                if place.proj.len() > 0 || *op != mir::LT || !is_local(x, il) || !y.is_place() {
+                    return Ok(None);
+                }
+                let yp = y.place();
+                if yp.proj.len() > 0 || yp.local == il || yp.local == place.local {
+                    return Ok(None);
+                }
+                (place.local, yp.local)
+            }
+            _ => return Ok(None),
+        };
+        let exit = match &hb.term {
+            Term::Switch {
+                x,
+                vals,
+                targets,
+                els,
+                ..
+            } => {
+                if !is_local(x, cl) || vals.len() != 1 || vals[0] != 0 || *els != bi {
+                    return Ok(None);
+                }
+                targets[0]
+            }
+            _ => return Ok(None),
+        };
+        let ia = self.local_addr(fr, il);
+        let i = bits(&self.read(&ia, 8)?, 0, 8)? as i64;
+        let na = self.local_addr(fr, nl);
+        let n = bits(&self.read(&na, 8)?, 0, 8)? as i64;
+        if i >= n {
+            return Ok(None);
+        }
+        self.step()?;
+        {
+            let (val, _) = self.operand(fr, v)?;
+            let (a0, et) = self.place(fr, pl)?;
+            let es = self.size(et);
+            // (The last element's place: its index checked.)
+            self.write(&ia, &int_val((n - 1) as u64, 8))?;
+            let _ = self.place(fr, pl)?;
+            let mut k = 0;
+            while k < n - i {
+                let a = Addr {
+                    alloc: a0.alloc,
+                    off: a0.off + k * es,
+                    meta: None,
+                };
+                self.write(&a, &val)?;
+                k += 1;
+            }
+        }
+        self.write(&ia, &int_val(n as u64, 8))?;
+        let ca = self.local_addr(fr, cl);
+        self.write(&ca, &int_val(0, 1))?;
+        Ok(Some(exit))
     }
 
     fn step(&mut self) -> Result<(), String> {
@@ -1627,8 +1769,14 @@ impl Interp {
                 l.tag_off,
                 &int_val(d as u64 & mask(l.tag_size), l.tag_size),
             );
-        } else if l.tag == layout::TAG_NICHE && variant == l.niche_variant {
-            put(v, 0, &zero_val(8));
+        } else if l.tag == layout::TAG_NICHE && variant != l.untagged && l.niche_count > 0 {
+            // (The untagged variant is its fields' values.)
+            let x = l.niche_value.wrapping_add((variant - l.niche_first) as u64);
+            if l.tag_size > 8 || x == 0 {
+                put(v, l.tag_off, &zero_val(l.tag_size));
+            } else {
+                put(v, l.tag_off, &int_val(x & mask(l.tag_size), l.tag_size));
+            }
         }
         Ok(())
     }
@@ -1636,9 +1784,24 @@ impl Interp {
     fn variant_of(&mut self, v: &Val, t: Ref<Type>) -> Result<usize, String> {
         let l = self.p.lay.of(t);
         if l.tag == layout::TAG_NICHE {
-            return Ok(match ptr_at(v, 0)? {
-                Some(_) => 1 - l.niche_variant,
-                None => l.niche_variant,
+            if l.niche_count == 0 {
+                return Ok(l.untagged);
+            }
+            // (An address where the niche is: never null, the untagged
+            // variant.)
+            if v.ptrs.iter().any(|(o, _)| *o == l.tag_off) {
+                return Ok(l.untagged);
+            }
+            let x = if l.tag_size > 8 {
+                bits(v, l.tag_off, 8)? | bits(v, l.tag_off + 8, l.tag_size - 8)?
+            } else {
+                bits(v, l.tag_off, l.tag_size)?
+            };
+            let rel = x.wrapping_sub(l.niche_value) & mask(l.tag_size);
+            return Ok(if rel < l.niche_count as u64 {
+                l.niche_first + rel as usize
+            } else {
+                l.untagged
             });
         }
         if l.tag != layout::TAG_INT {

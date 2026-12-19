@@ -126,7 +126,7 @@ impl FnGen {
                     m.mov_imm(r, v.aux_int);
                 }
             }
-            crate::ssa::OP_LOCALADDR => m.addr_of(r, FP, self.loff[v.aux_int as usize]),
+            crate::ssa::OP_LOCALADDR => self.local_addr(r, v.aux_int as usize),
             crate::ssa::OP_RESADDR => m.addr_of(r, FP, self.res_off),
             crate::ssa::OP_CONSTPARAM => {
                 if let crate::ssa::Aux::Cnst(c) = &v.aux {
@@ -144,6 +144,15 @@ impl FnGen {
                         let k = self.g.p.static_key(self.inst, c);
                         let s = self.g.statics[&k].clone();
                         m.adr_sym(r, &s);
+                        // An extern static: s is the word holding its
+                        // address (objdata's gen_data).
+                        if c.fn_ref.is_none() {
+                            if let Some(d) = c.static_def {
+                                if d.kind == crate::resolve::DEF_EXTERN_STATIC {
+                                    m.load(8, r, r, 0);
+                                }
+                            }
+                        }
                     }
                     mir::C_STR | mir::C_BYTES => {
                         let s = self.g.str_bytes(&c.bytes);
@@ -181,7 +190,8 @@ impl FnGen {
         scratch: Reg,
     ) -> (Reg, i64) {
         if self.ssa_alloc.reg[a.id as usize] < 0 && self.ssa_alloc.slot[a.id as usize] < 0 {
-            if a.op == crate::ssa::OP_LOCALADDR {
+            // (An over-aligned local's address is computed: local_addr.)
+            if a.op == crate::ssa::OP_LOCALADDR && self.lalign[a.aux_int as usize] == 0 {
                 return (FP, self.loff[a.aux_int as usize] + off);
             }
             if a.op == crate::ssa::OP_RESADDR {
@@ -949,7 +959,7 @@ impl FnGen {
                 m.bind(lbl);
                 self.stubs.insert(key, lbl);
             }
-            if self.keeps_loc() {
+            if self.caller_loc_at(v.pos) {
                 self.store_caller_loc(16);
             } else {
                 match self.f.file_pos(v.pos) {
@@ -1025,7 +1035,7 @@ impl FnGen {
                         if self.g.dwarf && pos > 0 {
                             self.note_line(pos);
                         }
-                        if self.keeps_loc() {
+                        if self.caller_loc_at(pos) {
                             self.store_caller_loc(16);
                         } else {
                             match self.f.file_pos(pos) {
@@ -1045,10 +1055,15 @@ impl FnGen {
         // (msg, file, unw) and (file, unw) so repeated checks only store
         // line/col and jump, preserving exact messages, locations, and
         // unwind landing pads.
+        // (A #[track_caller] function's: those reporting the received
+        // location; ones from inlined code keep their own, one stub each.)
         if self.keeps_loc() {
             let mut panic_by_unw: HashMap<i64, usize> = HashMap::new();
             for st in self.stub_list.iter() {
-                if let Stub::Panic { unw, .. } = st {
+                if let Stub::Panic { unw, pos, .. } = st {
+                    if !self.caller_loc_at(*pos) {
+                        continue;
+                    }
                     let c = panic_by_unw.get(unw).map_or(0, |n| *n);
                     panic_by_unw.insert(*unw, c + 1);
                 }
@@ -1065,7 +1080,7 @@ impl FnGen {
                         unw,
                     } => {
                         let (label, ms, pos, unw) = (*label, msg.clone(), *pos, *unw);
-                        if panic_by_unw[&unw] < 2 {
+                        if !self.caller_loc_at(pos) || panic_by_unw[&unw] < 2 {
                             m.bind(label);
                             m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
                             self.call_panic(ms.as_str(), pos);
@@ -1088,11 +1103,18 @@ impl FnGen {
                             m.jump(tail);
                         }
                     }
-                    Stub::Bounds { label, unw, .. } => {
-                        let (label, unw) = (*label, *unw);
+                    Stub::Bounds { label, pos, unw } => {
+                        let (label, pos, unw) = (*label, *pos, *unw);
                         m.bind(label);
                         m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
-                        self.store_caller_loc(16);
+                        if self.caller_loc_at(pos) {
+                            self.store_caller_loc(16);
+                        } else {
+                            match self.f.file_pos(pos) {
+                                (Some(file), p) => self.store_file_pos(16, file, p),
+                                (None, _) => self.store_file_line(16, "<unknown>", 0, 0),
+                            }
+                        }
                         self.call_runtime("panic_bounds");
                         m.trap();
                     }
@@ -1298,11 +1320,16 @@ impl FnGen {
         // Suffix-sharing trie for landing pads: every pad ends with the same
         // resume tail (node 0), and pads sharing a drop suffix jump to the
         // already-emitted suffix node instead of duplicating every drop call.
+        // The location the pads pass (drop glue is #[track_caller], so a
+        // #[track_caller] Drop::drop reads it with Location::caller()): one
+        // for every pad of the program, not one each (as Rust's, whose drop
+        // glue has no caller's).
+        let pad_loc = self.g.loc_at("<unwind>", 0, 0);
         let resume_lbl = m.new_label();
         m.bind(resume_lbl);
         let resume_ep = m.entry_point() as i64;
         m.set_tag(-1);
-        m.mov_imm(LOC, 0);
+        m.adr_sym(LOC, &pad_loc);
         m.mov_imm(RET, 0);
         m.mov_imm(CTX, 0);
         m.call(&resume);
@@ -1376,14 +1403,26 @@ impl FnGen {
                             m.load(1, V1, FP, self.loff[flag_local as usize]);
                             m.branch_zero(V1, skip);
                         }
+                        // (An over-aligned local: from its address,
+                        // local_addr.)
+                        let pl = d.place.local;
+                        let over = self.lalign[pl] > 0;
                         if has_deref {
-                            m.load(8, V1, FP, poff);
+                            if over {
+                                self.local_addr(V1, pl);
+                                m.load(8, V1, V1, poff - self.loff[pl]);
+                            } else {
+                                m.load(8, V1, FP, poff);
+                            }
                             m.add_imm(V1, off);
+                        } else if over {
+                            self.local_addr(V1, pl);
+                            m.add_imm(V1, off - self.loff[pl]);
                         } else {
                             m.addr_of(V1, FP, off);
                         }
                         m.store(8, V1, SP, 0);
-                        m.mov_imm(LOC, 0);
+                        m.adr_sym(LOC, &pad_loc);
                         m.mov_imm(RET, 0);
                         m.mov_imm(CTX, 0);
                         m.call(&glue_syms[sym_ix as usize]);

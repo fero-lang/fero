@@ -413,8 +413,130 @@ impl Collector {
         n == "Box" && st.args[0].kind == K_PARAM && st.args[0].is_self
     }
 
-    /// Verifies a dyn type: every associated type must be given.
+    /// Why trait t cannot be a dyn type's, as Rust's dyn compatibility
+    /// (E0038); None when it can. (Its supertraits are checked as theirs.)
+    pub fn dyn_incompatible(&mut self, t: Mut<Def>) -> Option<String> {
+        let ti = self.trait_info(t)?;
+        let sized = self.lang_name_def("Sized");
+        let is_sized = |tr: Ref<TraitRef>| match (tr.tdef, sized) {
+            (Some(a), Some(b)) => a.id == b.id,
+            _ => false,
+        };
+        let self_is = |tr: Ref<TraitRef>| match tr.self_ty {
+            Some(st) => st.kind == K_PARAM && st.is_self,
+            None => false,
+        };
+        for sp in ti.supers.iter() {
+            if is_sized(*sp) {
+                return Some("it requires `Self: Sized`".to_string());
+            }
+            let uses_self = sp.args.iter().any(|a| !only_self_assoc(*a))
+                || sp.bindings.iter().any(|bd| !only_self_assoc(bd.ty));
+            if uses_self {
+                return Some(
+                    format!("it uses `Self` as a type parameter of supertrait {}", sp.trait_def().name),
+                );
+            }
+        }
+        for p in ti.generics.preds.iter() {
+            if self_is(p.trait_ref) && is_sized(p.trait_ref) {
+                return Some("it requires `Self: Sized`".to_string());
+            }
+        }
+        let items = ti.order.clone();
+        for it in items.iter() {
+            if it.kind == resolve::DEF_ASSOC_CONST {
+                return Some(format!("it contains the associated const `{}`", it.name));
+            }
+            if it.kind != resolve::DEF_ASSOC_FN {
+                continue;
+            }
+            let fs = self.fn_sig(*it);
+            // (A method only for sized Self is left out of the vtable.)
+            if fs
+                .generics
+                .preds
+                .iter()
+                .any(|p| self_is(p.trait_ref) && is_sized(p.trait_ref))
+            {
+                continue;
+            }
+            let why = match fs.self_ty {
+                None => Some("has no `self` parameter"),
+                Some(st) if !(st.kind == K_PARAM && st.is_self) && !self.dispatchable(st) => {
+                    Some("has a receiver type that cannot be dispatched through a dyn type")
+                }
+                _ => {
+                    if fs.generics.params.len() > 0 {
+                        Some("has generic type parameters")
+                    } else if fs.opaques.len() > 0 {
+                        Some("returns `impl Trait` (or is an `async fn`)")
+                    } else if fs
+                        .params
+                        .iter()
+                        .any(|p| mentions_self(*p) && !only_self_assoc(*p))
+                    {
+                        Some("references the `Self` type in its parameters")
+                    } else if mentions_self(fs.ret) && !only_self_assoc(fs.ret) {
+                        Some("references the `Self` type in its return type")
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(w) = why {
+                return Some(
+                    format!("method `{}` {} (add `where Self: Sized` to leave it out of dyn {})", it.name, w, t.name),
+                );
+            }
+        }
+        None
+    }
+
+    // Whether a receiver of type st can be dispatched through a dyn type,
+    // as Rust's DispatchFromDyn: &Self, &mut Self, a smart pointer of Self
+    // (Box, Rc, Arc) or Pin of one; not &Arc<Self>.
+    fn dispatchable(&mut self, st: Ref<Type>) -> bool {
+        let is_self = |t: Ref<Type>| t.kind == K_PARAM && t.is_self;
+        if st.kind == K_REF {
+            return is_self(st.el());
+        }
+        if st.kind != K_ADT || st.args.len() == 0 {
+            return false;
+        }
+        if self.lang_name(st.d()) == "Pin" {
+            return self.dispatchable(st.args[0]);
+        }
+        is_self(st.args[0])
+    }
+
+    /// Verifies a dyn type: its traits must be dyn compatible, and every
+    /// associated type must be given.
     pub fn check_dyn(&mut self, file: Option<Ref<File>>, pos: Pos, bounds: &Vec<Ref<TraitRef>>) {
+        for b in bounds.iter() {
+            let s = self.ctx().self_param(b.trait_def());
+            let tr = alloc(TraitRef {
+                tdef: Some(b.trait_def()),
+                self_ty: Some(s),
+                args: b.args.clone(),
+                bindings: Vec::new(),
+            });
+            for t in self.supertraits(tr).iter() {
+                if let Some(why) = self.dyn_incompatible(t.trait_def()) {
+                    let bn = b.trait_def().name.clone();
+                    if t.trait_def().id == b.trait_def().id {
+                        self.errorf(
+                            file,
+                            pos,
+                            format!("the trait {} is not dyn compatible: {}", bn, why),
+                        );
+                    } else {
+                        self.errorf(file, pos, format!("the trait {} is not dyn compatible: its supertrait {}: {}", bn, t.trait_def().name, why));
+                    }
+                    return;
+                }
+            }
+        }
         for b in bounds.iter() {
             let mut given: HashMap<String, bool> = HashMap::new();
             for bd in b.bindings.iter() {
@@ -427,7 +549,15 @@ impl Collector {
                 args: b.args.clone(),
                 bindings: Vec::new(),
             });
-            for t in self.supertraits(tr).iter() {
+            let supers = self.supertraits(tr);
+            // (What a supertrait bound gives, trait T: Future<Output = u8>,
+            // need not be given again: as Rust's.)
+            for t in supers.iter() {
+                for bd in t.bindings.iter() {
+                    given.insert(bd.name.clone(), true);
+                }
+            }
+            for t in supers.iter() {
                 for ch in self.children_of(t.trait_def()).iter() {
                     if ch.kind == resolve::DEF_ASSOC_TYPE {
                         let ai = self.assoc_type(*ch);
@@ -470,6 +600,18 @@ fn only_self_assoc(t: Ref<Type>) -> bool {
         K_REF | K_PTR | K_SLICE | K_ARRAY => only_self_assoc(t.el()),
         K_TUPLE => t.elems.iter().all(|e| only_self_assoc(*e)),
         K_ADT => t.args.iter().all(|e| only_self_assoc(*e)),
+        // (&mut dyn FnMut(Self::Item) -> bool, fn(Self::Item): rustc's too.)
+        K_FN => {
+            t.elems.iter().all(|e| only_self_assoc(*e)) && t.ret.is_none_or(|r| only_self_assoc(r))
+        }
+        K_DYN => {
+            t.bounds.iter().all(|b| {
+                b.args.iter().all(|e| only_self_assoc(*e))
+                    && b.bindings.iter().all(|bd| {
+                        bd.args.iter().all(|e| only_self_assoc(*e)) && only_self_assoc(bd.ty)
+                    })
+            }) && t.args.iter().all(|e| only_self_assoc(*e))
+        }
         _ => !mentions_self(t),
     }
 }

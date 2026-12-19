@@ -104,13 +104,13 @@ pub fn is_unsized(t: Ref<Type>) -> bool {
     t.kind == types::K_SLICE || t.kind == types::K_STR || t.kind == types::K_DYN
 }
 
+// (A parenthesized place is one; of unary operators only a dereference
+// makes one: &(1 + 2) and &-x borrow temporaries, extended or promoted.)
 fn is_place_expr(x: Ref<Expr>) -> bool {
     match &x.kind {
-        ExprKind::Path(_)
-        | ExprKind::Field { .. }
-        | ExprKind::Index { .. }
-        | ExprKind::Paren { .. }
-        | ExprKind::Unary { .. } => true,
+        ExprKind::Paren { x: inner, .. } => is_place_expr(*inner),
+        ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => true,
+        ExprKind::Unary { op, .. } => *op == token::STAR,
         _ => false,
     }
 }
@@ -122,7 +122,10 @@ impl Builder {
     // Whether x is a place expression: a path only if it names a local, a
     // static or a constant (which lives in its static); a unit struct or
     // variant is a value (&M borrows a temporary, extended or promoted).
-    fn names_place(&self, x: Ref<Expr>) -> bool {
+    fn names_place(&self, mut x: Ref<Expr>) -> bool {
+        while let ExprKind::Paren { x: inner, .. } = &x.kind {
+            x = *inner;
+        }
         if let ExprKind::Path(p) = &x.kind {
             if let Some(r) = self.info.res.get_path(p.id) {
                 if r.kind == resolve::RES_LOCAL {
@@ -155,10 +158,18 @@ impl Builder {
             Some(a) => *a,
             None => return op,
         };
+        let t = self.type_of(x);
+        if a.reify && t.kind == types::K_CLOSURE {
+            // A closure (one that captures nothing) as a fn pointer: the
+            // value moved into a place of the fn type, which
+            // crate::mir::mono's own_reify makes its reify thunk's address.
+            let out = self.temp(t.el());
+            self.assign(out.clone(), Rvalue::Use(op));
+            return copy(out);
+        }
         if a.autoref == 0 && !a.unsize && a.to_dyn.is_none() {
             return op;
         }
-        let t = self.type_of(x);
         // A &mut a variable holds is reborrowed, as Rust's coercions do:
         // the variable stays usable.
         let mut op = op;
@@ -220,18 +231,68 @@ impl Builder {
                 );
                 return copy(out);
             }
+            if t.kind == types::K_ADT && t.args.len() == 1 && t.args[0].kind == types::K_ARRAY {
+                let arr = t.args[0];
+                let s = self.ctx().slice(arr.el());
+                let to = self.ctx().adt(t.d(), vec![s]);
+                let out = self.temp(to);
+                self.assign(
+                    out.clone(),
+                    Rvalue::Unsize {
+                        x: op,
+                        len: if arr.ret.is_some() { -1 } else { arr.len },
+                        to,
+                    },
+                );
+                return copy(out);
+            }
             return op;
         }
         if let Some(td) = a.to_dyn {
             let out = self.temp(td);
+            // (The innermost types the coercion changes: Rc<[T; 3]> as
+            // Rc<[T]> a length, Rc<S> as Rc<dyn Trait> S's vtable.)
+            let (from, inner) = super::unsize_pair(self.info, t, td);
+            if inner.kind == types::K_SLICE {
+                let len = if from.kind == types::K_ARRAY && from.ret.is_none() {
+                    from.len
+                } else {
+                    -1
+                };
+                self.assign(out.clone(), Rvalue::Unsize { x: op, len, to: td });
+                return copy(out);
+            }
+            let to_ptr = if inner.kind == types::K_DYN && pointee(td).kind != types::K_DYN {
+                self.ctx().reference(false, inner)
+            } else {
+                td
+            };
+            let concrete = if inner.kind == types::K_DYN && pointee(td).kind != types::K_DYN {
+                from
+            } else {
+                pointee(t)
+            };
+            // (At the coerced expression: where a T: 'o it needs fails.)
+            let saved = self.pos;
+            // (A block's coercion is its tail's.)
+            let mut at = x;
+            loop {
+                match &at.r().kind {
+                    ExprKind::Block(b) if b.tail.is_some() => at = b.tail.unwrap(),
+                    ExprKind::Paren { x: inner, .. } => at = *inner,
+                    _ => break,
+                }
+            }
+            self.pos = at.pos();
             self.assign(
                 out.clone(),
                 Rvalue::MakeDyn {
                     x: op,
-                    concrete: pointee(t),
-                    to: td,
+                    concrete,
+                    to: to_ptr,
                 },
             );
+            self.pos = saved;
             return copy(out);
         }
         op
@@ -425,7 +486,7 @@ impl Builder {
     // An associated integer constant's value, if known now: one with no
     // type parameters, read through a concrete type when it is a trait's
     // (its impl's, or the trait's default).
-    fn known_assoc_int(
+    pub(crate) fn known_assoc_int(
         &mut self,
         d: Mut<Def>,
         args: &Vec<Ref<Type>>,
@@ -457,7 +518,7 @@ impl Builder {
         self.known_int_const(item, t)
     }
 
-    fn known_int_const(&mut self, d: Mut<Def>, t: Ref<Type>) -> Option<i64> {
+    pub(crate) fn known_int_const(&mut self, d: Mut<Def>, t: Ref<Type>) -> Option<i64> {
         if t.kind != types::K_INT || t.int == types::I128 || t.int == types::U128 {
             return None;
         }
@@ -621,7 +682,7 @@ impl Builder {
             }
             LitKind::Bool => int_const(C_BOOL, if value == "true" { 1 } else { 0 }, t),
             LitKind::Char => int_const(C_CHAR, char_lit(value), t),
-            LitKind::Byte => int_const(C_INT, char_lit(&value[1..]), t),
+            LitKind::Byte => int_const(C_INT, byte_lit(value), t),
             LitKind::Str => {
                 let mut c = cnst(C_STR, Some(t));
                 c.bytes = unquote(value);
@@ -732,13 +793,45 @@ impl Builder {
     /// moves out (moves, pat_moves): the value is moved out of the box
     /// first, Box::into_inner, as Rust's builtin Box deref allows; the rest
     /// of it is dropped with the temporary.)
-    pub fn scrutinee_place(&mut self, x: Ref<Expr>, moves: bool) -> Place {
+    /// is_mut: the pattern has a ref mut binding (pat_ref_mut): the place
+    /// is reached through DerefMut / IndexMut.
+    pub fn scrutinee_place(&mut self, x: Ref<Expr>, moves: bool, is_mut: bool) -> Place {
         if moves && self.box_move(x) {
             let tmp = self.temp(self.type_of(x));
             self.box_move_into(x, tmp.clone());
+            // What the pattern leaves of *b is dropped when b would have
+            // been (Rust's: b keeps it), not at the end of the statement.
+            if let ExprKind::Unary { x: inner, .. } = &x.r().kind {
+                if let ExprKind::Path(p) = &inner.r().kind {
+                    if let Some(r) = self.info.res.get_path(p.id) {
+                        if r.kind == resolve::RES_LOCAL {
+                            let bp = self.local_place_of(r.local.unwrap());
+                            if bp.proj.len() == 0 {
+                                self.rescope_after(tmp.local, bp.local);
+                            }
+                        }
+                    }
+                }
+            }
             return tmp;
         }
-        self.place_or_temp(x)
+        self.place_or_temp_mut(x, is_mut)
+    }
+
+    /// Whether pat has an explicit ref mut binding.
+    pub fn pat_ref_mut(&mut self, pat: Ref<crate::syntax::ast::Pat>) -> bool {
+        let mut found = false;
+        crate::syntax::walk::inspect_pat(pat, |v: crate::syntax::walk::Visit| -> bool {
+            if let crate::syntax::walk::Visit::Pat(p) = v {
+                if let crate::syntax::ast::PatKind::Ident { by_ref, is_mut, .. } = &p.kind {
+                    if *by_ref && *is_mut {
+                        found = true;
+                    }
+                }
+            }
+            true
+        });
+        found
     }
 
     // Whether pat binds a part by value whose type is not Copy (a move).
@@ -893,7 +986,7 @@ impl Builder {
             .body
             .adjust
             .get(&x.id)
-            .is_some_and(|a| a.autoref > 0 || a.unsize || a.to_dyn.is_some());
+            .is_some_and(|a| a.autoref > 0 || a.unsize || a.to_dyn.is_some() || a.reify);
         if has_adj {
             // (A place's value coerced where it is: a &mut reborrowed.)
             if is_place_expr(x) && !self.box_move(x) {
@@ -966,19 +1059,9 @@ impl Builder {
                     },
                 );
             }
-            ExprKind::Binary {
-                op,
-                op_pos,
-                x: l,
-                y,
-            } => self.binary(*op, *op_pos, *l, *y, dest),
-            ExprKind::Assign {
-                op,
-                op_pos,
-                x: l,
-                y,
-            } => {
-                self.assign_expr(*op, *op_pos, *l, *y);
+            ExprKind::Binary { op, x: l, y, .. } => self.binary(*op, *l, *y, dest),
+            ExprKind::Assign { op, x: l, y, .. } => {
+                self.assign_expr(*op, *l, *y);
                 self.assign(dest, Rvalue::Use(unit));
             }
             ExprKind::Cast { x: inner, .. } => self.cast(x, *inner, dest),
@@ -1149,13 +1232,15 @@ impl Builder {
         }
     }
 
-    fn binary(&mut self, op: token::Kind, op_pos: Pos, xl: Ref<Expr>, xr: Ref<Expr>, dest: Place) {
+    // (Its panics and calls are at the expression's start, as Rust's.)
+    fn binary(&mut self, op: token::Kind, xl: Ref<Expr>, xr: Ref<Expr>, dest: Place) {
+        let pos = xl.pos();
         let b = self.ctx().bool_;
         if op == token::AND_AND || op == token::OR_OR {
             // Short-circuit: if x is false (&&) or true (||) dest is that,
             // else y. (dest is assigned once on each path: it may be an
-            // immutable binding.)
-            let x = self.operand(xl);
+            // immutable binding.) Each operand's temporaries end with it.
+            let x = self.scoped_bool(xl);
             if self.cur < 0 {
                 return;
             }
@@ -1179,7 +1264,9 @@ impl Builder {
             self.assign(dest.clone(), Rvalue::Use(int_const(C_BOOL, v, b)));
             self.goto_block(join);
             self.cur = rhs as i64;
+            self.push_scope(false);
             self.expr_into(xr, dest);
+            self.pop_scope();
             self.goto_block(join);
             return;
         }
@@ -1197,7 +1284,7 @@ impl Builder {
             // to its place (Rust's autoref): a == b borrows them.
             let lref = self.cmp_ref(xl, lt);
             let rref = self.cmp_ref(xr, rt);
-            self.compare_call(op, op_pos, lt, rt, lref, rref, dest);
+            self.compare_call(op, pos, lt, rt, lref, rref, dest);
             return;
         }
         let l = self.operand(xl);
@@ -1217,7 +1304,7 @@ impl Builder {
             return;
         }
         if is_prim(lt) && is_prim(rt) {
-            self.prim_bin(bin_op_of(op), l, r, lt, dest, op_pos);
+            self.prim_bin(bin_op_of(op), l, r, lt, dest, pos);
             return;
         }
         // &i64 * i64, f64 + &f64 (Rust's forward_ref impls): the operation
@@ -1226,7 +1313,7 @@ impl Builder {
             let x = self.prim_val(l, lt);
             let y = self.prim_val(r, rt);
             let t = if is_prim(lt) { lt } else { lt.el() };
-            self.prim_bin(bin_op_of(op), x, y, t, dest, op_pos);
+            self.prim_bin(bin_op_of(op), x, y, t, dest, pos);
             return;
         }
         let (tn, mn) = op_trait(op);
@@ -1236,7 +1323,7 @@ impl Builder {
         let mut args = Vec::new();
         args.push(l);
         args.push(r);
-        self.call(self.trait_fn(m, lt, targs), args, dest, op_pos);
+        self.call(self.trait_fn(m, lt, targs), args, dest, pos);
     }
 
     // The primitive value of op (of type t): op, or what it points to if
@@ -1325,7 +1412,12 @@ impl Builder {
             let next = self.new_block();
             self.terminate(Term::Assert {
                 cond: copy(nz),
-                msg: "attempt to divide by zero".to_string(),
+                msg: (if op == REM {
+                    "attempt to calculate the remainder with a divisor of zero"
+                } else {
+                    "attempt to divide by zero"
+                })
+                .to_string(),
                 target: next,
                 pos,
                 bounds: None,
@@ -1368,7 +1460,8 @@ impl Builder {
         copy(r)
     }
 
-    fn assign_expr(&mut self, op: token::Kind, op_pos: Pos, xl: Ref<Expr>, xr: Ref<Expr>) {
+    fn assign_expr(&mut self, op: token::Kind, xl: Ref<Expr>, xr: Ref<Expr>) {
+        let pos = xl.pos();
         if op == token::EQ {
             let v = self.operand(xr);
             let p = self.place(xl, true);
@@ -1386,7 +1479,7 @@ impl Builder {
         let r = self.operand(xr);
         let p = self.place(xl, true);
         if is_prim(lt) && is_prim(rt) {
-            self.prim_bin(bin_op_of(base), copy(p.clone()), r, lt, p, op_pos);
+            self.prim_bin(bin_op_of(base), copy(p.clone()), r, lt, p, pos);
             return;
         }
         let (tn, mn) = op_trait(base);
@@ -1414,7 +1507,7 @@ impl Builder {
         args.push(r);
         let unit = self.ctx().unit;
         let d = self.temp(unit);
-        self.call(self.trait_fn(m, lt, targs), args, d, op_pos);
+        self.call(self.trait_fn(m, lt, targs), args, d, pos);
     }
 
     fn cast(&mut self, x: Ref<Expr>, inner: Ref<Expr>, dest: Place) {
@@ -1426,7 +1519,7 @@ impl Builder {
             .body
             .adjust
             .get(&inner.id)
-            .is_some_and(|a| a.to_dyn.is_some() || a.unsize);
+            .is_some_and(|a| a.to_dyn.is_some() || a.unsize || a.reify);
         if is_coerce {
             self.assign(dest, Rvalue::Use(v));
             return;
@@ -1471,7 +1564,12 @@ impl Builder {
         let Ok(path) = String::from_utf8(unquote(value.as_str())) else {
             return Vec::new();
         };
-        crate::include::read(f.name.as_str(), path.as_str(), text).unwrap_or_default()
+        let krate = match self.fn_.def.or(self.fn_.owner) {
+            Some(d) => d.krate.name.clone(),
+            None => String::new(),
+        };
+        crate::include::read(krate.as_str(), f.name.as_str(), path.as_str(), text)
+            .unwrap_or_default()
     }
 
     fn call_expr(
@@ -1482,6 +1580,9 @@ impl Builder {
         call_args: &Vec<Ref<Expr>>,
         dest: Place,
     ) {
+        // (The call is at the expression's start, as Rust's: its panics
+        // and Location::caller().)
+        let pos = fun.pos();
         // Constructors build the value directly.
         if let ExprKind::Path(_) = &fun.r().kind {
             if let Some(clr) = self.body.callees.get(&fun.id) {
@@ -1534,19 +1635,19 @@ impl Builder {
                 if let (Some(file), Some(t)) =
                     (self.fn_.file, call_args_text(self.fn_.file, lparen))
                 {
-                    self.fn_.arg_texts.push((file, lparen, t));
+                    self.fn_.arg_texts.push((file, pos, t));
                 }
             }
         }
         // A dyn Fn or FnMut value, behind references or a Box, is called
         // through its vtable.
-        if self.own_dyn_call(fun, call_args, dest.clone(), lparen) {
+        if self.own_dyn_call(fun, call_args, dest.clone(), pos) {
             return;
         }
         // A lending async closure or a generic F: AsyncFn* is called through
         // AsyncFn::async_call / AsyncFnMut::async_call_mut /
         // AsyncFnOnce::async_call_once so NLL tracks CallRefFuture's borrow.
-        if self.own_async_fn_call(fun, call_args, dest.clone(), lparen) {
+        if self.own_async_fn_call(fun, call_args, dest.clone(), pos) {
             return;
         }
         // A callee that is a place, (self.f)(x), is called where it is:
@@ -1605,7 +1706,7 @@ impl Builder {
             args.push(self.operand(*a));
         }
         if self.type_of(x).kind == types::K_NEVER {
-            self.call_diverging(f, args, lparen);
+            self.call_diverging(f, args, pos);
             return;
         }
         // A C function may block or run long: the G counts as blocked
@@ -1623,25 +1724,15 @@ impl Builder {
                 let unit = self.ctx().unit;
                 let t = self.temp(unit);
                 if let Some(prep) = self.p.lang_fn("prepare_c") {
-                    self.call(
-                        self.fn_const(prep, Vec::new()),
-                        Vec::new(),
-                        t.clone(),
-                        lparen,
-                    );
+                    self.call(self.fn_const(prep, Vec::new()), Vec::new(), t.clone(), pos);
                 }
-                self.call(
-                    self.fn_const(enter, Vec::new()),
-                    Vec::new(),
-                    t.clone(),
-                    lparen,
-                );
-                self.call(f, args, dest, lparen);
-                self.call(self.fn_const(exit, Vec::new()), Vec::new(), t, lparen);
+                self.call(self.fn_const(enter, Vec::new()), Vec::new(), t.clone(), pos);
+                self.call(f, args, dest, pos);
+                self.call(self.fn_const(exit, Vec::new()), Vec::new(), t, pos);
                 return;
             }
         }
-        self.call(f, args, dest, lparen);
+        self.call(f, args, dest, pos);
     }
 
     // A call of a dyn Fn or dyn FnMut value fun (behind references or what
@@ -1921,6 +2012,8 @@ impl Builder {
             Operand::Move(r)
         } else if plain {
             self.operand(recv_x)
+        } else if let Some(r) = self.promoted_recv(recv_x, adj.unwrap()) {
+            r
         } else {
             let a = adj.unwrap();
             let mut p = self.place_or_temp_mut(recv_x, is_mut);
@@ -1977,6 +2070,42 @@ impl Builder {
                 copy(p)
             }
         }
+    }
+
+    // A receiver borrowed shared (autoref, no deref) that is a constant
+    // expression (promotable_ref): its promoted static's reference (as
+    // rustc's: [1, 0, 2].split(..) borrows no temporary), unsized to a
+    // slice's if a is.
+    fn promoted_recv(&mut self, recv_x: Ref<Expr>, a: Mut<types::body::Adjust>) -> Option<Operand> {
+        if a.autoref != 1
+            || a.derefs != 0
+            || self.names_place(recv_x)
+            || !self.promotable_ref(recv_x)
+        {
+            return None;
+        }
+        let t = self.type_of(recv_x);
+        if a.unsize && t.kind != types::K_ARRAY {
+            return None;
+        }
+        let art = self.ctx().reference(false, t);
+        let r = self.temp(art);
+        self.promote(recv_x, r.clone());
+        if !a.unsize {
+            return Some(copy(r));
+        }
+        let s = self.ctx().slice(t.el());
+        let st = self.ctx().reference(false, s);
+        let sl = self.temp(st);
+        self.assign(
+            sl.clone(),
+            Rvalue::Unsize {
+                x: copy(r),
+                len: if t.ret.is_some() { -1 } else { t.len },
+                to: st,
+            },
+        );
+        Some(copy(sl))
     }
 
     // --- Aggregates ----------------------------------------------------------
@@ -2253,7 +2382,8 @@ impl Builder {
     fn cond_into(&mut self, cond: Ref<Expr>, fail: usize) {
         if let ExprKind::Let { pat, x: scrut, .. } = &cond.r().kind {
             let mv = self.pat_moves(*pat);
-            let sp = self.scrutinee_place(*scrut, mv);
+            let rm = self.pat_ref_mut(*pat);
+            let sp = self.scrutinee_place(*scrut, mv, rm);
             self.test_pat(*pat, sp, fail);
             return;
         }
@@ -2266,10 +2396,23 @@ impl Builder {
                 return;
             }
         }
-        let c = self.operand(cond);
+        let c = self.scoped_bool(cond);
         let next = self.new_block();
         self.bool_switch(c, fail, next);
         self.cur = next as i64;
+    }
+
+    /// Evaluates boolean x in a temporary scope of its own (Rust's
+    /// terminating scopes: an if's or while's condition but a let, a part
+    /// of a let chain but a let, a match guard, an operand of && or ||):
+    /// its temporaries are dropped before what it decides runs.
+    pub fn scoped_bool(&mut self, x: Ref<Expr>) -> Operand {
+        let b = self.ctx().bool_;
+        let tmp = self.temp(b);
+        self.push_scope(false);
+        self.expr_into(x, tmp.clone());
+        self.pop_scope();
+        copy(tmp)
     }
 
     fn loop_for(&self, x: Ref<Expr>, label: Option<Ref<Name>>) -> Option<usize> {
@@ -2331,7 +2474,7 @@ impl Builder {
             self.cond_into(cond, fail);
             self.goto_block(body_blk);
         } else {
-            let c = self.operand(cond);
+            let c = self.scoped_bool(cond);
             self.bool_switch(c, fail, body_blk);
             self.cur = body_blk as i64;
         }
@@ -2430,9 +2573,12 @@ impl Builder {
         oargs.push(item_ty);
         let opt_def = self.info.lang_def("Option").unwrap();
         let opt_ty = self.ctx().adt(opt_def, oargs);
-        let iter = self.temp(it_ty);
+        // (The iterator after the expression's temporaries: dropped before
+        // them, as Rust's match IntoIterator::into_iter(x) { mut iter => ..
+        // }; it may borrow from them.)
         let mut args = Vec::new();
         args.push(self.operand(iter_x));
+        let iter = self.temp(it_ty);
         self.call(
             self.trait_fn(into_iter, iter_ty, Vec::new()),
             args,
@@ -2877,6 +3023,13 @@ pub fn char_lit(lit: &str) -> i64 {
     c as i64
 }
 
+/// The value of a byte literal like b'a' or b'\xff': its one byte (which
+/// char_lit would decode as UTF-8, b'\xff' to U+FFFD).
+pub fn byte_lit(lit: &str) -> i64 {
+    let d = decode_escapes(&lit[2..lit.len() - 1]);
+    if d.len() > 0 { d[0] as i64 } else { 0 }
+}
+
 // Whether f is an extern function not marked #[nonblocking]. (Calls
 // through extern "C" fn pointers are wrapped too.)
 // The source of a call's arguments: what is between the parenthesis at
@@ -2905,6 +3058,69 @@ fn call_args_text(file: Option<Ref<File>>, lparen: Pos) -> Option<String> {
                 let words: Vec<&str> = raw.split_whitespace().collect();
                 return Some(words.join(" "));
             }
+        }
+    }
+}
+
+/// Where argument k of the call at pos (the expression's start; a method
+/// call's at its name, its receiver argument 0) starts in the source, if it
+/// is there to read.
+pub(crate) fn call_arg_pos(file: Option<Ref<File>>, pos: Pos, k: usize) -> Option<Pos> {
+    let f = file?;
+    let start = pos as usize;
+    let src = f.src.as_bytes();
+    if start >= src.len() {
+        return None;
+    }
+    // (A method call: the receiver is before the name.)
+    let mut b = start;
+    while b > 0 && (src[b - 1] == b' ' || src[b - 1] == b'\n' || src[b - 1] == b'\t') {
+        b -= 1;
+    }
+    let method = b > 0 && src[b - 1] == b'.';
+    if method && k == 0 {
+        return None;
+    }
+    let want = if method { k - 1 } else { k };
+    let mut lx = Lexer::new(&f.r().src[start..], pos, Errors::new(f));
+    // The callee: up to its parenthesis (past a turbofish's angles).
+    let first = lx.next();
+    if first.kind == token::L_PAREN || first.kind == token::EOF {
+        return None;
+    }
+    let mut angles = 0;
+    loop {
+        let t = lx.next();
+        match t.kind {
+            token::EOF => return None,
+            token::LT => angles += 1,
+            token::GT => angles -= 1,
+            token::SHR => angles -= 2,
+            token::L_PAREN if angles <= 0 => break,
+            _ => {}
+        }
+    }
+    let mut depth = 0;
+    let mut commas = 0;
+    let mut at_start = want == 0;
+    loop {
+        let t = lx.next();
+        match t.kind {
+            token::EOF => return None,
+            token::R_PAREN | token::R_BRACKET | token::R_BRACE if depth == 0 => return None,
+            _ => {}
+        }
+        if at_start {
+            return Some(t.pos);
+        }
+        match t.kind {
+            token::L_PAREN | token::L_BRACKET | token::L_BRACE => depth += 1,
+            token::R_PAREN | token::R_BRACKET | token::R_BRACE => depth -= 1,
+            token::COMMA if depth == 0 => {
+                commas += 1;
+                at_start = commas == want;
+            }
+            _ => {}
         }
     }
 }

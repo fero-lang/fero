@@ -59,6 +59,7 @@ pub fn refs(attrs: &Vec<Ref<Attr>>) -> Vec<DeriveRef> {
                 cur.push(alloc(Name {
                     pos: t.pos,
                     value: t.text.to_string(),
+                    ctx: t.ctx,
                 }));
             } else if t.kind == token::COMMA {
                 if cur.len() > 0 {
@@ -74,10 +75,15 @@ pub fn refs(attrs: &Vec<Ref<Attr>>) -> Vec<DeriveRef> {
     out
 }
 
-/// The attribute namespaces a built-in derive takes (none: serde's are
-/// std::serde's derive macros').
-pub fn builtin_attrs(_name: &str) -> Vec<String> {
-    Vec::new()
+/// The attributes a built-in derive takes: Default's #[default] (on the
+/// default variant of an enum, as Rust's; serde's are std::serde's derive
+/// macros').
+pub fn builtin_attrs(name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if name == "Default" {
+        out.push("default".to_string());
+    }
+    out
 }
 
 /// The name expand gives the code of the item's built-in derives in only
@@ -94,9 +100,7 @@ pub fn what(it: &Item, only: &Vec<String>) -> String {
         if !expanded(n.as_str()) || done.contains(&n) || !only.contains(&n) {
             continue;
         }
-        if n == "Default" && is_enum {
-            continue;
-        }
+        let _ = is_enum;
         done.push(n);
     }
     if done.len() == 0 {
@@ -126,14 +130,10 @@ pub fn expand(it: &Item, only: &Vec<String>) -> (Code, String, Vec<Error>) {
         if !expanded(n.as_str()) || done.contains(&n) || !only.contains(&n) {
             continue;
         }
-        // (Not for an enum: the checker reports it.)
-        if n == "Default" && t.is_enum() {
-            continue;
-        }
         done.push(n.clone());
         let made = match n.as_str() {
             "Clone" => Ok(clone(&t)),
-            "Default" => Ok(default(&t)),
+            "Default" => default(&t),
             "PartialEq" => Ok(partial_eq(&t, !derives(&names, "Copy"))),
             "Eq" => Ok(t.impl_for("::std::cmp::Eq", Code::new())),
             "Copy" => Ok(t.impl_for("::std::marker::Copy", Code::new())),
@@ -172,18 +172,52 @@ fn clone(t: &TypeInfo) -> Code {
     )
 }
 
-// #[derive(Default)] (structs only): each field's default.
-fn default(t: &TypeInfo) -> Code {
-    let v = &t.variants()[0];
-    let mut vals: Vec<Code> = Vec::new();
-    for _ in v.fields().iter() {
-        vals.push(c("::std::default::Default::default()"));
+// #[derive(Default)]: a struct's fields' defaults; an enum's variant
+// marked #[default], a unit variant (then without bounds on the type
+// parameters, as Rust's).
+fn default(t: &TypeInfo) -> Result<Code, Error> {
+    if !t.is_enum() {
+        let v = &t.variants()[0];
+        let mut vals: Vec<Code> = Vec::new();
+        for f in v.fields().iter() {
+            if let Some(a) = f.find_attr("default") {
+                return Err(Error::at(a, "cannot find attribute default in this scope"));
+            }
+            vals.push(c("::std::default::Default::default()"));
+        }
+        let made = v.construct(vals.as_slice());
+        return Ok(t.impl_for(
+            "::std::default::Default",
+            quote! { fn default() -> Self { #made } },
+        ));
     }
-    let made = v.construct(vals.as_slice());
-    t.impl_for(
+    let mut chosen: Option<usize> = None;
+    for (i, v) in t.variants().iter().enumerate() {
+        let a = match v.find_attr("default") {
+            Some(a) => a,
+            None => continue,
+        };
+        if v.fields().len() > 0 {
+            return Err(Error::at(
+                a,
+                "the #[default] attribute may only be used on unit enum variants",
+            ));
+        }
+        if chosen.is_some() {
+            return Err(Error::new("multiple declared defaults"));
+        }
+        chosen = Some(i);
+    }
+    let i = match chosen {
+        Some(i) => i,
+        None => return Err(Error::new("#[derive(Default)] on enum with no #[default]")),
+    };
+    let made = t.variants()[i].construct(&[]);
+    Ok(t.impl_for_with(
         "::std::default::Default",
+        Code::new(),
         quote! { fn default() -> Self { #made } },
-    )
+    ))
 }
 
 // Whether names has name.
@@ -239,8 +273,8 @@ fn partial_eq(t: &TypeInfo, moves: bool) -> Code {
     )
 }
 
-// #[derive(PartialOrd)] / #[derive(Ord)]: the variant order, then the
-// fields in order (the first that differs decides).
+// #[derive(PartialOrd)] / #[derive(Ord)]: the variants' discriminants,
+// then the fields in order (the first that differs decides).
 fn ord(t: &TypeInfo, partial: bool) -> Code {
     let (tr, m, ret, eq) = if partial {
         (
@@ -269,9 +303,17 @@ fn ord(t: &TypeInfo, partial: bool) -> Code {
     if t.is_enum() {
         let me = quote! { self };
         let them = quote! { other };
-        let da = t.variant_index(me);
-        let db = t.variant_index(them);
-        body = quote! { let __da = #da; let __db = #db; if __da != __db { return #trc::#mc(&__da, &__db); } };
+        body = match discriminant(t, me.clone()) {
+            Some((da, r)) => {
+                let (db, _) = discriminant(t, them.clone()).unwrap();
+                quote! { let __da: #r = #da; let __db: #r = #db; if __da != __db { return #trc::#mc(&__da, &__db); } }
+            }
+            None => {
+                let da = t.variant_index(me);
+                let db = t.variant_index(them);
+                quote! { let __da = #da; let __db = #db; if __da != __db { return #trc::#mc(&__da, &__db); } }
+            }
+        };
     }
     t.impl_for(
         tr,
@@ -279,13 +321,99 @@ fn ord(t: &TypeInfo, partial: bool) -> Code {
     )
 }
 
-// #[derive(Hash)]: the variant (its position as an isize), then each field.
+// The discriminant of x (an expression of type Self, an enum) and its
+// type (the #[repr] integer, else isize), as Rust's derived orderings
+// compare them; None if no variant has an explicit one, as then the
+// discriminants are the variants' positions (variant_index). An implicit
+// one is the previous variant's plus one; explicit ones may be constant
+// expressions, so they are written out rather than evaluated here.
+fn discriminant(t: &TypeInfo, x: Code) -> Option<(Code, Code)> {
+    let vs = t.variants();
+    if !vs.iter().any(|v| v.discriminant() != "") {
+        return None;
+    }
+    let ty = repr_ty(t);
+    let mut m = Code::from_text("match *(");
+    m.push(&x);
+    m.push_str(") {");
+    // The last explicit discriminant and how many variants follow it.
+    let mut base = String::new();
+    let mut k = 0usize;
+    for v in vs.iter() {
+        if v.discriminant() != "" {
+            base = v.discriminant().to_string();
+            k = 0;
+        }
+        m.push(&v.path());
+        match v.kind() {
+            Kind::Unit => {}
+            Kind::Tuple => m.push_str("(..)"),
+            Kind::Named => m.push_str("{ .. }"),
+        }
+        if base == "" {
+            m.push_str(format!("=> {},", k).as_str());
+        } else if k == 0 {
+            m.push_str(format!("=> ({}),", base).as_str());
+        } else {
+            m.push_str(format!("=> ({}) + {},", base, k).as_str());
+        }
+        k += 1;
+    }
+    m.push_str("}");
+    Some((m, c(ty)))
+}
+
+// An enum's #[repr] integer type, else isize (its discriminants' type).
+fn repr_ty(t: &TypeInfo) -> &'static str {
+    let mut ty = "isize";
+    for a in t.attrs().iter() {
+        if a.name != "repr" {
+            continue;
+        }
+        for arg in a.args.iter() {
+            let k = arg.key.as_str();
+            match k {
+                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
+                | "u128" | "usize" => ty = int_name(k),
+                _ => {}
+            }
+        }
+    }
+    ty
+}
+
+fn int_name(k: &str) -> &'static str {
+    match k {
+        "i8" => "i8",
+        "i16" => "i16",
+        "i32" => "i32",
+        "i64" => "i64",
+        "i128" => "i128",
+        "u8" => "u8",
+        "u16" => "u16",
+        "u32" => "u32",
+        "u64" => "u64",
+        "u128" => "u128",
+        "usize" => "usize",
+        _ => "isize",
+    }
+}
+
+// #[derive(Hash)]: an enum's discriminant, then each field.
 fn hash(t: &TypeInfo) -> Code {
+    // (As Rust's: an enum's discriminant, of its #[repr] type, first; none
+    // for one variant.)
     let mut pre = Code::new();
-    if t.is_enum() {
+    if t.is_enum() && t.variants().len() > 1 {
         let me = quote! { self };
-        let d = t.variant_index(me);
-        pre = quote! { let __d: isize = #d; ::std::hash::Hash::hash(&__d, state); };
+        pre = match discriminant(t, me.clone()) {
+            Some((d, r)) => quote! { let __d: #r = #d; ::std::hash::Hash::hash(&__d, state); },
+            None => {
+                let d = t.variant_index(me);
+                let r = c(repr_ty(t));
+                quote! { let __d: #r = #d as #r; ::std::hash::Hash::hash(&__d, state); }
+            }
+        };
     }
     let body = t.each(|b| quote! { ::std::hash::Hash::hash(&#b, state); });
     t.impl_for(

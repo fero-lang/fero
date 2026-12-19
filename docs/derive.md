@@ -156,11 +156,11 @@ All eight built-in derives generate source code in `compiler/src/derive/mod.fr` 
 - **`Debug`**: `write_str` for unit types/variants, `debug_tuple` for tuple types/variants, `debug_struct` for named fields.
 - **`Clone`**: clones each field via `::std::clone::Clone::clone`.
 - **`PartialEq` / `Eq`**: checks variant equality and compares fields in declaration order.
-- **`PartialOrd` / `Ord`**: compares variant declaration index first, then lexicographically by field.
+- **`PartialOrd` / `Ord`**: compares the variants' discriminants first (their declaration index if no variant has an explicit discriminant), then lexicographically by field.
 - **`Hash`**: hashes variant declaration index (`isize`) for enums, then hashes each field.
-- **`Default`**: constructs each field with `Default::default()` (structs only).
+- **`Default`**: constructs each field of a struct with `Default::default()`; for an enum, returns the unit variant marked `#[default]` (as Rust's: without `Default` bounds on the type parameters; an enum with no `#[default]`, more than one, or one on a variant with fields is an error).
 
-Variant ordering uses declaration position (not explicit discriminant values). Supertrait requirements (`Eq` requires `PartialEq`, `Ord` requires `PartialOrd` and `Eq`, etc.) are checked in `compiler/src/types/builtin.fr` (`check_derives`).
+As in Rust, variant ordering uses discriminant values: an explicit discriminant (a constant expression, of the `#[repr]` integer type or `isize`) is written into the generated comparison, an implicit one is the previous variant's plus one. Supertrait requirements (`Eq` requires `PartialEq`, `Ord` requires `PartialOrd` and `Eq`, etc.) are checked in `compiler/src/types/builtin.fr` (`check_derives`).
 
 ## Serialization (`serde` crate)
 

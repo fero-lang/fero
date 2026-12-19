@@ -49,6 +49,8 @@ struct Sect {
     /// log2 of its alignment.
     align: u32,
     flags: u32,
+    /// A zero-fill section's size (it has no data in the file).
+    zero: u64,
 }
 
 fn sect(seg: &'static str, name: &'static str, data: Vec<u8>, align: u32, flags: u32) -> Mut<Sect> {
@@ -60,6 +62,7 @@ fn sect(seg: &'static str, name: &'static str, data: Vec<u8>, align: u32, flags:
         off: 0,
         align,
         flags,
+        zero: 0,
     })
 }
 
@@ -88,9 +91,9 @@ struct MachO<'a> {
     o: &'a Object,
     x64: bool,
     imps: l::Imports,
-    /// The libraries of #[link] (ordinals 2..; libSystem is 1).
+    /// The libraries of #[link] (loaded after libSystem).
     dylibs: Vec<String>,
-    /// An import's library ordinal (if not libSystem's).
+    /// An import's library ordinal (if not libSystem's: FLAT_LOOKUP).
     ordinal: HashMap<String, u64>,
     ncmds: u32,
     cmds_size: u32,
@@ -101,6 +104,9 @@ struct MachO<'a> {
     got: Mut<Sect>,
     dconst: Mut<Sect>,
     data: Mut<Sect>,
+    /// The zeros at the end of DATA (data_file_len), zero-filled; none if
+    /// its zero is 0.
+    bss: Mut<Sect>,
     dwarf: Vec<Mut<Sect>>,
     // The segments' sizes and offsets (file offsets equal address offsets
     // from BASE).
@@ -109,6 +115,10 @@ struct MachO<'a> {
     dc_size: u64,
     data_off: u64,
     data_size: u64,
+    /// __DATA's size in the file (data_size but the zero-fill), and how
+    /// far the segments after it are from their file offsets in memory.
+    data_fsize: u64,
+    vm_shift: u64,
     dwarf_off: u64,
     dwarf_size: u64,
     linkedit_off: u64,
@@ -143,13 +153,17 @@ fn new_macho<'a>(o: &'a Object) -> Result<MachO<'a>, String> {
             dylibs.push(f);
         }
     }
+    // A #[link] block's function need not be its library's (a C library
+    // function declared there, as Rust allows): dyld looks the symbols of
+    // the #[link] libraries up in every image loaded (flat namespace, as
+    // ld's -undefined dynamic_lookup), not in the library named, whose
+    // exports the linker cannot read (system libraries are only in dyld's
+    // shared cache).
     let mut ordinal: HashMap<String, u64> = HashMap::new();
     for (sym, lib) in o.libs.iter() {
         let f = obj::lib_file(lib.as_str(), "macos")?;
-        for k in 0..dylibs.len() {
-            if dylibs[k] == f {
-                ordinal.insert(sym.clone(), (k + 2) as u64);
-            }
+        if f != LIBSYSTEM {
+            ordinal.insert(sym.clone(), FLAT_LOOKUP);
         }
     }
     // Segments: __PAGEZERO, __TEXT (3 sections), __DATA_CONST (2), __DATA
@@ -175,6 +189,13 @@ fn new_macho<'a>(o: &'a Object) -> Result<MachO<'a>, String> {
     l::pad(&mut stub_data, nimp * l::stub_len(x64));
     let mut got_data: Vec<u8> = Vec::new();
     l::pad(&mut got_data, nimp * 8);
+    let dlen = o.sects[obj::DATA].len() as u64;
+    let dfile = l::data_file_len(o, PAGE);
+    let mut bss = sect("__DATA", "__bss", Vec::new(), o.align[obj::DATA], 1); // S_ZEROFILL
+    bss.zero = dlen - dfile;
+    if bss.zero > 0 {
+        cmds_size += 80;
+    }
     Ok(MachO {
         o,
         x64,
@@ -197,22 +218,37 @@ fn new_macho<'a>(o: &'a Object) -> Result<MachO<'a>, String> {
             if x64 { 1 } else { 2 },
             text_flags,
         ),
-        cstr: sect("__TEXT", "__const", o.sects[obj::RO_DATA].clone(), 3, 0),
+        cstr: sect(
+            "__TEXT",
+            "__const",
+            o.sects[obj::RO_DATA].clone(),
+            o.align[obj::RO_DATA],
+            0,
+        ),
         got: sect("__DATA_CONST", "__got", got_data, 3, 0),
         dconst: sect(
             "__DATA_CONST",
             "__const",
             o.sects[obj::DATA_CONST].clone(),
-            3,
+            o.align[obj::DATA_CONST],
             0,
         ),
-        data: sect("__DATA", "__data", o.sects[obj::DATA].clone(), 3, 0),
+        data: sect(
+            "__DATA",
+            "__data",
+            o.sects[obj::DATA][..dfile as usize].to_vec(),
+            o.align[obj::DATA],
+            0,
+        ),
+        bss,
         dwarf: Vec::new(),
         text_size: 0,
         dc_off: 0,
         dc_size: 0,
         data_off: 0,
         data_size: 0,
+        data_fsize: 0,
+        vm_shift: 0,
         dwarf_off: 0,
         dwarf_size: 0,
         linkedit_off: 0,
@@ -240,12 +276,16 @@ impl<'a> MachO<'a> {
         pos = self.text.off + self.text.data.len() as u64;
         self.stubs.off = align_up(pos, 4);
         pos = self.stubs.off + self.stubs.data.len() as u64;
-        self.cstr.off = align_up(pos, 8);
+        // (The data sections as aligned as their statics: #[repr(align)].)
+        self.cstr.off = align_up(pos, 1u64 << self.cstr.align);
         pos = self.cstr.off + self.cstr.data.len() as u64;
         self.text_size = align_up(pos, PAGE);
         self.dc_off = self.text_size;
         self.got.off = self.dc_off;
-        self.dconst.off = align_up(self.got.off + self.got.data.len() as u64, 8);
+        self.dconst.off = align_up(
+            self.got.off + self.got.data.len() as u64,
+            1u64 << self.dconst.align,
+        );
         self.dc_size = max_u64(
             align_up(
                 self.dconst.off + self.dconst.data.len() as u64 - self.dc_off,
@@ -253,26 +293,36 @@ impl<'a> MachO<'a> {
             ),
             PAGE,
         );
-        self.data_off = self.dc_off + self.dc_size;
+        self.data_off = align_up(self.dc_off + self.dc_size, 1u64 << self.data.align);
         self.data.off = self.data_off;
-        self.data_size = max_u64(align_up(self.data.data.len() as u64, PAGE), PAGE);
-        self.dwarf_off = self.data_off + self.data_size;
+        let dlen = self.data.data.len() as u64;
+        self.data_size = max_u64(align_up(dlen + self.bss.zero, PAGE), PAGE);
+        // (The segments after a zero-fill are as far in memory as it is
+        // long past their file offsets.)
+        self.data_fsize = if self.bss.zero > 0 {
+            max_u64(align_up(dlen, PAGE), PAGE)
+        } else {
+            self.data_size
+        };
+        self.vm_shift = self.data_size - self.data_fsize;
+        let shift = self.vm_shift;
+        self.dwarf_off = self.data_off + self.data_fsize;
         if self.o.lines.len() > 0 {
             let (ab, info, line) =
                 l::dwarf(self.o, BASE + self.text.off, self.text.data.len() as u64);
             let mut at = self.dwarf_off;
             let mut s0 = sect("__DWARF", "__debug_abbrev", ab, 0, 0x02000000); // S_ATTR_DEBUG
-            s0.addr = BASE + at;
+            s0.addr = BASE + at + shift;
             s0.off = at;
             at += s0.data.len() as u64;
             self.dwarf.push(s0);
             let mut s1 = sect("__DWARF", "__debug_info", info, 0, 0x02000000);
-            s1.addr = BASE + at;
+            s1.addr = BASE + at + shift;
             s1.off = at;
             at += s1.data.len() as u64;
             self.dwarf.push(s1);
             let mut s2 = sect("__DWARF", "__debug_line", line, 0, 0x02000000);
-            s2.addr = BASE + at;
+            s2.addr = BASE + at + shift;
             s2.off = at;
             at += s2.data.len() as u64;
             self.dwarf.push(s2);
@@ -285,6 +335,7 @@ impl<'a> MachO<'a> {
         self.got.addr = BASE + self.got.off;
         self.dconst.addr = BASE + self.dconst.off;
         self.data.addr = BASE + self.data.off;
+        self.bss.addr = self.data.addr + dlen;
     }
 
     // The stubs: adrp x16, got@PAGE; ldr x16, [x16, got@PAGEOFF]; br x16
@@ -371,7 +422,11 @@ impl<'a> MachO<'a> {
             for bd in self.binds.iter() {
                 let ord = ordinal_of(&self.ordinal, &bd.2);
                 if ord != cur_ord {
-                    if ord < 16 {
+                    if ord == FLAT_LOOKUP {
+                        // SET_DYLIB_SPECIAL_IMM BIND_SPECIAL_DYLIB_FLAT_LOOKUP
+                        // (-2)
+                        le.push(0x3e);
+                    } else if ord < 16 {
                         le.push(0x10 | ord as u8); // SET_DYLIB_ORDINAL_IMM
                     } else {
                         le.push(0x20); // SET_DYLIB_ORDINAL_ULEB
@@ -399,6 +454,12 @@ impl<'a> MachO<'a> {
     // imports) and the string table, appended to le.
     fn symbols(&mut self) {
         let o = self.o;
+        // (DATA's symbols in its zero-fill are __bss's.)
+        let bss_from = if self.bss.zero > 0 {
+            self.data.data.len() as u64
+        } else {
+            !0u64
+        };
         let le = &mut self.le;
         let sect_addr: [u64; 4] = [
             self.text.addr,
@@ -426,6 +487,8 @@ impl<'a> MachO<'a> {
                     3
                 } else if sy.sec == obj::DATA_CONST {
                     5
+                } else if sy.off >= bss_from {
+                    7
                 } else {
                     6
                 };
@@ -447,7 +510,8 @@ impl<'a> MachO<'a> {
             le.push(0x01); // N_UNDF | N_EXT
             le.push(0);
             le.push(0);
-            // The library ordinal (n_desc high byte).
+            // The library ordinal (n_desc high byte; FLAT_LOOKUP is
+            // DYNAMIC_LOOKUP_ORDINAL).
             le.push(ordinal_of(&self.ordinal, name) as u8);
             put64(le, 0);
             put_cstr(&mut strtab, name.as_str());
@@ -485,6 +549,9 @@ impl<'a> MachO<'a> {
         dsects.push(self.dconst);
         let mut wsects: Vec<Mut<Sect>> = Vec::new();
         wsects.push(self.data);
+        if self.bss.zero > 0 {
+            wsects.push(self.bss);
+        }
         let linkedit_size = self.le.len() as u64 + self.sig_size;
         segment(w, "__PAGEZERO", 0, BASE, 0, 0, 0, &[]);
         segment(
@@ -513,7 +580,7 @@ impl<'a> MachO<'a> {
             BASE + self.data_off,
             self.data_size,
             self.data_off,
-            self.data_size,
+            self.data_fsize,
             3,
             wsects.as_slice(),
         );
@@ -521,7 +588,7 @@ impl<'a> MachO<'a> {
             segment(
                 w,
                 "__DWARF",
-                BASE + self.dwarf_off,
+                BASE + self.dwarf_off + self.vm_shift,
                 align_up(self.dwarf_size, PAGE),
                 self.dwarf_off,
                 self.dwarf_size,
@@ -532,7 +599,7 @@ impl<'a> MachO<'a> {
         segment(
             w,
             "__LINKEDIT",
-            BASE + self.linkedit_off,
+            BASE + self.linkedit_off + self.vm_shift,
             align_up(linkedit_size, PAGE),
             self.linkedit_off,
             linkedit_size,
@@ -699,6 +766,10 @@ impl<'a> MachO<'a> {
     }
 }
 
+// The ordinal of an import dyld looks up in every image loaded
+// (DYNAMIC_LOOKUP_ORDINAL in the symbol table's n_desc).
+const FLAT_LOOKUP: u64 = 0xfe;
+
 // An import's library ordinal.
 fn ordinal_of(ordinal: &HashMap<String, u64>, name: &String) -> u64 {
     ordinal.get(name).map_or(1, |n| *n)
@@ -742,8 +813,8 @@ fn segment(
         put_name(w, s.name.as_bytes(), 16);
         put_name(w, s.seg.as_bytes(), 16);
         put64(w, s.addr);
-        put64(w, s.data.len() as u64);
-        put32(w, s.off as u32);
+        put64(w, s.data.len() as u64 + s.zero);
+        put32(w, if s.zero > 0 { 0 } else { s.off as u32 });
         put32(w, s.align);
         put32(w, 0);
         put32(w, 0);

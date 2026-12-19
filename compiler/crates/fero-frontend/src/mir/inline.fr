@@ -544,7 +544,12 @@ impl<'a> Copier<'a> {
     // A position of the callee in the caller: inlined, in the inlined
     // call it is (docs/traceback.md).
     fn at(&mut self, pos: Pos) -> Pos {
-        if self.track || pos <= 0 {
+        if pos <= 0 {
+            return self.pos;
+        }
+        // (A #[track_caller] callee's own positions are the call's; those
+        // of what was inlined into it keep theirs, in their inlined calls.)
+        if self.track && self.callee.inl_of(pos) < 0 {
             return self.pos;
         }
         let (f, p) = self.callee.file_pos(pos);
@@ -826,24 +831,22 @@ fn instance_called(t: &Term) -> Option<Mut<Func>> {
 /// only: the callers to look at (all if none). Returns the callers that
 /// got code inlined (for another round: calls in that code may have become
 /// concrete).
-// Rewrites `<prim as std::hash::Hash>::hash(&x, state)` for 1..8-byte primitive
-// integers, bool, and char directly into `<H as Hasher>::write_u64(state, (*x)
-// as u64)` so the inliner can inline `DefaultHasher::write_u64` and SROA the
+// Rewrites `<prim as std::hash::Hash>::hash(&x, state)` for primitive
+// integers, bool, and char directly into the Hasher method of x's type (as
+// Rust's impls: `<H as Hasher>::write_u32(state, *x)`, a bool's write_u8, a
+// char's write_u32) so the inliner can inline `DefaultHasher`'s and SROA the
 // hasher into registers instead of calling the post-inline Hash shim.
 fn rewrite_prim_hash(mut info: Mut<Info>, funcs: &Vec<Mut<Func>>, only: Option<&Vec<bool>>) {
-    let mut write_u64_def: Option<Mut<Def>> = None;
+    let mut hasher_items: Option<HashMap<String, Mut<Def>>> = None;
     for (_, ti) in info.traits.iter() {
         if ti.def.krate.is_std && ti.def.name == "Hasher" {
-            if let Some(d) = ti.items.get(&"write_u64".to_string()) {
-                write_u64_def = Some(*d);
-            }
+            hasher_items = Some(ti.items.clone());
             break;
         }
     }
-    let Some(wu64) = write_u64_def else {
+    let Some(items) = hasher_items else {
         return;
     };
-    let u64_ty = info.ctx.int(types::U64);
     for fi in 0..funcs.len() {
         if let Some(o) = only {
             if !o[fi] {
@@ -873,6 +876,9 @@ fn rewrite_prim_hash(mut info: Mut<Info>, funcs: &Vec<Mut<Func>>, only: Option<&
                                             let st = info.reveal_all(norm_st);
                                             let norm_h = info.normalize(None, r.args[0]);
                                             let h_ty = info.reveal_all(norm_h);
+                                            // (Not 128-bit ones: int128 has
+                                            // lowered those already; the
+                                            // shim's call is theirs.)
                                             let is_prim = (st.kind == types::K_INT
                                                 && st.int != types::I128
                                                 && st.int != types::U128)
@@ -895,9 +901,15 @@ fn rewrite_prim_hash(mut info: Mut<Info>, funcs: &Vec<Mut<Func>>, only: Option<&
                 }
             }
             if let Some((st, h_ty, self_ref, state_op)) = rewrite {
+                let (name, ik) = hasher_write_of(st);
+                let wd = match items.get(&name.to_string()) {
+                    Some(d) => *d,
+                    None => continue,
+                };
+                let arg_ty = info.ctx.int(ik);
                 let tmp_idx = f.locals.len();
                 f.locals.push(alloc_mut(Local {
-                    ty: u64_ty,
+                    ty: arg_ty,
                     name: String::new(),
                     depth: 0,
                     mutable: false,
@@ -910,12 +922,12 @@ fn rewrite_prim_hash(mut info: Mut<Info>, funcs: &Vec<Mut<Func>>, only: Option<&
                         kind: CAST_NUMERIC,
                         x: Operand::Copy(deref_p),
                         from: st,
-                        to: u64_ty,
+                        to: arg_ty,
                     },
                 });
                 let mut nc = cnst(C_FN, None);
                 nc.fn_ref = Some(alloc(FnRef {
-                    def: Some(wu64),
+                    def: Some(wd),
                     args: Vec::new(),
                     self_ty: Some(h_ty),
                     closure: None,
@@ -932,6 +944,29 @@ fn rewrite_prim_hash(mut info: Mut<Info>, funcs: &Vec<Mut<Func>>, only: Option<&
                 }
             }
         }
+    }
+}
+
+// The Hasher method Rust's Hash impl of primitive t calls, and the integer
+// type it takes.
+fn hasher_write_of(t: Ref<Type>) -> (&'static str, types::IntKind) {
+    match t.kind {
+        types::K_BOOL => ("write_u8", types::U8),
+        types::K_CHAR => ("write_u32", types::U32),
+        _ => match t.int {
+            types::I8 => ("write_i8", types::I8),
+            types::I16 => ("write_i16", types::I16),
+            types::I32 => ("write_i32", types::I32),
+            types::I64 => ("write_i64", types::I64),
+            types::ISIZE => ("write_isize", types::ISIZE),
+            types::U8 => ("write_u8", types::U8),
+            types::U16 => ("write_u16", types::U16),
+            types::U32 => ("write_u32", types::U32),
+            types::U64 => ("write_u64", types::U64),
+            types::I128 => ("write_i128", types::I128),
+            types::U128 => ("write_u128", types::U128),
+            _ => ("write_usize", types::USIZE),
+        },
     }
 }
 
@@ -1329,25 +1364,25 @@ fn inline_call(
         caller_file: caller.file,
         ext: &mut body.ext,
         node: if track { call_node } else { node },
-        node_base: node + 1,
+        node_base: if track { node } else { node + 1 },
         info: None,
         inst: None,
     };
-    // (Their positions are the caller's now: where each call is.)
-    if !track {
-        for c in callee.inl.iter() {
-            let parent = if c.parent < 0 {
-                node
-            } else {
-                node + 1 + c.parent
-            };
-            let at = cp.at(c.pos);
-            body.inl.push(InlCall {
-                name: c.name.clone(),
-                parent,
-                pos: at,
-            });
-        }
+    // (Their positions are the caller's now: where each call is. A
+    // #[track_caller] callee has no node: the calls inlined into it are in
+    // the call's.)
+    for c in callee.inl.iter() {
+        let parent = if c.parent < 0 {
+            cp.node
+        } else {
+            cp.node_base + c.parent
+        };
+        let at = cp.at(c.pos);
+        body.inl.push(InlCall {
+            name: c.name.clone(),
+            parent,
+            pos: at,
+        });
     }
     for l in callee.locals.iter() {
         body.locals.push(alloc_mut(Local {
@@ -1412,8 +1447,45 @@ fn inline_call(
             }
         }
         for k in 0..callee.blocks.len() {
-            let cb = callee.blocks[k];
             let cu = callee_unw[k];
+            // A panicking statement within a callee block had no landing
+            // pad there (nothing of the callee's to drop; simplify merged
+            // its block into the next), but here it must drop the caller's
+            // live locals, and the backend gives a block's landing pad only
+            // to a panicking statement that ends it: such a statement ends
+            // a block of its own (appended), with the caller's drops.
+            let mut bk = cp.block_base + k;
+            if caller_drops.len() > 0 {
+                loop {
+                    let mut blk = body.blocks[bk];
+                    let mut cut = blk.stmts.len();
+                    let mut si = 0;
+                    while si + 1 < blk.stmts.len() {
+                        if stmt_panics(&blk.stmts[si]) {
+                            cut = si + 1;
+                            break;
+                        }
+                        si += 1;
+                    }
+                    if cut >= blk.stmts.len() {
+                        break;
+                    }
+                    let rest = blk.stmts.split_off(cut);
+                    let nb = body.blocks.len();
+                    let term = std::mem::replace(&mut blk.term, Term::Goto(nb));
+                    body.blocks.push(alloc_mut(Block {
+                        stmts: rest,
+                        term,
+                        depth: blk.depth,
+                    }));
+                    body.unwinds.push(alloc_mut(Unwind {
+                        block: bk,
+                        drops: caller_drops.clone(),
+                    }));
+                    bk = nb;
+                }
+            }
+            let cb = body.blocks[bk];
             let cb_panics = (cb.stmts.len() > 0 && stmt_panics(&cb.stmts[cb.stmts.len() - 1]))
                 || match &cb.term {
                     Term::Call { .. } | Term::Drop { .. } | Term::Assert { .. } => true,
@@ -1436,10 +1508,7 @@ fn inline_call(
                 drops.push(d.clone());
             }
             if drops.len() > 0 {
-                body.unwinds.push(alloc_mut(Unwind {
-                    block: cp.block_base + k,
-                    drops,
-                }));
+                body.unwinds.push(alloc_mut(Unwind { block: bk, drops }));
             }
         }
     }

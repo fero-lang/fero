@@ -44,7 +44,9 @@ impl<T> VecDeque<T> {
     /// An empty deque with room for capacity elements.
     pub fn with_capacity(capacity: usize) -> VecDeque<T> {
         let mut d = VecDeque::new();
-        d.reserve(capacity);
+        if capacity > d.cap {
+            d.grow(capacity);
+        }
         d
     }
 
@@ -82,29 +84,69 @@ impl<T> VecDeque<T> {
         if need <= self.cap {
             return;
         }
-        let mut new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };
+        // (Rust's amortized growth: at least double, and at least 8 bytes'
+        // or 4 elements' worth, or 1 element over 1024 bytes.)
+        let es = mem::size_of::<T>();
+        let min_cap = if es == 1 {
+            8
+        } else if es <= 1024 {
+            4
+        } else {
+            1
+        };
+        let mut new_cap = self.cap.saturating_mul(2);
         if new_cap < need {
             new_cap = need;
         }
-        self.grow_to(new_cap);
+        if new_cap < min_cap {
+            new_cap = min_cap;
+        }
+        self.grow(new_cap);
     }
 
-    // A buffer of new_cap with the elements contiguous from 0.
-    fn grow_to(&mut self, new_cap: usize) {
+    // A buffer of new_cap with the elements where Rust's VecDeque puts them
+    // on growing (handle_capacity_increase): where they were if
+    // contiguous, else the shorter wrapped part moves (the back part to
+    // past the old end if it fits, else the front part to the new end).
+    fn grow(&mut self, new_cap: usize) {
+        let head_len = self.cap - self.head;
+        let new_head = if self.head + self.len <= self.cap
+            || (head_len > self.len - head_len && new_cap - self.cap >= self.len - head_len)
+        {
+            self.head
+        } else {
+            new_cap - head_len
+        };
+        self.relayout(new_cap, new_head);
+    }
+
+    // A buffer of new_cap with the elements from new_head on (wrapping).
+    fn relayout(&mut self, new_cap: usize, new_head: usize) {
         let layout = array_layout::<T>(new_cap);
         let nb = unsafe { alloc::alloc(layout) } as *mut T;
         if nb.is_null() {
             alloc::handle_alloc_error(layout);
         }
         let (a, b) = self.as_slices();
-        unsafe {
-            ptr::copy_nonoverlapping(a.as_ptr(), nb, a.len());
-            ptr::copy_nonoverlapping(b.as_ptr(), nb.add(a.len()), b.len());
+        let mut at = new_head;
+        for s in [a, b] {
+            // (Up to the buffer's end, the rest from its start.)
+            let n = s.len();
+            let first = if n < new_cap - at { n } else { new_cap - at };
+            unsafe {
+                ptr::copy_nonoverlapping(s.as_ptr(), nb.add(at), first);
+                ptr::copy_nonoverlapping(s.as_ptr().add(first), nb, n - first);
+            }
+            at = if at + n >= new_cap {
+                at + n - new_cap
+            } else {
+                at + n
+            };
         }
         self.free();
         self.buf = nb;
         self.cap = new_cap;
-        self.head = 0;
+        self.head = new_head;
     }
 
     fn free(&mut self) {
@@ -125,8 +167,18 @@ impl<T> VecDeque<T> {
             self.head = 0;
             return;
         }
+        // (Where Rust's shrink_to leaves them: the part past the new end
+        // wraps, or all move to the front if they start past it, or a
+        // wrapped front part moves to the new end.)
         let n = self.len;
-        self.grow_to(n);
+        let head = if self.head + n <= self.cap && self.head + n > n {
+            if self.head >= n { 0 } else { self.head }
+        } else if self.head + n > self.cap {
+            n - (self.cap - self.head)
+        } else {
+            self.head
+        };
+        self.relayout(n, head);
     }
 
     /// Adds x at the back.
@@ -233,11 +285,21 @@ impl<T> VecDeque<T> {
         if i > self.len {
             crate::panicking::panic_str("index out of bounds", crate::panic::Location::caller());
         }
-        self.push_back(x);
-        let mut k = self.len - 1;
-        while k > i {
-            unsafe { ptr::swap(self.slot(k), self.slot(k - 1)) };
-            k -= 1;
+        // (The shorter side moves, as in Rust.)
+        if self.len - i < i {
+            self.push_back(x);
+            let mut k = self.len - 1;
+            while k > i {
+                unsafe { ptr::swap(self.slot(k), self.slot(k - 1)) };
+                k -= 1;
+            }
+        } else {
+            self.push_front(x);
+            let mut k = 0;
+            while k < i {
+                unsafe { ptr::swap(self.slot(k), self.slot(k + 1)) };
+                k += 1;
+            }
         }
     }
 
@@ -246,12 +308,22 @@ impl<T> VecDeque<T> {
         if i >= self.len {
             return None;
         }
-        let mut k = i;
-        while k + 1 < self.len {
-            unsafe { ptr::swap(self.slot(k), self.slot(k + 1)) };
-            k += 1;
+        // (The shorter side moves, as in Rust.)
+        if self.len - i - 1 < i {
+            let mut k = i;
+            while k + 1 < self.len {
+                unsafe { ptr::swap(self.slot(k), self.slot(k + 1)) };
+                k += 1;
+            }
+            self.pop_back()
+        } else {
+            let mut k = i;
+            while k > 0 {
+                unsafe { ptr::swap(self.slot(k), self.slot(k - 1)) };
+                k -= 1;
+            }
+            self.pop_front()
         }
-        self.pop_back()
     }
 
     /// Removes the element at i, the back one put there.
@@ -339,8 +411,23 @@ impl<T> VecDeque<T> {
     /// The elements made contiguous: one slice.
     pub fn make_contiguous(&mut self) -> &mut [T] {
         if self.head + self.len > self.cap {
+            // (Where Rust's puts them: from 0 if the free room holds the
+            // front part, else after the back part's length if it holds
+            // that, else the shorter part moves next to the other.)
+            let free = self.cap - self.len;
+            let head_len = self.cap - self.head;
+            let tail_len = self.len - head_len;
+            let head = if free >= head_len {
+                0
+            } else if free >= tail_len {
+                tail_len
+            } else if head_len > tail_len {
+                free
+            } else {
+                0
+            };
             let n = self.cap;
-            self.grow_to(n);
+            self.relayout(n, head);
         }
         unsafe { crate::intrinsics::slice_from_raw_mut(self.buf.add(self.head), self.len) }
     }
@@ -365,14 +452,35 @@ impl<T> VecDeque<T> {
 
     /// Rotates left by n (the front n go to the back).
     pub fn rotate_left(&mut self, n: usize) {
+        // (The fewer elements move, as in Rust.)
+        if n <= self.len - n {
+            self.move_front_back(n);
+        } else {
+            let k = self.len - n;
+            self.move_back_front(k);
+        }
+    }
+
+    /// Rotates right by n (the back n go to the front).
+    pub fn rotate_right(&mut self, n: usize) {
+        if n <= self.len - n {
+            self.move_back_front(n);
+        } else {
+            let k = self.len - n;
+            self.move_front_back(k);
+        }
+    }
+
+    // The front n elements to the back.
+    fn move_front_back(&mut self, n: usize) {
         for _ in 0..n {
             let x = self.pop_front().unwrap();
             self.push_back(x);
         }
     }
 
-    /// Rotates right by n (the back n go to the front).
-    pub fn rotate_right(&mut self, n: usize) {
+    // The back n elements to the front.
+    fn move_back_front(&mut self, n: usize) {
         for _ in 0..n {
             let x = self.pop_back().unwrap();
             self.push_front(x);
@@ -438,6 +546,7 @@ impl<T> VecDeque<T> {
             self.truncate(n);
             return;
         }
+        self.reserve(n - self.len);
         while self.len < n {
             self.push_back(value.clone());
         }
@@ -448,21 +557,37 @@ impl<T> VecDeque<T> {
     #[track_caller]
     pub fn drain<R: crate::ops::RangeBounds<usize>>(&mut self, range: R) -> Drain<T> {
         let (a, b) = crate::vec::bounds(&range, self.len);
-        let mut taken = VecDeque::with_capacity(b - a);
+        let n = b - a;
+        let tail_len = self.len - b;
+        let mut taken = VecDeque::with_capacity(n);
         for k in a..b {
             taken.push_back(unsafe { ptr::read(self.slot(k) as *const T) });
         }
-        // (The rest move down.)
-        let mut i = a;
-        while i + (b - a) < self.len {
-            unsafe {
-                ptr::copy_nonoverlapping(self.slot(i + (b - a)) as *const T, self.slot(i), 1)
-            };
-            i += 1;
+        // The shorter side closes the gap, as in Rust (the elements before
+        // it move up, or those after it down).
+        if n > 0 && a < tail_len {
+            let mut i = a;
+            while i > 0 {
+                i -= 1;
+                unsafe { ptr::copy_nonoverlapping(self.slot(i) as *const T, self.slot(i + n), 1) };
+            }
+            self.head = self.idx(n);
+        } else if n > 0 {
+            let mut i = a;
+            while i + n < self.len {
+                unsafe { ptr::copy_nonoverlapping(self.slot(i + n) as *const T, self.slot(i), 1) };
+                i += 1;
+            }
         }
-        self.len -= b - a;
+        self.len -= n;
+        if self.len == 0 {
+            self.head = 0;
+        }
         Drain {
             inner: taken.into_iter(),
+            drain_len: n,
+            idx: a,
+            tail_len,
             _a: PhantomData,
         }
     }
@@ -596,8 +721,56 @@ impl<T> Default for VecDeque<T> {
 
 impl<T> FromIterator<T> for VecDeque<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> VecDeque<T> {
-        let mut d = VecDeque::new();
-        d.extend(iter);
+        // (With Rust's capacity: a Vec's buffer kept, room for exactly
+        // the values of an iterator that knows how many, else Vec's
+        // growth.)
+        let mut it = iter.into_iter();
+        if crate::intrinsics::type_id::<I::IntoIter>()
+            == crate::intrinsics::type_id::<crate::vec::IntoIter<T>>()
+        {
+            let it = mem::ManuallyDrop::new(it);
+            let v =
+                unsafe { ptr::read(&*it as *const I::IntoIter as *const crate::vec::IntoIter<T>) };
+            let (buf, cap, cur, end) = v.into_raw_parts();
+            let mut d = VecDeque::new();
+            d.len = end - cur;
+            if mem::size_of::<T>() != 0 {
+                d.buf = buf;
+                d.cap = cap;
+                d.head = if cur == cap { 0 } else { cur };
+            }
+            return d;
+        }
+        let (lo, hi) = it.size_hint();
+        if hi == Some(lo) {
+            let mut d = VecDeque::with_capacity(lo);
+            for x in it {
+                d.push_back(x);
+            }
+            return d;
+        }
+        let first = match it.next() {
+            Some(x) => x,
+            None => return VecDeque::new(),
+        };
+        let (lo, _) = it.size_hint();
+        let min_cap = if mem::size_of::<T>() == 1 {
+            8
+        } else if mem::size_of::<T>() <= 1024 {
+            4
+        } else {
+            1
+        };
+        let n = lo.saturating_add(1);
+        let mut d = VecDeque::with_capacity(if n < min_cap { min_cap } else { n });
+        d.push_back(first);
+        while let Some(x) = it.next() {
+            if d.len == d.cap {
+                let (lo, _) = it.size_hint();
+                d.reserve(lo.saturating_add(1));
+            }
+            d.push_back(x);
+        }
         d
     }
 }
@@ -615,7 +788,10 @@ impl<T> Extend<T> for VecDeque<T> {
 
 impl<'a, T: crate::marker::Copy> Extend<&'a T> for VecDeque<T> {
     fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
-        for x in iter {
+        let it = iter.into_iter();
+        let (lo, _) = it.size_hint();
+        self.reserve(lo);
+        for x in it {
             self.push_back(*x);
         }
     }
@@ -623,8 +799,14 @@ impl<'a, T: crate::marker::Copy> Extend<&'a T> for VecDeque<T> {
 
 impl<T> crate::convert::From<Vec<T>> for VecDeque<T> {
     fn from(v: Vec<T>) -> VecDeque<T> {
-        let mut d = VecDeque::with_capacity(v.len());
-        d.extend(v);
+        // (v's buffer, taken over.)
+        let mut v = mem::ManuallyDrop::new(v);
+        let mut d = VecDeque::new();
+        d.len = v.len();
+        if mem::size_of::<T>() != 0 {
+            d.buf = v.as_mut_ptr();
+            d.cap = v.capacity();
+        }
         d
     }
 }
@@ -682,9 +864,14 @@ impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<&'a T> {
+        // (Once the front part is used up the back part takes its place,
+        // as in Rust: Debug shows the parts.)
         match self.a.next() {
             Some(x) => Some(x),
-            None => self.b.next(),
+            None => {
+                mem::swap(&mut self.a, &mut self.b);
+                self.a.next()
+            }
         }
     }
 
@@ -698,12 +885,24 @@ impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
     fn next_back(&mut self) -> Option<&'a T> {
         match self.b.next_back() {
             Some(x) => Some(x),
-            None => self.a.next_back(),
+            None => {
+                mem::swap(&mut self.a, &mut self.b);
+                self.b.next_back()
+            }
         }
     }
 }
 
 impl<'a, T> ExactSizeIterator for Iter<'a, T> {}
+
+impl<'a, T: fmt::Debug> fmt::Debug for Iter<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_tuple("Iter")
+            .field(&self.a.as_slice())
+            .field(&self.b.as_slice())
+            .finish()
+    }
+}
 
 impl<'a, T> Clone for Iter<'a, T> {
     fn clone(&self) -> Iter<'a, T> {
@@ -726,7 +925,10 @@ impl<'a, T> Iterator for IterMut<'a, T> {
     fn next(&mut self) -> Option<&'a mut T> {
         match self.a.next() {
             Some(x) => Some(x),
-            None => self.b.next(),
+            None => {
+                mem::swap(&mut self.a, &mut self.b);
+                self.a.next()
+            }
         }
     }
 
@@ -740,12 +942,24 @@ impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
     fn next_back(&mut self) -> Option<&'a mut T> {
         match self.b.next_back() {
             Some(x) => Some(x),
-            None => self.a.next_back(),
+            None => {
+                mem::swap(&mut self.a, &mut self.b);
+                self.b.next_back()
+            }
         }
     }
 }
 
 impl<'a, T> ExactSizeIterator for IterMut<'a, T> {}
+
+impl<'a, T: fmt::Debug> fmt::Debug for IterMut<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_tuple("IterMut")
+            .field(&self.a.as_slice())
+            .field(&self.b.as_slice())
+            .finish()
+    }
+}
 
 /// VecDeque's into_iter.
 pub struct IntoIter<T> {
@@ -772,17 +986,48 @@ impl<T> DoubleEndedIterator for IntoIter<T> {
 
 impl<T> ExactSizeIterator for IntoIter<T> {}
 
+impl<T> IntoIter<T> {
+    // The elements left (for BTreeMap's IntoIter's Debug).
+    pub(crate) fn deque(&self) -> &VecDeque<T> {
+        &self.inner
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_tuple("IntoIter").field(&self.inner).finish()
+    }
+}
+
 /// VecDeque::drain's.
 pub struct Drain<'a, T> {
     inner: IntoIter<T>,
+    // What Rust's Drain prints: how many were removed, the index of the
+    // next to take from the front, and how many come after the range.
+    drain_len: usize,
+    idx: usize,
+    tail_len: usize,
     _a: PhantomData<&'a mut VecDeque<T>>,
+}
+
+impl<'a, T: fmt::Debug> fmt::Debug for Drain<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_tuple("Drain")
+            .field(&self.drain_len)
+            .field(&self.idx)
+            .field(&self.tail_len)
+            .field(&self.inner.inner.len)
+            .finish()
+    }
 }
 
 impl<'a, T> Iterator for Drain<'a, T> {
     type Item = T;
 
     fn next(&mut self) -> Option<T> {
-        self.inner.next()
+        let x = self.inner.next()?;
+        self.idx += 1;
+        Some(x)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

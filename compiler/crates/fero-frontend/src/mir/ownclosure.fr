@@ -50,6 +50,80 @@ fn is_prefix(a: &Vec<usize>, b: &Vec<usize>) -> bool {
 }
 
 impl Builder {
+    // How calling a value of type t takes it, as rustc's captures: a
+    // closure by its kind; through a reference, a reborrow; a parameter,
+    // impl Trait, dyn (or a Box of one) by its Fn bound (Fn: shared, FnMut:
+    // unique, FnOnce: by value). (A generic F: FnMut called in a closure is
+    // borrowed, not moved.)
+    fn call_mode(&mut self, t: Ref<Type>, depth: usize) -> CapMode {
+        match t.kind {
+            types::K_CLOSURE if !t.is_self => {
+                if t.int == 1 {
+                    CAP_VALUE
+                } else if t.is_mut {
+                    CAP_MUT
+                } else {
+                    CAP_REF
+                }
+            }
+            types::K_REF => {
+                if t.is_mut {
+                    CAP_MUT
+                } else {
+                    CAP_REF
+                }
+            }
+            types::K_PARAM | types::K_OPAQUE | types::K_DYN => {
+                let mut bounds: Vec<Ref<types::TraitRef>> = Vec::new();
+                if t.kind == types::K_PARAM {
+                    let mut g = Some(self.info.generics_of(self.body.owner));
+                    while let Some(gg) = g {
+                        for p in gg.preds.iter() {
+                            let tr = p.trait_ref;
+                            if tr.self_ty.is_some_and(|st| {
+                                st.kind == types::K_PARAM
+                                    && st.def.is_some_and(|d| t.def.is_some_and(|e| d.id == e.id))
+                            }) {
+                                bounds.push(tr);
+                            }
+                        }
+                        g = gg.parent;
+                    }
+                } else {
+                    for b in t.bounds.iter() {
+                        bounds.push(*b);
+                    }
+                }
+                let mut m = CAP_VALUE;
+                for b in bounds.iter() {
+                    let id = match b.tdef {
+                        Some(d) => d.id,
+                        None => continue,
+                    };
+                    let is = |n: &str, info: Mut<types::collect::Info>| {
+                        info.lang_def(n).is_some_and(|d| d.id == id)
+                    };
+                    if is("Fn", self.info) || is("AsyncFn", self.info) {
+                        m = CAP_REF;
+                    } else if (is("FnMut", self.info) || is("AsyncFnMut", self.info))
+                        && m == CAP_VALUE
+                    {
+                        m = CAP_MUT;
+                    }
+                }
+                m
+            }
+            types::K_ADT
+                if t.args.len() == 1
+                    && depth < 4
+                    && self.info.lang_def("Box").is_some_and(|d| d.id == t.d().id) =>
+            {
+                self.call_mode(t.args[0], depth + 1)
+            }
+            _ => CAP_VALUE,
+        }
+    }
+
     /// The local (resolver id) and fields x names, if it is a path of a
     /// local through struct or tuple fields (no deref).
     pub fn expr_path(&self, x: Ref<Expr>) -> Option<(u32, Vec<usize>)> {
@@ -150,6 +224,11 @@ impl Builder {
                 c.mode = CAP_VALUE;
             }
         }
+        for i in 0..found.len() {
+            if found[i].mode == CAP_VALUE && found[i].fields.len() > 0 {
+                self.drop_truncate(&mut found[i]);
+            }
+        }
         // Merged: shortest paths first.
         found.sort_by(|a, b| a.fields.len().cmp(&b.fields.len()));
         let mut out: Vec<CapPath> = Vec::new();
@@ -171,6 +250,45 @@ impl Builder {
             out[i].index = i;
         }
         out
+    }
+
+    // A path taken by value cut where it would move out of a type that
+    // implements Drop (as Rust 2021's: a move closure reading cap.s, of a
+    // cap: D with impl Drop for D, captures all of cap; a Copy cap.n is
+    // copied out, so it is captured alone).
+    fn drop_truncate(&mut self, c: &mut CapPath) {
+        if self.info.is_copy(Some(self.body.owner), c.ty) {
+            return;
+        }
+        let mut t = match self.body.locals.get(&c.local) {
+            Some(t) => *t,
+            None => return,
+        };
+        let mut lay: Option<Mut<crate::layout::Computer>> = None;
+        for k in 0..c.fields.len() {
+            if t.kind == types::K_ADT {
+                if self.info.has_drop_impl(t.d()) {
+                    c.fields.truncate(k);
+                    c.ty = t;
+                    return;
+                }
+                if self.info.adt_of(t.d()).is_enum {
+                    return;
+                }
+                if lay.is_none() {
+                    lay = Some(crate::layout::new_computer(self.info));
+                }
+                let fts = lay.unwrap().field_types(t, -1);
+                if c.fields[k] >= fts.len() {
+                    return;
+                }
+                t = fts[c.fields[k]];
+            } else if t.kind == types::K_TUPLE && c.fields[k] < t.elems.len() {
+                t = t.elems[c.fields[k]];
+            } else {
+                return;
+            }
+        }
     }
 
     // Whether resolver local l is one the closure (inside: it and the
@@ -326,19 +444,9 @@ impl Builder {
                 }
             }
             ExprKind::Call { fun, args, .. } => {
-                // A closure value called: as its kind takes it.
+                // A value called: as its kind (or Fn bound) takes it.
                 let ft = self.type_of(*fun);
-                let m = if ft.kind == types::K_CLOSURE && !ft.is_self {
-                    if ft.int == 1 {
-                        CAP_VALUE
-                    } else if ft.is_mut {
-                        CAP_MUT
-                    } else {
-                        CAP_REF
-                    }
-                } else {
-                    CAP_VALUE
-                };
+                let m = self.call_mode(ft, 0);
                 self.cap_walk(*fun, m, inside, once, found);
                 // (A &mut passed for a &mut parameter is reborrowed.)
                 let sig = if ft.kind == types::K_CLOSURE || ft.kind == types::K_FN {

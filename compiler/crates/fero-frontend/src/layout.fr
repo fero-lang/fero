@@ -20,7 +20,11 @@ pub type TagKind = u8;
 pub const NO_TAG: TagKind = 0;
 /// An integer tag.
 pub const TAG_INT: TagKind = 1;
-/// A pointer that is null for niche_variant.
+/// No tag of its own: the variants but `untagged` are values a scalar of
+/// the untagged variant never holds (a niche, rustc's niche filling): the
+/// tag_size bytes at tag_off are niche_value + (v - niche_first) for
+/// variant v of niche_first..niche_first + niche_count (none, tag_size 0,
+/// when the other variants cannot be).
 pub const TAG_NICHE: TagKind = 2;
 
 /// How values of a type are stored.
@@ -35,9 +39,23 @@ pub struct Layout {
     pub tag_size: i64,
     /// Field offsets per variant.
     pub variants: Vec<Vec<i64>>,
-    /// For Option-like enums represented by a null pointer: the variant
-    /// encoded as null (the other variant holds the pointer at offset 0).
-    pub niche_variant: usize,
+    /// TAG_NICHE: the variant whose fields hold the niche, the variants
+    /// numbered from the niche's values (as rustc: from the first of the
+    /// others to the last, the untagged one's number unused) and the first
+    /// one's value.
+    pub untagged: usize,
+    pub niche_first: usize,
+    pub niche_count: usize,
+    pub niche_value: u64,
+    /// The largest set of values a scalar in the type never holds (rustc's
+    /// largest niche): niche_avail values from niche_start on, wrapping in
+    /// the niche_bytes bytes at niche_off (niche_bytes 0: none). An enum
+    /// takes values of it for its other variants. (A 16-byte scalar's is
+    /// only zero.)
+    pub niche_off: i64,
+    pub niche_bytes: i64,
+    pub niche_start: u64,
+    pub niche_avail: u64,
     /// Offsets of words that may hold GC pointers (for enums the union over
     /// variants).
     pub ptrs: Vec<i64>,
@@ -54,10 +72,99 @@ fn lay(size: i64, align: i64) -> Mut<Layout> {
         tag_off: 0,
         tag_size: 0,
         variants: Vec::new(),
-        niche_variant: 0,
+        untagged: 0,
+        niche_first: 0,
+        niche_count: 0,
+        niche_value: 0,
+        niche_off: 0,
+        niche_bytes: 0,
+        niche_start: 0,
+        niche_avail: 0,
         ptrs: Vec::new(),
         unsized: false,
     })
+}
+
+// The values of a bytes-byte scalar.
+fn value_mask(bytes: i64) -> u64 {
+    if bytes >= 8 {
+        0xFFFFFFFFFFFFFFFF
+    } else {
+        (1u64 << (8 * bytes) as u32) - 1
+    }
+}
+
+// l with the niche of avail values from start in the bytes bytes at off.
+fn with_niche(l: Mut<Layout>, off: i64, bytes: i64, start: u64, avail: u64) -> Mut<Layout> {
+    let mut l = l;
+    l.niche_off = off;
+    l.niche_bytes = bytes;
+    l.niche_start = start;
+    l.niche_avail = avail;
+    l
+}
+
+// l given fl's niche at off if it is larger than l's own.
+fn take_niche(l: Mut<Layout>, fl: Mut<Layout>, off: i64) {
+    let mut l = l;
+    if fl.niche_bytes > 0 && fl.niche_avail > l.niche_avail {
+        l.niche_off = off + fl.niche_off;
+        l.niche_bytes = fl.niche_bytes;
+        l.niche_start = fl.niche_start;
+        l.niche_avail = fl.niche_avail;
+    }
+}
+
+// count values of l's niche taken (for an enum's other variants): the
+// first, and l's niche after. rustc 1.100's choice, as its layouts show:
+// below the valid values or above them, whichever is nearer zero without
+// passing it (a tie below for one value, above for more; one value past a
+// bool's 0..=1 is 2).
+fn reserve(l: Mut<Layout>, count: u64) -> (u64, u64, u64) {
+    let mask = value_mask(l.niche_bytes);
+    let (ns, avail) = (l.niche_start, l.niche_avail);
+    let low = ((ns as u128 + avail as u128) & mask as u128) as u64;
+    if l.niche_bytes > 8 {
+        return (ns, ns, avail - count);
+    }
+    let m1 = mask as u128 + 1;
+    let (s, e, c) = (
+        low as u128,
+        (ns as u128 + m1 - 1) & mask as u128,
+        count as u128,
+    );
+    let below = if s <= e {
+        if c == 1 && s == 0 && e == 1 {
+            false
+        } else if s < c {
+            c == 1
+        } else if e + c > m1 {
+            true
+        } else {
+            let (ds, de) = (s - c, m1 - (e + c));
+            ds < de || ds == de && c == 1
+        }
+    } else {
+        let (ds, de) = (m1 - (s - c), e + c);
+        ds < de || ds == de && c == 1
+    };
+    if below {
+        let first = ((s + m1 - c) & mask as u128) as u64;
+        (first, ns, avail - count)
+    } else {
+        (ns, ((ns as u128 + c) & mask as u128) as u64, avail - count)
+    }
+}
+
+// Whether no value of t can exist (never, an enum without variants).
+fn uninhabited(info: Mut<Info>, t: Ref<Type>) -> bool {
+    if t.kind == types::K_NEVER {
+        return true;
+    }
+    t.kind == types::K_ADT && {
+        let ai = info.adt_of(t.d());
+        ai.is_enum && ai.variants.len() == 0
+    }
 }
 
 fn ints(xs: &[i64]) -> Vec<i64> {
@@ -98,10 +205,137 @@ fn align_to(x: i64, a: i64) -> i64 {
 
 /// Whether a pointer to t is a fat pointer (pointer plus length or vtable).
 pub fn is_fat(t: Ref<Type>) -> bool {
-    t.kind == types::K_STR
-        || t.kind == types::K_SLICE
-        || t.kind == types::K_DYN
-        || t.kind == types::K_ADT && dst_newtype(t.d().id)
+    fat_kind(t) != 0
+}
+
+/// What a pointer to t carries besides the address: types::K_SLICE (a
+/// length: a slice's, a str's), types::K_DYN (a vtable), or 0 (none: t is
+/// sized). A struct whose last field is unsized is (Rust's custom DSTs:
+/// RcBox<dyn Trait>, a ?Sized parameter's argument unsized), its field's.
+pub fn fat_kind(t: Ref<Type>) -> types::Kind {
+    match t.kind {
+        types::K_STR | types::K_SLICE => types::K_SLICE,
+        types::K_DYN => types::K_DYN,
+        types::K_ADT => adt_fat_kind(t, 0),
+        _ => 0,
+    }
+}
+
+// The types::Info whose structs fat_kind reads (the crate being compiled:
+// types::collect sets it).
+static mut TAIL_INFO: Option<Mut<Info>> = None;
+
+/// Notes the types::Info of the crate being compiled, for fat_kind.
+pub fn set_tail_info(i: Mut<Info>) {
+    unsafe {
+        TAIL_INFO = Some(i);
+    }
+}
+
+fn adt_fat_kind(t: Ref<Type>, depth: usize) -> types::Kind {
+    if depth > 16 {
+        return 0;
+    }
+    let info = match unsafe { TAIL_INFO } {
+        Some(i) => i,
+        None => {
+            return if dst_newtype(t.d().id) {
+                types::K_SLICE
+            } else {
+                0
+            };
+        }
+    };
+    let ai = match info.get_adt(t.d()) {
+        Some(a) => a,
+        None => return 0,
+    };
+    if ai.is_enum || ai.is_union || ai.fields.len() == 0 {
+        return 0;
+    }
+    let last = ai.fields[ai.fields.len() - 1].ty;
+    let map = arg_map(ai.generics, &t.args, &Vec::new());
+    decl_fat_kind(last, &map, depth + 1)
+}
+
+// generics' type parameters (by def id) with their arguments in args
+// (after the regions); one that is a parameter itself, outer's.
+fn arg_map(
+    g: Mut<types::Generics>,
+    args: &Vec<Ref<Type>>,
+    outer: &Vec<(u32, Ref<Type>)>,
+) -> Vec<(u32, Ref<Type>)> {
+    let mut r = 0;
+    while r < args.len() && args[r].kind == types::K_REGION {
+        r += 1;
+    }
+    let mut out: Vec<(u32, Ref<Type>)> = Vec::new();
+    for (i, p) in g.params.iter().enumerate() {
+        if r + i >= args.len() {
+            break;
+        }
+        let mut a = args[r + i];
+        if a.kind == types::K_PARAM {
+            if let Some(d) = a.def {
+                if let Some(x) = outer.iter().find(|x| x.0 == d.id) {
+                    a = x.1;
+                }
+            }
+        }
+        out.push((p.def.id, a));
+    }
+    out
+}
+
+// fat_kind of declared type t, its parameters' arguments map's.
+fn decl_fat_kind(t: Ref<Type>, map: &Vec<(u32, Ref<Type>)>, depth: usize) -> types::Kind {
+    if depth > 16 {
+        return 0;
+    }
+    match t.kind {
+        types::K_STR | types::K_SLICE => types::K_SLICE,
+        types::K_DYN => types::K_DYN,
+        types::K_PARAM => {
+            let d = match t.def {
+                Some(d) => d,
+                None => return 0,
+            };
+            match map.iter().find(|x| x.0 == d.id) {
+                Some(x) if x.1.kind != types::K_PARAM => fat_kind_at(x.1, depth + 1),
+                _ => 0,
+            }
+        }
+        types::K_ADT => {
+            let info = match unsafe { TAIL_INFO } {
+                Some(i) => i,
+                None => {
+                    return if dst_newtype(t.d().id) {
+                        types::K_SLICE
+                    } else {
+                        0
+                    };
+                }
+            };
+            let ai = match info.get_adt(t.d()) {
+                Some(a) => a,
+                None => return 0,
+            };
+            if ai.is_enum || ai.is_union || ai.fields.len() == 0 {
+                return 0;
+            }
+            let last = ai.fields[ai.fields.len() - 1].ty;
+            let m2 = arg_map(ai.generics, &t.args, map);
+            decl_fat_kind(last, &m2, depth + 1)
+        }
+        _ => 0,
+    }
+}
+
+fn fat_kind_at(t: Ref<Type>, depth: usize) -> types::Kind {
+    match t.kind {
+        types::K_ADT => adt_fat_kind(t, depth),
+        _ => fat_kind(t),
+    }
 }
 
 // The structs whose only field is unsized ([T], str, dyn Trait or one of
@@ -148,8 +382,10 @@ impl Computer {
 
     fn compute(&mut self, t: Ref<Type>) -> Mut<Layout> {
         match t.kind {
-            types::K_BOOL => lay(1, 1),
-            types::K_CHAR => lay(4, 4),
+            // (A bool is 0 or 1, a char at most 0x10FFFF: the values above
+            // are their niches.)
+            types::K_BOOL => with_niche(lay(1, 1), 0, 1, 2, 254),
+            types::K_CHAR => with_niche(lay(4, 4), 0, 4, 0x110000, 0x100000000 - 0x110000),
             types::K_INT => {
                 let s = int_size(t.int);
                 // 128-bit integers are aligned like u64 (they are never passed
@@ -164,25 +400,37 @@ impl Computer {
                 }
             }
             types::K_NEVER => lay(0, 1),
-            types::K_STR | types::K_SLICE | types::K_DYN => {
+            // (A slice is aligned as its elements, as Rust's: a struct's
+            // slice field follows the others at that alignment; a dyn
+            // value's alignment is its vtable's.)
+            types::K_SLICE => {
+                let a = self.of(t.el()).align;
+                let mut l = lay(0, a);
+                l.unsized = true;
+                l
+            }
+            types::K_STR | types::K_DYN => {
                 let mut l = lay(0, 1);
                 l.unsized = true;
                 l
             }
             types::K_REF | types::K_PTR => {
+                // (A reference is never null: its niche; a raw pointer's
+                // null is a value.)
+                let nz = t.kind == types::K_REF;
                 if is_fat(t.el()) {
                     let mut l = lay(16, 8);
                     l.fields = ints(&[0, 8]);
-                    l.ptrs = if t.el().kind == types::K_DYN {
+                    l.ptrs = if fat_kind(t.el()) == types::K_DYN {
                         ints(&[0, 8])
                     } else {
                         ints(&[0])
                     };
-                    return l;
+                    return if nz { with_niche(l, 0, 8, 0, 1) } else { l };
                 }
                 let mut l = lay(8, 8);
                 l.ptrs = ints(&[0]);
-                l
+                if nz { with_niche(l, 0, 8, 0, 1) } else { l }
             }
             types::K_CLOSURE => {
                 if !t.is_self {
@@ -195,13 +443,17 @@ impl Computer {
                 }
                 return self.of(t.el());
             }
-            types::K_FN => lay(8, 8),
+            types::K_FN => with_niche(lay(8, 8), 0, 8, 0, 1),
             types::K_TUPLE if t.len > 0 => self.overlapping(&t.elems, t.len as usize),
-            types::K_TUPLE => self.record(&t.elems),
+            types::K_TUPLE => self.univariant(&t.elems, 0, 0, false),
             types::K_ARRAY if t.ret.is_none() => {
                 let el = self.of(t.el());
                 let stride = align_to(el.size, el.align);
                 let mut l = lay(stride * t.len, el.align);
+                // (The first element's niche.)
+                if t.len > 0 {
+                    take_niche(l, el, 0);
+                }
                 let mut i = 0i64;
                 while i < t.len && el.ptrs.len() > 0 {
                     for p in el.ptrs.iter() {
@@ -226,30 +478,272 @@ impl Computer {
     }
 
     fn record_repr(&mut self, fields: &Vec<Ref<Type>>, packed: i64, min_align: i64) -> Mut<Layout> {
+        let mut order: Vec<usize> = Vec::new();
+        for i in 0..fields.len() {
+            order.push(i);
+        }
+        self.place(fields, &order, packed, min_align, false)
+    }
+
+    // The fields laid out in the order given (indices; their offsets in
+    // l.fields by declaration). The largest niche is the first of the
+    // largest in memory, or the last (niche_last: rustc's end bias).
+    fn place(
+        &mut self,
+        fields: &Vec<Ref<Type>>,
+        order: &Vec<usize>,
+        packed: i64,
+        min_align: i64,
+        niche_last: bool,
+    ) -> Mut<Layout> {
         let mut l = lay(0, 1);
+        let mut offs: Vec<i64> = Vec::new();
+        offs.resize(fields.len(), 0);
         let mut off = 0i64;
-        for f in fields.iter() {
-            let fl = self.of(*f);
+        for k in order.iter() {
+            let fl = self.of(fields[*k]);
             let fa = if packed > 0 && packed < fl.align {
                 packed
             } else {
                 fl.align
             };
             off = align_to(off, fa);
-            l.fields.push(off);
+            offs[*k] = off;
             for p in fl.ptrs.iter() {
                 l.ptrs.push(off + *p);
+            }
+            // (The largest of the fields' niches; none packed.)
+            if packed == 0 {
+                if niche_last && fl.niche_bytes > 0 && fl.niche_avail >= l.niche_avail {
+                    l.niche_bytes = 0;
+                    l.niche_avail = 0;
+                }
+                take_niche(l, fl, off);
             }
             off += fl.size;
             if fa > l.align {
                 l.align = fa;
             }
         }
+        l.fields = offs;
         if min_align > l.align {
             l.align = min_align;
         }
         l.size = align_to(off, l.align);
         l
+    }
+
+    // A struct's, tuple's or variant's fields laid out as rustc 1.100's
+    // univariant does where it may reorder them (repr(Rust)): the more
+    // aligned first, a larger niche first among those, and the layout with
+    // the niche at the end instead where that puts it farther from both
+    // ends (fixed_tail: the last field stays last, as it may be unsized).
+    fn univariant(
+        &mut self,
+        fields: &Vec<Ref<Type>>,
+        packed: i64,
+        min_align: i64,
+        fixed_tail: bool,
+    ) -> Mut<Layout> {
+        if fields.len() <= 1 {
+            return self.record_repr(fields, packed, min_align);
+        }
+        let order = self.field_order(fields, packed, false, false, fixed_tail);
+        let l = self.place(fields, &order, packed, min_align, false);
+        if l.niche_bytes > 0 {
+            let head = l.niche_off;
+            let tail = l.size - head - l.niche_bytes;
+            if head != 0 && tail > 0 {
+                let alt_order = self.field_order(fields, packed, true, false, fixed_tail);
+                let alt = self.place(fields, &alt_order, packed, min_align, true);
+                if alt.niche_bytes > 0 {
+                    let ah = alt.niche_off;
+                    if ah > head && ah > tail {
+                        return alt;
+                    }
+                }
+            }
+        }
+        l
+    }
+
+    // rustc's order of fields: by alignment group (the alignment a field's
+    // size makes too, but not past the largest one where a niche is), the
+    // more aligned first, then the larger niche first (start bias) or last
+    // (end bias), then the niche's place in the field; prefixed (after an
+    // enum's tag): the less aligned first, the larger niche last. A stable
+    // sort: declaration order otherwise.
+    fn field_order(
+        &mut self,
+        fields: &Vec<Ref<Type>>,
+        packed: i64,
+        bias_end: bool,
+        prefixed: bool,
+        fixed_tail: bool,
+    ) -> Vec<usize> {
+        let n = fields.len();
+        let end = if fixed_tail && n > 0 { n - 1 } else { n };
+        let mut lays: Vec<Mut<Layout>> = Vec::new();
+        for f in fields.iter() {
+            lays.push(self.of(*f));
+        }
+        let mut max_align = 1i64;
+        let mut largest = 0u64;
+        for i in 0..end {
+            if lays[i].align > max_align {
+                max_align = lays[i].align;
+            }
+            if lays[i].niche_bytes > 0 && lays[i].niche_avail > largest {
+                largest = lays[i].niche_avail;
+            }
+        }
+        let tz = |x: i64| -> u64 { (x as u64).trailing_zeros() as u64 };
+        let mut keys: Vec<(u64, u64, u64)> = Vec::new();
+        for i in 0..end {
+            let fl = lays[i];
+            let niche = if fl.niche_bytes > 0 {
+                fl.niche_avail
+            } else {
+                0
+            };
+            let group = if packed > 0 {
+                (if fl.align < packed { fl.align } else { packed }) as u64
+            } else {
+                let sa = tz(if fl.size > fl.align {
+                    fl.size
+                } else {
+                    fl.align
+                });
+                if largest == 0 {
+                    sa
+                } else if !bias_end {
+                    let m = tz(max_align);
+                    if m < sa { m } else { sa }
+                } else if niche == largest {
+                    tz(fl.align)
+                } else {
+                    sa
+                }
+            };
+            if prefixed {
+                keys.push((group, niche, 0));
+                continue;
+            }
+            let inner = if fl.niche_bytes == 0 {
+                0
+            } else if !bias_end {
+                fl.niche_off as u64
+            } else {
+                !((fl.size - fl.niche_bytes - fl.niche_off) as u64)
+            };
+            keys.push((
+                u64::MAX - group,
+                if bias_end { niche } else { !niche },
+                inner,
+            ));
+        }
+        let mut order: Vec<usize> = Vec::new();
+        for i in 0..end {
+            order.push(i);
+        }
+        order.sort_by(|a, b| keys[*a].cmp(&keys[*b]));
+        for i in end..n {
+            order.push(i);
+        }
+        order
+    }
+
+    // std's Vec's capacity field (its index), if t is Vec.
+    fn vec_cap(&self, t: Ref<Type>) -> Option<usize> {
+        if t.d().name != "Vec" || !t.d().krate.is_std {
+            return None;
+        }
+        if crate::mir::build::qual_name(Some(t.d())) != "std::vec::Vec" {
+            return None;
+        }
+        let ai = self.info.adt_of(t.d());
+        ai.r().fields.iter().position(|f| f.name == "cap")
+    }
+
+    // Whether struct t's last field may be unsized (its declared type a
+    // ?Sized parameter, a slice, str or dyn, or a type of such a
+    // parameter): it stays last, so that every instance has one layout of
+    // the others (unsizing keeps them where they are).
+    fn maybe_unsized_tail(&self, t: Ref<Type>) -> bool {
+        // (From the collected generics, not the syntax: a struct of another
+        // crate has none, and each crate must lay it out alike.)
+        let ai = self.info.adt_of(t.d());
+        let fs = &ai.r().fields;
+        if fs.len() == 0 {
+            return false;
+        }
+        let env = self.relaxed_params(ai.r().generics, None);
+        self.unsized_in(fs[fs.len() - 1].ty, &env, 0)
+    }
+
+    // generics' ?Sized type parameters (by def id): those without a Sized
+    // predicate; with args, only those whose argument may be unsized in env.
+    fn relaxed_params(
+        &self,
+        g: Mut<types::Generics>,
+        args: Option<(&Vec<Ref<Type>>, &Vec<u32>, usize)>,
+    ) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        let sized = self.info.lang_def("Sized");
+        let mut r = 0;
+        if let Some((a, _, _)) = args {
+            while r < a.len() && a[r].kind == types::K_REGION {
+                r += 1;
+            }
+        }
+        for (i, p) in g.params.iter().enumerate() {
+            let bounded = g.preds.iter().any(|pr| {
+                let tr = pr.trait_ref;
+                tr.tdef.is_some_and(|d| sized.is_some_and(|s| s.id == d.id))
+                    && tr.self_ty.is_some_and(|st| {
+                        st.kind == types::K_PARAM && st.def.is_some_and(|d| d.id == p.def.id)
+                    })
+            });
+            if bounded {
+                continue;
+            }
+            match args {
+                None => out.push(p.def.id),
+                Some((a, env, depth)) => {
+                    if r + i < a.len() && self.unsized_in(a[r + i], env, depth + 1) {
+                        out.push(p.def.id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // Whether declared type t may be unsized, the ?Sized parameters env's:
+    // a slice, str, dyn, such a parameter, or a struct whose last field may
+    // be unsized with t's arguments (as rustc's is_sized in the struct's
+    // own environment).
+    fn unsized_in(&self, t: Ref<Type>, env: &Vec<u32>, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match t.kind {
+            types::K_SLICE | types::K_STR | types::K_DYN => true,
+            types::K_PARAM => t.def.is_some_and(|d| env.contains(&d.id)),
+            types::K_ADT => {
+                let ai = self.info.adt_of(t.d());
+                if ai.is_enum || ai.is_union {
+                    return false;
+                }
+                let fs = &ai.r().fields;
+                if fs.len() == 0 {
+                    return false;
+                }
+                let env2 = self.relaxed_params(ai.r().generics, Some((&t.args, env, depth)));
+                env2.len() > 0 && self.unsized_in(fs[fs.len() - 1].ty, &env2, depth + 1)
+            }
+            _ => false,
+        }
     }
 
     // A tuple whose last n fields share their storage (Ctx::tuple_overlap):
@@ -378,7 +872,26 @@ impl Computer {
                 l.size = align_to(max_size, l.align);
                 return l;
             }
-            return self.record_repr(&fts, repr.packed, repr.align);
+            // (repr(C) and repr(int) keep the declared order, as Rust's.)
+            let l = if repr.c || repr.int >= 0 {
+                self.record_repr(&fts, repr.packed, repr.align)
+            } else if let Some(k) = self.vec_cap(t) {
+                // Vec: its capacity first (rustc's order: the one field with
+                // a niche), the declared order the others'.
+                let mut order: Vec<usize> = Vec::new();
+                order.push(k);
+                for i in 0..fts.len() {
+                    if i != k {
+                        order.push(i);
+                    }
+                }
+                self.place(&fts, &order, 0, repr.align, false)
+            } else {
+                let ft = self.maybe_unsized_tail(t);
+                self.univariant(&fts, repr.packed, repr.align, ft)
+            };
+            self.std_niche(t, l);
+            return l;
         }
         let n = ai.variants.len();
         if n == 0 {
@@ -394,41 +907,243 @@ impl Computer {
             rl.fields = Vec::new();
             return rl;
         }
-        // Option-like enums: one unit variant and one variant whose first field
-        // is a guaranteed non-null pointer (`&T`, `Box<T>`, fn ptr,
-        // self-closure) use null at offset 0 for the unit variant
-        // (disabled under #[repr(C)] or #[repr(int)]).
-        if n == 2 && !repr.c && repr.int < 0 {
-            for unit in 0..2 {
-                let other = 1 - unit;
-                if ai.variants[unit].fields.len() == 0 && ai.variants[other].fields.len() >= 1 {
-                    let fts = self.field_types(t, other as i64);
-                    let ft0 = fts[0];
-                    let is_box = ft0.kind == types::K_ADT
-                        && ft0.d().name == "Box"
-                        && ft0.args.len() == 1
-                        && !is_fat(ft0.args[0])
-                        && crate::mir::build::qual_name(Some(ft0.d())) == "std::boxed::Box";
-                    if ft0.kind == types::K_REF
-                        || is_box
-                        || ft0.kind == types::K_CLOSURE && ft0.is_self
-                        || ft0.kind == types::K_FN && ft0.abi.len() == 0
-                    {
-                        let rl = self.record_repr(&fts, repr.packed, repr.align);
-                        if rl.fields.len() > 0 && rl.fields[0] == 0 {
-                            let mut l = lay(rl.size, rl.align);
-                            l.tag = TAG_NICHE;
-                            l.niche_variant = unit;
-                            l.variants.push(Vec::new());
-                            l.variants.push(Vec::new());
-                            l.ptrs = rl.ptrs.clone();
-                            l.variants[other] = rl.fields.clone();
-                            return l;
-                        }
+        // A variant that cannot be (a field never has a value) and takes no
+        // room is absent (Result<T, Infallible>'s Err): rustc lays out the
+        // others only.
+        let mut present: Vec<usize> = Vec::new();
+        for v in 0..n {
+            let fts = self.field_types(t, v as i64);
+            let mut never = false;
+            let mut zst = true;
+            for f in fts.iter() {
+                if uninhabited(self.info, *f) {
+                    never = true;
+                }
+                if self.of(*f).size != 0 {
+                    zst = false;
+                }
+            }
+            if !(never && zst) {
+                present.push(v);
+            }
+        }
+        if !repr.c && repr.int < 0 {
+            // One variant (others absent): its fields alone, no tag.
+            if present.len() <= 1 {
+                let v = if present.len() == 1 { present[0] } else { 0 };
+                let fts = self.field_types(t, v as i64);
+                let rl = self.univariant(&fts, repr.packed, repr.align, false);
+                let mut l = lay(rl.size, rl.align);
+                l.ptrs = rl.ptrs.clone();
+                take_niche(l, rl, 0);
+                for k in 0..n {
+                    if k == v {
+                        l.variants.push(rl.fields.clone());
+                    } else {
+                        let mut zs = Vec::new();
+                        zs.resize(self.field_types(t, k as i64).len(), 0i64);
+                        l.variants.push(zs);
                     }
+                }
+                l.tag = TAG_NICHE;
+                l.untagged = v;
+                return l;
+            }
+            let tagged = self.tagged(t, n);
+            if let Some(nl) = self.niche_filled(t, n, &present) {
+                // rustc's choice: the smaller, else the one with the larger
+                // niche, else the tagged one.
+                if nl.size < tagged.size
+                    || nl.size == tagged.size && nl.niche_avail > tagged.niche_avail
+                {
+                    return nl;
+                }
+            }
+            return tagged;
+        }
+        self.tagged(t, n)
+    }
+
+    // The niche std's types have beyond their fields' (rustc's
+    // rustc_layout_scalar_valid_range and NonNull): a pointer never null,
+    // a NonZero integer never zero, a Duration's nanoseconds below 10^9;
+    // none for what may hold any bytes (UnsafeCell, MaybeUninit).
+    fn std_niche(&mut self, t: Ref<Type>, l: Mut<Layout>) {
+        let mut l = l;
+        if !t.d().name.as_str().starts_with("NonZero")
+            && !matches!(
+                t.d().name.as_str(),
+                "Box" | "NonNull" | "Rc" | "Arc" | "Weak" | "Vec" | "Duration" | "UnsafeCell"
+                    | "MaybeUninit"
+            )
+        {
+            return;
+        }
+        let q = crate::mir::build::qual_name(Some(t.d()));
+        match q.as_str() {
+            "std::boxed::Box"
+            | "std::ptr::NonNull"
+            | "std::rc::Rc"
+            | "std::rc::Weak"
+            | "std::sync::arc::Arc"
+            | "std::sync::arc::Weak" => {
+                if l.fields.len() > 0 && l.fields[0] == 0 {
+                    with_niche(l, 0, 8, 0, 1);
+                }
+            }
+            // (Its capacity: at most isize::MAX, as rustc's Cap.)
+            "std::vec::Vec" => {
+                if let Some(k) = self.vec_cap(t) {
+                    let off = l.fields[k];
+                    with_niche(l, off, 8, 1u64 << 63, 1u64 << 63);
+                }
+            }
+            "std::time::Duration" => {
+                if l.fields.len() == 2 {
+                    let off = l.fields[1];
+                    with_niche(l, off, 4, 1000000000, 0x100000000 - 1000000000);
+                }
+            }
+            "std::cell::UnsafeCell" | "std::mem::MaybeUninit" => {
+                l.niche_bytes = 0;
+                l.niche_avail = 0;
+            }
+            _ => {
+                if q.starts_with("std::num::nonzero::NonZero") && l.size > 0 {
+                    with_niche(l, 0, l.size, 0, 1);
                 }
             }
         }
+    }
+
+    // rustc's niche filling: the largest variant's fields as a struct's
+    // (no tag), the others values its niche never holds, their fields
+    // before or after the niche in its room. None if they do not fit (or
+    // keep a pointer where another variant keeps data: the words rule of
+    // tagged).
+    fn niche_filled(
+        &mut self,
+        t: Ref<Type>,
+        n: usize,
+        present: &Vec<usize>,
+    ) -> Option<Mut<Layout>> {
+        let repr = self.info.adt_of(t.d()).repr;
+        let mut rls: Vec<Mut<Layout>> = Vec::new();
+        let mut untagged = present[0];
+        let mut best = -1i64;
+        let mut align = if repr.align > 1 { repr.align } else { 1 };
+        for v in 0..n {
+            let fts = self.field_types(t, v as i64);
+            let rl = self.univariant(&fts, repr.packed, 0, false);
+            if present.contains(&v) {
+                // (The last of the largest, as rustc.)
+                if rl.size >= best {
+                    untagged = v;
+                    best = rl.size;
+                }
+                if rl.align > align {
+                    align = rl.align;
+                }
+            }
+            rls.push(rl);
+        }
+        let ul = rls[untagged];
+        // (The others' numbers, from the first to the last.)
+        let mut first = n;
+        let mut last = 0;
+        for v in present.iter() {
+            if *v != untagged {
+                if *v < first {
+                    first = *v;
+                }
+                if *v > last {
+                    last = *v;
+                }
+            }
+        }
+        let m = (last - first + 1) as u64;
+        if ul.niche_bytes == 0 || m > ul.niche_avail {
+            return None;
+        }
+        let size = align_to(ul.size, align);
+        let nlo = ul.niche_off;
+        let nhi = ul.niche_off + ul.niche_bytes;
+        let mut l = lay(size, align);
+        let mut words: Vec<u8> = Vec::new();
+        let ufts = self.field_types(t, untagged as i64);
+        for (k, f) in ufts.iter().enumerate() {
+            mark(&mut words, ul.fields[k], self.of(*f));
+        }
+        for p in ul.ptrs.iter() {
+            l.ptrs.push(*p);
+        }
+        for v in 0..n {
+            let rl = rls[v];
+            if v == untagged || rl.size == 0 {
+                l.variants.push(rl.fields.clone());
+                continue;
+            }
+            // Before the niche, or after it: the first place past its end
+            // where the words take the fields (rustc's is right after it;
+            // the words rule may move it on, within the size).
+            let fts = self.field_types(t, v as i64);
+            let mut base = if rl.size <= nlo {
+                0
+            } else {
+                align_to(nhi, rl.align)
+            };
+            loop {
+                if base + rl.size > size {
+                    return None;
+                }
+                let mut ok = true;
+                for (k, f) in fts.iter().enumerate() {
+                    if !fits(&words, base + rl.fields[k], self.of(*f)) {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    break;
+                }
+                base = if base < nhi {
+                    align_to(nhi, rl.align)
+                } else {
+                    base + rl.align
+                };
+            }
+            let mut offs = Vec::new();
+            for (k, f) in fts.iter().enumerate() {
+                let fl = self.of(*f);
+                let off = base + rl.fields[k];
+                mark(&mut words, off, fl);
+                offs.push(off);
+            }
+            for p in rl.ptrs.iter() {
+                if !l.ptrs.contains(&(base + *p)) {
+                    l.ptrs.push(base + *p);
+                }
+            }
+            l.variants.push(offs);
+        }
+        l.tag = TAG_NICHE;
+        l.tag_off = nlo;
+        l.tag_size = ul.niche_bytes;
+        l.untagged = untagged;
+        l.niche_first = first;
+        l.niche_count = m as usize;
+        let (value, rest, left) = reserve(ul, m);
+        l.niche_value = value;
+        // (What the other variants leave of the niche is the enum's.)
+        if left > 0 {
+            with_niche(l, nlo, ul.niche_bytes, rest, left);
+        }
+        Some(l)
+    }
+
+    // The layout with a tag (its niche the tag's values no variant has).
+    fn tagged(&mut self, t: Ref<Type>, n: usize) -> Mut<Layout> {
+        let ai = self.info.adt_of(t.d());
+        let repr = ai.repr;
         // Tag: explicit #[repr(int)] / #[repr(C)], or the smallest integer
         // that holds every discriminant.
         let mut min_d = ai.variants[0].discr;
@@ -476,16 +1191,24 @@ impl Computer {
         for i in 0..n {
             let fields = self.field_types(t, i as i64);
             let mut off = tag_size;
-            let mut offs = Vec::new();
-            for f in fields.iter() {
-                let fl = self.of(*f);
+            let mut offs: Vec<i64> = Vec::new();
+            offs.resize(fields.len(), 0);
+            // (After the tag, the less aligned first, as rustc's; repr(C)
+            // and repr(int) enums keep the declared order.)
+            let order: Vec<usize> = if repr.c || repr.int >= 0 {
+                (0..fields.len()).collect()
+            } else {
+                self.field_order(&fields, repr.packed, false, true, false)
+            };
+            for k in order.iter() {
+                let fl = self.of(fields[*k]);
                 off = align_to(off, fl.align);
                 // Past the words this field would share with another
                 // variant's words of the other kind.
                 while !fits(&words, off, fl) {
                     off = align_to(off + 1, fl.align);
                 }
-                offs.push(off);
+                offs[*k] = off;
                 mark(&mut words, off, fl);
                 for p in fl.ptrs.iter() {
                     if !l.ptrs.contains(&(off + *p)) {
@@ -506,6 +1229,30 @@ impl Computer {
             l.align = repr.align;
         }
         l.size = align_to(max_end, l.align);
+        // The tag's niche: the largest run of values between the
+        // discriminants (in their order; past max_d to min_d first, an
+        // earlier run on a tie), as rustc's.
+        let mask = value_mask(tag_size);
+        let count = (max_d as i128 - min_d as i128 + 1) as u128;
+        if tag_size <= 8 && count <= mask as u128 {
+            let mut ds: Vec<i64> = Vec::new();
+            for v in ai.variants.iter() {
+                ds.push(v.discr);
+            }
+            ds.sort();
+            let mut gap_start = (max_d as u64).wrapping_add(1) & mask;
+            let mut gap = (mask as u128 + 1 - count) as u64;
+            for k in 1..ds.len() {
+                let g = (ds[k] as i128 - ds[k - 1] as i128 - 1) as u64;
+                if g > gap {
+                    gap = g;
+                    gap_start = (ds[k - 1] as u64).wrapping_add(1) & mask;
+                }
+            }
+            if gap > 0 {
+                with_niche(l, 0, tag_size, gap_start, gap);
+            }
+        }
         l
     }
 }

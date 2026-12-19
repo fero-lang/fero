@@ -44,6 +44,7 @@ impl Builder {
                 (*op == token::MINUS || *op == token::NOT)
                     && scalar(self.type_of(x))
                     && self.promotable(*inner)
+                    && (*op != token::MINUS || self.cannot_overflow(x))
             }
             ExprKind::Binary { op, x: a, y: b, .. } => {
                 *op != token::SLASH
@@ -52,6 +53,7 @@ impl Builder {
                     && scalar(self.type_of(*b))
                     && self.promotable(*a)
                     && self.promotable(*b)
+                    && (!overflows_op(*op) || self.cannot_overflow(x))
             }
             ExprKind::Cast { x: inner, .. } => {
                 scalar(self.type_of(x)) && scalar(self.type_of(*inner)) && self.promotable(*inner)
@@ -96,9 +98,17 @@ impl Builder {
             ExprKind::Path(p) => {
                 // A constant, or a unit struct or variant.
                 if let Some(cl) = self.body.callees.get(&x.id) {
+                    let cl = *cl;
                     let k = cl.def.kind;
-                    // (Not an associated constant: it may be a generic
-                    // parameter's, and lives in a static of its own.)
+                    // (An associated constant only as an integer known now,
+                    // an immediate: else it may be a generic parameter's,
+                    // and lives in a static of its own.)
+                    if k == resolve::DEF_ASSOC_CONST {
+                        let t = self.type_of(x);
+                        return self
+                            .known_assoc_int(cl.def, &cl.args, cl.self_ty, t)
+                            .is_some();
+                    }
                     return k == resolve::DEF_CONST
                         || k == resolve::DEF_STRUCT
                         || k == resolve::DEF_VARIANT;
@@ -181,6 +191,134 @@ impl Builder {
 }
 
 // Whether t is a number, bool or char (whose operators are builtin).
+// Whether binary operator op may overflow (and panic, under -d overflow).
+fn overflows_op(op: token::Kind) -> bool {
+    op == token::PLUS
+        || op == token::MINUS
+        || op == token::STAR
+        || op == token::SHL
+        || op == token::SHR
+}
+
+impl Builder {
+    // Whether integer arithmetic x (a binary operator overflows_op or a
+    // negation) does not panic: always without overflow checks; with them
+    // (-d overflow), if its value is known and in range. (A promoted
+    // expression that panics would do so where the static is made, not
+    // where it is written: such an expression is evaluated in place, as
+    // rustc does.)
+    fn cannot_overflow(&mut self, x: Ref<Expr>) -> bool {
+        if !crate::dflags::on("overflow") || self.type_of(x).kind != types::K_INT {
+            return true;
+        }
+        self.int_value(x).is_some()
+    }
+
+    // The value of integer constant expression x if known and in its
+    // type's range (not 128-bit types').
+    fn int_value(&mut self, x: Ref<Expr>) -> Option<i128> {
+        let t = self.type_of(x);
+        if t.kind != types::K_INT || t.int == types::I128 || t.int == types::U128 {
+            return None;
+        }
+        let bits: u32 = match t.int {
+            types::I8 | types::U8 => 8,
+            types::I16 | types::U16 => 16,
+            types::I32 | types::U32 => 32,
+            _ => 64,
+        };
+        let signed = t.int <= types::ISIZE;
+        let v: i128 = match &x.r().kind {
+            ExprKind::Lit { value, .. } => {
+                let (u, ok) = types::consteval::parse_int_bits(value.as_str(), false);
+                if !ok {
+                    return None;
+                }
+                // (A literal's bits: -128i8 is the negation of 128.)
+                return Some(u as i128);
+            }
+            ExprKind::Paren { x: inner, .. } => return self.int_value(*inner),
+            ExprKind::Unary { op, x: inner, .. } => {
+                let a = self.int_value(*inner)?;
+                if *op == token::MINUS {
+                    -a
+                } else if *op == token::NOT {
+                    if signed {
+                        !a
+                    } else {
+                        (!a) & ((1i128 << bits) - 1)
+                    }
+                } else {
+                    return None;
+                }
+            }
+            ExprKind::Binary { op, x: a, y: b, .. } => {
+                let l = self.int_value(*a)?;
+                let r = self.int_value(*b)?;
+                match *op {
+                    token::PLUS => l.checked_add(r)?,
+                    token::MINUS => l.checked_sub(r)?,
+                    token::STAR => l.checked_mul(r)?,
+                    token::SHL | token::SHR => {
+                        if r < 0 || r >= bits as i128 {
+                            return None;
+                        }
+                        if *op == token::SHR {
+                            l >> r as u32
+                        } else if signed {
+                            // (Bits shifted out are lost, not an overflow.)
+                            let w = (l << r as u32) & ((1i128 << bits) - 1);
+                            if w >= 1i128 << (bits - 1) {
+                                w - (1i128 << bits)
+                            } else {
+                                w
+                            }
+                        } else {
+                            (l << r as u32) & ((1i128 << bits) - 1)
+                        }
+                    }
+                    token::AND => l & r,
+                    token::OR => l | r,
+                    token::CARET => l ^ r,
+                    _ => return None,
+                }
+            }
+            ExprKind::Path(p) => {
+                let v = match self.body.callees.get(&x.id) {
+                    Some(cl) if cl.def.kind == resolve::DEF_ASSOC_CONST => {
+                        let cl = *cl;
+                        self.known_assoc_int(cl.def, &cl.args, cl.self_ty, t)?
+                    }
+                    Some(cl) if cl.def.kind == resolve::DEF_CONST => {
+                        let d = cl.def;
+                        self.known_int_const(d, t)?
+                    }
+                    Some(_) => return None,
+                    None => {
+                        let d = self.info.res.get_path(p.id).and_then(|r| r.def)?;
+                        if d.kind != resolve::DEF_CONST {
+                            return None;
+                        }
+                        self.known_int_const(d, t)?
+                    }
+                };
+                if signed || bits < 64 {
+                    v as i128
+                } else {
+                    v as u64 as i128
+                }
+            }
+            _ => return None,
+        };
+        let (lo, hi) = if signed {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        } else {
+            (0, (1i128 << bits) - 1)
+        };
+        if v < lo || v > hi { None } else { Some(v) }
+    }
+}
+
 fn scalar(t: Ref<Type>) -> bool {
     t.kind == types::K_INT
         || t.kind == types::K_FLOAT

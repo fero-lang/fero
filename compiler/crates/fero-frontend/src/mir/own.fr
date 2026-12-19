@@ -76,23 +76,81 @@ fn check_program_inner(mut info: Mut<Info>, cache: bool) -> (Vec<Mut<Func>>, Vec
     for _ in 0..nw {
         sinks.push(crate::diag::Sink::new());
     }
-    ctx.enter_threads();
-    crate::util::par_for_w(funcs.len(), 4, |w, i| {
-        let f = funcs[i];
-        let sink = sinks[w];
-        mark_moves(info, f);
-        let drop_live = crate::mir::movecheck::check(info, f, sink);
-        if let Some(r) =
-            crate::mir::nll::infer(info, f, &variances, &nll_tables, &envs, &drop_live, sink)
-        {
-            crate::mir::borrowck::check(info, f, &r, sink);
+    // In waves: a closure once those its types mention are done, so that
+    // their requirements (nll::ClosureReq) are known to it; then the rest.
+    let mut keys: Vec<Vec<u32>> = Vec::new();
+    let mut is_closure: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    for f in funcs.iter() {
+        let mut ks: Vec<u32> = Vec::new();
+        for l in f.locals.iter() {
+            closure_keys(l.ty, &mut ks);
         }
-        crate::mir::movecheck::elaborate(info, f);
-        if !cache {
-            crate::mir::repeat::expand(info, f);
+        if f.closure {
+            ks.retain(|k| *k != f.closure_id);
+            is_closure.insert(f.closure_id, true);
         }
-    });
-    ctx.leave_threads();
+        keys.push(ks);
+    }
+    let mut reqs: std::collections::HashMap<u32, Ref<crate::mir::nll::ClosureReq>> =
+        std::collections::HashMap::new();
+    let mut done: Vec<bool> = funcs.iter().map(|_| false).collect();
+    let mut left = funcs.len();
+    while left > 0 {
+        let mut wave: Vec<usize> = Vec::new();
+        for i in 0..funcs.len() {
+            if !done[i]
+                && funcs[i].closure
+                && funcs[i].coroutine.is_none()
+                && keys[i]
+                    .iter()
+                    .all(|k| reqs.contains_key(k) || !is_closure.contains_key(k))
+            {
+                wave.push(i);
+            }
+        }
+        if wave.len() == 0 {
+            for i in 0..funcs.len() {
+                if !done[i] {
+                    wave.push(i);
+                }
+            }
+        }
+        let mut got: Vec<Option<crate::mir::nll::ClosureReq>> = wave.iter().map(|_| None).collect();
+        ctx.enter_threads();
+        crate::util::par_for_w(wave.len(), 4, |w, k| {
+            let f = funcs[wave[k]];
+            let sink = sinks[w];
+            mark_moves(info, f);
+            let drop_live = crate::mir::movecheck::check(info, f, sink);
+            let (r, req) = crate::mir::nll::infer(
+                info,
+                f,
+                &variances,
+                &nll_tables,
+                &envs,
+                &drop_live,
+                &reqs,
+                sink,
+            );
+            if let Some(r) = r {
+                crate::mir::borrowck::check(info, f, &r, sink);
+            }
+            got[k] = req;
+            crate::mir::movecheck::elaborate(info, f);
+            if !cache {
+                crate::mir::repeat::expand(info, f);
+            }
+        });
+        ctx.leave_threads();
+        for k in 0..wave.len() {
+            let i = wave[k];
+            done[i] = true;
+            left -= 1;
+            if let Some(req) = got[k].take() {
+                reqs.insert(funcs[i].closure_id, crate::arena::alloc(req));
+            }
+        }
+    }
 
     let mut sink = crate::diag::Sink::new();
     for s in sinks.iter() {
@@ -111,6 +169,37 @@ fn check_program_inner(mut info: Mut<Info>, cache: bool) -> (Vec<Mut<Func>>, Vec
         }
     }
     (funcs, errs)
+}
+
+// The keys (types::closure_env_key) of the closures type t mentions.
+fn closure_keys(t: Ref<Type>, out: &mut Vec<u32>) {
+    if !crate::types::lower::mentions(t, crate::types::K_CLOSURE, false) {
+        return;
+    }
+    match t.kind {
+        crate::types::K_CLOSURE => {
+            if !t.is_self {
+                let k = crate::types::closure_env_key(t);
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+        }
+        crate::types::K_REF
+        | crate::types::K_PTR
+        | crate::types::K_SLICE
+        | crate::types::K_ARRAY => closure_keys(t.el(), out),
+        crate::types::K_TUPLE => {
+            for e in t.elems.iter() {
+                closure_keys(*e, out);
+            }
+        }
+        _ => {
+            for a in t.args.iter() {
+                closure_keys(*a, out);
+            }
+        }
+    }
 }
 
 // The function whose generic parameters f's types mention.
@@ -407,9 +496,9 @@ fn move_ops(
 }
 
 // The function called: a closure value is moved only if it is FnOnce (a
-// Fn or FnMut one is borrowed for the call), as a type parameter's only if
-// it is not bound by Fn or FnMut; a reference to one is not (&mut F is
-// FnMut, as Rust's impls say).
+// Fn or FnMut one is borrowed for the call), as a type parameter's or an
+// impl Trait's only if it is not bound by Fn or FnMut; a reference to one
+// is not (&mut F is FnMut, as Rust's impls say).
 fn callee_op(info: Mut<Info>, f: Mut<Func>, owner: Option<Mut<Def>>, o: &Operand) -> Operand {
     if let Operand::Copy(p) = o {
         if let Some(t) = place_type(info, f, p) {
@@ -422,9 +511,26 @@ fn callee_op(info: Mut<Info>, f: Mut<Func>, owner: Option<Mut<Def>>, o: &Operand
             if t.kind == types::K_PARAM && called_by_ref(info, owner, t) {
                 return o.clone();
             }
+            if t.kind == types::K_OPAQUE && opaque_called_by_ref(info, t) {
+                return o.clone();
+            }
         }
     }
     move_op(info, f, owner, o)
+}
+
+// Whether impl Trait type t is bound by Fn or FnMut (or a trait they are
+// supertraits of): an impl FnMut() value is borrowed for each call.
+fn opaque_called_by_ref(mut info: Mut<Info>, t: Ref<Type>) -> bool {
+    for b in t.bounds.iter() {
+        for st in info.supertraits(*b).iter() {
+            let n = info.lang_name(st.trait_def());
+            if n == "Fn" || n == "FnMut" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Whether type parameter t of owner is bound by Fn or FnMut (or a trait

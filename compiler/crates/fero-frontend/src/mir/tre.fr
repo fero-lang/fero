@@ -4,7 +4,10 @@
 
 use crate::{
     arena::{Mut, alloc_mut},
-    mir::*,
+    mir::{
+        visit::{Access, BORROW, BORROW_MUT, Visitor, WRITE, walk_rvalue},
+        *,
+    },
     types,
 };
 
@@ -167,6 +170,130 @@ fn redirect_term_block(t: &mut Term, old: usize, new_b: usize) {
     }
 }
 
+/// Finds whether an rvalue or operand may yield a pointer into the frame:
+/// it borrows a local's own storage, or reads a local in `t` (one that may
+/// hold such a pointer).
+struct FrameTaint {
+    t: Vec<bool>,
+    hit: bool,
+}
+
+impl Visitor for FrameTaint {
+    fn place(&mut self, p: &Place, how: Access) {
+        if how == WRITE {
+            return;
+        }
+        if (how == BORROW || how == BORROW_MUT) && p.is_own_storage() {
+            self.hit = true;
+        }
+        if self.t[p.local] {
+            self.hit = true;
+        }
+    }
+}
+
+/// Marks the locals of f that may hold a pointer into f's frame (a borrow
+/// of a local, or a value computed from one), so that a tail call passing
+/// one is kept: the loop would overwrite the borrowed local (or its
+/// shadowref slot) on the next iteration while the parameter still points
+/// at it. None if such a pointer may escape where this does not follow it
+/// (stored through a pointer, or passed to a call along with an untracked
+/// pointer the callee could store it in).
+fn frame_tainted(f: Mut<Func>) -> Option<Vec<bool>> {
+    let n = f.locals.len();
+    // Locals whose own storage is borrowed: a call given a frame pointer may
+    // store it into any of them through another argument.
+    let mut addressed: Vec<bool> = Vec::new();
+    addressed.resize(n, false);
+    for b in f.blocks.iter() {
+        for s in b.stmts.iter() {
+            if let Stmt::Assign {
+                rv: Rvalue::Ref { place, .. },
+                ..
+            } = s
+            {
+                if place.is_own_storage() {
+                    addressed[place.local] = true;
+                }
+            }
+        }
+    }
+    let mut v = FrameTaint {
+        t: Vec::new(),
+        hit: false,
+    };
+    v.t.resize(n, false);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in f.blocks.iter() {
+            for s in b.stmts.iter() {
+                if let Stmt::Assign { place, rv } = s {
+                    v.hit = false;
+                    walk_rvalue(&mut v, rv);
+                    if v.hit {
+                        if !place.is_own_storage() {
+                            return None;
+                        }
+                        if !v.t[place.local] {
+                            v.t[place.local] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if let Term::Call { args, dest, .. } = &b.term {
+                v.hit = false;
+                for a in args.iter() {
+                    v.operand(a);
+                }
+                if v.hit {
+                    if !dest.is_own_storage() {
+                        return None;
+                    }
+                    if !v.t[dest.local] {
+                        v.t[dest.local] = true;
+                        changed = true;
+                    }
+                    for l in 0..n {
+                        if addressed[l] && !v.t[l] {
+                            v.t[l] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A call given a frame pointer and another pointer (say a parameter)
+    // could store the first into memory the caller sees.
+    for b in f.blocks.iter() {
+        if let Term::Call { args, .. } = &b.term {
+            v.hit = false;
+            for a in args.iter() {
+                v.operand(a);
+            }
+            if !v.hit {
+                continue;
+            }
+            for a in args.iter() {
+                if !a.is_place() || v.t[a.place().local] {
+                    continue;
+                }
+                let p = a.place();
+                if p.proj.len() > 0 {
+                    return None;
+                }
+                let k = f.locals[p.local].ty.kind;
+                if k == types::K_REF || k == types::K_PTR || k == types::K_ADT {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(v.t)
+}
+
 /// Eliminates direct self-recursive tail calls (and unsigned-addition
 /// accumulator tail calls) in `f`. Returns true if `f` was modified.
 pub fn eliminate(mut f: Mut<Func>) -> bool {
@@ -182,7 +309,7 @@ pub fn eliminate(mut f: Mut<Func>) -> bool {
     }
     // Bail out if any block drops values or takes the address of a parameter
     // (a reference to a param would be invalidated by overwriting the param
-    // in place).
+    // in place; not a reborrow through one, &*p, which points elsewhere).
     for b in f.blocks.iter() {
         if matches!(b.term, Term::Drop { .. }) {
             return false;
@@ -193,12 +320,15 @@ pub fn eliminate(mut f: Mut<Func>) -> bool {
                 ..
             } = s
             {
-                if place.local >= 1 && place.local <= f.nargs {
+                if place.local >= 1 && place.local <= f.nargs && place.is_own_storage() {
                     return false;
                 }
             }
         }
     }
+    let Some(tainted) = frame_tainted(f) else {
+        return false;
+    };
     let ret_ty = f.locals[0].ty;
     let allow_acc = is_wrapping_int(ret_ty) && !crate::dflags::on("overflow");
     let mut sites: Vec<TailSite> = Vec::new();
@@ -216,6 +346,16 @@ pub fn eliminate(mut f: Mut<Func>) -> bool {
         } = &b.term
         {
             if *target < 0 || args.len() != f.nargs || !is_self_call(f, fn_op) {
+                continue;
+            }
+            let mut v = FrameTaint {
+                t: tainted.clone(),
+                hit: false,
+            };
+            for a in args.iter() {
+                v.operand(a);
+            }
+            if v.hit {
                 continue;
             }
             let tb = *target as usize;

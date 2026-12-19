@@ -25,7 +25,7 @@ Guiding principle: **semantics match Rust.** Ownership, borrowing, lifetimes, `D
 - **Strings**: `"hello\n"`, with **no interpolation**, of type `&'static str`.
   - Raw strings: `r"C:\path"`, `r#"contains "quotes""#`.
   - Byte strings: `b"abc"`, of type `&'static [u8; 3]` (same as Rust).
-- **Escape sequences**: `\n \r \t \\ \0 \' \" \x7f \u{...}`.
+- **Escape sequences**: `\n \r \t \\ \0 \' \" \x7f \u{...}`. As in Rust, `\x` is at most `\x7f` and `\u{...}` (1 to 6 hex digits, `_` allowed after the first) a Unicode scalar value in strings and chars; byte literals and byte strings must be ASCII, take `\x00` to `\xff` and no `\u{...}`.
 - **Lifetimes and labels**: `'a`, `'static`, `'_` (lifetimes, see 1.3); `'outer:` (loop labels). Both share the same syntax and are distinguished by position (same as Rust).
 
 ## 1.2 Primitive Types
@@ -96,13 +96,14 @@ let d: &dyn Display = &pt;              // trait object: (data pointer, vtable)
 - **No garbage collector**: reference cycles in `Rc`/`Arc` leak memory (same as Rust); break cycles with `Weak<T>`.
 
 **Dynamically Sized Types (DSTs)**
-- `str`, `[T]`, and `dyn Trait` are unsized and can only appear behind a pointer (`&str`, `Box<[T]>`, `Arc<dyn Trait>`).
+- `str`, `[T]`, and `dyn Trait` are unsized and can only appear behind a pointer (`&str`, `&mut [T]`, `Box<[T]>`, `Rc<str>`, `Arc<dyn Trait>`, `*const dyn Trait`); so is a struct whose last field is unsized (same as Rust: `struct Packet { len: u32, data: [u8] }`, or a `?Sized` parameter's unsized argument), a pointer to it carrying the field's length or vtable. Pointers coerce to pointers to unsized types as in Rust (`CoerceUnsized`): references, raw pointers, `Box`, `Rc`, `Arc`, their `Weak`s and `NonNull` of a `[T; N]` to ones of `[T]`, of a `T` to ones of `dyn Trait` (T implementing it), of a struct whose last field so unsizes to one of the unsized struct, and `Pin` of such a pointer.
 - Generic type parameters carry an implicit `T: Sized` bound; opt out with `T: ?Sized`.
 
 **Strings and Collections**
 - `&str` borrows a UTF-8 slice; `String` owns its heap buffer.
 - `Vec<T>`, `String`, `HashMap`, etc. own their elements. Assignment moves ownership; `.clone()` produces an independent copy; dropping frees both elements and buffers.
-- **Nullability**: there is no `null`. `Option<&T>` and `Option<Box<T>>` represent `None` as a null pointer with no extra size overhead (niche optimization).
+- **Nullability**: there is no `null`. `Option<&T>` and `Option<Box<T>>` represent `None` as a null pointer with no extra size overhead (niche optimization); likewise `Option<NonZeroU32>` (and the other `NonZero*` types) represents `None` as zero, the size of the integer. Enum layouts follow rustc's niche filling: the other variants of an enum are stored as invalid values of a `bool`, `char`, enum tag, reference, function pointer, `NonZero*`, `Box`/`Rc`/`Arc` pointer, `Vec` capacity (past `isize::MAX`) or `Duration` nanoseconds in its largest variant, with the same sizes and encodings as rustc (`Option<bool>` and `Option<Option<bool>>` are 1 byte, `Option<char>` is 4, `Cow<str>` and `Result<Vec<u8>, u32>` are 24).
+- **Field order**: the fields of a struct, tuple, closure or enum variant without `#[repr(C)]` or `#[repr(<int>)]` are laid out in rustc's order, not declaration order: by alignment, larger niches first (an enum variant's fields after its tag: less aligned first), so sizes and offsets match rustc's. A last field that may be unsized (a `?Sized` parameter, a slice, `str`, `dyn`, or a struct ending in one) stays last. Code that reads a struct through a pointer to another type (a common header, type-erased callbacks) must use `#[repr(C)]`.
 - `union` (same as Rust): for FFI; reading a field requires `unsafe`.
 
 ## 1.4 Items
@@ -159,7 +160,8 @@ extern "C" fn callback(x: i32) -> i32 { x }
 ```
 
 - **Visibility**: Same as Rust — `pub`, `pub(crate)`, `pub(super)`; private (visible to the current module and its descendants) by default.
-- Initializers of `const` and `static` must be evaluable at compile time (same as Rust): literals, `const fn` calls, and references to other constants or statics. `const fn` permits only pure computation (no heap allocation, no I/O, no calls to non-`const fn`, bounded step count). Runtime-initialized globals use `LazyLock` (initialized on first access) or `OnceLock` (set once at runtime).
+- Initializers of `const` and `static` are evaluated at compile time, and more of the language may run there than in Rust: besides literals, `const fn` calls and references to other constants or statics, an initializer may call any function and allocate (`static WORDS: Vec<&str> = words();`, `static MAP: HashMap<String, i64> = HashMap::new();`, a `Box::new`); the values it builds are placed in the image (docs/staticdata.md). A `const` or `static` whose initializer does what cannot run at compile time (I/O, the clock, printing) is computed once at program start instead, before `main`, in crate dependency order, and only if it is used. `const fn` is accepted, as in Rust, and every Rust program's constants keep their meaning. Globals to be initialized on first access use `LazyLock`; set once at runtime, `OnceLock`.
+- Inline const blocks `const { ... }` are expressions (and, at the start of a statement, block statements, as in Rust); they may use generic parameters but not the enclosing function's locals (`attempt to use a non-constant value in a constant`), and like named constants they may be array repeat operands (`[const { Vec::new() }; N]`). Any other repeat operand is `Copy` when the length is not 0 or 1 (same as Rust: `[String::new(); 3]` is an error).
 - `static` types must implement `Sync`. Reading, writing, or taking a reference to `static mut` requires `unsafe`, and the programmer is responsible for preventing data races (same as Rust; prefer atomics or `Mutex`).
 - Each use of a `const` evaluates to a fresh value; a `static` has a single fixed memory address.
 
@@ -198,11 +200,11 @@ impl Drop for TempFile {                    // destructor
 - Method receivers: `self`, `&self`, `&mut self`, `self: Box<Self>`, `self: Rc<Self>`, `self: Arc<Self>`, `self: Pin<&mut Self>` (same as Rust). Method calls perform automatic referencing and dereferencing.
 - Inherent impls (`impl Point`) may only be defined in the crate that defines the type.
 - Trait impls follow Rust's orphan rules (RFC 2451): either the trait is local to the current crate, or in the ordered list of the self type followed by the trait's type arguments, at least one local type appears (a local struct/enum, a local type wrapped in `&`/`&mut`/`Box`, or `dyn LocalTrait`) with no uncovered type parameter preceding the first local type.
-- **No overlapping impls**; specialization is not supported.
+- **No overlapping impls**; specialization is not supported. (std still behaves as Rust's std does where that specializes: `Fuse` keeps a spent `FusedIterator`, `Zip` prints a bare `Zip` over random-access iterators, and `by_ref()` and the adapters fold through the inner iterator's own `try_fold`; std does this with the intrinsics `is_fused_iterator` and `is_trusted_random_access` and a hidden `Iterator` method.)
 - **`Drop`**: Cannot be called directly as `x.drop()` (use `std::mem::drop(x)`). A type implementing `Drop` cannot implement `Copy`. A `Drop` impl on a generic type cannot add bounds beyond those on the type definition itself (same as Rust).
 - **Auto traits** (same as Rust): `Send` (ownership can transfer across threads), `Sync` (`&T` can be shared across threads), and `Unpin` (can be moved out of `Pin`) are automatically derived from a type's fields. Raw pointers, `Rc`, `Cell`, etc. opt out of the corresponding auto traits. Manual opt-in uses `unsafe impl Send for T {}`; negative impls (`impl !Send for T {}`) are restricted to `std`.
 - **`Copy` and `Clone`**: `Copy` is a marker trait (requiring `Clone`) that may only be implemented for types whose fields are all `Copy`.
-- **Trait objects**: `dyn Trait` requires the trait to be dyn-compatible (same as Rust): methods must not have their own type parameters, must take a valid receiver (`&self`, `&mut self`, `Box<Self>`, etc.), and must not use `Self` by value — unless bounded by `where Self: Sized` (in which case the method is not callable through `dyn Trait`).
+- **Trait objects**: `dyn Trait` requires the trait to be dyn-compatible (same as Rust): methods must not have their own type parameters, must take a dispatchable receiver (`self`, `&self`, `&mut self`, `Box<Self>`, `Rc<Self>`, `Arc<Self>`, `Pin` of one; not `&Arc<Self>`), must not return `impl Trait` (nor be `async`) and must not mention `Self` elsewhere but in its associated types (`Self::Item`) — unless bounded by `where Self: Sized` (in which case the method is not callable through `dyn Trait`); the trait must have no associated consts, and neither it nor a supertrait may require `Self: Sized` (`Clone`, `Default`) or use `Self` as a supertrait's type argument (`PartialEq`). Associated types a supertrait bound fixes (`trait T: Iterator<Item = u8>`) need not be given again (`dyn T`).
 - Traits may declare `async fn` and return-position `impl Trait` methods (matching Rust 1.75).
 
 ## 1.6 Generics
@@ -288,7 +290,7 @@ let b = unsafe { *raw_ptr };
 - `?` works on `Result<T, E>` and `Option<T>`, converting errors via the `From` trait (same as Rust).
 - Operator overloading uses traits in `std::ops` (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, their `*Assign` counterparts, `Index`, and `IndexMut`) and `std::cmp` (`PartialEq`, `PartialOrd`). Binary operator traits take operands by value (same as Rust), so non-`Copy` operands are moved.
 - `==` compares by value (via `PartialEq`); compare addresses with `std::ptr::eq(a, b)`.
-- **`Deref` / `DerefMut`** (same as Rust): method resolution follows the `Deref` chain automatically, and deref coercions apply (`&String` coerces to `&str`; `&Vec<T>` and `&Box<[T]>` coerce to `&[T]`).
+- **`Deref` / `DerefMut`** (same as Rust): method resolution follows the `Deref` chain automatically, and deref coercions apply (`&String` coerces to `&str`; `&Vec<T>` and `&Box<[T]>` coerce to `&[T]`). Unsizing coercions are Rust's too: `&[T; N]` to `&[T]`, `Box<[T; N]>` to `Box<[T]>`, `&T`/`Box<T>` to `&dyn Trait`/`Box<dyn Trait>`, also for an argument whose type the expected result gives (`Some(&[1, 2, 3])` as an `Option<&[u8]>`).
 - There are no `++`/`--` operators and no ternary operator.
 
 ## 1.8 Statements and Bindings
@@ -335,7 +337,7 @@ match opt { Some(ref name) => ..., None => ... }   // ref: borrow instead of mov
 match name { "admin" => ..., _ => ... }     // string literal pattern
 ```
 
-- `match` must be exhaustive; the compiler performs exhaustiveness checking and emits an `unreachable pattern` warning for arms already covered by earlier arms (non-fatal, same as Rust). Guarded arms do not count toward coverage; an or-pattern only warns if all of its alternatives are unreachable. Warnings inside `std` are suppressed; cached builds still replay warnings.
+- `match` must be exhaustive; the compiler performs exhaustiveness checking and emits an `unreachable pattern` warning for arms already covered by earlier arms (non-fatal, same as Rust). As in Rust, variants that cannot hold a value (a field of type `!`, an empty enum such as `Infallible`, or a struct, tuple or array containing one) need no arm when the value is not behind a reference: `let Ok(v) = r;` is irrefutable for `r: Result<T, Infallible>`, and an arm for such a variant is still allowed. Guarded arms do not count toward coverage; an or-pattern only warns if all of its alternatives are unreachable. Warnings inside `std` are suppressed; cached builds still replay warnings.
 - **Binding modes** (matching Rust 2021): matching by value moves or copies matched parts (making moved parts unavailable in the original value); matching a reference automatically turns bindings into `&` or `&mut` references (match ergonomics); `ref` and `ref mut` borrow explicitly.
 - Patterns may be used in `let`, function parameters, `if let`, `while let`, `let-else`, and `for`.
 - `matches!(expr, pat)` and `matches!(expr, pat if guard)` are available in the prelude.
@@ -498,7 +500,7 @@ fn main() -> std::io::Result<()> {
 ## 1.12 Error Handling and Panics
 
 - Recoverable errors use `Result<T, E>` and `?`; `Option<T>` also supports `?`.
-- `panic!("bad value {}", x)` has type `!`. By default it **unwinds** the current thread's stack (same as Rust), dropping live values frame by frame; if uncaught, it prints the message and backtrace and exits the thread (or exits the process with code 101 on the main thread).
+- `panic!("bad value {}", x)` has type `!`. By default it **unwinds** the current thread's stack (same as Rust), dropping live values frame by frame; if uncaught, it prints a blank line, `thread 'name' (id) panicked at file:line:col:` (id: the operating system's thread id) and the message on the standard error, as Rust does; with `RUST_BACKTRACE` unset or `0`, the first panic adds Rust's note about it, otherwise each prints `stack backtrace:` and its frames (return addresses, and the functions' names where the dynamic linker knows them; on Windows and wasm, none). It then exits the thread (or exits the process with code 101 on the main thread).
 - Catch panics with `std::panic::catch_unwind(f)` (`f: FnOnce() -> R + UnwindSafe`), returning `Result<R, PanicPayload>`; rethrow with `resume_unwind(payload)`.
 - **`panic = "abort"`**: set `panic = "abort"` under `[profile]` in `fero.toml` to print the message and abort immediately without unwinding or running destructors (same as Rust), reducing binary size.
 - A panic during `Drop` while already unwinding aborts the process (same as Rust). Panics cannot unwind across an `extern "C"` boundary and abort there.
@@ -584,6 +586,7 @@ There are no separate `core` and `alloc` crates — only a single `std` crate co
 1. **Mirror Rust `std`**: Module paths, type names, trait names, method names, parameter orders, return types, and lifetimes match Rust (e.g. `Option::ok_or`, `Vec::extend_from_slice`, `str::split_whitespace`, `HashMap::entry`, `Mutex::lock`). APIs documented in Rust `std` work the same way in Fero.
 2. **Module-scoped declarative macros (`macro_rules!`)**:
    - Fero supports `macro_rules!` with the same module scoping and visibility modifiers as functions (`macro_rules!`, `pub macro_rules!`, `pub(crate) macro_rules!`, `pub(super) macro_rules!`), imported and re-exported with ordinary `use` / `pub use` (without Rust's `#[macro_export]` crate-root hoisting).
+   - Expansion follows Rust: mixed-site hygiene (local variables and labels a template introduces are distinct from the caller's, and a template sees the locals in scope where its macro is defined; items, fields, methods and paths resolve at the call site), an `expr` or negative `literal` fragment is spliced as one operand (in invisible delimiters), and `stringify!` prints tokens with rustc's spacing.
    - Standard library macros match Rust (internal helpers like `io::_print`, `io::_eprint`, `panic::_panic_fmt`, and `macros::_quote` are marked `#[doc(hidden)]`):
      - `std::fmt::{format_args!, format!, write!, writeln!}` (plus `fmt::format(Arguments) -> String`)
      - `std::io::{print!, println!, eprint!, eprintln!}`

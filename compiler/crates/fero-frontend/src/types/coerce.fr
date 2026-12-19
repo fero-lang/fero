@@ -105,6 +105,16 @@ impl FnCtx {
                 if caps {
                     return false;
                 }
+                // (A closure value of any origin, not only a literal built
+                // in place: the conversion is made explicit, as Rust's
+                // ClosureFnPointer coercion.)
+                if !self.inf.try_unify(g.el(), w) {
+                    return false;
+                }
+                if x.is_some() {
+                    self.adjust(x).m().reify = true;
+                }
+                return true;
             }
             return self.inf.try_unify(g.el(), w);
         }
@@ -123,6 +133,12 @@ impl FnCtx {
             // default.)
             let literal = ge.kind == K_INFER && self.inf.var_kind_of(ge) != Some(VAR_GENERAL);
             if we.kind == K_DYN && ge.kind == K_DYN && self.drops_auto_traits(ge, we) {
+                return true;
+            }
+            // Box<[T; N]> as Box<[T]> (Rust's CoerceUnsized, as &[T; N] to
+            // &[T]).
+            if ge.kind == K_ARRAY && we.kind == K_SLICE && self.inf.try_unify(ge.el(), we.el()) {
+                self.adjust(x).m().unsize = true;
                 return true;
             }
             if we.kind == K_DYN
@@ -144,6 +160,18 @@ impl FnCtx {
                 self.adjust(x).m().to_dyn = Some(w);
                 return true;
             }
+        }
+        // Rc<T> as Rc<dyn Trait>, Arc<[T; N]> as Arc<[T]>, Pin<Box<T>> as
+        // Pin<Box<dyn Trait>>, Box<W<[T; N]>> as Box<W<[T]>> (Rust's
+        // CoerceUnsized: the pointer's target unsized; to_dyn: the type it
+        // becomes, crate::mir::expr's to make).
+        if g.kind == K_ADT && w.kind == K_ADT && g.d().id == w.d().id && !self.inf.try_unify(g, w) {
+            let pos = x.map_or(0, |e| e.pos());
+            if self.ptr_unsizes(g, w, pos) {
+                self.adjust(x).m().to_dyn = Some(w);
+                return true;
+            }
+            return false;
         }
         match w.kind {
             K_REF if g.kind == K_REF && (g.is_mut || !w.is_mut) => {
@@ -176,6 +204,15 @@ impl FnCtx {
                     self.adjust(x).m().to_dyn = Some(w);
                     return true;
                 }
+                // (&W<[T; 3]> as &W<[T]>: a struct whose last field
+                // unsizes.)
+                if ge.kind == K_ADT && we.kind == K_ADT && ge.d().id == we.d().id {
+                    let pos = x.map_or(0, |e| e.pos());
+                    if self.unsizes(ge, we, pos) {
+                        self.adjust(x).m().to_dyn = Some(w);
+                        return true;
+                    }
+                }
                 if we.kind != K_INFER {
                     let steps = self.autoderef(ge, w.is_mut);
                     for i in 1..steps.len() {
@@ -189,15 +226,166 @@ impl FnCtx {
                 }
                 return false;
             }
+            // (&T as *const T; *mut T as *const T; and to a pointer to an
+            // unsized type, as Rust's: *mut [T; 3] as *mut [T], &T as
+            // *const dyn Trait.)
             K_PTR if g.kind == K_REF && (g.is_mut || !w.is_mut) => {
-                return self.inf.try_unify(g.el(), w.el());
+                if self.inf.try_unify(g.el(), w.el()) {
+                    return true;
+                }
+                let pos = x.map_or(0, |e| e.pos());
+                if self.unsizes(g.el(), w.el(), pos) {
+                    self.adjust(x).m().to_dyn = Some(w);
+                    return true;
+                }
+                return false;
             }
-            K_PTR if g.kind == K_PTR && g.is_mut && !w.is_mut => {
-                return self.inf.try_unify(g.el(), w.el());
+            K_PTR if g.kind == K_PTR && (g.is_mut || !w.is_mut) => {
+                if self.inf.try_unify(g.el(), w.el()) {
+                    return true;
+                }
+                let pos = x.map_or(0, |e| e.pos());
+                if self.unsizes(g.el(), w.el(), pos) {
+                    self.adjust(x).m().to_dyn = Some(w);
+                    return true;
+                }
+                return false;
             }
             _ => {}
         }
         self.inf.try_unify(g, w)
+    }
+
+    // Rust's CoerceUnsized of two pointers of one kind: g's target
+    // unsizes to w's (references and raw pointers; Box, Rc, Arc, their
+    // Weaks and NonNull of a value; Pin of such a pointer).
+    fn ptr_unsizes(&mut self, g: Ref<Type>, w: Ref<Type>, pos: Pos) -> bool {
+        let g = self.inf.shallow(g);
+        let w = self.inf.shallow(w);
+        match (g.kind, w.kind) {
+            (K_REF, K_REF) if g.is_mut || !w.is_mut => self.unsizes(g.el(), w.el(), pos),
+            (K_REF, K_PTR) | (K_PTR, K_PTR) if g.is_mut || !w.is_mut => {
+                self.unsizes(g.el(), w.el(), pos)
+            }
+            (K_ADT, K_ADT) if g.d().id == w.d().id && g.args.len() > 0 => {
+                let n = self.lang_name(g.d());
+                let last = g.args.len() - 1;
+                if w.args.len() != g.args.len() {
+                    return false;
+                }
+                let snap = self.inf.snapshot();
+                for i in 0..last {
+                    if !self.inf.try_unify(g.args[i], w.args[i]) {
+                        self.inf.rollback(snap);
+                        return false;
+                    }
+                }
+                let ok = if n == "Pin" {
+                    self.ptr_unsizes(g.args[last], w.args[last], pos)
+                } else if self.unsize_ptr_adt(g.d()) {
+                    self.unsizes(g.args[last], w.args[last], pos)
+                } else {
+                    false
+                };
+                if !ok {
+                    self.inf.rollback(snap);
+                }
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    // Whether d is one of std's pointers to a value that unsizes with it
+    // (Rust's CoerceUnsized impls): Box, Rc, Arc, rc::Weak, sync::Weak,
+    // NonNull.
+    fn unsize_ptr_adt(&mut self, d: Mut<crate::resolve::Def>) -> bool {
+        if !d.krate.is_std {
+            return false;
+        }
+        let n = self.lang_name(d);
+        if n == "Box" {
+            return true;
+        }
+        let q = crate::mir::build::qual_name(Some(d));
+        q == "std::rc::Rc"
+            || q == "std::rc::Weak"
+            || q == "std::sync::arc::Arc"
+            || q == "std::sync::arc::Weak"
+            || q == "std::ptr::NonNull"
+    }
+
+    // Rust's Unsize: a value of type g, behind a pointer, as one of type w:
+    // [T; N] as [T], a sized T as dyn Trait (whose bounds T must meet), a
+    // dyn as one with fewer auto traits, a struct whose last field unsizes
+    // so (its other arguments the same, the parameter only in that field).
+    fn unsizes(&mut self, g: Ref<Type>, w: Ref<Type>, pos: Pos) -> bool {
+        let g = self.inf.shallow(g);
+        let w = self.inf.shallow(w);
+        if w.kind == K_SLICE {
+            return g.kind == K_ARRAY && self.inf.try_unify(g.el(), w.el());
+        }
+        if w.kind == K_DYN {
+            if g.kind == K_DYN {
+                return self.drops_auto_traits(g, w);
+            }
+            let general = g.kind == K_INFER && self.inf.var_kind_of(g) == Some(VAR_GENERAL);
+            if general || g.kind == K_STR || g.kind == K_SLICE || crate::layout::is_fat(g) {
+                return false;
+            }
+            for b in w.bounds.iter() {
+                let tr = alloc(TraitRef {
+                    tdef: Some(b.trait_def()),
+                    self_ty: Some(g),
+                    args: b.args.clone(),
+                    bindings: b.bindings.clone(),
+                });
+                self.require(tr, pos);
+            }
+            return true;
+        }
+        if g.kind != K_ADT || w.kind != K_ADT || g.d().id != w.d().id {
+            return false;
+        }
+        let ai = match self.info.get_adt(g.d()) {
+            Some(a) => a,
+            None => return false,
+        };
+        if ai.is_enum || ai.is_union || ai.fields.len() == 0 || g.args.len() != w.args.len() {
+            return false;
+        }
+        let mut r = 0;
+        while r < g.args.len() && g.args[r].kind == K_REGION {
+            r += 1;
+        }
+        let snap = self.inf.snapshot();
+        let mut cand: Option<usize> = None;
+        for j in r..g.args.len() {
+            if self.inf.try_unify(g.args[j], w.args[j]) {
+                continue;
+            }
+            if cand.is_some() {
+                self.inf.rollback(snap);
+                return false;
+            }
+            cand = Some(j);
+        }
+        let j = match cand {
+            Some(j) if j - r < ai.generics.params.len() => j,
+            _ => {
+                self.inf.rollback(snap);
+                return false;
+            }
+        };
+        let pd = ai.generics.params[j - r].def.id;
+        let n = ai.fields.len();
+        let in_last = mentions_param(ai.fields[n - 1].ty, pd);
+        let elsewhere = ai.fields[..n - 1].iter().any(|f| mentions_param(f.ty, pd));
+        if !in_last || elsewhere || !self.unsizes(g.args[j], w.args[j], pos) {
+            self.inf.rollback(snap);
+            return false;
+        }
+        true
     }
 
     /// The adjustment record of x (created on first use).
@@ -289,4 +477,19 @@ impl FnCtx {
         self.mismatch(pos, a, b);
         a
     }
+}
+
+// Whether t mentions the type parameter whose def id is d.
+fn mentions_param(t: Ref<Type>, d: u32) -> bool {
+    if t.kind == K_PARAM {
+        return t.def.is_some_and(|x| x.id == d);
+    }
+    t.elem.is_some_and(|e| mentions_param(e, d))
+        || t.elems.iter().any(|e| mentions_param(*e, d))
+        || t.args.iter().any(|e| mentions_param(*e, d))
+        || t.ret.is_some_and(|e| mentions_param(e, d))
+        || t.bounds.iter().any(|b| {
+            b.args.iter().any(|e| mentions_param(*e, d))
+                || b.bindings.iter().any(|bd| mentions_param(bd.ty, d))
+        })
 }

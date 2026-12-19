@@ -35,6 +35,8 @@ struct Sec {
     rva: u64,
     off: u64,
     flags: u32,
+    /// Zeros after data, in memory only (VirtualSize past SizeOfRawData).
+    zero: u64,
 }
 
 fn sec(name: &str, flags: u32) -> Mut<Sec> {
@@ -44,6 +46,7 @@ fn sec(name: &str, flags: u32) -> Mut<Sec> {
         rva: 0,
         off: 0,
         flags,
+        zero: 0,
     })
 }
 
@@ -115,6 +118,10 @@ struct Pe<'a> {
     stubs_off: u64,
     entry_off: u64,
     entry_refs: Vec<l::Ref>,
+    /// The data words that hold a data import's address (an extern
+    /// static's, or a static's pointer to it), which the entry point
+    /// copies from the IAT: the loader binds only the IAT's entries.
+    copies: Vec<Copy>,
     data_off: u64,
     // .idata: the descriptors' size, the lookup and address tables (and
     // their size), each import's slot in them, each DLL's first slot,
@@ -140,6 +147,17 @@ struct Pe<'a> {
     nsym: u32,
     strtab: Vec<u8>,
     sec_names: Vec<Vec<u8>>,
+}
+
+// A data word the entry point fills with a data import's address: the
+// word (its section and offset), the import's index, and where in .text
+// the moves' rel32 fields are (from the IAT entry, to the word).
+struct Copy {
+    sec: obj::Section,
+    off: u64,
+    import: usize,
+    from_at: usize,
+    to_at: usize,
 }
 
 // The imports (with the entry point's), sorted by DLL, then name.
@@ -191,6 +209,7 @@ fn new_pe<'a>(o: &'a Object) -> Result<Pe<'a>, String> {
         stubs_off: 0,
         entry_off: 0,
         entry_refs: Vec::new(),
+        copies: Vec::new(),
         data_off: 0,
         desc_size: 0,
         ilt_off: 0,
@@ -223,14 +242,87 @@ impl<'a> Pe<'a> {
         pad(&mut self.text.data, self.stubs_off + nimp * STUB_SIZE);
         self.entry_off = align_up(self.text.data.len() as u64, 16);
         pad(&mut self.text.data, self.entry_off);
+        self.copy_code();
+        let skip = self.text.data.len() - self.entry_off as usize;
         self.entry_refs = entry_code(&mut self.text.data);
+        for r in self.entry_refs.iter_mut() {
+            r.at += skip;
+        }
         self.rdata.data = o.sects[obj::RO_DATA].clone();
         self.data.data = o.sects[obj::DATA_CONST].clone();
-        self.data_off = align_up(self.data.data.len() as u64, 16);
+        // (DATA as aligned as its statics: #[repr(align)]; the section
+        // starts on a page.)
+        let mut da = 1u64 << o.align[obj::DATA];
+        if da < 16 {
+            da = 16;
+        }
+        self.data_off = align_up(self.data.data.len() as u64, da);
         pad(&mut self.data.data, self.data_off);
+        // (The zeros at DATA's end are not in the file: l::data_file_len.)
+        let dfile = l::data_file_len(o, FILE_ALIGN);
         self.data
             .data
-            .extend_from_slice(o.sects[obj::DATA].as_slice());
+            .extend_from_slice(&o.sects[obj::DATA][..dfile as usize]);
+        self.data.zero = o.sects[obj::DATA].len() as u64 - dfile;
+    }
+
+    // The entry point's start: for each data word holding a data import's
+    // address (Copy), mov rax, [rip + IAT entry]; mov [rip + word], rax
+    // (their rel32s patched by relocate). A data import is a symbol a
+    // DATA_IMPORT64 refers to (an extern static's).
+    fn copy_code(&mut self) {
+        let o = self.o;
+        let mut data_imp: Vec<bool> = Vec::new();
+        for _ in 0..o.names.len() {
+            data_imp.push(false);
+        }
+        for r in o.relocs.iter() {
+            if r.kind == obj::DATA_IMPORT64 && !self.syms.defined[r.sym as usize] {
+                data_imp[r.sym as usize] = true;
+            }
+        }
+        for r in o.relocs.iter() {
+            let k = r.sym as usize;
+            if !data_imp[k] || (r.sec != obj::DATA_CONST && r.sec != obj::DATA) {
+                continue;
+            }
+            if r.kind != obj::ABS64 && r.kind != obj::DATA_IMPORT64 {
+                continue;
+            }
+            let import = self.syms.import[k];
+            if import < 0 {
+                continue;
+            }
+            let b = &mut self.text.data;
+            // mov rax, [rip + disp32]
+            b.push(0x48);
+            b.push(0x8b);
+            b.push(0x05);
+            let from_at = b.len();
+            put32(b, 0);
+            // mov [rip + disp32], rax
+            b.push(0x48);
+            b.push(0x89);
+            b.push(0x05);
+            let to_at = b.len();
+            put32(b, 0);
+            self.copies.push(Copy {
+                sec: r.sec,
+                off: r.off as u64,
+                import: import as usize,
+                from_at,
+                to_at,
+            });
+        }
+    }
+
+    // A word's offset in .data: DATA_CONST's first, then DATA's.
+    fn word_off(&self, sec: obj::Section, off: u64) -> u64 {
+        if sec == obj::DATA_CONST {
+            off
+        } else {
+            self.data_off + off
+        }
     }
 
     // .idata: descriptors (one per DLL and a null one), then per DLL its
@@ -355,7 +447,10 @@ impl<'a> Pe<'a> {
         let mut j = 0;
         while j + 1 < self.secs.len() {
             self.secs[j].rva = rva;
-            rva = align_up(rva + self.secs[j].data.len() as u64, SECT_ALIGN);
+            rva = align_up(
+                rva + self.secs[j].data.len() as u64 + self.secs[j].zero,
+                SECT_ALIGN,
+            );
             j += 1;
         }
         self.reloc.rva = rva;
@@ -437,15 +532,28 @@ impl<'a> Pe<'a> {
             let at = self.entry_off as usize + r.at;
             l::patch(&mut self.text.data, at, entry + r.at as u64, r.kind, target)?;
         }
+        // The entry point's copies of the data imports' addresses (from
+        // the IAT, which the loader fills) into the words that hold them.
         let text_rva = self.text.rva;
+        for k in 0..self.copies.len() {
+            let (sec, off, import, from_at, to_at) = {
+                let c = &self.copies[k];
+                (c.sec, c.off, c.import, c.from_at, c.to_at)
+            };
+            let from = self.idata.rva + self.iat_off + 8 * self.slot[import];
+            let to = self.data.rva + self.word_off(sec, off);
+            let code = &mut self.text.data;
+            l::patch(code, from_at, text_rva + from_at as u64, obj::PC32, from)?;
+            l::patch(code, to_at, text_rva + to_at as u64, obj::PC32, to)?;
+        }
         let ptrs = l::relocate(o, &self.syms, &mut self.text.data, text_rva)?;
         let mut based: Vec<u64> = Vec::new();
         for p in ptrs.iter() {
-            let at = if p.sec == obj::DATA_CONST {
-                p.off
-            } else {
-                self.data_off + p.off
-            };
+            if self.copies.iter().any(|c| c.sec == p.sec && c.off == p.off) {
+                // (The entry point writes it: it stays zero until then.)
+                continue;
+            }
+            let at = self.word_off(p.sec, p.off);
             set64(&mut self.data.data, at as usize, IMAGE_BASE + p.target);
             based.push(self.data.rva + at);
         }
@@ -641,7 +749,7 @@ impl<'a> Pe<'a> {
             for s in self.secs.iter() {
                 put_name(b, self.sec_names[k].as_slice(), 8);
                 k += 1;
-                put32(b, s.data.len() as u32);
+                put32(b, (s.data.len() as u64 + s.zero) as u32);
                 put32(b, s.rva as u32);
                 put32(b, align_up(s.data.len() as u64, FILE_ALIGN) as u32);
                 put32(b, s.off as u32);

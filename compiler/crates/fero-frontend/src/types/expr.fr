@@ -124,13 +124,18 @@ impl FnCtx {
                 is_mut,
                 x: inner,
             } => {
+                // (A struct whose last field is unsized is no hint, as
+                // rustc's ExpectRvalueLikeUnsized: &W { x: [1; 3] } as a
+                // &W<[i32]> makes a W<[i32; 3]> that coerces; a slice
+                // still gives an array literal its elements' type.)
                 let elem_hint = match h {
                     Some(t) => {
-                        if t.kind == K_REF {
-                            Some(t.el())
+                        let el = if t.kind == K_REF {
+                            Some(self.inf.shallow(t.el()))
                         } else {
                             None
-                        }
+                        };
+                        el.filter(|e| e.kind != K_ADT || !crate::layout::is_fat(*e))
                     }
                     None => None,
                 };
@@ -158,6 +163,12 @@ impl FnCtx {
                 // (x as &dyn Trait, x as Box<dyn Trait>: a coercion, as
                 // Rust's casts allow.)
                 if self.to_dyn_target(to) {
+                    self.coerce_to(*inner, from, to, inner.pos());
+                    return to;
+                }
+                // (A closure as fn(..): the coercion to a fn pointer.)
+                let (sf, st) = (self.inf.shallow(from), self.inf.shallow(to));
+                if sf.kind == K_CLOSURE && !sf.is_self && st.kind == K_FN {
                     self.coerce_to(*inner, from, to, inner.pos());
                     return to;
                 }
@@ -239,6 +250,7 @@ impl FnCtx {
                     let us = self.ctx().usize_();
                     self.check(*count, us);
                     let p = self.ctx().param(d);
+                    self.repeat_copy(*value, el, -1);
                     return self.ctx().array_n(el, p);
                 }
                 let st = match &self.env {
@@ -257,6 +269,7 @@ impl FnCtx {
                     self.check(*count, us);
                     // A known Self gives the value now.
                     let ln = self.normalize(l);
+                    self.repeat_copy(*value, el, -1);
                     return self.ctx().array_n(el, ln);
                 }
                 let (n, ok) = self.c.eval_const(self.file, *count);
@@ -265,6 +278,7 @@ impl FnCtx {
                 }
                 let us = self.ctx().usize_();
                 self.check(*count, us);
+                self.repeat_copy(*value, el, n);
                 self.ctx().array(el, n)
             }
             ExprKind::Block(b) => {
@@ -802,6 +816,22 @@ impl FnCtx {
 
     // Whether t is &dyn Trait, &mut dyn Trait or Box<dyn Trait>: what
     // values coerce to.
+    // Whether an argument coerces to expected input type t (rustc's
+    // expected inputs): a reference or Box to an unsized type or a trait
+    // object (Some(&[1, 2]) as an Option<&[u8]>, Some(&s) as an
+    // Option<&str>, Some(Box::new([1])) as an Option<Box<[u8]>>).
+    fn coerce_input_target(&mut self, t: Ref<Type>) -> bool {
+        let t = self.inf.shallow(t);
+        let unsized_el = |k| k == K_DYN || k == K_SLICE || k == K_STR;
+        if t.kind == K_REF {
+            return unsized_el(self.inf.shallow(t.el()).kind);
+        }
+        t.kind == K_ADT
+            && t.args.len() == 1
+            && self.lang_name(t.d()) == "Box"
+            && unsized_el(self.inf.shallow(t.args[0]).kind)
+    }
+
     fn to_dyn_target(&mut self, t: Ref<Type>) -> bool {
         let t = self.inf.shallow(t);
         if t.kind == K_REF {
@@ -970,7 +1000,18 @@ impl FnCtx {
                 for i in 1..steps.len() {
                     if let Some(sig) = self.callable_sig(steps[i]) {
                         if self.call_needs_mut(steps[i]) && is_place_expr(fun) {
-                            self.check_mut_place(fun, 0, "call a FnMut closure in", lparen);
+                            // (Through a &mut first, the place need not be
+                            // mut: c() of a c: &mut Box<dyn FnMut()>.)
+                            let mut lead = 0;
+                            while lead < i && self.inf.shallow(steps[lead]).kind == K_REF {
+                                lead += 1;
+                            }
+                            self.check_mut_place(
+                                fun,
+                                lead as i32,
+                                "call a FnMut closure in",
+                                lparen,
+                            );
                         }
                         ft = sig;
                         break;
@@ -1007,14 +1048,42 @@ impl FnCtx {
         }
         let mut i = 0;
         while i < args.len() {
+            // (An unsized one is no type to check against, as rustc's
+            // rvalue_hint: Box::new(W { x: 5 }) as a Box<W<dyn Debug>> makes
+            // a W<i32> that coerces; but a closure's signature still comes
+            // from it, Box::new(|x| ..) as a Box<dyn Fn(&T)>.)
+            if i < expect.len() && crate::layout::is_fat(expect[i]) {
+                let closure = match &args[i].kind {
+                    ExprKind::Closure { .. } => true,
+                    _ => false,
+                };
+                let h = if closure { Some(expect[i]) } else { None };
+                let at = self.infer(args[i], h);
+                self.coerce_to(args[i], at, ft.elems[i], args[i].pos());
+                i += 1;
+                continue;
+            }
             if i < expect.len() {
                 let at = self.infer(args[i], Some(expect[i]));
                 // (What the expected result says the argument is, when that
                 // is a trait object: the argument coerces to it, as rustc's
                 // expected inputs: Some(x) as an Option<&dyn Trait>.)
-                if self.to_dyn_target(expect[i])
+                if self.coerce_input_target(expect[i])
                     && self.coerce(Some(args[i]), at, expect[i])
                     && self.inf.try_unify(ft.elems[i], expect[i])
+                {
+                    i += 1;
+                    continue;
+                }
+                // (Likewise a closure where the expected result says a fn
+                // pointer: Some(c) as an Option<fn()>.)
+                let (sa, se) = (self.inf.shallow(at), self.inf.shallow(expect[i]));
+                if sa.kind == K_CLOSURE
+                    && !sa.is_self
+                    && se.kind == K_FN
+                    && se.abi.len() == 0
+                    && self.inf.try_unify(ft.elems[i], expect[i])
+                    && self.coerce(Some(args[i]), at, expect[i])
                 {
                     i += 1;
                     continue;
@@ -1036,6 +1105,34 @@ impl FnCtx {
             }
         }
         ret
+    }
+
+    /// [value; n] copies value n times: it is Copy (rustc's E0277), or
+    /// names a constant or is a const block (each element a fresh value),
+    /// or n is 0 or 1 (n < 0: not known yet, a const parameter's).
+    fn repeat_copy(&mut self, value: Ref<Expr>, el: Ref<Type>, n: i64) {
+        if n == 0 || n == 1 {
+            return;
+        }
+        let mut v = value;
+        while let ExprKind::Paren { x, .. } = &v.kind {
+            v = *x;
+        }
+        match &v.kind {
+            ExprKind::Block(b) if b.is_const => return,
+            ExprKind::Path(_) => {
+                if let Some(cl) = self.body.callees.get(&v.id) {
+                    let k = cl.def.kind;
+                    if k == resolve::DEF_CONST || k == resolve::DEF_ASSOC_CONST {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(d) = self.lang("Copy") {
+            self.require(trait_ref(d, Some(el), Vec::new()), value.pos());
+        }
     }
 
     /// include_str / include_bytes (crate::include): the path is a string
@@ -1068,7 +1165,8 @@ impl FnCtx {
             Some(f) => f.name.clone(),
             None => return,
         };
-        if let Err(e) = crate::include::read(from.as_str(), path.as_str(), text) {
+        let krate = self.owner.krate.name.clone();
+        if let Err(e) = crate::include::read(krate.as_str(), from.as_str(), path.as_str(), text) {
             self.errorf(args[0].pos(), e);
         }
     }
@@ -1678,7 +1776,13 @@ impl FnCtx {
                     }
                 }
                 Some(r) => {
-                    if !self.coerce(Some(arm.body), t, r) {
+                    // (Arms of two closures' types: fn values, as lub's
+                    // if/else; the earlier arms' values are moved into
+                    // the match's fn place, crate::mir::mono's own_reify.)
+                    let (sr, st) = (self.inf.shallow(r), self.inf.shallow(t));
+                    if sr.kind == K_CLOSURE && st.kind == K_CLOSURE && !same(sr, st) {
+                        result = Some(self.lub(Some(arm.body), r, t, arm.body.pos()));
+                    } else if !self.coerce(Some(arm.body), t, r) {
                         self.mismatch(arm.body.pos(), r, t);
                     }
                 }

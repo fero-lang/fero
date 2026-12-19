@@ -8,16 +8,24 @@ use crate::{
     resolve::{imports::*, *},
     syntax::{
         ast::*,
+        hygiene,
         source::{File, Pos},
     },
 };
 
 pub struct Rib {
     pub types: HashMap<String, Res>,
+    /// The locals, by hygiene::key (name and syntax context).
     pub values: HashMap<String, Mut<Local>>,
     /// The lifetimes declared here (generics' or for<'a>'s), without the
     /// quote.
     pub lifetimes: Vec<String>,
+    /// The node id of the local macro_rules! defined here (0 if none): the
+    /// ribs below hold the locals in scope where it is defined, which its
+    /// templates see (crate::syntax::hygiene).
+    macro_def: u32,
+    /// The rib of an inline const block: the locals below are not its.
+    const_block: bool,
 }
 
 fn new_rib() -> Mut<Rib> {
@@ -25,12 +33,28 @@ fn new_rib() -> Mut<Rib> {
         types: HashMap::new(),
         values: HashMap::new(),
         lifetimes: Vec::new(),
+        macro_def: 0,
+        const_block: false,
     })
 }
 
 struct Label {
+    // Its hygiene::key.
     name: String,
     node: Node,
+    // The number of ribs when it was declared.
+    depth: usize,
+}
+
+// The context a name of context ctx is looked up in below rib rb: its
+// parent past the definition of the local macro that made it (as rustc's
+// MacroDefinition ribs).
+fn outer_ctx(rb: Mut<Rib>, ctx: u32) -> u32 {
+    if rb.macro_def == 0 || ctx == 0 {
+        return ctx;
+    }
+    let (parent, mac) = hygiene::info(ctx);
+    if mac == rb.macro_def { parent } else { ctx }
 }
 
 pub struct Scope {
@@ -109,7 +133,7 @@ fn diff_keys(a: &HashMap<String, Mut<Local>>, b: &HashMap<String, Mut<Local>>) -
     let mut missing: Vec<String> = Vec::new();
     for (n, _) in a.iter() {
         if !b.contains_key(n) {
-            missing.push(n.clone());
+            missing.push(hygiene::key_name(n.as_str()).to_string());
         }
     }
     missing.sort();
@@ -608,19 +632,76 @@ impl Resolver {
         s.pop();
     }
 
+    // A local used in an inline const block that is not its own (declared
+    // outside it): an error, as Rust's E0435.
+    fn check_const_local(&mut self, s: &Scope, rs: &Res, pos: Pos) {
+        let l = match rs.local {
+            Some(l) => l,
+            None => return,
+        };
+        let mut crossed = false;
+        let mut i = s.ribs.len();
+        while i > 0 {
+            i -= 1;
+            let rb = s.ribs[i];
+            if rb.values.values().any(|x| x.id == l.id) {
+                if crossed {
+                    self.errorf(
+                        s.file,
+                        pos,
+                        format!("attempt to use a non-constant value in a constant: {}", l.name),
+                    );
+                }
+                return;
+            }
+            if rb.const_block {
+                crossed = true;
+            }
+        }
+    }
+
     // --- Paths ---------------------------------------------------------------
 
     // lexical looks up a single name: locals and generic parameters, then
     // the module and its enclosing block scopes, the prelude, extern crates
     // and primitive types.
-    fn lexical(&self, s: &mut Scope, name: &str, ns: Namespace, locals: bool) -> Option<Res> {
+    // ctx is the name's syntax context: a local is found by name and
+    // context (macro hygiene), everything else by name.
+    fn lexical(
+        &self,
+        s: &mut Scope,
+        name: &str,
+        ctx: u32,
+        ns: Namespace,
+        locals: bool,
+    ) -> Option<Res> {
         let key = name.to_string();
+        // (The key of a local: key itself in context 0.)
+        let mut cx = ctx;
+        let mut lkey: Option<String> = if cx == 0 {
+            None
+        } else {
+            Some(hygiene::key(name, cx))
+        };
         let mut i = s.ribs.len();
         while i > 0 {
             i -= 1;
+            let ocx = outer_ctx(s.ribs[i], cx);
+            if ocx != cx {
+                cx = ocx;
+                lkey = if cx == 0 {
+                    None
+                } else {
+                    Some(hygiene::key(name, cx))
+                };
+            }
             if ns == VALUE_NS {
                 if locals {
-                    if let Some(l) = s.ribs[i].values.get(&key) {
+                    let lk = match &lkey {
+                        Some(k) => k,
+                        None => &key,
+                    };
+                    if let Some(l) = s.ribs[i].values.get(lk) {
                         return Some(Res {
                             kind: RES_LOCAL,
                             def: None,
@@ -753,8 +834,9 @@ impl Resolver {
                 }
             },
             "self" if single && ns == VALUE_NS => {
-                if let Some(rs) = self.lexical(s, "self", VALUE_NS, true) {
+                if let Some(rs) = self.lexical(s, "self", 0, VALUE_NS, true) {
                     if rs.kind == RES_LOCAL {
+                        self.check_const_local(s, &rs, first.pos);
                         return rs;
                     }
                 }
@@ -807,12 +889,15 @@ impl Resolver {
                 }
                 i = j;
             }
-            _ => match self.lexical(s, fv, first_ns, true) {
+            _ => match self.lexical(s, fv, first.ctx, first_ns, true) {
                 None => {
                     self.not_found(s, first, first_ns, single);
                     return res_err();
                 }
                 Some(rs) => {
+                    if rs.kind == RES_LOCAL {
+                        self.check_const_local(s, &rs, first.pos);
+                    }
                     res = rs;
                 }
             },
@@ -904,7 +989,7 @@ impl Resolver {
             return;
         }
         let other = if ns == TYPE_NS { VALUE_NS } else { TYPE_NS };
-        if let Some(res) = self.lexical(s, name.value.as_str(), other, true) {
+        if let Some(res) = self.lexical(s, name.value.as_str(), name.ctx, other, true) {
             self.errorf(
                 s.file,
                 name.pos,
@@ -1074,8 +1159,24 @@ impl Resolver {
             s.module = m;
             self.info.block_modules.insert(bx.id, m);
         }
-        s.push();
+        let mut br = s.push();
+        br.const_block = b.is_const;
+        // The local macro_rules! defined in the block, by the statement
+        // they precede: a rib each (crate::syntax::hygiene), below a rib of
+        // their own for the lets after them.
+        let marks = hygiene::block_macros(b.raw_addr());
+        let mut nmark = 0;
+        let mut extra = 0;
+        let mut k = 0;
         for st in b.stmts.iter() {
+            while nmark < marks.len() && marks[nmark].0 == k {
+                let mut mr = s.push();
+                mr.macro_def = marks[nmark].1;
+                s.push();
+                extra += 2;
+                nmark += 1;
+            }
+            k += 1;
             match st.r() {
                 Stmt::Let(l) => {
                     if let Some(t) = l.ty {
@@ -1093,8 +1194,19 @@ impl Resolver {
                 _ => {}
             }
         }
+        while nmark < marks.len() {
+            let mut mr = s.push();
+            mr.macro_def = marks[nmark].1;
+            s.push();
+            extra += 2;
+            nmark += 1;
+        }
         if let Some(t) = b.tail {
             self.expr(s, t);
+        }
+        while extra > 0 {
+            s.pop();
+            extra -= 1;
         }
         s.pop();
         s.module = old_module;
@@ -1387,8 +1499,9 @@ impl Resolver {
 
     fn enter_loop(&mut self, s: &mut Scope, lbl: Option<Ref<Name>>, node: Ref<Expr>) {
         if let Some(l) = lbl {
+            let key = hygiene::key(l.value.as_str(), l.ctx);
             for o in s.labels.iter() {
-                if o.name == l.value {
+                if o.name == key {
                     self.errorf(
                         s.file,
                         l.pos,
@@ -1397,8 +1510,9 @@ impl Resolver {
                 }
             }
             s.labels.push(Label {
-                name: l.value.clone(),
+                name: key,
                 node: Node::Expr(node),
+                depth: s.ribs.len(),
             });
             self.info.labels.insert(node.id, Node::Expr(node));
         }
@@ -1416,10 +1530,18 @@ impl Resolver {
     // break/continue expression).
     fn jump(&mut self, s: &mut Scope, kw: &str, pos: Pos, lbl: Option<Ref<Name>>, x: Ref<Expr>) {
         if let Some(l) = lbl {
+            // (Hygienic as locals: past a local macro's definition a
+            // context of its expansions is its parent.)
+            let mut cx = l.ctx;
+            let mut j = s.ribs.len();
             let mut i = s.labels.len();
             while i > 0 {
                 i -= 1;
-                if s.labels[i].name == l.value {
+                while j > s.labels[i].depth {
+                    j -= 1;
+                    cx = outer_ctx(s.ribs[j], cx);
+                }
+                if s.labels[i].name == hygiene::key(l.value.as_str(), cx) {
                     self.info.labels.insert(x.id, s.labels[i].node);
                     return;
                 }
@@ -1524,14 +1646,15 @@ impl Resolver {
                         return;
                     }
                 }
-                if names.contains_key(&name.value) {
+                let key = hygiene::key(name.value.as_str(), name.ctx);
+                if names.contains_key(&key) {
                     self.errorf(
                         s.file,
                         name.pos,
                         format!("identifier {} is bound more than once in the same pattern", name.value),
                     );
                 } else {
-                    let l = match shared.get(&name.value) {
+                    let l = match shared.get(&key) {
                         Some(l) => *l,
                         // (ref mut x: x itself is not mut.)
                         None => self.new_local(
@@ -1542,7 +1665,7 @@ impl Resolver {
                             s.fn_node,
                         ),
                     };
-                    names.insert(name.value.clone(), l);
+                    names.insert(key, l);
                     self.info.bindings.insert(p.id, l);
                 }
                 if let Some(sp) = sub {
@@ -1624,7 +1747,7 @@ impl Resolver {
                         self.errorf(
                             s.file,
                             l.pos,
-                            format!("identifier {} is bound more than once in the same pattern", n),
+                            format!("identifier {} is bound more than once in the same pattern", l.name),
                         );
                         continue;
                     }
@@ -1638,7 +1761,7 @@ impl Resolver {
     // pat_const: whether a lone identifier in a pattern names a constant,
     // static, or unit struct/variant.
     fn pat_const(&self, s: &mut Scope, name: &str) -> Option<Res> {
-        let res = self.lexical(s, name, VALUE_NS, false)?;
+        let res = self.lexical(s, name, 0, VALUE_NS, false)?;
         if res.kind != RES_DEF {
             return None;
         }
