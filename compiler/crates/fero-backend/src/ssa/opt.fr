@@ -1717,6 +1717,120 @@ fn mark_read(read: &mut Vec<bool>, a: Mut<Value>) {
     }
 }
 
+/// Removes the blocks that only pass their predecessors on to their
+/// successor (a plain block of phis that only its successor's phis read,
+/// on its edge): their predecessors go to the successor, whose phis take
+/// on each such edge what came through. (A value merged twice, as an
+/// enum's tag set on several paths then copied, becomes one phi of the
+/// constants for thread.)
+fn skip_forwarders(mut f: Mut<Func>) {
+    f.invalidate_cfg();
+    let entry = f.entry.unwrap().id;
+    let mut changed = false;
+    let mut bi = 0;
+    while bi < f.blocks.len() {
+        let mut p = f.blocks[bi];
+        bi += 1;
+        if p.id == entry || p.kind != B_PLAIN || p.succs.len() != 1 || p.preds.len() == 0 {
+            continue;
+        }
+        let mut b = p.succs[0];
+        if b.id == p.id {
+            continue;
+        }
+        // p's edge into b (one).
+        let mut pk = b.preds.len();
+        let mut n = 0;
+        for k in 0..b.preds.len() {
+            if b.preds[k].id == p.id {
+                pk = k;
+                n += 1;
+            }
+        }
+        if n != 1 {
+            continue;
+        }
+        // Only phis in p, read only by b's phis on p's edge.
+        let mut ok = true;
+        for x in p.values.iter() {
+            if x.op != OP_PHI {
+                ok = false;
+                break;
+            }
+            let mut m = 0;
+            for v in b.values.iter() {
+                if v.op == OP_PHI && v.args[pk].id == x.id {
+                    m += 1;
+                }
+            }
+            if m != x.uses {
+                ok = false;
+                break;
+            }
+        }
+        if let Some(_) = p.control {
+            ok = false;
+        }
+        // Each predecessor: one edge into p, none into b already.
+        for q in p.preds.iter() {
+            if q.id == b.id || q.id == p.id {
+                ok = false;
+            }
+            let mut e = 0;
+            for s in q.succs.iter() {
+                if s.id == p.id {
+                    e += 1;
+                }
+                if s.id == b.id {
+                    ok = false;
+                }
+            }
+            if e != 1 {
+                ok = false;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let qs = p.preds.clone();
+        for vv in b.values.iter() {
+            let mut v = *vv;
+            if v.op != OP_PHI {
+                continue;
+            }
+            let a = v.args[pk];
+            for qi in 0..qs.len() {
+                let x = if a.op == OP_PHI && a.block.unwrap().id == p.id {
+                    a.args[qi]
+                } else {
+                    a
+                };
+                v.add_arg(x);
+            }
+            v.args[pk].m().uses -= 1;
+            v.args.remove(pk);
+        }
+        b.preds.remove(pk);
+        for qq in qs.iter() {
+            let mut q = *qq;
+            b.preds.push(q);
+            for j in 0..q.succs.len() {
+                if q.succs[j].id == p.id {
+                    q.succs[j] = b;
+                }
+            }
+        }
+        // (p is unreachable now: prune drops it and its phis.)
+        p.preds.clear();
+        p.succs.clear();
+        changed = true;
+    }
+    if changed {
+        prune(f);
+        copyelim(f);
+    }
+}
+
 /// Go's shortcircuit: a phi's argument that is the branch condition of the
 /// block it comes from is known on that edge (true on the first, false on
 /// the second); and a block that only branches on a phi of constants
@@ -1729,6 +1843,7 @@ pub fn shortcircuit(mut f: Mut<Func>) {
     // uses counted right.)
     copyelim(f);
     deadcode(f);
+    skip_forwarders(f);
     let mut t_const: Option<Mut<Value>> = None;
     let mut f_const: Option<Mut<Value>> = None;
     let mut changed = false;
@@ -1838,8 +1953,6 @@ pub fn shortcircuit(mut f: Mut<Func>) {
 // Threads the edges into b whose phi of constants decides its branch to
 // the successor taken (1), or not (0); 2: dominators needed (none or stale).
 fn thread(mut f: Mut<Func>, mut b: Mut<Block>, d: Option<Mut<dom::Dom>>, stale: bool) -> i32 {
-    // (The caller keeps the tree it got; f's may become stale.)
-    f.invalidate_cfg();
     if b.kind != B_IF || b.succs[0].id == b.succs[1].id {
         return 0;
     }
@@ -1872,7 +1985,9 @@ fn thread(mut f: Mut<Func>, mut b: Mut<Block>, d: Option<Mut<dom::Dom>>, stale: 
     } else if c.op != OP_PHI || c.ty != T_BOOL {
         return 0;
     }
-    if ph.uses != 1 || ph.block.unwrap().id != b.id {
+    // (Its other uses, below b (a chain of compares of it, as a switch's),
+    // are handled as the other phis' are.)
+    if ph.block.unwrap().id != b.id || (ph.uses > 1 && c.id == ph.id) {
         return 0;
     }
     // Only phis and the compare (and its constant) here.
@@ -1943,6 +2058,9 @@ fn thread(mut f: Mut<Func>, mut b: Mut<Block>, d: Option<Mut<dom::Dom>>, stale: 
         if v.op == OP_PHI && v.id != ph.id && v.uses > 0 {
             others.push(v);
         }
+    }
+    if ph.uses > 1 {
+        others.push(ph);
     }
     // By value id: the other phi's index + 1.
     let mut which: Vec<u32> = Vec::new();
@@ -2022,6 +2140,10 @@ fn thread(mut f: Mut<Func>, mut b: Mut<Block>, d: Option<Mut<dom::Dom>>, stale: 
         }
         si += 1;
     }
+    // The blocks change: f forgets its tree, which d (the caller's, read
+    // below) still is. (Not invalidate_cfg: that would clear d.)
+    f.dom = None;
+    f.depths = None;
     // The successors' phis: for each new edge, what came through b.
     for m in moves.iter() {
         let (pi, si) = *m;

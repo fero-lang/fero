@@ -24,11 +24,94 @@ use crate::{
 struct Agg {
     /// The variant index's variable (enums; -1 for others).
     tag: i64,
-    /// By variant, where its fields start in vars (structs: one variant).
+    /// By variant, where its leaves start in vars (structs: one variant).
     base: Vec<usize>,
-    /// Each field's first variable, and whether it has two.
+    /// Each leaf's first variable, and whether it has two.
     vars: Vec<usize>,
     two: Vec<bool>,
+    /// By variant, its leaves (Builder::agg_leaves).
+    leaves: Vec<Vec<Leaf>>,
+}
+
+/// A scalar of a split local: a field of one or two words, or one inside a
+/// field that is a struct or tuple (nested ones come apart too).
+#[derive(Clone)]
+struct Leaf {
+    /// The field indices from the variant down to it.
+    path: Vec<usize>,
+    /// Its offset in the local's layout.
+    off: i64,
+    ty: Ref<Type>,
+}
+
+/// Where a place's field projections lead in a split local's leaves: the
+/// variant, the range of its leaves (lo..hi, indices in the variant's), the
+/// projections they take, and whether that is one leaf (else a struct or
+/// tuple field: a node).
+struct LeafRange {
+    variant: usize,
+    lo: usize,
+    hi: usize,
+    n: usize,
+    leaf: bool,
+}
+
+/// The range of pl's field projections in leaves (none: hi == lo).
+fn leaf_range(leaves: &Vec<Vec<Leaf>>, pl: &Place) -> LeafRange {
+    let mut r = LeafRange {
+        variant: 0,
+        lo: 0,
+        hi: 0,
+        n: 0,
+        leaf: false,
+    };
+    let mut start = 0;
+    if pl.proj.len() > 0 && pl.proj[0].kind == mir::P_DOWNCAST {
+        r.variant = pl.proj[0].variant;
+        start = 1;
+    }
+    if r.variant >= leaves.len() {
+        return r;
+    }
+    let mut path: Vec<usize> = Vec::new();
+    let mut i = start;
+    while i < pl.proj.len() && pl.proj[i].kind == mir::P_FIELD {
+        path.push(pl.proj[i].field);
+        i += 1;
+    }
+    if path.len() == 0 {
+        return r;
+    }
+    let ls = &leaves[r.variant];
+    let mut lo = ls.len();
+    let mut hi = 0;
+    for j in 0..ls.len() {
+        let lp = &ls[j].path;
+        if lp.len() < path.len() {
+            continue;
+        }
+        let mut same = true;
+        for q in 0..path.len() {
+            if lp[q] != path[q] {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            if j < lo {
+                lo = j;
+            }
+            hi = j + 1;
+        }
+    }
+    if hi == 0 {
+        return r;
+    }
+    r.lo = lo;
+    r.hi = hi;
+    r.n = i;
+    r.leaf = hi == lo + 1 && ls[lo].path.len() == path.len();
+    r
 }
 
 struct Builder {
@@ -325,7 +408,14 @@ impl Builder {
                             }
                         }
                     }
-                    Stmt::SetDiscr { place, .. } => mark_place(&mut bad, place, true),
+                    Stmt::SetDiscr { place, .. } => {
+                        // (A scalar enum's: an assignment of its tag.)
+                        let whole_scalar = place.proj.len() == 0
+                            && abi::scalar_enum(self.fg.m(), self.fg.ltypes[place.local]) > 0;
+                        if !whole_scalar {
+                            mark_place(&mut bad, place, true);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -368,10 +458,10 @@ impl Builder {
         }
         self.defs.resize(self.var_ty.len(), None);
         self.choose_aggs();
+        let rd = self.ret_direct();
         for li in 0..n {
-            self.f
-                .is_var
-                .push(self.var_of[li] >= 0 || self.agg_of[li] >= 0);
+            let v = self.var_of[li] >= 0 || (self.agg_of[li] >= 0 && (li != 0 || rd));
+            self.f.is_var.push(v);
         }
     }
 
@@ -645,12 +735,13 @@ impl Builder {
                 proj: pl.proj[..k].to_vec(),
             };
             let (fv, two) = self.field_var(&fpl);
-            let (variant, fi) = if k == 1 {
-                (-1i64, pl.proj[0].field)
-            } else {
-                (pl.proj[0].variant as i64, pl.proj[1].field)
-            };
-            let (_, ft) = self.fg.field_of(ty, variant, fi);
+            if fv < 0 {
+                self.failf(format!("{}: address in split local _{}", self.mf.name, pl.local));
+                return (self.cnst(ssa::T_PTR, 0), ty, None);
+            }
+            let ka = self.agg_of[pl.local] as usize;
+            let r = leaf_range(&self.aggs[ka].leaves, &fpl);
+            let ft = self.aggs[ka].leaves[r.variant][r.lo].ty;
             base = self.get_var(fv as usize);
             if two {
                 meta = Some(self.get_var(fv as usize + 1));
@@ -768,25 +859,105 @@ impl Builder {
         Some((false, out))
     }
 
+    /// By variant, the leaves of an aggregate of type t (agg_fields, with
+    /// the fields that are structs or tuples taken apart), if every field
+    /// comes apart into scalars.
+    fn agg_leaves(&mut self, t: Ref<Type>) -> Option<(bool, Vec<Vec<Leaf>>)> {
+        let (is_enum, vs) = self.agg_fields(t)?;
+        let mut out: Vec<Vec<Leaf>> = Vec::new();
+        for vi in 0..vs.len() {
+            let mut ls: Vec<Leaf> = Vec::new();
+            for fi in 0..vs[vi].len() {
+                let (off, _) = self.fg.field_of(t, if is_enum { vi as i64 } else { -1 }, fi);
+                let mut path: Vec<usize> = Vec::new();
+                path.push(fi);
+                if !self.flatten(vs[vi][fi], off, path, &mut ls, 0) {
+                    return None;
+                }
+            }
+            out.push(ls);
+        }
+        Some((is_enum, out))
+    }
+
+    /// The leaves of a field of type ft at off (its path), into out: one if
+    /// it is one or two words, its fields' if it is a struct or tuple.
+    fn flatten(
+        &mut self,
+        ft: Ref<Type>,
+        off: i64,
+        path: Vec<usize>,
+        out: &mut Vec<Leaf>,
+        depth: i64,
+    ) -> bool {
+        let c = self.class(ft);
+        if c.kind == C_ONE || c.kind == C_TWO {
+            out.push(Leaf { path, off, ty: ft });
+            return true;
+        }
+        if c.kind != C_MEM || depth >= 3 {
+            return false;
+        }
+        let nested = ft.kind == types::K_TUPLE
+            || (ft.kind == types::K_ADT && {
+                let ai = self.fg.g.p.info.adt_of(ft.d());
+                !ai.is_enum && !ai.is_union
+            });
+        if !nested {
+            return false;
+        }
+        let fts = match self.agg_fields(ft) {
+            Some((_, vs)) => vs[0].clone(),
+            None => return false,
+        };
+        if fts.len() == 0 {
+            return false;
+        }
+        for j in 0..fts.len() {
+            let (fo, _) = self.fg.field_of(ft, -1, j);
+            let mut p2 = path.clone();
+            p2.push(j);
+            if !self.flatten(fts[j], off + fo, p2, out, depth + 1) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The offset and type of the field at path in variant vi (-1: none) of
+    /// a t.
+    fn path_field(&mut self, t: Ref<Type>, vi: i64, path: &Vec<usize>) -> (i64, Ref<Type>) {
+        let (mut off, ft0) = self.fg.field_of(t, vi, path[0]);
+        let mut ft = self.fg.reveal(ft0);
+        for q in 1..path.len() {
+            let (o, f2) = self.fg.field_of(ft, -1, path[q]);
+            off += o;
+            ft = self.fg.reveal(f2);
+        }
+        (off, ft)
+    }
+
+    /// Whether t is an enum.
+    fn aggs_enum(&self, t: Ref<Type>) -> bool {
+        t.kind == types::K_ADT && self.fg.g.p.info.adt_of(t.d()).is_enum
+    }
+
     fn agg_type_splittable(&mut self, t: Ref<Type>) -> bool {
         if let Some(ok) = self.fg.g.agg_ok.get(&t.id) {
             return *ok;
         }
-        let mut ok = (t.kind == types::K_ADT || t.kind == types::K_TUPLE) && self.fg.size(t) > 0;
+        let mut ok = (t.kind == types::K_ADT || t.kind == types::K_TUPLE)
+            && self.fg.size(t) > 0
+            && self.class(t).kind == C_MEM;
         if ok {
-            match self.agg_fields(t) {
+            match self.agg_leaves(t) {
                 Some((_, vs)) => {
-                    for fs in vs.iter() {
-                        for ft in fs.iter() {
-                            let c = self.class(*ft);
-                            if c.kind != C_ONE && c.kind != C_TWO {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if !ok {
-                            break;
-                        }
+                    let mut n = 0;
+                    for ls in vs.iter() {
+                        n += ls.len();
+                    }
+                    if n > 24 {
+                        ok = false;
                     }
                 }
                 None => ok = false,
@@ -813,15 +984,30 @@ impl Builder {
         let mut i = 0;
         while i < n {
             let t = self.fg.ltypes[i];
-            let ok = i > mf.nargs
+            // (The result, local 0, too: stored to its slot at the return,
+            // store_agg.)
+            let ok = (i == 0 || i > mf.nargs)
                 && !unw_local[i]
                 && (t.kind == types::K_ADT || t.kind == types::K_TUPLE)
                 && self.agg_type_splittable(t);
             cand.push(ok);
             i += 1;
         }
+        // Each candidate's leaves.
+        let mut lv: Vec<Option<Vec<Vec<Leaf>>>> = Vec::new();
+        for li in 0..n {
+            if cand[li] {
+                let t = self.fg.ltypes[li];
+                lv.push(Some(self.agg_leaves(t).unwrap().1));
+            } else {
+                lv.push(None);
+            }
+        }
         // Whole copies dest <- src among candidates.
         let mut pairs: Vec<(usize, usize)> = Vec::new();
+        // (d, s): s is a whole struct or tuple, or a node of s, that d's
+        // aggregate takes as a field: s is split only if d is.
+        let mut nest: Vec<(usize, usize)> = Vec::new();
         for b in mf.blocks.iter() {
             for st in b.stmts.iter() {
                 match st {
@@ -840,6 +1026,13 @@ impl Builder {
                                         && cand[x.place().local]
                                     {
                                         pairs.push((place.local, x.place().local));
+                                    } else if x.is_place() && x.place().proj.len() > 0 {
+                                        // (A node of a split local, or a
+                                        // place in memory: loaded.)
+                                        let dt = self.fg.ltypes[place.local];
+                                        if self.aggs_enum(dt) && !self.loadable(dt) {
+                                            cand[place.local] = false;
+                                        }
                                     } else if x.is_place() || x.constant().kind != mir::C_ZERO {
                                         cand[place.local] = false;
                                     }
@@ -847,45 +1040,83 @@ impl Builder {
                                 _ => cand[place.local] = false,
                             }
                         } else {
-                            agg_place(&mut cand, place);
+                            agg_place(&mut cand, &lv, place);
                         }
                         let whole_dest = place.proj.len() == 0 && cand[place.local];
                         match rv {
                             Rvalue::Use(x) => {
-                                if !(x.is_place() && x.place().proj.len() == 0 && whole_dest) {
-                                    agg_op(&mut cand, x);
+                                if x.is_place() && x.place().proj.len() > 0 {
+                                    // (A node: copied, or stored to a place
+                                    // in memory, as a whole.)
+                                    let dt = self.fg.place_type(place);
+                                    let node_ok = self.class(dt).kind == C_MEM;
+                                    agg_place_ok(&mut cand, &lv, x.place(), node_ok);
+                                } else if !(x.is_place() && x.place().proj.len() == 0 && whole_dest) {
+                                    agg_op(&mut cand, &lv, x);
                                 }
                             }
                             Rvalue::Un { x, .. }
                             | Rvalue::Cast { x, .. }
                             | Rvalue::Unsize { x, .. }
-                            | Rvalue::MakeDyn { x, .. } => agg_op(&mut cand, x),
+                            | Rvalue::MakeDyn { x, .. } => agg_op(&mut cand, &lv, x),
                             Rvalue::Bin { x, y, .. } => {
-                                agg_op(&mut cand, x);
-                                agg_op(&mut cand, y);
+                                agg_op(&mut cand, &lv, x);
+                                agg_op(&mut cand, &lv, y);
                             }
                             Rvalue::Ref { place: p, .. } => {
                                 if field_deref(p) > 0 {
-                                    agg_place(&mut cand, p);
+                                    agg_place(&mut cand, &lv, p);
                                 } else {
                                     cand[p.local] = false;
                                 }
                             }
                             Rvalue::Discr(p) => {
                                 if p.proj.len() != 0 {
-                                    agg_place(&mut cand, p);
+                                    agg_place(&mut cand, &lv, p);
                                 }
                             }
                             Rvalue::Len(p) => {
                                 if field_deref(p) > 0 {
-                                    agg_place(&mut cand, p);
+                                    agg_place(&mut cand, &lv, p);
                                 } else {
                                     cand[p.local] = false;
                                 }
                             }
-                            Rvalue::Aggregate { ops, .. } => {
-                                for o in ops.iter() {
-                                    agg_op(&mut cand, o);
+                            Rvalue::Aggregate {
+                                ops, kind, variant, ty, ..
+                            } => {
+                                let k = self.agg_kind(*kind);
+                                let at = self.fg.conc(*ty);
+                                let whole = place.proj.len() == 0
+                                    && (k == mir::AGG_TUPLE || k == mir::AGG_ADT)
+                                    && (at.kind == types::K_TUPLE || at.kind == types::K_ADT);
+                                let vi = if k == mir::AGG_ADT && self.aggs_enum(at) {
+                                    *variant as i64
+                                } else {
+                                    -1
+                                };
+                                for oi in 0..ops.len() {
+                                    let o = &ops[oi];
+                                    let nested = whole && {
+                                        let (_, ft) = self.fg.field_of(at, vi, oi);
+                                        let ft = self.fg.reveal(ft);
+                                        self.class(ft).kind == C_MEM
+                                    };
+                                    if !nested {
+                                        agg_op(&mut cand, &lv, o);
+                                        continue;
+                                    }
+                                    if !o.is_place() {
+                                        if o.constant().kind != mir::C_ZERO {
+                                            cand[place.local] = false;
+                                        }
+                                        continue;
+                                    }
+                                    let op = o.place();
+                                    if op.proj.len() > 0 {
+                                        agg_place_ok(&mut cand, &lv, op, true);
+                                    }
+                                    nest.push((place.local, op.local));
                                 }
                             }
                         }
@@ -899,13 +1130,13 @@ impl Builder {
                 }
             }
             match &b.term {
-                Term::Switch { x, .. } => agg_op(&mut cand, x),
+                Term::Switch { x, .. } => agg_op(&mut cand, &lv, x),
                 Term::Call {
                     fn_op, args, dest, ..
                 } => {
-                    agg_op(&mut cand, fn_op);
+                    agg_op(&mut cand, &lv, fn_op);
                     for a in args.iter() {
-                        agg_op(&mut cand, a);
+                        agg_op(&mut cand, &lv, a);
                     }
                     if dest.proj.len() == 0 {
                         // From the result buffer, field by field.
@@ -913,14 +1144,14 @@ impl Builder {
                             cand[dest.local] = false;
                         }
                     } else {
-                        agg_place(&mut cand, dest);
+                        agg_place(&mut cand, &lv, dest);
                     }
                 }
                 Term::Assert { cond, bounds, .. } => {
-                    agg_op(&mut cand, cond);
+                    agg_op(&mut cand, &lv, cond);
                     if let Some((len, index)) = bounds {
-                        agg_op(&mut cand, len);
-                        agg_op(&mut cand, index);
+                        agg_op(&mut cand, &lv, len);
+                        agg_op(&mut cand, &lv, index);
                     }
                 }
                 _ => {}
@@ -931,6 +1162,12 @@ impl Builder {
         let mut changed = true;
         while changed {
             changed = false;
+            for pr in nest.iter() {
+                if !cand[pr.0] && cand[pr.1] {
+                    cand[pr.1] = false;
+                    changed = true;
+                }
+            }
             for pr in pairs.iter() {
                 let (d, s0) = *pr;
                 let same = self.fg.ltypes[d].id == self.fg.ltypes[s0].id;
@@ -952,21 +1189,22 @@ impl Builder {
         while i < n {
             if cand[i] && self.var_of[i] < 0 {
                 let t = self.fg.ltypes[i];
-                let (is_enum, vs) = self.agg_fields(t).unwrap();
+                let (is_enum, vs) = self.agg_leaves(t).unwrap();
                 let mut a = Agg {
                     tag: -1,
                     base: Vec::new(),
                     vars: Vec::new(),
                     two: Vec::new(),
+                    leaves: vs.clone(),
                 };
                 if is_enum {
                     a.tag = self.var_ty.len() as i64;
                     self.var_ty.push(ssa::T_I64);
                 }
-                for fs in vs.iter() {
+                for ls in vs.iter() {
                     a.base.push(a.vars.len());
-                    for ft in fs.iter() {
-                        let c = self.class(*ft);
+                    for lf in ls.iter() {
+                        let c = self.class(lf.ty);
                         a.vars.push(self.var_ty.len());
                         a.two.push(c.kind == C_TWO);
                         self.var_ty.push(c.t0);
@@ -984,21 +1222,35 @@ impl Builder {
     }
 
     /// Whether a split local of type t may be loaded from memory: every
-    /// variant's fields read (enums: the inactive ones' bits too, so no
-    /// pointers among them).
+    /// variant's leaves read (enums: the inactive ones' bits too). So no
+    /// word is a pointer in one variant and something else in another: a
+    /// pointer word is a pointer or zero whatever the variant (a variant's
+    /// assignment clears the others' pointer words outside its fields).
     fn loadable(&mut self, t: Ref<Type>) -> bool {
-        let (is_enum, vs) = match self.agg_fields(t) {
+        let (is_enum, vs) = match self.agg_leaves(t) {
             Some(x) => x,
             None => return false,
         };
         if !is_enum {
             return true;
         }
-        for fs in vs.iter() {
-            for ft in fs.iter() {
-                let c = self.class(*ft);
-                if c.t0 == ssa::T_PTR || c.t1 == ssa::T_PTR {
-                    return false;
+        // By word: 1 pointer, 2 other.
+        let mut words: Vec<u8> = Vec::new();
+        for ls in vs.iter() {
+            for lf in ls.iter() {
+                let c = self.class(lf.ty);
+                let ws = if c.kind == C_TWO { 2 } else { 1 };
+                for q in 0..ws {
+                    let ty = if q == 0 { c.t0 } else { c.t1 };
+                    let w = ((lf.off + 8 * q) / 8) as usize;
+                    while words.len() <= w {
+                        words.push(0);
+                    }
+                    let k: u8 = if ty == ssa::T_PTR { 1 } else { 2 };
+                    if words[w] != 0 && words[w] != k {
+                        return false;
+                    }
+                    words[w] = k;
                 }
             }
         }
@@ -1016,25 +1268,221 @@ impl Builder {
             d.aux = ssa::Aux::Ty(t);
             self.set_var(self.aggs[k].tag as usize, d);
         }
-        for vi in 0..vs.len() {
-            let mut fi = 0;
-            while fi < vs[vi].len() {
-                let (off, _) = self
-                    .fg
-                    .field_of(t, if is_enum { vi as i64 } else { -1 }, fi);
-                let idx = self.aggs[k].base[vi] + fi;
-                let v = self.aggs[k].vars[idx];
-                let q = self.off_ptr(p, off);
-                let w0 = self.load(self.var_ty[v], q);
-                self.set_var(v, w0);
-                if self.aggs[k].two[idx] {
-                    let q1 = self.off_ptr(p, off + 8);
-                    let w1 = self.load(self.var_ty[v + 1], q1);
-                    self.set_var(v + 1, w1);
-                }
-                fi += 1;
+        let _ = vs;
+        for vi in 0..self.aggs[k].leaves.len() {
+            let base = self.aggs[k].base[vi];
+            self.load_leaves(k, base, base + self.aggs[k].leaves[vi].len(), vi, p, 0);
+        }
+    }
+
+    /// Loads leaves lo..hi (indices in vars) of split local k's variant vi
+    /// from p, where the local's offset start is.
+    fn load_leaves(&mut self, k: usize, lo: usize, hi: usize, vi: usize, p: Mut<Value>, start: i64) {
+        let base = self.aggs[k].base[vi];
+        for idx in lo..hi {
+            let off = self.aggs[k].leaves[vi][idx - base].off - start;
+            let v = self.aggs[k].vars[idx];
+            let q = self.off_ptr(p, off);
+            let w0 = self.load(self.var_ty[v], q);
+            self.set_var(v, w0);
+            if self.aggs[k].two[idx] {
+                let q1 = self.off_ptr(p, off + 8);
+                let w1 = self.load(self.var_ty[v + 1], q1);
+                self.set_var(v + 1, w1);
             }
         }
+    }
+
+    /// Stores leaves lo..hi (indices in vars) of split local k's variant vi
+    /// at p, where the local's offset start is.
+    fn store_leaves(&mut self, k: usize, lo: usize, hi: usize, vi: usize, p: Mut<Value>, start: i64) {
+        let base = self.aggs[k].base[vi];
+        for idx in lo..hi {
+            let off = self.aggs[k].leaves[vi][idx - base].off - start;
+            let v = self.aggs[k].vars[idx];
+            let q = self.off_ptr(p, off);
+            let w0 = self.get_var(v);
+            self.store(q, w0);
+            if self.aggs[k].two[idx] {
+                let q1 = self.off_ptr(p, off + 8);
+                let w1 = self.get_var(v + 1);
+                self.store(q1, w1);
+            }
+        }
+    }
+
+    /// Copies count leaves' variables from s (split local ks's, from index
+    /// si in vars) to d (kd's, from di).
+    fn copy_leaves(&mut self, kd: usize, di: usize, ks: usize, si: usize, count: usize) {
+        for j in 0..count {
+            let w = if self.aggs[kd].two[di + j] { 2 } else { 1 };
+            for q in 0..w {
+                let x = self.get_var(self.aggs[ks].vars[si + j] + q);
+                self.set_var(self.aggs[kd].vars[di + j] + q, x);
+            }
+        }
+    }
+
+    /// A split local's node place (a struct or tuple field of it; r its
+    /// range): its offset in the local's layout and its type.
+    fn node_field(&mut self, pl: &Place, r: &LeafRange) -> (i64, Ref<Type>) {
+        let t = self.fg.ltypes[pl.local];
+        let k = self.agg_of[pl.local] as usize;
+        let mut path: Vec<usize> = Vec::new();
+        let start = if pl.proj.len() > 0 && pl.proj[0].kind == mir::P_DOWNCAST { 1 } else { 0 };
+        for i in start..r.n {
+            path.push(pl.proj[i].field);
+        }
+        let vi = if self.aggs[k].tag >= 0 { r.variant as i64 } else { -1 };
+        self.path_field(t, vi, &path)
+    }
+
+    /// The range of a split local's place, if it is a node (a struct or
+    /// tuple field of it, whole).
+    fn node_of(&self, pl: &Place) -> Option<LeafRange> {
+        if self.agg_of[pl.local] < 0 || pl.proj.len() == 0 {
+            return None;
+        }
+        let r = leaf_range(&self.aggs[self.agg_of[pl.local] as usize].leaves, pl);
+        if r.hi > r.lo && !r.leaf && r.n == pl.proj.len() {
+            Some(r)
+        } else {
+            None
+        }
+    }
+
+    /// A scalar enum's value for variant (abi::scalar_enum: its
+    /// discriminant), of SSA type ty.
+    fn enum_value(&mut self, t: Ref<Type>, variant: usize, ty: Ty) -> Mut<Value> {
+        let d = self.fg.g.p.info.adt_of(t.d()).variants[variant].discr;
+        self.cnst(ty, canon(ty, d))
+    }
+
+    /// The variant (an i64) of a scalar enum's value x (size bytes): its
+    /// discriminant mapped back, as read_variant does from memory.
+    fn enum_variant(&mut self, t: Ref<Type>, x: Mut<Value>, size: i64) -> Mut<Value> {
+        let ai = self.fg.g.p.info.adt_of(t.d());
+        let n = ai.variants.len();
+        let c0 = ai.variants[0].discr;
+        let mut affine = true;
+        let mut neg = false;
+        for i in 0..n {
+            let d = ai.variants[i].discr;
+            if d != i as i64 + c0 {
+                affine = false;
+            }
+            if d < 0 {
+                neg = true;
+            }
+        }
+        if affine {
+            let w = self.int_conv(x, neg, size, ssa::T_I64);
+            if c0 == 0 {
+                return w;
+            }
+            let k = self.cnst(ssa::T_I64, -c0);
+            return self.value2(ssa::OP_ADD, ssa::T_I64, 0, w, k);
+        }
+        let mut r = self.cnst(ssa::T_I64, 0);
+        for i in 1..n {
+            let d = ai.variants[i].discr;
+            let k = self.cnst(x.ty, canon(x.ty, d));
+            let e = self.value2(ssa::OP_EQ, ssa::T_BOOL, 0, x, k);
+            let iv = self.cnst(ssa::T_I64, i as i64);
+            let mut s = self.value2(ssa::OP_CONDSEL, ssa::T_I64, 0, e, iv);
+            s.add_arg(r);
+            r = s;
+        }
+        r
+    }
+
+    /// Whether a split result goes straight to the caller's buffer (it is
+    /// not returned in registers): local 0 then has no slot, and the return
+    /// copies nothing (ssa_var0).
+    fn ret_direct(&self) -> bool {
+        self.fg.sig.ret_words == 0
+    }
+
+    /// Stores a split local to its slot (its type's layout): an enum's
+    /// active variant, chosen by its tag (a switch, which jump threading
+    /// removes where the tag is a known constant).
+    fn store_agg(&mut self, l: usize) {
+        let t = self.fg.ltypes[l];
+        let k = self.agg_of[l] as usize;
+        let (is_enum, vs) = self.agg_fields(t).unwrap();
+        if !is_enum {
+            self.store_variant(l, -1, &vs[0]);
+            return;
+        }
+        if vs.len() == 1 {
+            self.store_variant(l, 0, &vs[0]);
+            return;
+        }
+        let tag = self.get_var(self.aggs[k].tag as usize);
+        let join = self.f.new_block(ssa::B_PLAIN);
+        for vi in 0..vs.len() {
+            let here = self.f.new_block(ssa::B_PLAIN);
+            if vi + 1 < vs.len() {
+                let kc = self.cnst(ssa::T_I64, vi as i64);
+                let c = self.value2(ssa::OP_EQ, ssa::T_BOOL, 0, tag, kc);
+                let next = self.f.new_block(ssa::B_PLAIN);
+                self.finish_if(c, here, next);
+                self.start(here);
+                self.store_variant(l, vi as i64, &vs[vi]);
+                self.finish_plain(join);
+                self.start(next);
+            } else {
+                self.finish_plain(here);
+                self.start(here);
+                self.store_variant(l, vi as i64, &vs[vi]);
+                self.finish_plain(join);
+            }
+        }
+        self.start(join);
+    }
+
+    /// Stores variant (-1: a struct's or tuple's fields) of split local l to
+    /// its slot (its address made here: the switch's blocks hold only the
+    /// compares, for jump threading): its fields, then (an enum's) the words other variants keep
+    /// pointers in cleared and the variant set, as an aggregate's
+    /// assignment does.
+    fn store_variant(&mut self, l: usize, variant: i64, fs: &Vec<Ref<Type>>) {
+        let p = if l == 0 && self.ret_direct() {
+            self.value0(ssa::OP_RETPTR, ssa::T_PTR, 0)
+        } else {
+            self.local_addr(l)
+        };
+        let t = self.fg.ltypes[l];
+        let k = self.agg_of[l] as usize;
+        let vbase = if variant < 0 { 0 } else { variant as usize };
+        let lo = self.aggs[k].base[vbase];
+        let hi = lo + self.aggs[k].leaves[vbase].len();
+        self.store_leaves(k, lo, hi, vbase, p, 0);
+        if variant < 0 {
+            return;
+        }
+        let lay = self.fg.g.lay_of(t);
+        if lay.tag == layout::TAG_INT {
+            let vu = variant as usize;
+            for w in lay.ptrs.iter() {
+                let mut inside = false;
+                let mut j = 0;
+                while j < lay.variants[vu].len() && j < fs.len() {
+                    let fo = lay.variants[vu][j];
+                    let fsz = self.fg.g.lay_of(fs[j]).size;
+                    if *w >= fo && *w < fo + fsz {
+                        inside = true;
+                    }
+                    j += 1;
+                }
+                if !inside {
+                    let q = self.off_ptr(p, *w);
+                    self.mem_op1(ssa::OP_ZERO, 8, q);
+                }
+            }
+        }
+        let mut s = self.mem_op1(ssa::OP_SETDISCR, variant, p);
+        s.aux = ssa::Aux::Ty(t);
     }
 
     /// The variable of a split local's field place (and whether it has two
@@ -1045,16 +1493,11 @@ impl Builder {
             return (-1, false);
         }
         let a = &self.aggs[k as usize];
-        let fi = if pl.proj.len() == 1 && pl.proj[0].kind == mir::P_FIELD {
-            a.base[0] + pl.proj[0].field
-        } else if pl.proj.len() == 2
-            && pl.proj[0].kind == mir::P_DOWNCAST
-            && pl.proj[1].kind == mir::P_FIELD
-        {
-            a.base[pl.proj[0].variant] + pl.proj[1].field
-        } else {
+        let r = leaf_range(&a.leaves, pl);
+        if !r.leaf || r.n != pl.proj.len() {
             return (-1, false);
-        };
+        }
+        let fi = a.base[r.variant] + r.lo;
         (a.vars[fi] as i64, a.two[fi])
     }
 
@@ -1248,6 +1691,13 @@ impl Builder {
                 self.assign(bi, si, place, rv);
             }
             Stmt::SetDiscr { place, variant } => {
+                let pt = self.fg.place_type(place);
+                if abi::scalar_enum(self.fg.m(), pt) > 0 {
+                    let c = self.class(pt);
+                    let k = self.enum_value(pt, *variant, c.t0);
+                    self.assign_words(place, &c, k, None);
+                    return;
+                }
                 if place.proj.len() == 0 && self.agg_of[place.local] >= 0 {
                     let tag = self.aggs[self.agg_of[place.local] as usize].tag;
                     if tag >= 0 {
@@ -1337,6 +1787,16 @@ impl Builder {
         }
         match rv {
             Rvalue::Use(x) => {
+                if c.kind == C_MEM && x.is_place() {
+                    if let Some(r) = self.node_of(x.place()) {
+                        let (noff, _) = self.node_field(x.place(), &r);
+                        let ks = self.agg_of[x.place().local] as usize;
+                        let b = self.aggs[ks].base[r.variant];
+                        let (p, _, _) = self.addr(place);
+                        self.store_leaves(ks, b + r.lo, b + r.hi, r.variant, p, noff);
+                        return;
+                    }
+                }
                 if c.kind == C_MEM {
                     let (p, _, _) = self.addr(place);
                     self.store_operand(p, x, dt);
@@ -1406,6 +1866,14 @@ impl Builder {
                 ..
             } => {
                 let kind = self.agg_kind(*kind);
+                if c.kind == C_ONE && kind == mir::AGG_ADT {
+                    let aty = self.fg.conc(*ty);
+                    if abi::scalar_enum(self.fg.m(), aty) > 0 {
+                        let k = self.enum_value(aty, *variant, c.t0);
+                        self.assign_words(place, &c, k, None);
+                        return;
+                    }
+                }
                 if c.kind != C_MEM {
                     self.failf(format!("{}: aggregate in a variable", self.mf.name));
                     return;
@@ -1486,6 +1954,16 @@ impl Builder {
                     self.assign_words(place, &c, r, None);
                     return;
                 }
+                let pt = self.fg.place_type(p);
+                let es = abi::scalar_enum(self.fg.m(), pt);
+                if es > 0 {
+                    let pc = self.class(pt);
+                    let (x, _) = self.operand(&mir::copy(p.clone()), &pc);
+                    let vi = self.enum_variant(pt, x, es);
+                    let r = self.int_conv(vi, false, 8, c.t0);
+                    self.assign_words(place, &c, r, None);
+                    return;
+                }
                 let (a, ty, _) = self.addr(p);
                 let m = self.mem();
                 let mut d = self.value2(ssa::OP_DISCR, c.t0, 0, a, m);
@@ -1541,7 +2019,22 @@ impl Builder {
         match rv {
             Rvalue::Use(x) => {
                 if x.is_place() {
-                    self.copy_agg(l, x.place().local);
+                    let xp = x.place();
+                    if xp.proj.len() == 0 && self.agg_of[xp.local] >= 0 {
+                        self.copy_agg(l, xp.local);
+                        return;
+                    }
+                    // A node of another split local (a struct or tuple field
+                    // of it), or a place in memory.
+                    if let Some(r) = self.node_of(xp) {
+                        let ks = self.agg_of[xp.local] as usize;
+                        let si = self.aggs[ks].base[r.variant] + r.lo;
+                        let n = self.aggs[k].vars.len();
+                        self.copy_leaves(k, 0, ks, si, n);
+                        return;
+                    }
+                    let (p, _, _) = self.addr(xp);
+                    self.load_agg(l, p);
                     return;
                 }
                 // The zero value.
@@ -1567,9 +2060,29 @@ impl Builder {
                     self.set_var(self.aggs[k].tag as usize, t);
                 }
                 let base = self.aggs[k].base[vi];
+                let t = self.fg.ltypes[l];
+                let is_enum = self.aggs[k].tag >= 0;
                 for i in 0..ops.len() {
-                    let v = self.aggs[k].vars[base + i];
-                    let two = self.aggs[k].two[base + i];
+                    // Field i's leaves.
+                    let mut lo = self.aggs[k].leaves[vi].len();
+                    let mut hi = 0;
+                    for j in 0..self.aggs[k].leaves[vi].len() {
+                        if self.aggs[k].leaves[vi][j].path[0] == i {
+                            if j < lo {
+                                lo = j;
+                            }
+                            hi = j + 1;
+                        }
+                    }
+                    if hi == 0 {
+                        continue;
+                    }
+                    if self.aggs[k].leaves[vi][lo].path.len() > 1 {
+                        self.assign_node(k, vi, base + lo, base + hi, t, is_enum, i, &ops[i]);
+                        continue;
+                    }
+                    let v = self.aggs[k].vars[base + lo];
+                    let two = self.aggs[k].two[base + lo];
                     let c = if two {
                         Class {
                             kind: C_TWO,
@@ -1592,6 +2105,49 @@ impl Builder {
             }
             _ => self.failf(format!("{}: assignment to split local _{}", self.mf.name, l)),
         }
+    }
+
+    /// Assigns op, a struct or tuple, to field fi of split local k's variant
+    /// vi (a t), its leaves lo..hi (indices in vars): from another split
+    /// local's variables, or loaded from memory, or zero.
+    fn assign_node(
+        &mut self,
+        k: usize,
+        vi: usize,
+        lo: usize,
+        hi: usize,
+        t: Ref<Type>,
+        is_enum: bool,
+        fi: usize,
+        op: &Operand,
+    ) {
+        if !op.is_place() {
+            // The zero value (choose_aggs keeps no other constant here).
+            for idx in lo..hi {
+                let w = if self.aggs[k].two[idx] { 2 } else { 1 };
+                for q in 0..w {
+                    let v = self.aggs[k].vars[idx] + q;
+                    let z = self.cnst(self.var_ty[v], 0);
+                    self.set_var(v, z);
+                }
+            }
+            return;
+        }
+        let xp = op.place();
+        if xp.proj.len() == 0 && self.agg_of[xp.local] >= 0 {
+            let ks = self.agg_of[xp.local] as usize;
+            self.copy_leaves(k, lo, ks, 0, hi - lo);
+            return;
+        }
+        if let Some(r) = self.node_of(xp) {
+            let ks = self.agg_of[xp.local] as usize;
+            let si = self.aggs[ks].base[r.variant] + r.lo;
+            self.copy_leaves(k, lo, ks, si, hi - lo);
+            return;
+        }
+        let (p, _, _) = self.addr(xp);
+        let (foff, _) = self.fg.field_of(t, if is_enum { vi as i64 } else { -1 }, fi);
+        self.load_leaves(k, lo, hi, vi, p, foff);
     }
 
     fn bin(
@@ -1846,6 +2402,9 @@ impl Builder {
                 }
             }
             Term::Return => {
+                if self.agg_of[0] >= 0 {
+                    self.store_agg(0);
+                }
                 let mut r = self.f.new_value(ssa::OP_RETURN, ssa::T_MEM, 0);
                 let v = self.var_of[0];
                 if v >= 0 {
@@ -1969,15 +2528,21 @@ impl Builder {
                 }
                 return;
             }
-            // Direct C malloc/free fast path when building an executable using
-            // the default System allocator (no #[global_allocator]) and
-            // alignment fits standard malloc (align <= 16; on Unix align <=
-            // size).
+            // Direct C malloc/free when building an executable using the
+            // default System allocator (no #[global_allocator]), as System
+            // does: malloc for an alignment malloc gives (16; on Unix but
+            // macOS, whose malloc aligns every block to 16, only up to the
+            // size), free for any block (Windows: one malloc made). The
+            // size and alignment are rarely constants yet here (variables
+            // read before their blocks are complete): the test is a branch
+            // the optimizations fold, to the call alone, the other way the
+            // allocator's function as before.
             if tg.kind == codegen::T_INTRINSIC
                 && tg.intrinsic == "asm"
                 && !self.fg.g.ti.wasm
                 && self.fg.g.p.main.is_some()
                 && target >= 0
+                && !crate::dflags::on("nodirectalloc")
                 && crate::mir::build::allocator_fn(self.fg.g.p.info, tg.def.name.as_str()).is_none()
             {
                 let ic = Class {
@@ -1985,32 +2550,51 @@ impl Builder {
                     t0: ssa::T_I64,
                     t1: ssa::T_VOID,
                 };
+                let os = self.fg.g.tgt.os.clone();
+                let windows = os == "windows";
                 if tg.def.name == "global_alloc" && args.len() == 2 {
                     let (sz_v, _) = self.operand(&args[0], &ic);
                     let (al_v, _) = self.operand(&args[1], &ic);
-                    let al_ok = al_v.op == ssa::OP_CONST && al_v.aux_int > 0 && al_v.aux_int <= 16;
-                    let os_ok = self.fg.g.tgt.os == "windows"
-                        || (sz_v.op == ssa::OP_CONST && al_v.aux_int <= sz_v.aux_int);
-                    if al_ok && os_ok {
-                        let s = self.fg.g.extern_sym("malloc");
-                        let mut ma = Vec::new();
-                        ma.push(args[0].clone());
-                        let c = self.c_routine(s, &ma, 8, pos);
-                        let r = self.value1(ssa::OP_SELECT, dc.t0, 0, c);
-                        self.assign_words(dest, &dc, r, None);
-                        self.finish_plain(self.blocks[target as usize]);
-                        return;
+                    let k16 = self.cnst(ssa::T_I64, 16);
+                    let mut c = self.value2(ssa::OP_LE, ssa::T_BOOL, 0, al_v, k16);
+                    if !windows && os != "macos" {
+                        let c2 = self.value2(ssa::OP_LE, ssa::T_BOOL, 0, al_v, sz_v);
+                        c = self.value2(ssa::OP_AND, ssa::T_BOOL, 0, c, c2);
                     }
+                    let fast = self.f.new_block(ssa::B_PLAIN);
+                    let slow = self.f.new_block(ssa::B_PLAIN);
+                    self.finish_if(c, fast, slow);
+                    self.start(fast);
+                    let s = self.fg.g.extern_sym("malloc");
+                    let mut ma = Vec::new();
+                    ma.push(args[0].clone());
+                    let cv = self.c_routine(s, &ma, 8, pos);
+                    let r = self.value1(ssa::OP_SELECT, dc.t0, 0, cv);
+                    self.assign_words(dest, &dc, r, None);
+                    self.finish_plain(self.blocks[target as usize]);
+                    // The other way: the call below.
+                    self.start(slow);
                 }
                 if tg.def.name == "global_dealloc" && args.len() == 3 {
-                    let (al_v, _) = self.operand(&args[2], &ic);
-                    if al_v.op == ssa::OP_CONST && al_v.aux_int > 0 && al_v.aux_int <= 16 {
-                        let s = self.fg.g.extern_sym("free");
-                        let mut fa = Vec::new();
-                        fa.push(args[0].clone());
-                        self.c_routine(s, &fa, 0, pos);
-                        self.finish_plain(self.blocks[target as usize]);
-                        return;
+                    let mut slow: Option<Mut<Block>> = None;
+                    if windows {
+                        let (al_v, _) = self.operand(&args[2], &ic);
+                        let k16 = self.cnst(ssa::T_I64, 16);
+                        let c = self.value2(ssa::OP_LE, ssa::T_BOOL, 0, al_v, k16);
+                        let fast = self.f.new_block(ssa::B_PLAIN);
+                        let sl = self.f.new_block(ssa::B_PLAIN);
+                        self.finish_if(c, fast, sl);
+                        self.start(fast);
+                        slow = Some(sl);
+                    }
+                    let s = self.fg.g.extern_sym("free");
+                    let mut fa = Vec::new();
+                    fa.push(args[0].clone());
+                    self.c_routine(s, &fa, 0, pos);
+                    self.finish_plain(self.blocks[target as usize]);
+                    match slow {
+                        Some(sl) => self.start(sl),
+                        None => return,
                     }
                 }
             }
@@ -2730,14 +3314,30 @@ fn all_zero(ops: &Vec<Operand>) -> bool {
 
 // A place used in part: a split candidate only through r.f or (r as V).f,
 // or what a pointer there points to (*r.f...: a slice iterator's elements).
-fn agg_place(cand: &mut Vec<bool>, pl: &Place) {
+fn agg_place(cand: &mut Vec<bool>, lv: &Vec<Option<Vec<Vec<Leaf>>>>, pl: &Place) {
+    agg_place_ok(cand, lv, pl, false);
+}
+
+// A candidate stays one if pl is one of its leaves, or a leaf pointer
+// dereferenced, or (node_ok) a node: a struct or tuple field, whole.
+fn agg_place_ok(
+    cand: &mut Vec<bool>,
+    lv: &Vec<Option<Vec<Vec<Leaf>>>>,
+    pl: &Place,
+    node_ok: bool,
+) {
     if !cand[pl.local] {
         return;
     }
-    let n = pl.proj.len();
-    let ok = (n == 1 && pl.proj[0].kind == mir::P_FIELD)
-        || (n == 2 && pl.proj[0].kind == mir::P_DOWNCAST && pl.proj[1].kind == mir::P_FIELD)
-        || field_deref(pl) > 0;
+    let ok = match &lv[pl.local] {
+        Some(ls) => {
+            let r = leaf_range(ls, pl);
+            r.hi > r.lo
+                && ((r.n == pl.proj.len() && (r.leaf || node_ok))
+                    || (r.leaf && r.n < pl.proj.len() && pl.proj[r.n].kind == mir::P_DEREF))
+        }
+        None => false,
+    };
     if !ok {
         cand[pl.local] = false;
     }
@@ -2747,27 +3347,28 @@ fn agg_place(cand: &mut Vec<bool>, pl: &Place) {
 // as V).f then *: 1 or 2), else 0.
 fn field_deref(pl: &Place) -> usize {
     let n = pl.proj.len();
-    if n >= 2 && pl.proj[0].kind == mir::P_FIELD && pl.proj[1].kind == mir::P_DEREF {
-        return 1;
+    let mut i = 0;
+    if n > 0 && pl.proj[0].kind == mir::P_DOWNCAST {
+        i = 1;
     }
-    if n >= 3
-        && pl.proj[0].kind == mir::P_DOWNCAST
-        && pl.proj[1].kind == mir::P_FIELD
-        && pl.proj[2].kind == mir::P_DEREF
-    {
-        return 2;
+    let s = i;
+    while i < n && pl.proj[i].kind == mir::P_FIELD {
+        i += 1;
+    }
+    if i > s && i < n && pl.proj[i].kind == mir::P_DEREF {
+        return i;
     }
     0
 }
 
-fn agg_op(cand: &mut Vec<bool>, x: &Operand) {
+fn agg_op(cand: &mut Vec<bool>, lv: &Vec<Option<Vec<Vec<Leaf>>>>, x: &Operand) {
     if !x.is_place() {
         return;
     }
     if x.place().proj.len() == 0 {
         cand[x.place().local] = false;
     } else {
-        agg_place(cand, x.place());
+        agg_place(cand, lv, x.place());
     }
 }
 
