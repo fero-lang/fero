@@ -1,0 +1,973 @@
+//! Documentation lints: `missing_docs` (modeled on Rust's `missing_docs`).
+//!
+//! Checks that every externally reachable public API item in a library crate
+//! (along `pub mod` chains and `pub use` re-exports) has documentation, while
+//! skipping `#[doc(hidden)]`, trait impl items, private/unexported items, and
+//! macro-generated code.
+
+use std::collections::HashMap;
+
+use crate::{
+    LintCtx,
+    arena::{Mut, Ref},
+    has_attr,
+    resolve::{self, Binding, Def, Import, MACRO_NS, Module, Node, RES_DEF, TYPE_NS, VALUE_NS},
+    syntax::{
+        ast::*,
+        source::{File, Pos},
+    },
+    types, util,
+};
+
+/// Result of crate public-API reachability analysis.
+pub(crate) struct Reachable {
+    /// Reachable `Def.id`s belonging to the target crate.
+    pub(crate) defs: HashMap<u32, bool>,
+    /// Reachable `Module.id`s belonging to the target crate.
+    pub(crate) mods: HashMap<u32, bool>,
+    /// `Import.pos` values of `pub use` imports that form part of an exported
+    /// re-export chain (including intermediate re-exports inside private mods).
+    pub(crate) imports: HashMap<Pos, bool>,
+}
+
+pub fn run(cx: &mut LintCtx) {
+    let target_crate = match find_crate(cx) {
+        Some(c) => c,
+        None => return,
+    };
+    let root = match target_crate.root {
+        Some(r) => r,
+        None => return,
+    };
+
+    // Map each file path in the crate to its inner attributes (`#![...]`).
+    let mut file_attrs: HashMap<String, Vec<Ref<Attr>>> = HashMap::new();
+    for sf in target_crate.files.iter() {
+        file_attrs.insert(sf.file.name.clone(), sf.attrs.clone());
+    }
+
+    let root_attrs = root
+        .file
+        .and_then(|f| file_attrs.get(&f.name).cloned())
+        .unwrap_or_default();
+
+    // `#![doc(hidden)]` on the crate root hides the entire crate.
+    if is_doc_hidden(&root_attrs) {
+        return;
+    }
+
+    // Phase 1: Collect all definitions in this crate reachable from outside
+    // via `pub mod` chains and `pub use` re-exports.
+    let reachable = collect_reachable(cx, root, &file_attrs, false).defs;
+
+    // Phase 2: Walk the crate's module tree with proper lexical `LintScope`
+    // inheritance (crate root -> outer mod attrs -> module file inner attrs)
+    // and check documentation for every reachable definition and inherent impl.
+    cx.scope.push_attrs(&root_attrs);
+    if let Some(rf) = root.file {
+        if rf.origin.is_none() && !has_inner_docs(rf.src.as_str(), &root_attrs) {
+            cx.emit_user(
+                "missing_docs",
+                Some(rf),
+                0,
+                "missing documentation for the crate".to_string(),
+                None,
+            );
+        }
+        let mut checked: HashMap<u32, bool> = HashMap::new();
+        check_module_items(cx, root, rf, &reachable, &file_attrs, &mut checked);
+    }
+    cx.scope.pop();
+}
+
+pub(crate) fn find_crate(cx: &LintCtx) -> Option<Mut<resolve::Crate>> {
+    for c in cx.info.res.crates.iter() {
+        if c.name == cx.crate_name {
+            return Some(*c);
+        }
+    }
+    None
+}
+
+// --- Doc comment & attribute helpers -----------------------------------------
+
+/// True if `attrs` contains `#[doc(hidden)]` (or `#![doc(hidden)]`).
+fn is_doc_hidden(attrs: &[Ref<Attr>]) -> bool {
+    for a in attrs.iter() {
+        if a.path.segments.len() == 1 && a.path.segments[0].name.value == "doc" {
+            for t in a.args.iter() {
+                if t.text == "hidden" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True if `attrs` contains a non-empty `#[doc = "..."]` (or `#![doc = "..."]`
+/// when `inner` is true) or `#[doc(text = "...")]`.
+fn has_doc_attr(attrs: &[Ref<Attr>], inner: bool) -> bool {
+    for a in attrs.iter() {
+        if a.inner != inner {
+            continue;
+        }
+        if a.path.segments.len() != 1 || a.path.segments[0].name.value != "doc" {
+            continue;
+        }
+        if let Some(v) = a.value {
+            match &v.kind {
+                ExprKind::Lit {
+                    kind: LitKind::Str,
+                    value,
+                    ..
+                } => {
+                    if !is_empty_str_lit(value.as_str()) {
+                        return true;
+                    }
+                }
+                _ => return true,
+            }
+        }
+        // Check `#[doc(text = "...")]`.
+        if a.args.len() >= 3
+            && a.args[0].text == "text"
+            && a.args[1].text == "="
+            && !is_empty_str_lit(a.args[2].text)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_empty_str_lit(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.len() < 2 {
+        return true;
+    }
+    if s.starts_with('"') && s.ends_with('"') {
+        return s[1..s.len() - 1].trim().is_empty();
+    }
+    if let Some(rest) = s.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|b| *b == b'#').count();
+        let start = hashes + 1;
+        let end = rest.len().saturating_sub(hashes + 1);
+        if start <= end && rest.as_bytes().get(hashes) == Some(&b'"') {
+            return rest[start..end].trim().is_empty();
+        }
+    }
+    false
+}
+
+/// True if the item/field/variant at `pos` in `file` has outer documentation
+/// (`///` comment above `pos` or above any outer attribute, or `#[doc = "..."]`).
+fn has_outer_docs(file: Ref<File>, attrs: &[Ref<Attr>], pos: Pos) -> bool {
+    if has_doc_attr(attrs, false) {
+        return true;
+    }
+    let src = file.src.as_str();
+    if pos >= 0 && !util::doc_comment(src, pos as usize).trim().is_empty() {
+        return true;
+    }
+    for a in attrs.iter() {
+        if !a.inner && a.hash >= 0 && !util::doc_comment(src, a.hash as usize).trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// True if `src` begins with inner documentation (`//! ...`) or `attrs` has
+/// `#![doc = "..."]`. Skips leading whitespace, regular comments, and
+/// `#![...]` inner attributes so `#![warn(missing_docs)]` before `//!` works.
+fn has_inner_docs(src: &str, attrs: &[Ref<Attr>]) -> bool {
+    if has_doc_attr(attrs, true) {
+        return true;
+    }
+    has_inner_doc_comment(src)
+}
+
+fn has_inner_doc_comment(src: &str) -> bool {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        // Skip whitespace.
+        while i < n && (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\r' || b[i] == b'\n') {
+            i += 1;
+        }
+        if i >= n {
+            return false;
+        }
+        // Line comment (`//!`, `///`, or `//`).
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'/' {
+            let line_start = i;
+            let mut line_end = i + 2;
+            while line_end < n && b[line_end] != b'\n' {
+                line_end += 1;
+            }
+            if i + 2 < n && b[i + 2] == b'!' {
+                if !src[line_start + 3..line_end].trim().is_empty() {
+                    return true;
+                }
+                i = line_end;
+                continue;
+            }
+            // `///` (not `////`) is an outer doc comment for the first item.
+            if i + 2 < n && b[i + 2] == b'/' && !(i + 3 < n && b[i + 3] == b'/') {
+                return false;
+            }
+            i = line_end;
+            continue;
+        }
+        // Nestable block comment (`/* ... */`).
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i + 1 < n && depth > 0 {
+                if b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Inner attribute `#![...]`.
+        if i + 2 < n && b[i] == b'#' && b[i + 1] == b'!' && b[i + 2] == b'[' {
+            i += 3;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            while i < n && depth > 0 {
+                let c = b[i];
+                if in_str {
+                    if c == b'\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    if c == b'"' {
+                        in_str = false;
+                    }
+                } else if c == b'"' {
+                    in_str = true;
+                } else if c == b'[' {
+                    depth += 1;
+                } else if c == b']' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Reached outer attribute or item token.
+        return false;
+    }
+    false
+}
+
+/// True if a module declaration `md` (in `decl_file`, with body in `mod_file`)
+/// has either outer `///` docs or inner `//!` docs.
+fn has_module_docs(
+    decl_file: Ref<File>,
+    md: Mut<ModDecl>,
+    mod_file: Option<Ref<File>>,
+    mod_file_attrs: &[Ref<Attr>],
+) -> bool {
+    if has_outer_docs(decl_file, &md.base.attrs, md.base.start) {
+        return true;
+    }
+    if md.inline {
+        let start = if md.base.start >= 0 {
+            md.base.start as usize
+        } else {
+            0
+        };
+        if start < decl_file.src.len() {
+            if let Some(off) = decl_file.src[start..].find('{') {
+                if has_inner_docs(&decl_file.src[start + off + 1..], &md.base.attrs) {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        mod_file.is_some_and(|mf| has_inner_docs(mf.src.as_str(), mod_file_attrs))
+    }
+}
+
+// --- Phase 1: Public API reachability ----------------------------------------
+
+/// Collects all definitions, modules, and re-export imports reachable from
+/// outside the crate starting from `root`.
+///
+/// When `include_doc_hidden` is `false` (for `missing_docs`), `#[doc(hidden)]`
+/// items/modules/imports are excluded. When `true` (for `unreachable_pub`),
+/// `#[doc(hidden)]` items remain reachable because external crates can still
+/// reference them (e.g. from macro expansions).
+pub(crate) fn collect_reachable(
+    cx: &LintCtx,
+    root: Mut<Module>,
+    file_attrs: &HashMap<String, Vec<Ref<Attr>>>,
+    include_doc_hidden: bool,
+) -> Reachable {
+    let mut reachable: HashMap<u32, bool> = HashMap::new();
+    let mut visited_mods: HashMap<u32, bool> = HashMap::new();
+    let mut reachable_imports: HashMap<Pos, bool> = HashMap::new();
+    let mut import_queue: Vec<Mut<Import>> = Vec::new();
+    let mut queue: Vec<Mut<Module>> = Vec::new();
+
+    visited_mods.insert(root.id, true);
+    queue.push(root);
+
+    let mut head = 0;
+    while head < queue.len() {
+        let m = queue[head];
+        head += 1;
+
+        // Track `#[doc(hidden)]` use declarations in this module so their
+        // re-exports don't expose private-module items to `missing_docs`.
+        let mut hidden_use_pos: HashMap<Pos, bool> = HashMap::new();
+
+        for it in m.r().items.iter() {
+            let b = it.base();
+            if let Item::Use(u) = it {
+                if !include_doc_hidden && is_doc_hidden(&b.attrs) {
+                    collect_use_tree_positions(u.tree, &Vec::new(), &mut hidden_use_pos);
+                }
+                continue;
+            }
+            if !include_doc_hidden && is_doc_hidden(&b.attrs) {
+                continue;
+            }
+            if let Item::Extern(eb) = it {
+                for x in eb.r().items.iter() {
+                    let xb = x.base();
+                    if xb.vis != Vis::Pub || (!include_doc_hidden && is_doc_hidden(&xb.attrs)) {
+                        continue;
+                    }
+                    if let Some(d) = cx.info.res.get_def_of(x.id()) {
+                        reachable.insert(d.id, true);
+                    }
+                }
+                continue;
+            }
+            if b.vis != Vis::Pub {
+                continue;
+            }
+            match it {
+                Item::Mod(md) => {
+                    if let Some(d) = cx.info.res.get_def_of(md.base.id) {
+                        if let Some(ch) = d.module {
+                            if include_doc_hidden || !is_module_file_hidden(ch, file_attrs) {
+                                reachable.insert(d.id, true);
+                                if !visited_mods.contains_key(&ch.id) {
+                                    visited_mods.insert(ch.id, true);
+                                    queue.push(ch);
+                                }
+                            }
+                        }
+                    }
+                }
+                Item::Impl(_) | Item::MacroCall(_) => {}
+                _ => {
+                    if let Some(d) = cx.info.res.get_def_of(it.id()) {
+                        reachable.insert(d.id, true);
+                    }
+                }
+            }
+        }
+
+        // Follow `pub use` re-exports (direct and glob) in this module.
+        let mut cands: Vec<Mut<Binding>> = Vec::new();
+        for ns in [TYPE_NS, VALUE_NS, MACRO_NS].iter() {
+            for (_, b) in m.r().bindings[*ns].iter() {
+                if b.import.is_some() {
+                    cands.push(*b);
+                }
+            }
+            for (name, bs) in m.r().globs[*ns].iter() {
+                if bs.len() == 1 && !m.r().bindings[*ns].contains_key(name) {
+                    cands.push(bs[0]);
+                }
+            }
+        }
+        for b in cands.iter() {
+            if b.vis.restricted.is_some() || b.res.kind != RES_DEF {
+                continue;
+            }
+            if let Some(imp) = b.import {
+                if !include_doc_hidden && hidden_use_pos.contains_key(&imp.pos) {
+                    continue;
+                }
+                if !reachable_imports.contains_key(&imp.pos) {
+                    reachable_imports.insert(imp.pos, true);
+                    import_queue.push(imp);
+                }
+            }
+            let d = match b.res.def {
+                Some(d) => d,
+                None => continue,
+            };
+            // Only lint definitions belonging to the target crate.
+            if d.krate.name != cx.crate_name {
+                continue;
+            }
+            if let Node::Item(it) = d.node {
+                let ib = it.base();
+                if ib.vis != Vis::Pub || (!include_doc_hidden && is_doc_hidden(&ib.attrs)) {
+                    continue;
+                }
+            } else {
+                // Variants re-exported alone aren't top-level definitions.
+                continue;
+            }
+            if d.kind == resolve::DEF_MOD {
+                if let Some(ch) = d.module {
+                    if !include_doc_hidden && is_module_file_hidden(ch, file_attrs) {
+                        continue;
+                    }
+                    reachable.insert(d.id, true);
+                    if !visited_mods.contains_key(&ch.id) {
+                        visited_mods.insert(ch.id, true);
+                        queue.push(ch);
+                    }
+                }
+            } else {
+                reachable.insert(d.id, true);
+            }
+        }
+    }
+
+    // Trace intermediate `pub use` hops inside private modules (e.g.
+    // `mod b { pub use super::a::S; } pub use b::S;`) so they are not flagged
+    // as unreachable `pub use`.
+    let mut ihead = 0;
+    while ihead < import_queue.len() {
+        let imp = import_queue[ihead];
+        ihead += 1;
+        trace_import_source(root, imp, &mut reachable_imports, &mut import_queue);
+    }
+
+    Reachable {
+        defs: reachable,
+        mods: visited_mods,
+        imports: reachable_imports,
+    }
+}
+
+fn trace_import_source(
+    root: Mut<Module>,
+    imp: Mut<Import>,
+    reachable_imports: &mut HashMap<Pos, bool>,
+    import_queue: &mut Vec<Mut<Import>>,
+) {
+    let segs = &imp.segs;
+    if segs.is_empty() {
+        return;
+    }
+    let prefix_len = if imp.glob {
+        segs.len()
+    } else {
+        segs.len() - 1
+    };
+    let mut cur = imp.module;
+    let mut idx = 0;
+    while idx < prefix_len {
+        let name = segs[idx].value.as_str();
+        if idx == 0 && name == "crate" {
+            cur = root;
+        } else if name == "self" {
+            // stay in `cur`
+        } else if name == "super" {
+            match cur.parent {
+                Some(p) => cur = p,
+                None => return,
+            }
+        } else {
+            let next = cur
+                .r()
+                .bindings[TYPE_NS]
+                .get(&name.to_string())
+                .copied()
+                .or_else(|| {
+                    cur.r().globs[TYPE_NS]
+                        .get(&name.to_string())
+                        .and_then(|bs| if bs.len() == 1 { Some(bs[0]) } else { None })
+                });
+            let b = match next {
+                Some(b) => b,
+                None => return,
+            };
+            if let Some(next_imp) = b.import {
+                if next_imp.vis.restricted.is_none() && !reachable_imports.contains_key(&next_imp.pos) {
+                    reachable_imports.insert(next_imp.pos, true);
+                    import_queue.push(next_imp);
+                }
+            }
+            match b.res.def.and_then(|d| d.module) {
+                Some(m) if m.krate.name == root.krate.name => cur = m,
+                _ => return,
+            }
+        }
+        idx += 1;
+    }
+
+    if imp.glob {
+        for ns in [TYPE_NS, VALUE_NS, MACRO_NS].iter() {
+            for (_, b) in cur.r().bindings[*ns].iter() {
+                if let Some(next_imp) = b.import {
+                    if next_imp.vis.restricted.is_none()
+                        && !reachable_imports.contains_key(&next_imp.pos)
+                    {
+                        reachable_imports.insert(next_imp.pos, true);
+                        import_queue.push(next_imp);
+                    }
+                }
+            }
+            for (_, bs) in cur.r().globs[*ns].iter() {
+                if bs.len() == 1 {
+                    if let Some(next_imp) = bs[0].import {
+                        if next_imp.vis.restricted.is_none()
+                            && !reachable_imports.contains_key(&next_imp.pos)
+                        {
+                            reachable_imports.insert(next_imp.pos, true);
+                            import_queue.push(next_imp);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let target = segs[segs.len() - 1].value.clone();
+    for ns in [TYPE_NS, VALUE_NS, MACRO_NS].iter() {
+        let found = cur.r().bindings[*ns].get(&target).copied().or_else(|| {
+            cur.r().globs[*ns]
+                .get(&target)
+                .and_then(|bs| if bs.len() == 1 { Some(bs[0]) } else { None })
+        });
+        if let Some(b) = found {
+            if let Some(next_imp) = b.import {
+                if next_imp.vis.restricted.is_none()
+                    && !reachable_imports.contains_key(&next_imp.pos)
+                {
+                    reachable_imports.insert(next_imp.pos, true);
+                    import_queue.push(next_imp);
+                }
+            }
+        }
+    }
+}
+
+fn is_module_file_hidden(m: Mut<Module>, file_attrs: &HashMap<String, Vec<Ref<Attr>>>) -> bool {
+    if let Some(f) = m.file {
+        if let Some(attrs) = file_attrs.get(&f.name) {
+            return is_doc_hidden(attrs);
+        }
+    }
+    false
+}
+
+pub(crate) fn collect_use_tree_positions(
+    t: Ref<UseTree>,
+    prefix: &[Ref<Name>],
+    out: &mut HashMap<Pos, bool>,
+) {
+    let mut segs: Vec<Ref<Name>> = prefix.to_vec();
+    if let Some(p) = t.prefix {
+        for s in p.segments.iter() {
+            segs.push(s.name);
+        }
+    }
+    if t.glob {
+        if !segs.is_empty() {
+            out.insert(segs[0].pos, true);
+        }
+        return;
+    }
+    if t.group {
+        for ch in t.children.iter() {
+            collect_use_tree_positions(*ch, &segs, out);
+        }
+        return;
+    }
+    if segs.is_empty() {
+        return;
+    }
+    let mut last = segs[segs.len() - 1];
+    if last.value == "self" && segs.len() > 1 {
+        last = segs[segs.len() - 2];
+    }
+    out.insert(last.pos, true);
+}
+
+// --- Phase 2: Lexical module-tree checking -----------------------------------
+
+fn check_module_items(
+    cx: &mut LintCtx,
+    m: Mut<Module>,
+    cur_file: Ref<File>,
+    reachable: &HashMap<u32, bool>,
+    file_attrs: &HashMap<String, Vec<Ref<Attr>>>,
+    checked: &mut HashMap<u32, bool>,
+) {
+    let items = m.r().items.clone();
+    for it in items.iter() {
+        let item_file = cx
+            .info
+            .res
+            .get_def_of(it.id())
+            .and_then(|d| d.file)
+            .unwrap_or(cur_file);
+
+        match *it {
+            Item::Mod(md) => {
+                check_mod_item(cx, item_file, md, reachable, file_attrs, checked);
+            }
+            Item::Impl(im) => {
+                check_impl_item(cx, item_file, im, reachable, checked);
+            }
+            Item::Extern(eb) => {
+                check_extern_block(cx, item_file, eb, reachable, checked);
+            }
+            Item::Use(_) | Item::MacroCall(_) => {}
+            _ => {
+                check_leaf_item(cx, item_file, *it, reachable, checked);
+            }
+        }
+    }
+}
+
+fn check_mod_item(
+    cx: &mut LintCtx,
+    decl_file: Ref<File>,
+    md: Mut<ModDecl>,
+    reachable: &HashMap<u32, bool>,
+    file_attrs: &HashMap<String, Vec<Ref<Attr>>>,
+    checked: &mut HashMap<u32, bool>,
+) {
+    let def = match cx.info.res.get_def_of(md.base.id) {
+        Some(d) => d,
+        None => return,
+    };
+    let child = match def.module {
+        Some(ch) => ch,
+        None => return,
+    };
+    let mod_file_attrs = if md.inline {
+        Vec::new()
+    } else {
+        child
+            .file
+            .and_then(|f| file_attrs.get(&f.name).cloned())
+            .unwrap_or_default()
+    };
+
+    cx.scope.push_attrs(&md.base.attrs);
+    if !md.inline {
+        cx.scope.push_attrs(&mod_file_attrs);
+    }
+
+    if reachable.contains_key(&def.id) && !checked.contains_key(&def.id) {
+        checked.insert(def.id, true);
+        if decl_file.origin.is_none()
+            && !has_module_docs(decl_file, md, child.file, &mod_file_attrs)
+        {
+            cx.emit_user(
+                "missing_docs",
+                Some(decl_file),
+                md.name.pos,
+                "missing documentation for a module".to_string(),
+                None,
+            );
+        }
+    }
+
+    // Descend even into private modules: they may contain items re-exported
+    // publicly or inherent impls for reachable public types.
+    let child_file = if md.inline {
+        decl_file
+    } else {
+        child.file.unwrap_or(decl_file)
+    };
+    check_module_items(cx, child, child_file, reachable, file_attrs, checked);
+
+    if !md.inline {
+        cx.scope.pop();
+    }
+    cx.scope.pop();
+}
+
+fn check_leaf_item(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    it: Item,
+    reachable: &HashMap<u32, bool>,
+    checked: &mut HashMap<u32, bool>,
+) {
+    let def = match cx.info.res.get_def_of(it.id()) {
+        Some(d) => d,
+        None => return,
+    };
+    if !reachable.contains_key(&def.id) || checked.contains_key(&def.id) {
+        return;
+    }
+    checked.insert(def.id, true);
+    if file.origin.is_some() {
+        return;
+    }
+
+    let base = it.base();
+    if is_doc_hidden(&base.attrs) {
+        return;
+    }
+    cx.scope.push_attrs(&base.attrs);
+
+    match it {
+        Item::Fn(f) => {
+            if !has_attr(&f.base.attrs, "test") && !has_attr(&f.base.attrs, "bench") {
+                let what = if has_attr(&f.base.attrs, "derive_macro")
+                    || has_attr(&f.base.attrs, "attr_macro")
+                {
+                    "a macro"
+                } else {
+                    "a function"
+                };
+                check_item_doc(cx, file, &f.base.attrs, f.base.start, f.name.pos, what);
+            }
+        }
+        Item::Struct(s) => {
+            let what = if s.is_union { "a union" } else { "a struct" };
+            check_item_doc(cx, file, &s.base.attrs, s.base.start, s.name.pos, what);
+            for fld in s.fields.iter() {
+                if fld.vis != Vis::Pub || is_doc_hidden(&fld.attrs) {
+                    continue;
+                }
+                if let Some(nm) = fld.name {
+                    cx.scope.push_attrs(&fld.attrs);
+                    check_item_doc(cx, file, &fld.attrs, nm.pos, nm.pos, "a struct field");
+                    cx.scope.pop();
+                }
+            }
+        }
+        Item::Enum(e) => {
+            check_item_doc(cx, file, &e.base.attrs, e.base.start, e.name.pos, "an enum");
+            for v in e.variants.iter() {
+                if is_doc_hidden(&v.attrs) {
+                    continue;
+                }
+                cx.scope.push_attrs(&v.attrs);
+                check_item_doc(cx, file, &v.attrs, v.name.pos, v.name.pos, "a variant");
+                for fld in v.fields.iter() {
+                    if is_doc_hidden(&fld.attrs) {
+                        continue;
+                    }
+                    if let Some(nm) = fld.name {
+                        cx.scope.push_attrs(&fld.attrs);
+                        check_item_doc(cx, file, &fld.attrs, nm.pos, nm.pos, "a struct field");
+                        cx.scope.pop();
+                    }
+                }
+                cx.scope.pop();
+            }
+        }
+        Item::Trait(tr) => {
+            check_item_doc(cx, file, &tr.base.attrs, tr.base.start, tr.name.pos, "a trait");
+            for sub in tr.items.iter() {
+                check_assoc_item(cx, file, *sub, false);
+            }
+        }
+        Item::TypeAlias(t) => {
+            check_item_doc(
+                cx,
+                file,
+                &t.base.attrs,
+                t.base.start,
+                t.name.pos,
+                "a type alias",
+            );
+        }
+        Item::Const(k) => {
+            if k.name.value != "_" {
+                check_item_doc(
+                    cx,
+                    file,
+                    &k.base.attrs,
+                    k.base.start,
+                    k.name.pos,
+                    "a constant",
+                );
+            }
+        }
+        Item::Static(st) => {
+            check_item_doc(
+                cx,
+                file,
+                &st.base.attrs,
+                st.base.start,
+                st.name.pos,
+                "a static",
+            );
+        }
+        Item::MacroDef(md) => {
+            check_item_doc(
+                cx,
+                file,
+                &md.base.attrs,
+                md.base.start,
+                md.name.pos,
+                "a macro",
+            );
+        }
+        _ => {}
+    }
+
+    cx.scope.pop();
+}
+
+fn check_extern_block(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    eb: Mut<ExternBlock>,
+    reachable: &HashMap<u32, bool>,
+    checked: &mut HashMap<u32, bool>,
+) {
+    if file.origin.is_some() || is_doc_hidden(&eb.base.attrs) {
+        return;
+    }
+    cx.scope.push_attrs(&eb.base.attrs);
+    for x in eb.r().items.iter() {
+        check_leaf_item(cx, file, *x, reachable, checked);
+    }
+    cx.scope.pop();
+}
+
+fn check_impl_item(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    im: Mut<ImplDecl>,
+    reachable: &HashMap<u32, bool>,
+    checked: &mut HashMap<u32, bool>,
+) {
+    // Trait impls inherit documentation from the trait; only inherent impls
+    // are checked.
+    if im.trait_path.is_some() || file.origin.is_some() || is_doc_hidden(&im.base.attrs) {
+        return;
+    }
+    let def = match cx.info.res.get_def_of(im.base.id) {
+        Some(d) => d,
+        None => return,
+    };
+    if checked.contains_key(&def.id) {
+        return;
+    }
+    checked.insert(def.id, true);
+    if !is_inherent_impl_reachable(cx, def, reachable) {
+        return;
+    }
+    cx.scope.push_attrs(&im.base.attrs);
+    for sub in im.items.iter() {
+        check_assoc_item(cx, file, *sub, true);
+    }
+    cx.scope.pop();
+}
+
+pub(crate) fn is_inherent_impl_reachable(
+    cx: &LintCtx,
+    impl_def: Mut<Def>,
+    reachable: &HashMap<u32, bool>,
+) -> bool {
+    let ii = match cx.info.get_impl(impl_def) {
+        Some(i) => i,
+        None => return false,
+    };
+    let ty = ii.self_ty;
+    if ty.kind == types::K_ADT {
+        let td = ty.d();
+        return td.krate.name == cx.crate_name && reachable.contains_key(&td.id);
+    }
+    if ty.kind == types::K_DYN {
+        for b in ty.bounds.iter() {
+            if let Some(td) = b.tdef {
+                if td.krate.name == cx.crate_name && reachable.contains_key(&td.id) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Primitive / slice / pointer inherent impls in `std`.
+    cx.crate_name == "std"
+}
+
+fn check_assoc_item(cx: &mut LintCtx, file: Ref<File>, sub: Item, require_pub: bool) {
+    let base = sub.base();
+    if require_pub && base.vis != Vis::Pub {
+        return;
+    }
+    if is_doc_hidden(&base.attrs) {
+        return;
+    }
+    cx.scope.push_attrs(&base.attrs);
+    match sub {
+        Item::Fn(f) => {
+            check_item_doc(
+                cx,
+                file,
+                &f.base.attrs,
+                f.base.start,
+                f.name.pos,
+                "an associated function",
+            );
+        }
+        Item::Const(k) => {
+            if k.name.value != "_" {
+                check_item_doc(
+                    cx,
+                    file,
+                    &k.base.attrs,
+                    k.base.start,
+                    k.name.pos,
+                    "an associated constant",
+                );
+            }
+        }
+        Item::TypeAlias(t) => {
+            check_item_doc(
+                cx,
+                file,
+                &t.base.attrs,
+                t.base.start,
+                t.name.pos,
+                "an associated type",
+            );
+        }
+        _ => {}
+    }
+    cx.scope.pop();
+}
+
+fn check_item_doc(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    attrs: &[Ref<Attr>],
+    doc_pos: Pos,
+    diag_pos: Pos,
+    what: &str,
+) {
+    if !has_outer_docs(file, attrs, doc_pos) {
+        cx.emit_user(
+            "missing_docs",
+            Some(file),
+            diag_pos,
+            format!("missing documentation for {}", what),
+            None,
+        );
+    }
+}

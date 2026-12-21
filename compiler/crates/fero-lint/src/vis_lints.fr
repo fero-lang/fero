@@ -1,0 +1,347 @@
+//! Visibility lints: `unreachable_pub` (modeled on Rust's `unreachable_pub`).
+//!
+//! Checks for items, fields, associated items, and `use` re-exports marked
+//! `pub` that cannot actually be reached from outside the crate, suggesting
+//! narrower visibility such as `pub(crate)`.
+
+use std::collections::HashMap;
+
+use crate::{
+    LintCtx,
+    arena::{Mut, Ref},
+    doc_lints::{
+        Reachable, collect_reachable, collect_use_tree_positions, find_crate,
+        is_inherent_impl_reachable,
+    },
+    has_attr,
+    resolve::Module,
+    syntax::{
+        ast::*,
+        source::{File, Pos},
+    },
+};
+
+pub fn run(cx: &mut LintCtx, is_bin: bool) {
+    let target_crate = match find_crate(cx) {
+        Some(c) => c,
+        None => return,
+    };
+    let root = match target_crate.root {
+        Some(r) => r,
+        None => return,
+    };
+
+    let mut file_attrs: HashMap<String, Vec<Ref<Attr>>> = HashMap::new();
+    for sf in target_crate.files.iter() {
+        file_attrs.insert(sf.file.name.clone(), sf.attrs.clone());
+    }
+
+    let root_attrs = root
+        .file
+        .and_then(|f| file_attrs.get(&f.name).cloned())
+        .unwrap_or_default();
+
+    // In a binary crate nothing is externally reachable, so every `pub` item
+    // is unreachable when `unreachable_pub` is enabled (matching rustc).
+    let reachable = if is_bin {
+        Reachable {
+            defs: HashMap::new(),
+            mods: HashMap::new(),
+            imports: HashMap::new(),
+        }
+    } else {
+        collect_reachable(cx, root, &file_attrs, true)
+    };
+
+    cx.scope.push_attrs(&root_attrs);
+    if let Some(rf) = root.file {
+        let mut checked: HashMap<u32, bool> = HashMap::new();
+        check_module_items(cx, root, rf, &reachable, &file_attrs, &mut checked);
+    }
+    cx.scope.pop();
+}
+
+fn is_exported_symbol(attrs: &[Ref<Attr>]) -> bool {
+    for a in attrs.iter() {
+        if a.path.segments.len() == 1 {
+            let name = a.path.segments[0].name.value.as_str();
+            if name == "no_mangle" || name == "wasm_export" || name == "link_name" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn emit_unreachable_pub(cx: &mut LintCtx, file: Ref<File>, pos: Pos, what: &str) {
+    cx.emit_user(
+        "unreachable_pub",
+        Some(file),
+        pos,
+        format!("unreachable `pub` {}", what),
+        Some("consider restricting its visibility to `pub(crate)` or removing `pub`".to_string()),
+    );
+}
+
+fn check_module_items(
+    cx: &mut LintCtx,
+    m: Mut<Module>,
+    cur_file: Ref<File>,
+    reachable: &Reachable,
+    file_attrs: &HashMap<String, Vec<Ref<Attr>>>,
+    checked: &mut HashMap<u32, bool>,
+) {
+    let items = m.r().items.clone();
+    for it in items.iter() {
+        let item_file = cx
+            .info
+            .res
+            .get_def_of(it.id())
+            .and_then(|d| d.file)
+            .unwrap_or(cur_file);
+
+        match *it {
+            Item::Mod(md) => {
+                check_mod_item(cx, item_file, md, reachable, file_attrs, checked);
+            }
+            Item::Use(u) => {
+                check_use_item(cx, m, item_file, u, reachable);
+            }
+            Item::Impl(im) => {
+                check_impl_item(cx, item_file, im, reachable, checked);
+            }
+            Item::Extern(eb) => {
+                check_extern_block(cx, item_file, eb, reachable, checked);
+            }
+            Item::MacroCall(_) => {}
+            _ => {
+                check_leaf_item(cx, item_file, *it, reachable, checked);
+            }
+        }
+    }
+}
+
+fn check_mod_item(
+    cx: &mut LintCtx,
+    decl_file: Ref<File>,
+    md: Mut<ModDecl>,
+    reachable: &Reachable,
+    file_attrs: &HashMap<String, Vec<Ref<Attr>>>,
+    checked: &mut HashMap<u32, bool>,
+) {
+    let def = match cx.info.res.get_def_of(md.base.id) {
+        Some(d) => d,
+        None => return,
+    };
+    let child = match def.module {
+        Some(ch) => ch,
+        None => return,
+    };
+    let mod_file_attrs = if md.inline {
+        Vec::new()
+    } else {
+        child
+            .file
+            .and_then(|f| file_attrs.get(&f.name).cloned())
+            .unwrap_or_default()
+    };
+
+    cx.scope.push_attrs(&md.base.attrs);
+    if !md.inline {
+        cx.scope.push_attrs(&mod_file_attrs);
+    }
+
+    if md.base.vis == Vis::Pub
+        && !reachable.defs.contains_key(&def.id)
+        && !checked.contains_key(&def.id)
+    {
+        checked.insert(def.id, true);
+        if decl_file.origin.is_none() {
+            emit_unreachable_pub(cx, decl_file, md.name.pos, "module");
+        }
+    }
+
+    let child_file = if md.inline {
+        decl_file
+    } else {
+        child.file.unwrap_or(decl_file)
+    };
+    check_module_items(cx, child, child_file, reachable, file_attrs, checked);
+
+    if !md.inline {
+        cx.scope.pop();
+    }
+    cx.scope.pop();
+}
+
+fn check_use_item(
+    cx: &mut LintCtx,
+    m: Mut<Module>,
+    file: Ref<File>,
+    u: Mut<UseDecl>,
+    reachable: &Reachable,
+) {
+    if u.base.vis != Vis::Pub || file.origin.is_some() || reachable.mods.contains_key(&m.id) {
+        return;
+    }
+    let mut positions: HashMap<Pos, bool> = HashMap::new();
+    collect_use_tree_positions(u.tree, &[], &mut positions);
+    let any_used = positions
+        .keys()
+        .any(|p| reachable.imports.contains_key(p));
+    if !any_used {
+        cx.scope.push_attrs(&u.base.attrs);
+        emit_unreachable_pub(cx, file, u.base.start, "use");
+        cx.scope.pop();
+    }
+}
+
+fn check_extern_block(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    eb: Mut<ExternBlock>,
+    reachable: &Reachable,
+    checked: &mut HashMap<u32, bool>,
+) {
+    if file.origin.is_some() {
+        return;
+    }
+    cx.scope.push_attrs(&eb.base.attrs);
+    for x in eb.r().items.iter() {
+        check_leaf_item(cx, file, *x, reachable, checked);
+    }
+    cx.scope.pop();
+}
+
+fn check_leaf_item(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    it: Item,
+    reachable: &Reachable,
+    checked: &mut HashMap<u32, bool>,
+) {
+    if file.origin.is_some() {
+        return;
+    }
+    let def = match cx.info.res.get_def_of(it.id()) {
+        Some(d) => d,
+        None => return,
+    };
+    if checked.contains_key(&def.id) {
+        return;
+    }
+    checked.insert(def.id, true);
+
+    let is_reachable = reachable.defs.contains_key(&def.id);
+    let base = it.base();
+    cx.scope.push_attrs(&base.attrs);
+
+    match it {
+        Item::Struct(s) => {
+            if !is_reachable {
+                if s.base.vis == Vis::Pub {
+                    let what = if s.is_union { "union" } else { "struct" };
+                    emit_unreachable_pub(cx, file, s.name.pos, what);
+                }
+                for fld in s.fields.iter() {
+                    if fld.vis != Vis::Pub {
+                        continue;
+                    }
+                    let pos = fld.name.map_or_else(|| fld.ty.pos(), |nm| nm.pos);
+                    cx.scope.push_attrs(&fld.attrs);
+                    emit_unreachable_pub(cx, file, pos, "field");
+                    cx.scope.pop();
+                }
+            }
+        }
+        Item::Fn(f) => {
+            if !is_reachable
+                && f.base.vis == Vis::Pub
+                && !has_attr(&f.base.attrs, "test")
+                && !has_attr(&f.base.attrs, "bench")
+                && !is_exported_symbol(&f.base.attrs)
+            {
+                emit_unreachable_pub(cx, file, f.name.pos, "function");
+            }
+        }
+        Item::Enum(e) => {
+            if !is_reachable && e.base.vis == Vis::Pub {
+                emit_unreachable_pub(cx, file, e.name.pos, "enum");
+            }
+        }
+        Item::Trait(tr) => {
+            if !is_reachable && tr.base.vis == Vis::Pub {
+                emit_unreachable_pub(cx, file, tr.name.pos, "trait");
+            }
+        }
+        Item::TypeAlias(t) => {
+            if !is_reachable && t.base.vis == Vis::Pub {
+                emit_unreachable_pub(cx, file, t.name.pos, "type alias");
+            }
+        }
+        Item::Const(k) => {
+            if !is_reachable && k.base.vis == Vis::Pub && k.name.value != "_" {
+                emit_unreachable_pub(cx, file, k.name.pos, "constant");
+            }
+        }
+        Item::Static(st) => {
+            if !is_reachable
+                && st.base.vis == Vis::Pub
+                && !is_exported_symbol(&st.base.attrs)
+            {
+                emit_unreachable_pub(cx, file, st.name.pos, "static");
+            }
+        }
+        Item::MacroDef(md) => {
+            if !is_reachable && md.base.vis == Vis::Pub {
+                emit_unreachable_pub(cx, file, md.name.pos, "macro");
+            }
+        }
+        _ => {}
+    }
+
+    cx.scope.pop();
+}
+
+fn check_impl_item(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    im: Mut<ImplDecl>,
+    reachable: &Reachable,
+    checked: &mut HashMap<u32, bool>,
+) {
+    if im.trait_path.is_some() || file.origin.is_some() {
+        return;
+    }
+    let def = match cx.info.res.get_def_of(im.base.id) {
+        Some(d) => d,
+        None => return,
+    };
+    if checked.contains_key(&def.id) {
+        return;
+    }
+    checked.insert(def.id, true);
+    if is_inherent_impl_reachable(cx, def, &reachable.defs) {
+        return;
+    }
+    cx.scope.push_attrs(&im.base.attrs);
+    for sub in im.items.iter() {
+        let base = sub.base();
+        if base.vis != Vis::Pub || is_exported_symbol(&base.attrs) {
+            continue;
+        }
+        cx.scope.push_attrs(&base.attrs);
+        match *sub {
+            Item::Fn(f) => emit_unreachable_pub(cx, file, f.name.pos, "associated function"),
+            Item::Const(k) => {
+                if k.name.value != "_" {
+                    emit_unreachable_pub(cx, file, k.name.pos, "associated constant");
+                }
+            }
+            Item::TypeAlias(t) => emit_unreachable_pub(cx, file, t.name.pos, "associated type"),
+            _ => {}
+        }
+        cx.scope.pop();
+    }
+    cx.scope.pop();
+}
