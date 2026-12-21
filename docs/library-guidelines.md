@@ -1,0 +1,147 @@
+# Fero Library Crate Guidelines
+
+Design, documentation, testing, and CI conventions for Fero library crates (including official crates in `fero-crates` and packages published to the Fero Registry).
+
+---
+
+## 1. Keep Top-Level Exports Focused
+
+When a library defines many types, traits, and functions, export **only the most commonly used items** from the crate root (`src/lib.fr`). Organize secondary, low-level, or specialized APIs into well-named submodules so users can discover the primary entry points immediately without wading through a flat namespace.
+
+```fero
+//! Fast JSON serialization and deserialization.
+
+pub mod de;
+pub mod ser;
+pub mod value;
+
+pub use de::from_str;
+pub use ser::to_string;
+pub use value::Value;
+```
+
+## 2. Minimize Public Visibility
+
+Do not expose internal types, helpers, constants, or modules as `pub` unless there is a clear, deliberate reason for downstream users to depend on them.
+
+- Default to private visibility; use `pub(crate)` or `pub(super)` for cross-module sharing within the crate.
+- Rely on Fero's `unreachable_pub` lint (enabled by default) to catch `pub` items trapped inside private modules.
+- Keep struct fields private when invariants must be maintained, exposing constructors and accessor methods instead.
+
+## 3. Use `Result` for Recoverable Errors and Avoid Unnecessary Panics
+
+Public APIs should return `Result<T, Error>` for recoverable failures (invalid input, I/O errors, parse failures, protocol errors) rather than calling `unwrap()` or `panic!()`.
+
+- Provide a clear, descriptive error type that implements `Display` (and `Debug`).
+- Reserve panics for violated programmer contracts (such as out-of-bounds indices), and document panic conditions in a `# Panics` section on the item's doc comment.
+
+## 4. Use `[features]` When Appropriate
+
+When a library offers optional functionality, alternate backends, or integrations that pull in heavier dependencies, gate them behind `[features]` in `fero.toml` (see [docs/packages.md](packages.md#7-features-and-doc)):
+
+```toml
+[dependencies]
+serde = { version = "0.1.0", optional = true }
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[doc]
+all-features = true
+```
+
+- Mark optional dependencies `optional = true` so users who do not enable the feature neither fetch nor compile them.
+- Use explicit `"dep:<name>"` entries when you want to avoid exposing an implicit feature with the dependency's name.
+
+## 5. Keep Features Additive (Avoid Mutually Exclusive Features)
+
+Features should be **purely additive** and never mutually exclusive whenever possible:
+
+- Enabling a feature should add capabilities or implementations without breaking code compiled without it.
+- Additive features guarantee that dependency feature unification across a workspace and `--all-features` builds, tests, and documentation work cleanly without conflicts.
+- If a rare conflict cannot be avoided, document it clearly and configure `[doc]` in `fero.toml` so `fero doc` and `fero publish` select a valid feature set.
+
+## 6. Enforce `#![deny(missing_docs)]`
+
+Add `#![deny(missing_docs)]` at the top of `src/lib.fr` so every public module, type, trait, field, variant, function, method, constant, and static has documentation:
+
+```fero
+#![deny(missing_docs)]
+```
+
+- Document intent, arguments, return values, and edge cases rather than restating the signature.
+- Include concise, runnable doctest examples on key entry points.
+
+## 7. Provide Sufficient Tests and Benchmarks
+
+Every library crate should have thorough automated verification and performance baselines:
+
+- **Unit tests** (`#[cfg(test)] mod tests`) covering internal logic and edge cases.
+- **Integration tests** (`tests/*.fr`) exercising the public API as downstream consumers use it.
+- **Doctests** in `///` and `//!` comments (executed by `fero test` / `fero test --doc`).
+- **Benchmarks** (`#[bench]` functions or `benches/*.fr`, executed via `fero bench`) covering performance-sensitive operations and hot paths.
+
+## 8. Include `examples/` When Useful
+
+For libraries with non-trivial setup, multi-step workflows, or typical end-to-end use cases, add runnable examples under `examples/<name>.fr` or `examples/<name>/main.fr`:
+
+```sh
+fero run --example basic
+fero build --examples
+fero check --examples
+```
+
+Examples can import the crate by its package name alongside `[dependencies]` and `[dev-dependencies]`, serving as both living documentation and compile-checked usage samples.
+
+## 9. Follow Fero's Default Lint Configuration
+
+Code should compile cleanly under Fero's default lint settings (`fero check --all-targets -D warnings`):
+
+- Do **not** silence warnings with `#[allow(...)]` or `#![allow(...)]` unless there is a compelling, specific reason (and add a brief comment explaining why when an allow is genuinely unavoidable).
+- Keep formatting canonical with `fero fmt`.
+
+## 10. Complete Package Metadata, Crate Docs, and `README.md`
+
+Ensure `fero.toml` and top-level documentation are ready for discovery and publishing (`fero search`, `fero publish`, and registry docs):
+
+- Populate `[package]` fields in `fero.toml`: `name`, `version`, `description`, `license`, `repository`, `authors`, `categories`, and `keywords`.
+- Write a clear crate-level `//!` overview at the top of `src/lib.fr` with a minimal quick-start example (as a doctest) and a summary of available features when applicable.
+- Keep `README.md` concise, accurate, and aligned with the crate's `//!` documentation and examples.
+
+## 11. Keep Dependencies Lean and Cross-Platform Friendly
+
+- Avoid adding dependencies for trivial helpers that can be written cleanly using `std`.
+- Avoid unintentionally tying a library to a single operating system or architecture. When platform-specific code is necessary, isolate it cleanly behind `#[cfg(target_os = "...")]` / `#[cfg(target_arch = "...")]` and consider compatibility across Linux, macOS, Windows, and `js-wasm32`.
+
+## 12. Verify Documentation Builds Cleanly
+
+Verify HTML documentation generation before releasing or merging API changes:
+
+```sh
+fero doc --no-deps
+```
+
+- When the crate defines features, configure `[doc]` in `fero.toml` (e.g., `all-features = true`) or verify with `--all-features` so optional APIs and their feature badges are documented.
+- Resolve all broken intra-doc link warnings reported by `fero doc`.
+
+## 13. Check Code, Formatting, Tests, and Docs in CI
+
+Every library repository should configure CI to validate all of the following on push and pull requests:
+
+1. **Formatting**: `fero fmt --check`
+2. **Static analysis & lints**: `fero check --all-targets -D warnings` (or `fero test --check -D warnings`)
+3. **Tests (unit, integration, and doctests)**: `fero test`
+4. **Feature matrix** (when `[features]` exist): test `--no-default-features`, default features, and `--all-features` (plus any important individual feature combinations)
+5. **Documentation**: `fero doc --no-deps` (confirming clean generation with no broken links)
+
+### Example Checklist
+
+```sh
+fero fmt --check
+fero check --all-targets -D warnings
+fero test
+fero test --all-features        # when [features] are defined
+fero test --no-default-features # when default features are non-empty
+fero doc --no-deps
+```

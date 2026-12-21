@@ -73,6 +73,7 @@ Run `fero targets` to list every supported compilation target and highlight the 
 - [Language Specification](docs/spec/language.md)
 - [Standard Library Differences from Rust `std`](docs/spec/std-diff.md)
 - [Packages, Workspaces & Build Scripts](docs/packages.md)
+- [Library Crate Guidelines](docs/library-guidelines.md)
 - [Async & Futures](docs/async.md)
 - [Borrow Checker & Drop Elaboration](docs/borrowck.md)
 - [Macros](docs/macros.md) & [Derive Macros](docs/derive.md)
