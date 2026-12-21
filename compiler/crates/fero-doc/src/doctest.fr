@@ -1,7 +1,16 @@
 //! Doctests (as rustdoc's): the code blocks in a library's documentation,
 //! each a #[test] of a program that depends on the library (docs/doc.md).
 
-use crate::{markdown, util};
+use crate::{
+    markdown, resolve,
+    syntax::{
+        ast::*,
+        parser,
+        source::{File, Pos},
+        token::STRING,
+    },
+    util,
+};
 
 /// A code block of the documentation that is a test.
 #[derive(Clone)]
@@ -67,9 +76,328 @@ pub fn collect(dir: &str, rel: &str) -> Vec<DocTest> {
             Err(_) => continue,
         };
         let name = util::path_join(rel, &f[dir.len() + 1..]);
-        file_tests(name.as_str(), src.as_str(), &mut out);
+        file_tests_filtered(name.as_str(), src.as_str(), &Vec::new(), &mut out);
     }
     out
+}
+
+/// Collects doctests from the active module tree of the library crate at
+/// `(fs_root, root_rel)` under `cfg` and `features`, skipping files, modules,
+/// and items disabled by `#[cfg(...)]`.
+pub fn collect_crate(
+    fs_root: &str,
+    root_rel: &str,
+    cfg: &resolve::Config,
+    features: &Vec<String>,
+) -> Vec<DocTest> {
+    let mut visited: Vec<String> = Vec::new();
+    let mut files: Vec<(String, String, Vec<(usize, usize)>)> = Vec::new();
+    let root_dir = util::path_dir(root_rel);
+    collect_mod_file(
+        fs_root,
+        root_rel,
+        root_dir.as_str(),
+        root_dir.as_str(),
+        cfg,
+        features,
+        &mut visited,
+        &mut files,
+    );
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<DocTest> = Vec::new();
+    for (rel, src, disabled) in files.iter() {
+        file_tests_filtered(rel.as_str(), src.as_str(), disabled, &mut out);
+    }
+    out
+}
+
+#[allow(too_many_arguments)]
+fn collect_mod_file(
+    fs_root: &str,
+    rel: &str,
+    dir: &str,
+    path_dir: &str,
+    cfg: &resolve::Config,
+    features: &Vec<String>,
+    visited: &mut Vec<String>,
+    files: &mut Vec<(String, String, Vec<(usize, usize)>)>,
+) {
+    let rel_s = rel.to_string();
+    if visited.contains(&rel_s) {
+        return;
+    }
+    visited.push(rel_s.clone());
+    let full = util::path_join(fs_root, rel);
+    let src = match std::fs::read_to_string(full.as_str()) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let (sf, _) = parser::parse_file(File::new(rel, src.clone()));
+    if !resolve::cfg::eval_attrs(cfg, features, &sf.attrs) {
+        return;
+    }
+    let lines: Vec<&str> = src.split('\n').collect();
+    let mut disabled: Vec<(usize, usize)> = Vec::new();
+    let mut submods: Vec<(String, String, String)> = Vec::new();
+    collect_disabled_and_mods(
+        fs_root,
+        sf.file,
+        src.as_str(),
+        &lines,
+        &sf.items,
+        dir,
+        path_dir,
+        cfg,
+        features,
+        &mut disabled,
+        &mut submods,
+    );
+    files.push((rel_s, src, disabled));
+    for (child_rel, child_dir, child_pdir) in submods.into_iter() {
+        collect_mod_file(
+            fs_root,
+            child_rel.as_str(),
+            child_dir.as_str(),
+            child_pdir.as_str(),
+            cfg,
+            features,
+            visited,
+            files,
+        );
+    }
+}
+
+#[allow(too_many_arguments)]
+fn collect_disabled_and_mods(
+    fs_root: &str,
+    file: crate::arena::Ref<File>,
+    src: &str,
+    lines: &Vec<&str>,
+    items: &Vec<Item>,
+    dir: &str,
+    path_dir: &str,
+    cfg: &resolve::Config,
+    features: &Vec<String>,
+    disabled: &mut Vec<(usize, usize)>,
+    submods: &mut Vec<(String, String, String)>,
+) {
+    for it in items.iter() {
+        let base = it.base();
+        if !resolve::cfg::eval_attrs(cfg, features, &base.attrs) {
+            mark_disabled_range(file, src, lines, &base.attrs, base.start, disabled);
+            continue;
+        }
+        match it {
+            Item::Mod(md) => {
+                if md.inline {
+                    let next_dir = util::path_join(dir, md.name.value.as_str());
+                    collect_disabled_and_mods(
+                        fs_root,
+                        file,
+                        src,
+                        lines,
+                        &md.items,
+                        next_dir.as_str(),
+                        next_dir.as_str(),
+                        cfg,
+                        features,
+                        disabled,
+                        submods,
+                    );
+                } else if let Some(p) = find_mod_path(fs_root, *md, dir, path_dir) {
+                    let is_by_attr = mod_path_str(&md.base.attrs).is_some();
+                    let cd = child_mod_dir(p.as_str(), is_by_attr);
+                    let pd = util::path_dir(p.as_str());
+                    submods.push((p, cd, pd));
+                }
+            }
+            Item::Impl(im) => {
+                collect_disabled_and_mods(
+                    fs_root, file, src, lines, &im.items, dir, path_dir, cfg, features, disabled,
+                    submods,
+                );
+            }
+            Item::Trait(tr) => {
+                collect_disabled_and_mods(
+                    fs_root, file, src, lines, &tr.items, dir, path_dir, cfg, features, disabled,
+                    submods,
+                );
+            }
+            Item::Extern(eb) => {
+                collect_disabled_and_mods(
+                    fs_root, file, src, lines, &eb.items, dir, path_dir, cfg, features, disabled,
+                    submods,
+                );
+            }
+            Item::Struct(st) => {
+                for f in st.fields.iter() {
+                    if f.attrs.len() > 0 && !resolve::cfg::eval_attrs(cfg, features, &f.attrs) {
+                        let pos = f.name.map_or_else(|| f.ty.pos(), |n| n.pos);
+                        mark_disabled_range(file, src, lines, &f.attrs, pos, disabled);
+                    }
+                }
+            }
+            Item::Enum(en) => {
+                for v in en.variants.iter() {
+                    if v.attrs.len() > 0 && !resolve::cfg::eval_attrs(cfg, features, &v.attrs) {
+                        mark_disabled_range(file, src, lines, &v.attrs, v.name.pos, disabled);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn mark_disabled_range(
+    file: crate::arena::Ref<File>,
+    src: &str,
+    lines: &Vec<&str>,
+    attrs: &Vec<crate::arena::Ref<Attr>>,
+    start: Pos,
+    disabled: &mut Vec<(usize, usize)>,
+) {
+    let mut earliest = start;
+    for a in attrs.iter() {
+        if a.hash >= 0 && (earliest < 0 || a.hash < earliest) {
+            earliest = a.hash;
+        }
+    }
+    let mut s_line = (file.line_of(earliest) as usize).saturating_sub(1);
+    while s_line > 0 {
+        let prev = lines[s_line - 1].trim();
+        if prev.starts_with("///") || prev.starts_with("#[") || prev.len() == 0 {
+            s_line -= 1;
+        } else {
+            break;
+        }
+    }
+    let end_pos = if start >= 0 {
+        item_end_pos(src, start as usize)
+    } else {
+        0
+    };
+    let e_line = (file.line_of(end_pos as Pos) as usize).saturating_sub(1);
+    disabled.push((s_line, e_line));
+}
+
+// Finds the byte offset of the end of an item starting at `start` (its closing
+// `}` at depth 0, or `;` / `,` for field/variant/declaration items).
+fn item_end_pos(src: &str, start: usize) -> usize {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = start;
+    let mut depth: i32 = 0;
+    let mut paren: i32 = 0;
+    while i < n {
+        let c = b[i];
+        if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            i += 2;
+            let mut cdepth = 1;
+            while i + 1 < n && cdepth > 0 {
+                if b[i] == b'/' && b[i + 1] == b'*' {
+                    cdepth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b[i + 1] == b'/' {
+                    cdepth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c == b'"' {
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'(' {
+            paren += 1;
+        } else if c == b')' && paren > 0 {
+            paren -= 1;
+        } else if c == b'{' {
+            depth += 1;
+        } else if c == b'}' {
+            if depth > 0 {
+                depth -= 1;
+                if depth == 0 && paren == 0 {
+                    return i;
+                }
+            } else {
+                return i;
+            }
+        } else if (c == b';' || c == b',') && depth == 0 && paren == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    n.saturating_sub(1)
+}
+
+fn mod_path_str(attrs: &Vec<crate::arena::Ref<Attr>>) -> Option<String> {
+    for a in attrs.iter() {
+        if a.path.segments.len() == 1 && a.path.segments[0].name.value == "path" {
+            for t in a.args.iter() {
+                if t.kind == STRING {
+                    return Some(t.text.trim_matches('"').to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_mod_path(
+    fs_root: &str,
+    md: crate::arena::Mut<ModDecl>,
+    dir: &str,
+    path_dir: &str,
+) -> Option<String> {
+    if let Some(raw) = mod_path_str(&md.base.attrs) {
+        if raw.contains("$OUT_DIR") {
+            return None;
+        }
+        let p = util::path_join(path_dir, raw.as_str());
+        if std::path::Path::new(util::path_join(fs_root, p.as_str()).as_str()).exists() {
+            return Some(p);
+        }
+        return None;
+    }
+    let a = util::path_join(dir, format!("{}.fr", md.name.value).as_str());
+    if std::path::Path::new(util::path_join(fs_root, a.as_str()).as_str()).exists() {
+        return Some(a);
+    }
+    let b = util::path_join(dir, format!("{}/mod.fr", md.name.value).as_str());
+    if std::path::Path::new(util::path_join(fs_root, b.as_str()).as_str()).exists() {
+        return Some(b);
+    }
+    None
+}
+
+fn child_mod_dir(path: &str, by_attr: bool) -> String {
+    if by_attr || path.ends_with("/mod.fr") || path == "mod.fr" {
+        util::path_dir(path)
+    } else {
+        path.trim_end_matches(".fr").to_string()
+    }
 }
 
 fn walk(dir: &str, out: &mut Vec<String>) {
@@ -104,9 +432,19 @@ fn other_os(name: &str) -> bool {
     (stem == "windows" && !windows) || (stem == "unix" && (windows || js)) || (stem == "js" && !js)
 }
 
+#[cfg(test)]
+fn file_tests(name: &str, src: &str, out: &mut Vec<DocTest>) {
+    file_tests_filtered(name, src, &Vec::new(), out);
+}
+
 // The tests of one file: each run of /// or //! lines is documentation;
 // /// documents the item after it (in an impl or trait: Type::item).
-fn file_tests(name: &str, src: &str, out: &mut Vec<DocTest>) {
+fn file_tests_filtered(
+    name: &str,
+    src: &str,
+    disabled: &Vec<(usize, usize)>,
+    out: &mut Vec<DocTest>,
+) {
     let lines: Vec<&str> = src.split('\n').collect();
     let module = module_name(name);
     let mut owner = String::new();
@@ -149,6 +487,9 @@ fn file_tests(name: &str, src: &str, out: &mut Vec<DocTest>) {
             let x = &t[3..];
             text.push((if x.starts_with(' ') { &x[1..] } else { x }).to_string());
             i += 1;
+        }
+        if disabled.iter().any(|(s, e)| start >= *s && start <= *e) {
+            continue;
         }
         let item = if inner {
             module.clone()

@@ -95,6 +95,7 @@ Build scripts support compile-time code and data generation. Unlike Cargo's `bui
 | `FERO_TARGET` | Target identifier (`<os>-<arch>`) |
 | `FERO_PKG_NAME` | Package name |
 | `FERO_PKG_VERSION` | Package version (after workspace inheritance) |
+| `FERO_FEATURE_<NAME>` | Set to `"1"` for each enabled feature (`-` replaced by `_`, ASCII uppercase) |
 
 ### Stdout Directives
 
@@ -144,3 +145,29 @@ pub fn include_bytes(path: &str) -> &[u8];
 - **Type checking and MIR**: Arguments must be string literals. Paths are resolved relative to the calling source file (or expanded from `$OUT_DIR/`). Missing files or non-UTF-8 content (for `include_str`) produce errors at the argument span. In MIR, calls lower to read-only `C_STR` / `C_BYTES` constants identical to string and byte-string literals.
 - **Caching**: Before parsing a crate, `libcache::key` scans source files (`include::scan`) for literal arguments to `include_str(` and `include_bytes(` and folds their content hashes into the crate's cache key. The files a compilation actually reads (whatever the call looks like: a renamed import, a macro expansion) are recorded per crate with its cache entry (`<slot>.mdeps`, beside the files macros track), and the next key also hashes those the scan missed (`cache::deps_key`), so the crate and its dependents are rebuilt when they change. Read file contents are also tracked in the program cache manifest.
 - **Cross-crate and generics**: For precompiled non-generic functions, embedded bytes already live in the crate's object data. Inside generic functions and default trait methods, calls are re-checked and lowered from exported ASTs during downstream instantiation, re-reading the file relative to the defining crate's source path; because the defining crate's cache key includes the file hash, edits trigger rebuilds across both crates.
+
+## 7. `[features]` and `[doc]`
+
+Packages support Cargo-style additive features (`[features]`) and documentation feature defaults (`[doc]`) in `fero.toml`:
+
+```toml
+[dependencies]
+core = { path = "../core", default-features = false, features = ["alloc"] }
+serde = { version = "0.1.0", optional = true }
+
+[features]
+default = ["alloc"]
+alloc = []
+json = ["dep:serde", "core/json"]
+weak = ["serde?/derive"]
+
+[doc]
+all-features = true
+```
+
+- **Conditional compilation**: `#[cfg(feature = "...")]` (including `all(...)`, `any(...)`, `not(...)`) is evaluated per crate on modules, items, `impl`/trait items, struct fields, and enum variants.
+- **Optional dependencies**: Dependencies marked `optional = true` (in `[dependencies]`) are only fetched and compiled when activated. Following Cargo 1.60+ rules, an optional dependency `foo` automatically defines an implicit feature `foo = ["dep:foo"]` unless some feature explicitly references `"dep:foo"`. `"dep/feat"` activates optional dependency `dep` and its feature `feat`; `"dep?/feat"` enables `feat` only if `dep` is activated elsewhere.
+- **Additive unification & workspace inheritance**: Dependency features are unified additively across the dependency graph. Workspace dependencies (`{ workspace = true, features = [...], default-features = false, optional = true }`) merge member features with `[workspace.dependencies]` and allow member-level `default-features` and `optional` overrides.
+- **CLI flags**: `-F` / `--features <FEATURES>` (comma- or space-separated, repeatable; supports `pkg/feat` and `dep/feat`), `--all-features`, and `--no-default-features` are available on `build`, `check`, `run`, `test`, `bench`, `doc`, and `expand`.
+- **Caching**: Enabled features are folded into crate build-cache slots and build-script directories, so switching feature sets does not clobber cached artifacts.
+- **`[doc]` table**: Optional `all-features`, `features`, and `no-default-features` keys configure default feature selection for `fero doc` (overridden whenever any CLI feature flag is supplied).

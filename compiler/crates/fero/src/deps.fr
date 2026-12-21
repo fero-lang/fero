@@ -22,7 +22,8 @@ use std::collections::HashMap;
 
 use crate::{
     arena::{Mut, Ref, alloc, alloc_mut},
-    manifest::Dep,
+    cli::FeatureArgs,
+    manifest::{Dep, Manifest},
     project::{self, Member, Project, canonical},
     resolve::CrateSpec,
     util,
@@ -52,6 +53,13 @@ struct Graph {
     // The dependencies loaded so far, a crate per directory (or checkout).
     specs: Vec<Mut<CrateSpec>>,
     by_dir: HashMap<String, String>,
+    manifests: HashMap<String, Option<Ref<Manifest>>>,
+    normal_loaded: HashMap<String, bool>,
+    active_features: HashMap<String, Vec<String>>,
+    active_opt_deps: HashMap<String, Vec<String>>,
+    weak_dep_features: HashMap<String, Vec<(String, String)>>,
+    // dir -> (dep_alias -> (dep_crate_name, dep_dir))
+    resolved_deps: HashMap<String, HashMap<String, (String, String)>>,
     names: HashMap<String, bool>,
     // The members' directories and names.
     members: HashMap<String, String>,
@@ -67,7 +75,6 @@ struct Graph {
 }
 
 // Which of a manifest's dependency tables (Graph::deps_list).
-const NORMAL: u8 = 0;
 const DEV: u8 = 1;
 const BUILD: u8 = 2;
 
@@ -86,6 +93,8 @@ pub(crate) struct Loaded {
     // Each member's dev-dependencies (by directory), as "alias=crate";
     // loaded for tests only.
     dev: HashMap<String, Vec<String>>,
+    // Each package's enabled features (by directory), sorted.
+    pkg_features: HashMap<String, Vec<String>>,
     /// The build scripts of the packages loaded (each before those of
     /// the packages that depend on it, as their crates come first; their
     /// build-dependencies' crates are in specs).
@@ -99,6 +108,13 @@ impl Loaded {
         self.dev
             .get(&dir.to_string())
             .map_or_else(|| Vec::new(), |d| d.clone())
+    }
+
+    /// Enabled features of the package in dir, sorted.
+    pub(crate) fn features_of(&self, dir: &str) -> Vec<String> {
+        self.pkg_features
+            .get(&dir.to_string())
+            .map_or_else(|| Vec::new(), |f| f.clone())
     }
 
     /// std and the crates names reach (they too), each after those it
@@ -185,6 +201,7 @@ impl Loaded {
                 root: t.root.clone(),
                 deps,
                 dir: t.dir.clone(),
+                features: t.features.clone(),
             }));
         }
         out
@@ -226,6 +243,30 @@ pub(crate) fn load_project(
     update: bool,
     dev: bool,
 ) -> Result<Ref<Loaded>, String> {
+    let mut feat = FeatureArgs::empty();
+    let sel = if update {
+        feat.all_features = true;
+        &p.members
+    } else {
+        &p.selected
+    };
+    load_project_with_features(p, sel, &feat, false, offline, update, dev)
+}
+
+/// Loads project `p` with Cargo-style additive feature unification for the
+/// selected workspace members `sel` and CLI feature flags `feat`.
+/// When `use_doc_config` is true and `feat` has no explicit CLI flags, each
+/// selected member's `[doc]` table in `fero.toml` supplies its default
+/// feature selection.
+pub(crate) fn load_project_with_features(
+    p: Ref<Project>,
+    sel: &Vec<Ref<Member>>,
+    feat: &FeatureArgs,
+    use_doc_config: bool,
+    offline: bool,
+    update: bool,
+    dev: bool,
+) -> Result<Ref<Loaded>, String> {
     let lock = util::path_join(p.root.as_str(), "fero.lock");
     let lock_text = match std::fs::read_to_string(lock.as_str()) {
         Ok(t) => t,
@@ -243,6 +284,12 @@ pub(crate) fn load_project(
     let mut g = Graph {
         specs: Vec::new(),
         by_dir: HashMap::new(),
+        manifests: HashMap::new(),
+        normal_loaded: HashMap::new(),
+        active_features: HashMap::new(),
+        active_opt_deps: HashMap::new(),
+        weak_dep_features: HashMap::new(),
+        resolved_deps: HashMap::new(),
         names: HashMap::new(),
         members: HashMap::new(),
         stack: Vec::new(),
@@ -265,59 +312,89 @@ pub(crate) fn load_project(
             g.names.insert(ex.krate.clone(), true);
         }
         g.members.insert(m.dir.clone(), m.name.clone());
+        g.manifests.insert(m.dir.clone(), Some(m.manifest));
     }
-    for m in p.members.iter() {
-        // Its library (unless another member's dependency loaded it), then
-        // its programs: the package's dependencies, and its library under
-        // the package's name (docs/packages.md).
-        let existing = g.by_dir.get(&m.dir).cloned();
-        let deps = if let Some(n) = existing {
-            let mut d: Vec<String> = Vec::new();
-            for s in g.specs.iter() {
-                if s.name == n {
-                    d = s.deps.clone();
+    // Activate selected root members with CLI (or `[doc]`) feature selection.
+    let active_roots = if sel.len() > 0 { sel } else { &p.members };
+    for m in active_roots.iter() {
+        g.ensure_member_registered(*m);
+        if use_doc_config && !feat.is_explicit() && m.manifest.doc.has_feature_config {
+            let dc = &m.manifest.doc;
+            g.activate_package(m.dir.as_str(), !dc.no_default_features)?;
+            if dc.all_features {
+                for f in m.manifest.features.iter() {
+                    g.enable_feature(m.dir.as_str(), f.name.as_str())?;
                 }
             }
-            d
+            for req in dc.features.iter() {
+                if req.contains('/') {
+                    g.enable_dep_feature_expr(m.dir.as_str(), req.as_str())?;
+                } else {
+                    g.enable_feature(m.dir.as_str(), req.as_str())?;
+                }
+            }
         } else {
-            g.by_dir.insert(m.dir.clone(), m.name.clone());
-            g.stack.push(m.dir.clone());
-            let d = g.deps_of(m.dir.as_str())?;
-            g.stack.pop();
-            if m.build {
-                g.scripts.push(*m);
+            g.activate_package(m.dir.as_str(), !feat.no_default_features)?;
+            if feat.all_features {
+                for f in m.manifest.features.iter() {
+                    g.enable_feature(m.dir.as_str(), f.name.as_str())?;
+                }
             }
-            if m.has_lib() {
-                let mut spec = spec_of(*m);
-                spec.deps = d.clone();
-                g.specs.push(spec);
-            }
-            d
-        };
-        for b in m.bins.iter() {
-            let mut bd = deps.clone();
-            if m.has_lib() {
-                bd.push(format!("{}={}", m.name, m.name));
-            }
-            crate::driver::note_package(b.krate.as_str(), *m);
-            g.specs.push(alloc_mut(CrateSpec {
-                name: b.krate.clone(),
-                display: b.name.replace("-", "_"),
-                fs_root: m.dir.clone(),
-                root: b.root.clone(),
-                deps: bd,
-                dir: m.dir.clone(),
-            }));
         }
     }
-    // (After every member: a dev-dependency may depend on its package's
+    // Apply explicit CLI `-F` / `--features` entries.
+    for req in feat.list().iter() {
+        if let Some((pkg, fname)) = req.split_once('/') {
+            let mut matched = false;
+            for m in p.members.iter() {
+                if m.manifest.name == pkg || m.name == pkg {
+                    g.ensure_member_registered(*m);
+                    g.activate_package(m.dir.as_str(), !feat.no_default_features)?;
+                    g.enable_feature(m.dir.as_str(), fname)?;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched && active_roots.len() == 1 {
+                let m = active_roots[0];
+                if m.manifest.deps.iter().any(|d| d.alias == pkg) {
+                    g.enable_dep_feature_expr(m.dir.as_str(), req.as_str())?;
+                    matched = true;
+                }
+            }
+            if !matched {
+                return Err(format!(
+                    "feature {}: unknown package or dependency {}",
+                    util::quote(req.as_str()),
+                    util::quote(pkg)
+                ));
+            }
+        } else if active_roots.len() == 1 {
+            g.enable_feature(active_roots[0].dir.as_str(), req.as_str())?;
+        } else {
+            let mut any = false;
+            for m in active_roots.iter() {
+                if m.manifest.features.iter().any(|f| f.name == *req) {
+                    g.enable_feature(m.dir.as_str(), req.as_str())?;
+                    any = true;
+                }
+            }
+            if !any {
+                return Err(format!(
+                    "none of the selected packages contain feature {}",
+                    util::quote(req.as_str())
+                ));
+            }
+        }
+    }
+    // (After every active root: a dev-dependency may depend on its package's
     // library, loaded by then.)
     let mut dev_map: HashMap<String, Vec<String>> = HashMap::new();
     if dev {
-        for m in p.members.iter() {
+        for m in active_roots.iter() {
             let d = g.deps_list(m.dir.as_str(), DEV)?;
             // (A dev-dependency named as a dependency is that one.)
-            let normal = g.deps_list_loaded(m.dir.as_str());
+            let normal = g.resolved_dep_specs(m.dir.as_str());
             let mut out: Vec<String> = Vec::new();
             for x in d.iter() {
                 let alias = x
@@ -343,17 +420,50 @@ pub(crate) fn load_project(
     // The build scripts' [build-dependencies] (which may have scripts
     // too: those come after, and run first, crate::buildscript).
     let mut scripts: Vec<Ref<Script>> = Vec::new();
-    for si in 0..g.scripts.len() {
+    let mut si = 0;
+    while si < g.scripts.len() {
         let m = g.scripts[si];
+        si += 1;
         let d = g.deps_list(m.dir.as_str(), BUILD)?;
         scripts.push(alloc(Script { member: m, deps: d }));
     }
+    // Populate final resolved deps and unified features on every library spec,
+    // then sort specs topologically (dependencies before dependents).
+    for sp in g.specs.iter() {
+        let mut s = *sp;
+        s.deps = g.resolved_dep_specs(s.dir.as_str());
+        s.features = g.sorted_features(s.dir.as_str());
+    }
+    let ordered_libs = topo_sort_specs(&g.specs)?;
+    g.specs = ordered_libs;
+    // Append binary crates of active members (each inherits its package's
+    // resolved dependencies and unified features).
+    for m in active_roots.iter() {
+        let deps = g.resolved_dep_specs(m.dir.as_str());
+        let feats = g.sorted_features(m.dir.as_str());
+        for b in m.bins.iter() {
+            let mut bd = deps.clone();
+            if m.has_lib() {
+                bd.push(format!("{}={}", m.name, m.name));
+            }
+            crate::driver::note_package(b.krate.as_str(), *m);
+            g.specs.push(alloc_mut(CrateSpec {
+                name: b.krate.clone(),
+                display: b.name.replace("-", "_"),
+                fs_root: m.dir.clone(),
+                root: b.root.clone(),
+                deps: bd,
+                dir: m.dir.clone(),
+                features: feats.clone(),
+            }));
+        }
+    }
     if !offline {
-        // (Without the dev-dependencies, what fero.lock has for them
-        // stays: a build does not drop what a test locked.)
+        // Keep previously locked entries (dev-dependencies or inactive optional
+        // dependencies) unless `fero update` is rewriting fero.lock.
         let mut lock_used = g.used.clone();
         let mut lock_reg_used = g.used_reg.clone();
-        if !dev && !update {
+        if !update {
             for o in g.old.iter() {
                 let known = lock_used.iter().any(|u: &Locked| -> bool {
                     u.url == o.url && u.tag == o.tag && u.rev == o.rev
@@ -404,9 +514,14 @@ pub(crate) fn load_project(
     if !own_std {
         specs.insert(0, std);
     }
+    let mut pkg_features: HashMap<String, Vec<String>> = HashMap::new();
+    for (d, _) in g.active_features.iter() {
+        pkg_features.insert(d.clone(), g.sorted_features(d.as_str()));
+    }
     let l = alloc(Loaded {
         specs,
         dev: dev_map,
+        pkg_features,
         scripts,
     });
     // The packages' build scripts, before any of their crates is read
@@ -417,6 +532,51 @@ pub(crate) fn load_project(
         crate::buildscript::run_all(l)?;
     }
     Ok(l)
+}
+
+// Orders library specs so every dependency precedes its dependents.
+fn topo_sort_specs(specs: &Vec<Mut<CrateSpec>>) -> Result<Vec<Mut<CrateSpec>>, String> {
+    let mut by_name: HashMap<String, Mut<CrateSpec>> = HashMap::new();
+    for s in specs.iter() {
+        by_name.insert(s.name.clone(), *s);
+    }
+    // 0 = unvisited, 1 = visiting, 2 = done
+    let mut state: HashMap<String, u8> = HashMap::new();
+    let mut out: Vec<Mut<CrateSpec>> = Vec::with_capacity(specs.len());
+    fn visit(
+        name: &String,
+        by_name: &HashMap<String, Mut<CrateSpec>>,
+        state: &mut HashMap<String, u8>,
+        out: &mut Vec<Mut<CrateSpec>>,
+    ) -> Result<(), String> {
+        match state.get(name) {
+            Some(2) => return Ok(()),
+            Some(1) => {
+                let dir = by_name
+                    .get(name)
+                    .map_or_else(|| name.clone(), |s| s.dir.clone());
+                return Err(format!("{}: a dependency cycle reaches this crate again", dir));
+            }
+            _ => {}
+        }
+        let s = match by_name.get(name) {
+            Some(s) => *s,
+            None => return Ok(()),
+        };
+        state.insert(name.clone(), 1);
+        for d in s.deps.iter() {
+            if let Some((_, dep_name)) = d.split_once('=') {
+                visit(&dep_name.to_string(), by_name, state, out)?;
+            }
+        }
+        state.insert(name.clone(), 2);
+        out.push(s);
+        Ok(())
+    }
+    for s in specs.iter() {
+        visit(&s.name, &by_name, &mut state, &mut out)?;
+    }
+    Ok(out)
 }
 
 /// The crates the program of crate name (a member's library or program)
@@ -474,20 +634,255 @@ fn spec_of(m: Ref<Member>) -> Mut<CrateSpec> {
         root: m.lib.clone(),
         deps: Vec::new(),
         dir: m.dir.clone(),
+        features: Vec::new(),
     })
 }
 
 impl Graph {
-    /// The dependencies of the crate in dir, as "alias=crate" (see
-    /// resolve::resolve).
-    fn deps_of(&mut self, dir: &str) -> Result<Vec<String>, String> {
-        self.deps_list(dir, NORMAL)
+    fn manifest_of(&mut self, dir: &str) -> Result<Option<Ref<Manifest>>, String> {
+        let key = dir.to_string();
+        if let Some(m) = self.manifests.get(&key) {
+            return Ok(*m);
+        }
+        let m = crate::manifest::load(dir)?;
+        self.manifests.insert(key, m);
+        Ok(m)
     }
 
-    /// The crate in dir's [dependencies], [dev-dependencies] or
-    /// [build-dependencies] (which), loaded, as "alias=crate".
+    fn ensure_member_registered(&mut self, m: Ref<Member>) {
+        if self.by_dir.contains_key(&m.dir) {
+            return;
+        }
+        self.by_dir.insert(m.dir.clone(), m.name.clone());
+        if m.has_lib() {
+            let spec = spec_of(m);
+            self.specs.push(spec);
+        }
+        if m.build && !self.scripts.iter().any(|s| s.dir == m.dir) {
+            self.scripts.push(m);
+        }
+    }
+
+    fn sorted_features(&self, dir: &str) -> Vec<String> {
+        let mut out = self
+            .active_features
+            .get(&dir.to_string())
+            .map_or_else(|| Vec::new(), |v| v.clone());
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn resolved_dep_specs(&self, dir: &str) -> Vec<String> {
+        let mut entries: Vec<(String, String)> = Vec::new();
+        if let Some(map) = self.resolved_deps.get(&dir.to_string()) {
+            for (alias, (cname, _)) in map.iter() {
+                entries.push((alias.replace("-", "_"), cname.clone()));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+            .into_iter()
+            .map(|(a, c)| format!("{}={}", a, c))
+            .collect()
+    }
+
+    fn record_resolved_dep(&mut self, dir: &str, alias: &str, cname: String, dep_dir: String) {
+        let key = dir.to_string();
+        if !self.resolved_deps.contains_key(&key) {
+            self.resolved_deps.insert(key.clone(), HashMap::new());
+        }
+        self.resolved_deps
+            .get_mut(&key)
+            .unwrap()
+            .insert(alias.to_string(), (cname, dep_dir));
+    }
+
+    fn lookup_resolved_dep(&self, dir: &str, alias: &str) -> Option<(String, String)> {
+        self.resolved_deps
+            .get(&dir.to_string())
+            .and_then(|m| m.get(&alias.to_string()).cloned())
+    }
+
+    /// Ensures the package in `dir` has its non-optional normal dependencies
+    /// loaded and (when `enable_default` is true) its `default` feature
+    /// activated. Additive across multiple callers.
+    fn activate_package(&mut self, dir: &str, enable_default: bool) -> Result<(), String> {
+        let key = dir.to_string();
+        let m = match self.manifest_of(dir)? {
+            Some(m) => m,
+            None => return Ok(()),
+        };
+        if !self.normal_loaded.contains_key(&key) {
+            self.normal_loaded.insert(key.clone(), true);
+            self.stack.push(key.clone());
+            for dd in m.deps.iter() {
+                if dd.optional {
+                    continue;
+                }
+                let d = if dd.workspace {
+                    inherited(dir, *dd)?
+                } else {
+                    *dd
+                };
+                let (cname, dep_dir) = self.ensure_dep_loaded(dir, d)?;
+                self.record_resolved_dep(dir, d.alias.as_str(), cname, dep_dir.clone());
+                self.activate_package(dep_dir.as_str(), d.default_features)?;
+                for f in d.features.iter() {
+                    self.enable_feature(dep_dir.as_str(), f.as_str())?;
+                }
+            }
+            self.stack.pop();
+        }
+        if enable_default && m.features.iter().any(|f| f.name == "default") {
+            self.enable_feature(dir, "default")?;
+        }
+        Ok(())
+    }
+
+    /// Enables feature `feat_name` on package `dir`, transitively activating
+    /// any features, optional dependencies, and dependency features it lists.
+    fn enable_feature(&mut self, dir: &str, feat_name: &str) -> Result<(), String> {
+        let key = dir.to_string();
+        if let Some(list) = self.active_features.get(&key) {
+            if list.iter().any(|f| f.as_str() == feat_name) {
+                return Ok(());
+            }
+        }
+        let m = match self.manifest_of(dir)? {
+            Some(m) => m,
+            None => {
+                return Err(format!(
+                    "{}: package does not have feature {}",
+                    dir,
+                    util::quote(feat_name)
+                ));
+            }
+        };
+        let feat = match m.features.iter().find(|f| f.name == feat_name) {
+            Some(f) => f.clone(),
+            None => {
+                return Err(format!(
+                    "{}: package '{}' does not have feature {}",
+                    dir,
+                    m.name,
+                    util::quote(feat_name)
+                ));
+            }
+        };
+        if !self.active_features.contains_key(&key) {
+            self.active_features.insert(key.clone(), Vec::new());
+        }
+        self.active_features
+            .get_mut(&key)
+            .unwrap()
+            .push(feat_name.to_string());
+        for item in feat.enables.iter() {
+            if let Some(dep_alias) = item.strip_prefix("dep:") {
+                self.activate_opt_dep(dir, dep_alias)?;
+            } else if item.contains('/') {
+                self.enable_dep_feature_expr(dir, item.as_str())?;
+            } else {
+                self.enable_feature(dir, item.as_str())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn enable_dep_feature_expr(&mut self, dir: &str, expr: &str) -> Result<(), String> {
+        let (lhs, sub) = match expr.split_once('/') {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        let (dep_alias, weak) = lhs.strip_suffix('?').map_or((lhs, false), |n| (n, true));
+        if weak {
+            let key = dir.to_string();
+            if !self.weak_dep_features.contains_key(&key) {
+                self.weak_dep_features.insert(key.clone(), Vec::new());
+            }
+            let pair = (dep_alias.to_string(), sub.to_string());
+            let list = self.weak_dep_features.get_mut(&key).unwrap();
+            if !list.contains(&pair) {
+                list.push(pair);
+            }
+            if let Some((_, dep_dir)) = self.lookup_resolved_dep(dir, dep_alias) {
+                self.enable_feature(dep_dir.as_str(), sub)?;
+            }
+            return Ok(());
+        }
+        let m = match self.manifest_of(dir)? {
+            Some(m) => m,
+            None => return Ok(()),
+        };
+        if let Some(dd) = m.deps.iter().find(|d| d.alias == dep_alias) {
+            if dd.optional {
+                self.activate_opt_dep(dir, dep_alias)?;
+            }
+        }
+        if let Some((_, dep_dir)) = self.lookup_resolved_dep(dir, dep_alias) {
+            self.enable_feature(dep_dir.as_str(), sub)?;
+        }
+        Ok(())
+    }
+
+    fn activate_opt_dep(&mut self, dir: &str, dep_alias: &str) -> Result<(), String> {
+        let key = dir.to_string();
+        if let Some(list) = self.active_opt_deps.get(&key) {
+            if list.iter().any(|a| a.as_str() == dep_alias) {
+                return Ok(());
+            }
+        }
+        if !self.active_opt_deps.contains_key(&key) {
+            self.active_opt_deps.insert(key.clone(), Vec::new());
+        }
+        self.active_opt_deps
+            .get_mut(&key)
+            .unwrap()
+            .push(dep_alias.to_string());
+        let m = match self.manifest_of(dir)? {
+            Some(m) => m,
+            None => return Ok(()),
+        };
+        let dd = match m.deps.iter().find(|d| d.alias == dep_alias) {
+            Some(d) => *d,
+            None => {
+                return Err(format!(
+                    "{}: unknown optional dependency {}",
+                    dir,
+                    util::quote(dep_alias)
+                ));
+            }
+        };
+        let d = if dd.workspace {
+            inherited(dir, dd)?
+        } else {
+            dd
+        };
+        self.stack.push(key.clone());
+        let (cname, dep_dir) = self.ensure_dep_loaded(dir, d)?;
+        self.record_resolved_dep(dir, d.alias.as_str(), cname, dep_dir.clone());
+        self.activate_package(dep_dir.as_str(), d.default_features)?;
+        for f in d.features.iter() {
+            self.enable_feature(dep_dir.as_str(), f.as_str())?;
+        }
+        self.stack.pop();
+        // Apply any previously recorded weak dependency features (`dep?/feat`).
+        let pending_weak = self
+            .weak_dep_features
+            .get(&key)
+            .map_or_else(|| Vec::new(), |v| v.clone());
+        for (alias, sub) in pending_weak.iter() {
+            if alias.as_str() == dep_alias {
+                self.enable_feature(dep_dir.as_str(), sub.as_str())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The crate in dir's [dev-dependencies] or [build-dependencies] (which),
+    /// loaded, as "alias=crate".
     fn deps_list(&mut self, dir: &str, which: u8) -> Result<Vec<String>, String> {
-        let m = match crate::manifest::load(dir)? {
+        let m = match self.manifest_of(dir)? {
             Some(m) => m,
             None => return Ok(Vec::new()),
         };
@@ -503,26 +898,19 @@ impl Graph {
             } else {
                 *dd
             };
-            let c = self.package(dir, d)?;
+            let (c, dep_dir) = self.ensure_dep_loaded(dir, d)?;
+            self.activate_package(dep_dir.as_str(), d.default_features)?;
+            for f in d.features.iter() {
+                self.enable_feature(dep_dir.as_str(), f.as_str())?;
+            }
             out.push(format!("{}={}", d.alias.replace("-", "_"), c));
         }
         Ok(out)
     }
 
-    /// The member in dir's dependencies as its crates have them (its
-    /// library's, else a program's).
-    fn deps_list_loaded(&self, dir: &str) -> Vec<String> {
-        for s in self.specs.iter() {
-            if s.dir == dir {
-                return s.deps.clone();
-            }
-        }
-        Vec::new()
-    }
-
-    /// The crate of dependency d of the crate in dir (loaded once per
-    /// directory or checkout).
-    fn package(&mut self, dir: &str, d: Ref<Dep>) -> Result<String, String> {
+    /// Loads dependency `d` of package `dir` if not already loaded, returning
+    /// `(crate_name, canonical_dep_dir)`.
+    fn ensure_dep_loaded(&mut self, dir: &str, d: Ref<Dep>) -> Result<(String, String), String> {
         let pkg_name = if d.package.len() > 0 {
             d.package.clone()
         } else {
@@ -549,7 +937,7 @@ impl Graph {
             if self.stack.contains(&pdir) {
                 return Err(format!("{}: a dependency cycle reaches this crate again", pdir));
             }
-            return Ok(c.clone());
+            return Ok((c.clone(), pdir));
         }
         let mem = project::crate_at(pdir.as_str())?;
         if !mem.has_lib() {
@@ -557,6 +945,7 @@ impl Graph {
                 format!("{}: dependency {} is not a library (no src/lib.fr)", pdir, d.alias),
             );
         }
+        self.manifests.insert(pdir.clone(), Some(mem.manifest));
         let mut spec = spec_of(mem);
         // A member of the project keeps its name; a name another crate has
         // (another version of it) becomes name@version.
@@ -584,14 +973,11 @@ impl Graph {
         spec.name = name.clone();
         spec.display = name.clone();
         self.by_dir.insert(pdir.clone(), name.clone());
-        self.stack.push(pdir.clone());
-        spec.deps = self.deps_of(pdir.as_str())?;
-        self.stack.pop();
         self.specs.push(spec);
-        if mem.build {
+        if mem.build && !self.scripts.iter().any(|s| s.dir == mem.dir) {
             self.scripts.push(mem);
         }
-        Ok(name)
+        Ok((name, pdir))
     }
 
     /// Resolves a versioned registry dependency (from fero.lock or the registry
@@ -891,6 +1277,17 @@ fn inherited(dir: &str, d: Ref<Dep>) -> Result<Ref<Dep>, String> {
         } else {
             wd.path.clone()
         };
+        let mut features = wd.features.clone();
+        for f in d.features.iter() {
+            if !features.contains(f) {
+                features.push(f.clone());
+            }
+        }
+        let default_features = if d.default_features_set {
+            d.default_features
+        } else {
+            wd.default_features
+        };
         return Ok(alloc(Dep {
             alias: d.alias.clone(),
             package: wd.package.clone(),
@@ -900,6 +1297,10 @@ fn inherited(dir: &str, d: Ref<Dep>) -> Result<Ref<Dep>, String> {
             tag: wd.tag.clone(),
             rev: wd.rev.clone(),
             workspace: false,
+            features,
+            default_features,
+            default_features_set: d.default_features_set || wd.default_features_set,
+            optional: d.optional,
         }));
     }
     Err(format!("{}: dependency {}: not in [workspace.dependencies] of {}", dir, d.alias, rm.file))

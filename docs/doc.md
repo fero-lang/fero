@@ -5,10 +5,13 @@ HTML documentation generator for a crate, its dependencies, and `std` (modeled o
 ## Command
 
 ```sh
-fero doc [path] [-p name] [--no-deps] [--open] [-o dir] [--show-coverage] [--show-missing]
+fero doc [path] [-p name] [--workspace] [--exclude name] [-F/--features list] [--all-features] [--no-default-features] [--no-deps] [--target target] [--open] [-o dir] [--show-coverage] [--show-missing]
 ```
 
 - Documents the crate (or workspace members, or `-p name`), all dependencies, and `std` into `target/doc/` (or `-o dir`). `--no-deps` documents only the target crate (omitting links to dependencies).
+- Feature selection follows `-F/--features`, `--all-features`, and `--no-default-features`. When no feature flags are given on the command line, `fero doc` honors `[doc]` settings (`all-features`, `features`, `no-default-features`) in `fero.toml` if present, otherwise using the package's `default` feature.
+- Items, modules, fields, variants, re-exports, `impl` blocks, methods, and implementors gated by `#[cfg(feature = "...")]` automatically display feature badges (propagated from enclosing modules and deduplicated in child listings), alongside multi-target platform badges.
+- Multi-target documentation merging prunes redundant target resolves by grouping platforms not distinguished by `#[cfg(...)]` predicates, and resolves crates in signature-only (`doc_only`) mode without resolving function bodies.
 - `--open` opens `target/doc/<crate>/index.html` in the default browser (`open`, `xdg-open`, `start`).
 - `--show-coverage` reports documentation and example coverage per file; `--show-missing` lists undocumented public items.
 - Emits warnings for broken intra-doc links in the documented crate (not in its dependencies; running `fero doc` in `lib/std` checks `std`'s links).
@@ -59,7 +62,7 @@ Supports the CommonMark subset used in documentation, matching `rustdoc` (includ
 - Each doctest becomes a `#[test]` in a generated program that depends on the library crate (`use mycrate::Thing;`). If the snippet defines `fn main`, its items are placed in a dedicated module and the test calls that `main`; otherwise the snippet forms the test body directly.
 - Tests are named by file, line, and item, e.g., `src_lib_fr::line_12_thing_new` (analogous to rustdoc's `src/lib.rs - Thing::new (line 12)`). `fero test . <name>` filters them alongside other tests; `fero test --doc` runs only doctests.
 - The generated program is written to `target/doctest/<crate>/src/main.fr`, preserving original line indentation and emitting `//line src/lib.fr:12:9` directives so compiler errors and panics point directly to the documented source file.
-- Doctests apply only to library crates (binary items cannot be imported by a separate test crate).
+- Doctests apply only to library crates (binary items cannot be imported by a separate test crate). Modules, items, fields, and variants disabled by `#[cfg(...)]` (including `#[cfg(feature = "...")]`) are excluded from doctest collection under the active target and feature set.
 
 ## Compiler Layout
 
