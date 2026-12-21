@@ -44,12 +44,15 @@ pub fn key(
 ) -> Option<String> {
     let cid = cache::compiler_id()?;
     let dflags_key = crate::dflags::key();
-    // Path-addressed filename slot: independent of compiler version, source
-    // contents, and upstream dependency hashes so upgrading `fero` or editing
-    // code replaces `<slot>.lib` / `<slot>.feroh` in place.
+    // Path-addressed filename slot (scoped to the running compiler binary):
+    // independent of source contents and upstream dependency hashes so editing
+    // code replaces `<slot>.lib` / `<slot>.feroh` in place, while concurrent
+    // invocations of different compiler binaries (e.g. bootstrap vs target in
+    // tests, or a dev build alongside `fero lsp`) never clobber each other's
+    // entries. Stale slots from old compilers are reaped by `cache::trim`.
     let slot_text = format!(
-        "{}\ncrate {}\nroot {}\nentry {}\ntarget {}\n{}",
-        MAGIC, name, root, root_file, target, dflags_key
+        "{}\ncompiler {}\ncrate {}\nroot {}\nentry {}\ntarget {}\n{}",
+        MAGIC, cid, name, root, root_file, target, dflags_key
     );
     let slot = cache::hex(&sha256::sum(slot_text.as_bytes()));
     let mut paths: Vec<String> = Vec::new();
@@ -471,28 +474,104 @@ pub fn exists(key: &str) -> bool {
 static PREFETCH_HANDLE: Mutex<Option<thread::JoinHandle<HashMap<String, Mut<Object>>>>> =
     Mutex::new(None);
 static PREFETCH_CACHE: Mutex<Option<HashMap<String, Mut<Object>>>> = Mutex::new(None);
+// Raw `.lib` bytes pinned during `preload` (before marking a crate preloaded)
+// so a concurrent overwrite of `<slot>.lib` between `preload` and `code_split`
+// cannot cause a cache miss on an already-preloaded crate.
+static PINNED_RAW: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
 
-/// Clears any prefetched library objects (called before a new front-end run).
+/// Clears any prefetched or pinned library objects (called before a new
+/// front-end run).
 pub fn prefetch_clear() {
     let h = PREFETCH_HANDLE.lock().unwrap().take();
     if let Some(jh) = h {
         let _ = jh.join();
     }
     *PREFETCH_CACHE.lock().unwrap() = None;
+    *PINNED_RAW.lock().unwrap() = None;
+}
+
+/// Reads and verifies `<slot>.lib` for `key`, pinning its bytes in memory so
+/// `prefetch_start` / `load` use this exact snapshot even if another process
+/// later overwrites `<slot>.lib`.
+pub fn pin(key: &str) -> bool {
+    let p = match path(key) {
+        Some(p) => p,
+        None => return false,
+    };
+    let stamp = match stamp_of(key) {
+        Some(s) => s,
+        None => return false,
+    };
+    let data = match std::fs::read(p.as_str()) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let head_len = std::cmp::min(data.len(), 128);
+    let mut r = Reader {
+        b: data[0..head_len].to_vec(),
+        at: 0,
+        bad: false,
+    };
+    if r.str() != MAGIC || r.str() != stamp || r.bad {
+        return false;
+    }
+    if !cache::macro_deps_valid(key) {
+        return false;
+    }
+    cache::mark_used(p.as_str());
+    let mut g = PINNED_RAW.lock().unwrap();
+    if g.is_none() {
+        *g = Some(HashMap::new());
+    }
+    if let Some(m) = g.as_mut() {
+        m.insert(key.to_string(), data);
+    }
+    true
+}
+
+/// Releases a previously pinned raw `.lib` snapshot (e.g. if loading its
+/// companion `.feroh` failed).
+pub fn unpin(key: &str) {
+    let mut g = PINNED_RAW.lock().unwrap();
+    if let Some(m) = g.as_mut() {
+        m.remove(&key.to_string());
+    }
+}
+
+fn take_pinned(key: &str) -> Option<Vec<u8>> {
+    let mut g = PINNED_RAW.lock().unwrap();
+    match g.as_mut() {
+        Some(m) => m.remove(&key.to_string()),
+        None => None,
+    }
 }
 
 /// Decodes cached `.lib` objects for `keys` on a background thread so they
 /// overlap with single-threaded front-end phases (`resolve` + `types`).
+/// Consumes any raw bytes pinned during `preload` without re-reading disk.
 pub fn prefetch_start(keys: Vec<String>) {
-    prefetch_clear();
+    let h = PREFETCH_HANDLE.lock().unwrap().take();
+    if let Some(jh) = h {
+        let _ = jh.join();
+    }
+    *PREFETCH_CACHE.lock().unwrap() = None;
     if keys.len() == 0 || crate::arena::current_scope() != 0 {
         return;
     }
+    let mut work: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(keys.len());
+    for k in keys.into_iter() {
+        let raw = take_pinned(k.as_str());
+        work.push((k, raw));
+    }
     let jh = thread::spawn(move || -> HashMap<String, Mut<Object>> {
         let mut out: HashMap<String, Mut<Object>> = HashMap::new();
-        for k in keys.iter() {
-            if let Some(o) = load_direct(k.as_str(), true) {
-                out.insert(k.clone(), o);
+        for (k, raw) in work.into_iter() {
+            let decoded = match raw {
+                Some(data) => decode_pinned(k.as_str(), data, true),
+                None => load_direct(k.as_str(), true),
+            };
+            if let Some(o) = decoded {
+                out.insert(k, o);
             }
         }
         out
@@ -525,7 +604,15 @@ pub fn load(key: &str, dwarf: bool) -> Option<Mut<Object>> {
         }
         return Some(o);
     }
+    if let Some(data) = take_pinned(key) {
+        return decode_pinned(key, data, dwarf);
+    }
     load_direct(key, dwarf)
+}
+
+fn decode_pinned(key: &str, data: Vec<u8>, dwarf: bool) -> Option<Mut<Object>> {
+    let stamp = stamp_of(key)?;
+    decode_lazy(data, stamp.as_str(), dwarf)
 }
 
 fn load_direct(key: &str, dwarf: bool) -> Option<Mut<Object>> {
