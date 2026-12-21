@@ -359,16 +359,14 @@ pub struct CallDesc {
     /// K_VIRTUAL: the trait method's vtable slot and dyn use key.
     pub method: i64,
     pub dyn_key: String,
-    /// K_C: each argument's C type; the extern fn (its symbol declared
-    /// when the call is made); whether it runs on the G's C stack (calls
-    /// that may block or call back); the result: a float (f64: a double),
-    /// else its size; a narrow integer result zero-extended from ext bytes
+    /// K_C: each argument's C ABI descriptor; the extern fn (its symbol
+    /// declared when the call is made); the staging area size at SP; the C
+    /// return descriptor; a narrow integer result zero-extended from ext bytes
     /// (C leaves the rest of the register undefined).
     pub cargs: Vec<CArg>,
     pub c_def: Option<Mut<Def>>,
-    pub float_ret: bool,
-    pub f64_ret: bool,
-    pub ret_size: i64,
+    pub cret: CRet,
+    pub stage_size: i64,
     pub ext: i64,
 }
 
@@ -385,9 +383,8 @@ fn new_desc(kind: u8) -> CallDesc {
         dyn_key: String::new(),
         cargs: Vec::new(),
         c_def: None,
-        float_ret: false,
-        f64_ret: false,
-        ret_size: 0,
+        cret: c_ret_none(),
+        stage_size: 0,
         ext: 0,
     }
 }
@@ -537,28 +534,562 @@ pub fn code_sym(wasm: bool, g: Mut<codegen::Group>) -> String {
 // --- C calls
 // -------------------------------------------------------------------
 
-/// A C argument of type t (variadic: after the named ones, a float
-/// promoted to a double).
-pub fn c_arg(fg: &mut FnGen, t: Ref<Type>, variadic: bool) -> CArg {
-    if t.kind == types::K_FLOAT {
-        let d = t.f64 || variadic;
-        return CArg {
-            float: true,
-            f64: d,
-            variadic,
-            size: if d { 8 } else { 4 },
+/// Unwraps `#[repr(transparent)]` wrappers to their single non-ZST field.
+fn unwrap_transparent(fg: &mut FnGen, t0: Ref<Type>) -> Ref<Type> {
+    let mut t = fg.reveal(t0);
+    for _ in 0..16 {
+        if t.kind != types::K_ADT {
+            break;
+        }
+        let ai = fg.g.p.info.adt_of(t.d());
+        if !ai.repr.transparent {
+            break;
+        }
+        let fts = if ai.is_enum {
+            if ai.variants.len() != 1 {
+                break;
+            }
+            fg.g.field_types(t, 0)
+        } else {
+            fg.g.field_types(t, -1)
         };
+        let mut inner: Option<Ref<Type>> = None;
+        let mut multi = false;
+        for ft in fts.iter() {
+            if fg.size(*ft) > 0 {
+                if inner.is_some() {
+                    multi = true;
+                    break;
+                }
+                inner = Some(*ft);
+            }
+        }
+        if multi {
+            break;
+        }
+        match inner {
+            Some(x) => t = fg.reveal(x),
+            None => break,
+        }
     }
-    let sz = fg.size(t);
-    CArg {
-        float: false,
-        f64: false,
-        variadic,
-        size: if sz > 0 { sz } else { 8 },
+    t
+}
+
+/// Whether `t` is a C scalar (primitive integer <= 8 bytes, float, bool, char,
+/// thin pointer/ref, function pointer, or scalar enum).
+fn is_c_scalar(fg: &mut FnGen, t: Ref<Type>) -> bool {
+    match t.kind {
+        types::K_INT => layout::int_size(t.int) <= 8,
+        types::K_FLOAT | types::K_BOOL | types::K_CHAR | types::K_FN => true,
+        types::K_PTR | types::K_REF => !layout::is_fat(fg.reveal(t.el())),
+        _ => scalar_enum(fg, t) > 0,
     }
 }
 
-/// A C call (each argument a word in the outgoing area, at 8 bytes each)
+/// Recursively checks whether `t` is an ARM64 HFA (1..=4 homogeneous f32/f64).
+fn hfa_collect(fg: &mut FnGen, t0: Ref<Type>, base_f64: &mut Option<bool>, count: &mut u8) -> bool {
+    let t = fg.reveal(t0);
+    if fg.size(t) == 0 {
+        return true;
+    }
+    match t.kind {
+        types::K_FLOAT => {
+            match *base_f64 {
+                None => *base_f64 = Some(t.f64),
+                Some(b) => {
+                    if b != t.f64 {
+                        return false;
+                    }
+                }
+            }
+            if *count >= 4 {
+                return false;
+            }
+            *count += 1;
+            true
+        }
+        types::K_ARRAY if t.ret.is_none() => {
+            if t.len <= 0 || t.len > 4 {
+                return false;
+            }
+            let el = t.el();
+            for _ in 0..t.len {
+                if !hfa_collect(fg, el, base_f64, count) {
+                    return false;
+                }
+            }
+            true
+        }
+        types::K_ADT => {
+            let ai = fg.g.p.info.adt_of(t.d());
+            if ai.is_enum {
+                if ai.repr.transparent && ai.variants.len() == 1 {
+                    let fts = fg.g.field_types(t, 0);
+                    for ft in fts.iter() {
+                        if !hfa_collect(fg, *ft, base_f64, count) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            }
+            let fts = fg.g.field_types(t, -1);
+            if ai.is_union {
+                let mut max_n = 0u8;
+                for ft in fts.iter() {
+                    let mut sub_n = 0u8;
+                    if !hfa_collect(fg, *ft, base_f64, &mut sub_n) {
+                        return false;
+                    }
+                    if sub_n > max_n {
+                        max_n = sub_n;
+                    }
+                }
+                if *count + max_n > 4 {
+                    return false;
+                }
+                *count += max_n;
+                return true;
+            }
+            for ft in fts.iter() {
+                if !hfa_collect(fg, *ft, base_f64, count) {
+                    return false;
+                }
+            }
+            true
+        }
+        types::K_TUPLE => {
+            for ft in t.elems.iter() {
+                if !hfa_collect(fg, *ft, base_f64, count) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Returns `Some((is_f64, count))` if `t` is a valid ARM64 HFA.
+fn hfa_info(fg: &mut FnGen, t: Ref<Type>) -> Option<(bool, u8)> {
+    let l = fg.g.lay_of(t);
+    let mut base_f64: Option<bool> = None;
+    let mut count = 0u8;
+    if !hfa_collect(fg, t, &mut base_f64, &mut count) || count == 0 || count > 4 {
+        return None;
+    }
+    let is_f64 = base_f64.unwrap();
+    let elem_sz = if is_f64 { 8i64 } else { 4i64 };
+    if l.size == (count as i64) * elem_sz && l.align >= elem_sz {
+        Some((is_f64, count))
+    } else {
+        None
+    }
+}
+
+const SYSV_NO: u8 = 0;
+const SYSV_SSE: u8 = 1;
+const SYSV_INT: u8 = 2;
+const SYSV_MEM: u8 = 3;
+
+fn sysv_merge(a: u8, b: u8) -> u8 {
+    if a == b {
+        return a;
+    }
+    if a == SYSV_NO {
+        return b;
+    }
+    if b == SYSV_NO {
+        return a;
+    }
+    if a == SYSV_MEM || b == SYSV_MEM {
+        return SYSV_MEM;
+    }
+    if a == SYSV_INT || b == SYSV_INT {
+        return SYSV_INT;
+    }
+    SYSV_SSE
+}
+
+fn sysv_mark(eb: &mut [u8; 2], off: i64, size: i64, cls: u8) {
+    if size <= 0 {
+        return;
+    }
+    let lo = (off / 8) as usize;
+    let hi = ((off + size - 1) / 8) as usize;
+    if lo < 2 {
+        eb[lo] = sysv_merge(eb[lo], cls);
+    }
+    if hi < 2 && hi != lo {
+        eb[hi] = sysv_merge(eb[hi], cls);
+    }
+}
+
+fn sysv_walk(fg: &mut FnGen, t0: Ref<Type>, base: i64, eb: &mut [u8; 2]) -> bool {
+    let t = fg.reveal(t0);
+    let l = fg.g.lay_of(t);
+    if l.size == 0 {
+        return true;
+    }
+    match t.kind {
+        types::K_FLOAT => {
+            if l.align > 1 && base % l.align != 0 {
+                return false;
+            }
+            sysv_mark(eb, base, l.size, SYSV_SSE);
+            true
+        }
+        types::K_INT
+        | types::K_BOOL
+        | types::K_CHAR
+        | types::K_PTR
+        | types::K_REF
+        | types::K_FN => {
+            if l.align > 1 && base % l.align != 0 {
+                return false;
+            }
+            sysv_mark(eb, base, l.size, SYSV_INT);
+            true
+        }
+        types::K_ARRAY if t.ret.is_none() => {
+            let el = t.el();
+            let el_lay = fg.g.lay_of(el);
+            let stride = if el_lay.align > 1 {
+                (el_lay.size + el_lay.align - 1) / el_lay.align * el_lay.align
+            } else {
+                el_lay.size
+            };
+            for i in 0..t.len {
+                if !sysv_walk(fg, el, base + i * stride, eb) {
+                    return false;
+                }
+            }
+            true
+        }
+        types::K_TUPLE => {
+            for i in 0..t.elems.len() {
+                if !sysv_walk(fg, t.elems[i], base + l.fields[i], eb) {
+                    return false;
+                }
+            }
+            true
+        }
+        types::K_ADT => {
+            if scalar_enum(fg, t) > 0 {
+                if l.align > 1 && base % l.align != 0 {
+                    return false;
+                }
+                sysv_mark(eb, base, l.size, SYSV_INT);
+                return true;
+            }
+            let ai = fg.g.p.info.adt_of(t.d());
+            if ai.is_enum {
+                if ai.repr.transparent && ai.variants.len() == 1 {
+                    let fts = fg.g.field_types(t, 0);
+                    for i in 0..fts.len() {
+                        if !sysv_walk(fg, fts[i], base + l.variants[0][i], eb) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                sysv_mark(eb, base, l.size, SYSV_INT);
+                return true;
+            }
+            let fts = fg.g.field_types(t, -1);
+            if ai.is_union {
+                for ft in fts.iter() {
+                    if !sysv_walk(fg, *ft, base, eb) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            for i in 0..fts.len() {
+                if !sysv_walk(fg, fts[i], base + l.fields[i], eb) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => {
+            sysv_mark(eb, base, l.size, SYSV_INT);
+            true
+        }
+    }
+}
+
+/// System V AMD64 classification for aggregates of size <= 16.
+/// Returns `None` if passed/returned in MEMORY (unaligned fields).
+fn sysv_classify(fg: &mut FnGen, t: Ref<Type>) -> Option<(bool, bool)> {
+    let mut eb: [u8; 2] = [SYSV_NO, SYSV_NO];
+    if !sysv_walk(fg, t, 0, &mut eb) || eb[0] == SYSV_MEM || eb[1] == SYSV_MEM {
+        return None;
+    }
+    Some((eb[0] == SYSV_SSE, eb[1] == SYSV_SSE))
+}
+
+/// Classifies a C argument of type `t` for the active target ABI.
+pub fn c_arg(fg: &mut FnGen, t0: Ref<Type>, variadic: bool) -> CArg {
+    let t = unwrap_transparent(fg, t0);
+    let l = fg.g.lay_of(t);
+    let sz = l.size;
+    let al = if l.align > 0 { l.align } else { 1 };
+    if sz == 0 {
+        return CArg {
+            kind: CA_SCALAR,
+            float: false,
+            f64: false,
+            variadic,
+            size: 0,
+            align: 1,
+            off: 0,
+            hfa_len: 0,
+            eb0_sse: false,
+            eb1_sse: false,
+        };
+    }
+    if is_c_scalar(fg, t) {
+        if t.kind == types::K_FLOAT {
+            let d = t.f64 || (variadic && t0.kind == types::K_FLOAT);
+            let fsz = if d { 8 } else { 4 };
+            return CArg {
+                kind: CA_SCALAR,
+                float: true,
+                f64: d,
+                variadic,
+                size: fsz,
+                align: fsz,
+                off: 0,
+                hfa_len: 0,
+                eb0_sse: false,
+                eb1_sse: false,
+            };
+        }
+        return CArg {
+            kind: CA_SCALAR,
+            float: false,
+            f64: false,
+            variadic,
+            size: sz,
+            align: al,
+            off: 0,
+            hfa_len: 0,
+            eb0_sse: false,
+            eb1_sse: false,
+        };
+    }
+    if fg.g.ti.wasm {
+        return CArg {
+            kind: CA_SCALAR,
+            float: false,
+            f64: false,
+            variadic,
+            size: sz,
+            align: al,
+            off: 0,
+            hfa_len: 0,
+            eb0_sse: false,
+            eb1_sse: false,
+        };
+    }
+    if fg.g.ti.arch == "arm64" {
+        if let Some((is_f64, count)) = hfa_info(fg, t) {
+            return CArg {
+                kind: CA_HFA,
+                float: true,
+                f64: is_f64,
+                variadic,
+                size: sz,
+                align: al,
+                off: 0,
+                hfa_len: count,
+                eb0_sse: false,
+                eb1_sse: false,
+            };
+        }
+        if sz <= 16 {
+            return CArg {
+                kind: CA_STRUCT,
+                float: false,
+                f64: false,
+                variadic,
+                size: sz,
+                align: al,
+                off: 0,
+                hfa_len: 0,
+                eb0_sse: false,
+                eb1_sse: false,
+            };
+        }
+        return CArg {
+            kind: CA_INDIRECT,
+            float: false,
+            f64: false,
+            variadic,
+            size: sz,
+            align: al,
+            off: 0,
+            hfa_len: 0,
+            eb0_sse: false,
+            eb1_sse: false,
+        };
+    }
+    if fg.g.ti.c_shared_regs {
+        // Windows x64: composites of size 1, 2, 4 or 8 pass by value in an
+        // integer register; all other sizes pass by hidden pointer.
+        if sz == 1 || sz == 2 || sz == 4 || sz == 8 {
+            return CArg {
+                kind: CA_SCALAR,
+                float: false,
+                f64: false,
+                variadic,
+                size: sz,
+                align: al,
+                off: 0,
+                hfa_len: 0,
+                eb0_sse: false,
+                eb1_sse: false,
+            };
+        }
+        return CArg {
+            kind: CA_INDIRECT,
+            float: false,
+            f64: false,
+            variadic,
+            size: sz,
+            align: al,
+            off: 0,
+            hfa_len: 0,
+            eb0_sse: false,
+            eb1_sse: false,
+        };
+    }
+    // System V AMD64.
+    if sz <= 16 {
+        if let Some((eb0, eb1)) = sysv_classify(fg, t) {
+            return CArg {
+                kind: CA_STRUCT,
+                float: false,
+                f64: false,
+                variadic,
+                size: sz,
+                align: al,
+                off: 0,
+                hfa_len: 0,
+                eb0_sse: eb0,
+                eb1_sse: eb1,
+            };
+        }
+    }
+    CArg {
+        kind: CA_STACK,
+        float: false,
+        f64: false,
+        variadic,
+        size: sz,
+        align: al,
+        off: 0,
+        hfa_len: 0,
+        eb0_sse: false,
+        eb1_sse: false,
+    }
+}
+
+/// Classifies a C return type `dt` for the active target ABI.
+pub fn c_ret(fg: &mut FnGen, dt0: Ref<Type>) -> CRet {
+    if dt0.kind == types::K_NEVER {
+        return c_ret_none();
+    }
+    let dt = unwrap_transparent(fg, dt0);
+    let sz = fg.size(dt);
+    if sz == 0 {
+        return c_ret_none();
+    }
+    if is_c_scalar(fg, dt) {
+        if dt.kind == types::K_FLOAT {
+            return c_ret_float(dt.f64);
+        }
+        return c_ret_int(sz);
+    }
+    if fg.g.ti.wasm {
+        return c_ret_int(sz);
+    }
+    if fg.g.ti.arch == "arm64" {
+        if let Some((is_f64, count)) = hfa_info(fg, dt) {
+            return CRet {
+                kind: CR_HFA,
+                f64: is_f64,
+                size: sz,
+                hfa_len: count,
+                eb0_sse: false,
+                eb1_sse: false,
+            };
+        }
+        if sz <= 16 {
+            return CRet {
+                kind: CR_STRUCT,
+                f64: false,
+                size: sz,
+                hfa_len: 0,
+                eb0_sse: false,
+                eb1_sse: false,
+            };
+        }
+        return CRet {
+            kind: CR_INDIRECT,
+            f64: false,
+            size: sz,
+            hfa_len: 0,
+            eb0_sse: false,
+            eb1_sse: false,
+        };
+    }
+    if fg.g.ti.c_shared_regs {
+        if sz == 1 || sz == 2 || sz == 4 || sz == 8 {
+            return CRet {
+                kind: CR_STRUCT,
+                f64: false,
+                size: sz,
+                hfa_len: 0,
+                eb0_sse: false,
+                eb1_sse: false,
+            };
+        }
+        return CRet {
+            kind: CR_INDIRECT,
+            f64: false,
+            size: sz,
+            hfa_len: 0,
+            eb0_sse: false,
+            eb1_sse: false,
+        };
+    }
+    // System V AMD64.
+    if sz <= 16 {
+        if let Some((eb0, eb1)) = sysv_classify(fg, dt) {
+            return CRet {
+                kind: CR_STRUCT,
+                f64: false,
+                size: sz,
+                hfa_len: 0,
+                eb0_sse: eb0,
+                eb1_sse: eb1,
+            };
+        }
+    }
+    CRet {
+        kind: CR_INDIRECT,
+        f64: false,
+        size: sz,
+        hfa_len: 0,
+        eb0_sse: false,
+        eb1_sse: false,
+    }
+}
+
+/// A C call (each argument staged in the outgoing area at SP + carg.off)
 /// through a C function pointer (fn_op), or to an extern fn (site), its
 /// result a dt.
 pub fn c_call(
@@ -586,24 +1117,43 @@ pub fn c_call(
         d.callee = class(fg, ft);
         d.slots.push(slot(S_CODE, 0, 8));
     }
+    let mut stage_off = 0i64;
     for i in 0..args.len() {
         let t = fg.operand_type(&args[i]);
         let var = nfixed >= 0 && i as i64 >= nfixed;
-        d.cargs.push(c_arg(fg, t, var));
         let c = class(fg, t);
+        let mut ca = c_arg(fg, t, var);
+        if ca.size == 0 {
+            continue;
+        }
+        let a = if ca.align > 16 {
+            16
+        } else if ca.align > 8 {
+            ca.align
+        } else {
+            8
+        };
+        stage_off = (stage_off + a - 1) / a * a;
+        ca.off = stage_off;
+        if c.kind == C_MEM {
+            let k = if args[i].is_place() { S_COPY } else { S_ZERO };
+            d.slots.push(slot(k, stage_off, fg.size(t)));
+        } else {
+            d.slots.push(slot(S_CWORD, stage_off, 8));
+        }
+        d.cargs.push(ca.clone());
         d.args.push(c);
-        d.slots.push(slot(S_CWORD, (8 * i) as i64, 8));
+        let step = if ca.size < 8 { 8 } else { round8(ca.size) };
+        stage_off += step;
     }
-    d.float_ret = dt.kind == types::K_FLOAT;
-    d.f64_ret = d.float_ret && dt.f64;
-    let rsize = fg.size(dt);
-    d.ret_size = if d.float_ret { 0 } else { rsize };
-    if !d.float_ret
-        && rsize > 0
-        && rsize < 8
+    d.stage_size = stage_off;
+    d.cret = c_ret(fg, dt);
+    if d.cret.kind == CR_INT
+        && d.cret.size > 0
+        && d.cret.size < 8
         && (dt.kind == types::K_INT || dt.kind == types::K_BOOL || dt.kind == types::K_CHAR)
     {
-        d.ext = rsize;
+        d.ext = d.cret.size;
     }
     alloc_mut(d)
 }
@@ -613,13 +1163,16 @@ pub fn c_call(
 pub fn c_routine(fg: &mut FnGen, sym: String, args: &Vec<Operand>, ret: i64) -> Mut<CallDesc> {
     let mut d = new_desc(K_C);
     d.sym = sym;
-    d.ret_size = ret;
+    d.cret = c_ret_int(ret);
     for i in 0..args.len() {
         let t = fg.operand_type(&args[i]);
-        d.cargs.push(int_arg());
+        let mut ca = int_arg();
+        ca.off = (8 * i) as i64;
+        d.cargs.push(ca);
         let c = class(fg, t);
         d.args.push(c);
         d.slots.push(slot(S_CWORD, (8 * i) as i64, 8));
     }
+    d.stage_size = (8 * args.len()) as i64;
     alloc_mut(d)
 }

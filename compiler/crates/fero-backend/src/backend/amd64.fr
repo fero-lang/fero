@@ -1483,93 +1483,235 @@ impl Machine for Amd64 {
         }
     }
 
-    // The arguments are at sp+8*i. Stack arguments (beyond the registers;
-    // all from the fifth on Windows) go below them, with Windows' 32-byte
-    // shadow area; al counts the vector registers (System V varargs).
-    fn call_c(
-        &mut self,
-        sym: &str,
-        fn_reg: lm::Reg,
-        args: &Vec<CArg>,
-        float_ret: bool,
-        f64: bool,
-        ret: i64,
-    ) {
-        let _ = ret;
+    // The arguments are staged at RSP + arg.off. Stack arguments (beyond the
+    // registers; all from the fifth on Windows) go below them, with Windows'
+    // 32-byte shadow area; al counts the vector registers (System V varargs).
+    fn call_c(&mut self, sym: &str, fn_reg: lm::Reg, args: &Vec<CArg>, cret: &lm::CRet) {
         let mut a = self.a;
         let win = self.win64;
         if sym.len() == 0 && r(fn_reg) != R11 {
             a.mov_rr(R11, r(fn_reg));
         }
-        // Where each argument goes: a register (>= 0) or a stack slot.
-        let mut nstack = 0;
-        let mut ints = 0;
-        let mut floats = 0;
-        let mut place: Vec<i64> = Vec::new();
-        let mut i = 0;
-        while i < args.len() {
+        // Placement per arg:
+        //   r0 >= 0: register index for word 0 (Win64 slot, or SysV int/xmm index)
+        //   r1 >= 0: register index for word 1 (SysV 2-eightbyte CA_STRUCT only)
+        //   r0 < 0:  passed on stack (see `stack`)
+        let mut r0_of: Vec<i64> = Vec::with_capacity(args.len());
+        let mut r1_of: Vec<i64> = Vec::with_capacity(args.len());
+        let mut stack: Vec<(usize, i64)> = Vec::new();
+        let mut stack_off = 0i64;
+        let mut ints = if !win && cret.kind == lm::CR_INDIRECT {
+            1i64
+        } else {
+            0i64
+        };
+        let mut floats = 0i64;
+        let mut wslot = if win && cret.kind == lm::CR_INDIRECT {
+            1i64
+        } else {
+            0i64
+        };
+        for i in 0..args.len() {
+            let arg = &args[i];
             if win {
-                if i < 4 {
-                    place.push(i as i64);
+                if wslot < 4 {
+                    r0_of.push(wslot);
+                    r1_of.push(-1);
+                    wslot += 1;
                 } else {
-                    place.push(-1 - nstack);
-                    nstack += 1;
+                    stack.push((i, stack_off));
+                    stack_off += 8;
+                    r0_of.push(-1);
+                    r1_of.push(-1);
                 }
-            } else if args[i].float {
-                if floats < 8 {
-                    place.push(floats);
-                    floats += 1;
-                } else {
-                    place.push(-1 - nstack);
-                    nstack += 1;
-                }
-            } else if ints < 6 {
-                place.push(ints);
-                ints += 1;
             } else {
-                place.push(-1 - nstack);
-                nstack += 1;
+                match arg.kind {
+                    lm::CA_STRUCT => {
+                        let w = if arg.size > 8 { 2i64 } else { 1i64 };
+                        let ni = if !arg.eb0_sse { 1 } else { 0 }
+                            + if w == 2 && !arg.eb1_sse { 1 } else { 0 };
+                        let nf = if arg.eb0_sse { 1 } else { 0 }
+                            + if w == 2 && arg.eb1_sse { 1 } else { 0 };
+                        if ints + ni <= 6 && floats + nf <= 8 {
+                            let p0 = if arg.eb0_sse {
+                                let x = floats;
+                                floats += 1;
+                                x
+                            } else {
+                                let x = ints;
+                                ints += 1;
+                                x
+                            };
+                            let p1 = if w == 2 {
+                                if arg.eb1_sse {
+                                    let x = floats;
+                                    floats += 1;
+                                    x
+                                } else {
+                                    let x = ints;
+                                    ints += 1;
+                                    x
+                                }
+                            } else {
+                                -1
+                            };
+                            r0_of.push(p0);
+                            r1_of.push(p1);
+                        } else {
+                            stack_off = (stack_off + 7) / 8 * 8;
+                            stack.push((i, stack_off));
+                            stack_off += 8 * w;
+                            r0_of.push(-1);
+                            r1_of.push(-1);
+                        }
+                    }
+                    lm::CA_STACK => {
+                        let al = if arg.align > 8 { arg.align } else { 8 };
+                        stack_off = (stack_off + al - 1) / al * al;
+                        stack.push((i, stack_off));
+                        stack_off += (arg.size + 7) / 8 * 8;
+                        r0_of.push(-1);
+                        r1_of.push(-1);
+                    }
+                    _ => {
+                        if arg.float && floats < 8 {
+                            r0_of.push(floats);
+                            r1_of.push(-1);
+                            floats += 1;
+                        } else if !arg.float && ints < 6 {
+                            r0_of.push(ints);
+                            r1_of.push(-1);
+                            ints += 1;
+                        } else {
+                            stack.push((i, stack_off));
+                            stack_off += 8;
+                            r0_of.push(-1);
+                            r1_of.push(-1);
+                        }
+                    }
+                }
             }
-            i += 1;
         }
-        let shadow = if win { 32 } else { 0 };
-        let reserve = if nstack > 0 || win {
-            (shadow + 8 * nstack + 15) / 16 * 16
+        let shadow = if win { 32i64 } else { 0i64 };
+        let scratch_off = shadow + stack_off;
+        let need_scratch = if !win && cret.kind == lm::CR_STRUCT {
+            16i64
+        } else {
+            0i64
+        };
+        let end = scratch_off + need_scratch;
+        let reserve = if end > 0 || win {
+            (end + 15) / 16 * 16
         } else {
             0
         };
+
+        // Phase 1: allocate C outgoing area and copy stack-bound arguments.
         self.sub_rsp(reserve);
-        i = 0;
-        while i < args.len() {
-            let src = reserve + (8 * i) as i64;
-            let p = place[i];
-            if p < 0 {
-                a.load(8, RAX, RSP, src);
-                a.store(8, RAX, RSP, shadow + 8 * (-1 - p));
-            } else if args[i].float {
-                a.load(8, RAX, RSP, src);
-                a.movq_to_x(p as R, RAX, args[i].f64);
-                // Windows: a variadic float goes in the integer register too.
-                if win && args[i].variadic {
-                    a.mov_rr(c_arg(win, p as usize), RAX);
+        for &(i, dst_off) in stack.iter() {
+            let arg = &args[i];
+            let src_off = reserve + arg.off;
+            match arg.kind {
+                lm::CA_INDIRECT => {
+                    a.lea(RAX, RSP, src_off);
+                    a.store(8, RAX, RSP, shadow + dst_off);
                 }
-            } else {
-                a.load(8, c_arg(win, p as usize), RSP, src);
+                lm::CA_STRUCT | lm::CA_STACK => {
+                    self.copy_cc(RSP, shadow + dst_off, RSP, src_off, arg.size);
+                }
+                _ => {
+                    a.load(8, RAX, RSP, src_off);
+                    a.store(8, RAX, RSP, shadow + dst_off);
+                }
             }
-            i += 1;
+        }
+
+        // Phase 2: load register arguments from the staging area.
+        if cret.kind == lm::CR_INDIRECT {
+            if win {
+                a.mov_rr(RCX, R13);
+            } else {
+                a.mov_rr(RDI, R13);
+            }
+        }
+        for i in 0..args.len() {
+            let p0 = r0_of[i];
+            if p0 < 0 {
+                continue;
+            }
+            let arg = &args[i];
+            let src_off = reserve + arg.off;
+            match arg.kind {
+                lm::CA_INDIRECT => {
+                    a.lea(c_arg(true, p0 as usize), RSP, src_off);
+                }
+                lm::CA_STRUCT => {
+                    if arg.eb0_sse {
+                        a.sse_mem(0xF2, 0x10, p0 as R, RSP, src_off);
+                    } else {
+                        a.load(8, c_arg(false, p0 as usize), RSP, src_off);
+                    }
+                    let p1 = r1_of[i];
+                    if p1 >= 0 {
+                        if arg.eb1_sse {
+                            a.sse_mem(0xF2, 0x10, p1 as R, RSP, src_off + 8);
+                        } else {
+                            a.load(8, c_arg(false, p1 as usize), RSP, src_off + 8);
+                        }
+                    }
+                }
+                _ => {
+                    if arg.float {
+                        a.load(8, RAX, RSP, src_off);
+                        a.movq_to_x(p0 as R, RAX, arg.f64);
+                        // Windows: a variadic float goes in the integer register too.
+                        if win && arg.variadic {
+                            a.mov_rr(c_arg(win, p0 as usize), RAX);
+                        }
+                    } else {
+                        a.load(8, c_arg(win, p0 as usize), RSP, src_off);
+                    }
+                }
+            }
         }
         if !win {
             a.mov_imm(RAX, floats);
         }
+
+        // Phase 3: call C.
         if sym.len() > 0 {
             a.call(&sym.to_string());
         } else {
             a.call_r(R11);
         }
-        self.add_rsp(reserve);
-        if float_ret {
-            a.movq_from_x(RAX, 0, f64);
+
+        // Phase 4: collect return value and release outgoing area.
+        match cret.kind {
+            lm::CR_FLOAT => a.movq_from_x(RAX, 0, cret.f64),
+            lm::CR_STRUCT => {
+                if win {
+                    a.store(cret.size, RAX, R13, 0);
+                } else {
+                    if cret.eb0_sse {
+                        a.sse_mem(0xF2, 0x11, 0, RSP, scratch_off);
+                    } else {
+                        a.store(8, RAX, RSP, scratch_off);
+                    }
+                    if cret.size > 8 {
+                        if cret.eb1_sse {
+                            let xr = if cret.eb0_sse { 1 } else { 0 };
+                            a.sse_mem(0xF2, 0x11, xr, RSP, scratch_off + 8);
+                        } else {
+                            let gr = if cret.eb0_sse { RAX } else { RDX };
+                            a.store(8, gr, RSP, scratch_off + 8);
+                        }
+                    }
+                    self.copy_cc_small(R13, 0, RSP, scratch_off, cret.size, R10);
+                }
+            }
+            _ => {}
         }
+        self.add_rsp(reserve);
     }
 
     fn c_callback(&mut self, cb: &lm::CCallback) {
@@ -1613,9 +1755,14 @@ impl Machine for Amd64 {
         a.store(8, RAX, RBP, 0);
         // On C's stack: rbx keeps it.
         a.mov_rr(RBX, RSP);
-        let n = if cb.args.len() > 0 { cb.args.len() } else { 1 };
-        let res = (8 * n) as i64;
-        a.imm81(e::SUB, RSP, (res + 16 + 15) / 16 * 16);
+        let res = cb.fero_args_size;
+        let ret_slot = if cb.cret.kind == lm::CR_NONE || cb.cret.kind == lm::CR_INDIRECT {
+            0
+        } else {
+            (cb.cret.size + 7) / 8 * 8
+        };
+        let total = (res + ret_slot + 16 + 15) / 16 * 16;
+        self.sub_rsp(total);
         self.c_callback_rest(cb, res);
     }
 
@@ -2037,55 +2184,193 @@ impl RtRoutines for Amd64 {
 }
 
 impl Amd64 {
+    /// Unrolled byte copy using only `tmp`.
+    fn copy_cc_small(&mut self, dst: R, dst_off: i64, src: R, src_off: i64, size: i64, tmp: R) {
+        let mut pos = 0i64;
+        for chunk in [8i64, 4, 2, 1].iter() {
+            while size - pos >= *chunk {
+                self.a.load(*chunk, tmp, src, src_off + pos);
+                self.a.store(*chunk, tmp, dst, dst_off + pos);
+                pos += *chunk;
+            }
+        }
+    }
+
+    /// Arbitrary-size byte copy usable while RDI, RSI, RCX, RAX are free.
+    fn copy_cc(&mut self, dst: R, dst_off: i64, src: R, src_off: i64, size: i64) {
+        if size <= 64 {
+            self.copy_cc_small(dst, dst_off, src, src_off, size, RAX);
+            return;
+        }
+        let mut a = self.a;
+        a.lea(RDI, dst, dst_off);
+        a.lea(RSI, src, src_off);
+        a.mov_imm(RCX, size / 8);
+        let lp = a.new_label();
+        a.bind(lp);
+        a.load(8, RAX, RSI, 0);
+        a.store(8, RAX, RDI, 0);
+        a.imm81(e::ADD, RSI, 8);
+        a.imm81(e::ADD, RDI, 8);
+        a.imm81(e::SUB, RCX, 1);
+        a.jcc(CNE, lp);
+        let rem = size % 8;
+        if rem > 0 {
+            self.copy_cc_small(RDI, 0, RSI, 0, rem, RAX);
+        }
+    }
+
     // c_callback from the arguments on: copied, the call, the result, back.
     fn c_callback_rest(&mut self, cb: &lm::CCallback, res: i64) {
         let mut a = self.a;
         let win = self.win64;
         let saved: [R; 7] = [RBX, R12, R13, R14, R15, RDI, RSI];
         let mut k;
-        let mut ii = 0;
-        let mut fi = 0;
-        let mut si = 0;
-        let mut i = 0;
+        let mut ii = if !win && cb.cret.kind == lm::CR_INDIRECT {
+            1i64
+        } else {
+            0i64
+        };
+        let mut fi = 0i64;
+        let mut wslot = if win && cb.cret.kind == lm::CR_INDIRECT {
+            1i64
+        } else {
+            0i64
+        };
+        let mut so = 0i64;
+        let stack_base = if win { 352 + 48 } else { 352 + 16 };
         // (rbp is rbx + 352.)
-        while i < cb.args.len() {
-            let src = if win {
-                if i >= 4 {
-                    352 + 48 + 8 * (i - 4)
-                } else if cb.args[i].float {
-                    272 + 8 * i
-                } else {
-                    224 + 8 * i
+        for i in 0..cb.args.len() {
+            let arg = &cb.args[i];
+            if win {
+                match arg.kind {
+                    lm::CA_INDIRECT => {
+                        let ptr_off = if wslot < 4 {
+                            let o = 224 + 8 * wslot;
+                            wslot += 1;
+                            o
+                        } else {
+                            let o = stack_base + so;
+                            so += 8;
+                            o
+                        };
+                        a.load(8, R10, RBX, ptr_off);
+                        self.copy_cc(RSP, arg.off, R10, 0, arg.size);
+                    }
+                    _ => {
+                        let src = if wslot < 4 {
+                            let o = (if arg.float { 272 } else { 224 }) + 8 * wslot;
+                            wslot += 1;
+                            o
+                        } else {
+                            let o = stack_base + so;
+                            so += 8;
+                            o
+                        };
+                        a.load(8, RAX, RBX, src);
+                        a.store(8, RAX, RSP, arg.off);
+                    }
                 }
-            } else if cb.args[i].float && fi < 8 {
-                fi += 1;
-                272 + 8 * (fi - 1)
-            } else if !cb.args[i].float && ii < 6 {
-                ii += 1;
-                224 + 8 * (ii - 1)
             } else {
-                si += 1;
-                352 + 16 + 8 * (si - 1)
-            };
-            a.load(8, RAX, RBX, src as i64);
-            a.store(8, RAX, RSP, (8 * i) as i64);
-            i += 1;
+                match arg.kind {
+                    lm::CA_STRUCT => {
+                        let w = if arg.size > 8 { 2i64 } else { 1i64 };
+                        let ni = if !arg.eb0_sse { 1 } else { 0 }
+                            + if w == 2 && !arg.eb1_sse { 1 } else { 0 };
+                        let nf = if arg.eb0_sse { 1 } else { 0 }
+                            + if w == 2 && arg.eb1_sse { 1 } else { 0 };
+                        if ii + ni <= 6 && fi + nf <= 8 {
+                            let src0 = if arg.eb0_sse {
+                                let o = 272 + 8 * fi;
+                                fi += 1;
+                                o
+                            } else {
+                                let o = 224 + 8 * ii;
+                                ii += 1;
+                                o
+                            };
+                            a.load(8, RAX, RBX, src0);
+                            a.store(8, RAX, RSP, arg.off);
+                            if w == 2 {
+                                let src1 = if arg.eb1_sse {
+                                    let o = 272 + 8 * fi;
+                                    fi += 1;
+                                    o
+                                } else {
+                                    let o = 224 + 8 * ii;
+                                    ii += 1;
+                                    o
+                                };
+                                a.load(8, RAX, RBX, src1);
+                                a.store(8, RAX, RSP, arg.off + 8);
+                            }
+                        } else {
+                            so = (so + 7) / 8 * 8;
+                            self.copy_cc(RSP, arg.off, RBX, stack_base + so, arg.size);
+                            so += 8 * w;
+                        }
+                    }
+                    lm::CA_STACK => {
+                        let al = if arg.align > 8 { arg.align } else { 8 };
+                        so = (so + al - 1) / al * al;
+                        self.copy_cc(RSP, arg.off, RBX, stack_base + so, arg.size);
+                        so += (arg.size + 7) / 8 * 8;
+                    }
+                    _ => {
+                        let src = if arg.float && fi < 8 {
+                            let o = 272 + 8 * fi;
+                            fi += 1;
+                            o
+                        } else if !arg.float && ii < 6 {
+                            let o = 224 + 8 * ii;
+                            ii += 1;
+                            o
+                        } else {
+                            let o = stack_base + so;
+                            so += 8;
+                            o
+                        };
+                        a.load(8, RAX, RBX, src);
+                        a.store(8, RAX, RSP, arg.off);
+                    }
+                }
+            }
         }
-        a.lea(R13, RSP, res);
+        if cb.cret.kind == lm::CR_INDIRECT {
+            a.load(8, R13, RBX, 224);
+        } else {
+            a.lea(R13, RSP, res);
+        }
         a.op_sym(0x8D, R15, &cb.loc);
         a.mov_imm(RDI, 0);
         a.call(&cb.sym);
-        if cb.ret != 0 {
-            a.load(8, RAX, RSP, res);
-            a.store(8, RAX, RBX, 224);
+        match cb.cret.kind {
+            lm::CR_INT => a.load(8, RAX, RSP, res),
+            lm::CR_FLOAT => a.sse_mem(0xF2, 0x10, 0, RSP, res),
+            lm::CR_STRUCT => {
+                if win {
+                    a.load(cb.cret.size, RAX, RSP, res);
+                } else {
+                    if cb.cret.eb0_sse {
+                        a.sse_mem(0xF2, 0x10, 0, RSP, res);
+                    } else {
+                        a.load(8, RAX, RSP, res);
+                    }
+                    if cb.cret.size > 8 {
+                        if cb.cret.eb1_sse {
+                            let xr = if cb.cret.eb0_sse { 1 } else { 0 };
+                            a.sse_mem(0xF2, 0x10, xr, RSP, res + 8);
+                        } else {
+                            let gr = if cb.cret.eb0_sse { RAX } else { RDX };
+                            a.load(8, gr, RSP, res + 8);
+                        }
+                    }
+                }
+            }
+            lm::CR_INDIRECT => a.load(8, RAX, RBX, 224),
+            _ => {}
         }
         a.mov_rr(RSP, RBX);
-        if cb.ret == 1 {
-            a.load(8, RAX, RSP, 224);
-        }
-        if cb.ret == 2 {
-            a.sse_mem(0xF2, 0x10, 0, RSP, 224);
-        }
         k = 0;
         while k < 7 {
             a.load(8, saved[k], RSP, (8 * k) as i64);
