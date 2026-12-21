@@ -32,7 +32,7 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 - **Cache keys**: For crates whose root lies under `src/`, `libcache::key` hashes only files under `src/` (excluding `tests/` and `target/`). Library cache keys also exclude `src/main.fr` and `src/bin/`, so editing a binary does not invalidate the library cache.
 - **Tooling behavior**:
   - `fero doc`: documents only the library when a package has one.
-  - `fero fmt`: treats root files under `src/bin/` as crate roots.
+  - `fero fmt`: treats root files under `src/bin/` as crate roots, formats member targets alongside `build.fr`, `tests/`, and `benches/`, and supports `-p`, `--workspace` (`--all`), and `--exclude` while keeping standalone file/directory formatting when given explicit non-manifest paths.
   - LSP: analyzes the library if present, otherwise the main binary.
   - `js-wasm32`: builds only the library when present, skipping binaries.
 
@@ -51,14 +51,14 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 When `fero build` builds more than one target (multiple workspace members, or a package's library and binaries) with `-j > 1`:
 
 1. Shared dependency crates are built once using the build graph (`graph::plan` and `graph::run`, as in `docs/build-graph.md`).
-2. Each target is compiled in a child process (via the internal `fero build <path> --part K` mode, forwarding `-s`, `-a`, `-p`, `--bin`, `--target`, and `--var`), with at most `-j` concurrent children.
+2. Each target is compiled in a child process (via the internal `fero build <path> --part K` mode, forwarding `-s`, `-a`, `-p`, `--workspace`, `--exclude`, `--bin`, `--target`, and `--var`), with at most `-j` concurrent children.
 3. Diagnostics and warnings are printed deterministically in target order (`run_children`).
 
 Single-target builds run directly in the main process.
 
 ## 4. `default-members` and `[workspace.package]` Inheritance
 
-- **`default-members`**: Setting `default-members = [...]` under `[workspace]` restricts root-level `fero build`, `fero test`, and `fero run` (when invoked without `-p`) to the listed members. Patterns follow the same rules as `members`, and every default member must be a workspace member. `-p` can still select any member explicitly.
+- **`default-members` and `--workspace`**: Setting `default-members = [...]` under `[workspace]` restricts root-level `fero build`, `fero check`, `fero test`, `fero bench`, `fero doc`, `fero fmt`, and `fero run` (when invoked without `-p` or `--workspace`) to the listed members. Patterns follow the same rules as `members`, and every default member must be a workspace member. `-p` selects a specific member explicitly; `--workspace` (alias `--all`) selects every member of the workspace regardless of `default-members` or current member subdirectory, and repeatable `--exclude <name>` removes members from `--workspace` (`build`, `check`, `test`, `bench`, `doc`, `fmt`).
 - **`[workspace.package]` inheritance**: A workspace manifest may define shared package metadata under `[workspace.package]`: `version`, `authors`, `description`, `license`, `repository`, and `homepage`. Member manifests inherit fields using TOML dotted keys:
 
 ```toml
