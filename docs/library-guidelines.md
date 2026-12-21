@@ -62,6 +62,7 @@ all-features = true
 Features should be **purely additive** and never mutually exclusive whenever possible:
 
 - Enabling a feature should add capabilities or implementations without breaking code compiled without it.
+- **Do not gate `enum` variants behind `#[cfg(feature = "...")]`**: Adding variants to a public `enum` when a feature is enabled breaks exhaustive `match` expressions in other crates during dependency feature unification. Keep public `enum` variants unconditional (or model feature-specific payloads as separate types/modules).
 - Additive features guarantee that dependency feature unification across a workspace and `--all-features` builds, tests, and documentation work cleanly without conflicts.
 - If a rare conflict cannot be avoided, document it clearly and configure `[doc]` in `fero.toml` so `fero doc` and `fero publish` select a valid feature set.
 
@@ -74,7 +75,7 @@ Add `#![deny(missing_docs)]` at the top of `src/lib.fr` so every public module, 
 ```
 
 - Document intent, arguments, return values, and edge cases rather than restating the signature.
-- Include concise, runnable doctest examples on key entry points.
+- Provide focused doc examples on **important or non-trivial/complex functions and methods** (such as key entry points, functions with subtle options/invariants, or multi-step usage); trivial getters and self-explanatory helpers do not need boilerplate examples.
 
 ## 7. Provide Sufficient Tests and Benchmarks
 
@@ -109,7 +110,9 @@ Code should compile cleanly under Fero's default lint settings (`fero check --al
 Ensure `fero.toml` and top-level documentation are ready for discovery and publishing (`fero search`, `fero publish`, and registry docs):
 
 - Populate `[package]` fields in `fero.toml`: `name`, `version`, `description`, `license`, `repository`, `authors`, `categories`, and `keywords`.
-- Write a clear crate-level `//!` overview at the top of `src/lib.fr` with a minimal quick-start example (as a doctest) and a summary of available features when applicable.
+- Write a clear crate-level `//!` overview at the top of `src/lib.fr` with a **quick-start example demonstrating the library's primary, real-world usage** (plus a brief summary of available `[features]` when applicable):
+  - Prefer a runnable doctest when the primary workflow is self-contained.
+  - When the primary workflow cannot run in an isolated test environment (e.g., it requires external files, network access, a window, or a GPU), **still write the realistic primary-workflow example using ```` ```fero,no_run ````** so `fero test --doc` still compile-checks it — never substitute a contrived snippet of a secondary helper type just to make a doctest execute at runtime.
 - Keep `README.md` concise, accurate, and aligned with the crate's `//!` documentation and examples.
 
 ## 11. Keep Dependencies Lean and Cross-Platform Friendly
