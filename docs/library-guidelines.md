@@ -8,6 +8,8 @@ Design, documentation, testing, and CI conventions for Fero library crates (incl
 
 When a library defines many types, traits, and functions, export **only the most commonly used items** from the crate root (`src/lib.fr`). Organize secondary, low-level, or specialized APIs into well-named submodules so users can discover the primary entry points immediately without wading through a flat namespace.
 
+- **Optional `prelude` module**: If a library has a large set of core types or traits that users almost always need to import together, provide a `pub mod prelude;` re-exporting them so callers can write `use my_crate::prelude::*;` cleanly. Keep `prelude` curated to genuinely ubiquitous items to avoid name collisions.
+
 ```fero
 //! Fast JSON serialization and deserialization.
 
@@ -25,6 +27,7 @@ pub use value::Value;
 Do not expose internal types, helpers, constants, or modules as `pub` unless there is a clear, deliberate reason for downstream users to depend on them.
 
 - Default to private visibility; use `pub(crate)` or `pub(super)` for cross-module sharing within the crate.
+- **Keep fully re-exported submodules private**: If every public item of a submodule is re-exported at the crate root (or parent module), declare the submodule private (`mod foo;` with `pub use foo::{...};`) instead of `pub mod foo;`. Avoid exposing the same items through two redundant public paths.
 - Rely on Fero's `unreachable_pub` lint (enabled by default) to catch `pub` items trapped inside private modules.
 - Keep struct fields private when invariants must be maintained, exposing constructors and accessor methods instead.
 
