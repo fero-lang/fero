@@ -8,6 +8,7 @@ A package (defined by `[package]` in `fero.toml`) can contain both a library and
 
 - **Library** (at most one): `src/lib.fr`.
 - **Binaries**: `src/main.fr` (named after the package), `src/bin/<name>.fr`, and `src/bin/<name>/main.fr` (named after the file or directory). Binary names must be valid identifiers and unique within the package.
+- **Examples**: `examples/<name>.fr` and `examples/<name>/main.fr` (named after the file or directory). Example names must be valid identifiers and unique within the package. Examples can depend on the package's library (under the package name), `[dependencies]`, and `[dev-dependencies]`.
 
 Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supported.
 
@@ -20,8 +21,11 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 
 - `fero build`: builds the library (if present) and all binaries, placing executables at `target/<name>`.
 - `fero build --bin <name>`: builds only the specified binary target.
+- `fero build --example <name>` / `fero build --examples`: builds one or all example targets, placing executables at `target/examples/<name>`.
 - `fero run`: runs the binary when the package has exactly one; if multiple binaries exist, `--bin <name>` is required (otherwise Fero reports an error listing the available binary names).
-- `fero test`: runs unit tests for the library and each binary, builds all binaries and sets `FERO_BIN_EXE_<name>` for each, runs integration tests under `tests/` (which depend on the library if present), and runs doctests for the library (collecting only files in the library's module tree, excluding `src/main.fr` and `src/bin/`).
+- `fero run --example <name> [-- args...]`: builds and runs the named example target.
+- `fero check --example <name>` / `fero check --examples` / `fero check --all-targets`: runs static lint checks on examples (`--all-targets` includes library, binaries, unit tests, `tests/*.fr`, and `examples/`).
+- `fero test`: runs unit tests for the library and each binary, builds all binaries and sets `FERO_BIN_EXE_<name>` for each, runs integration tests under `tests/` (which depend on the library if present), and runs doctests for the library (collecting only files in the library's module tree, excluding `src/main.fr` and `src/bin/`). `--example <name>` and `--examples` test example targets.
 
 ### Internal Implementation
 
