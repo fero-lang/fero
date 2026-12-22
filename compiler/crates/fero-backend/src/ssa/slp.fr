@@ -1,0 +1,539 @@
+//! Lightweight intra-block 2-wide `f64` SLP auto-vectorization (`T_V128`).
+//!
+//! Targets blocks containing at least two independent `f64` `FDiv`/`FSqrt`
+//! operations (zero overhead on integer / non-FP code). Builds isomorphic
+//! bottom-up DAGs over `{FAdd, FSub, FMul, FDiv, FSqrt}` and emits 128-bit
+//! NEON (`v*.2d`) / SSE2 (`*pd`) operations, preserving exact IEEE-754
+//! rounding.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    arena::Mut,
+    ssa::{regalloc::is_call, *},
+};
+
+const MAX_DEPTH: usize = 12;
+
+struct SlpNode {
+    a: Mut<Value>,
+    b: Mut<Value>,
+    /// 0 for a leaf pair (`VPack2` or `VSplat`), 1 for reusing an existing
+    /// vector (`a = VExtract(v, 0), b = VExtract(v, 1)` -> `a.args[0]`), else
+    /// `OP_VADD`/`VSUB`/`VMUL`/`VDIV`/`VSQRT`.
+    vec_op: Op,
+    kids: Vec<usize>,
+}
+
+fn same_extract_vec(a: Mut<Value>, b: Mut<Value>) -> Option<Mut<Value>> {
+    if a.op == OP_VEXTRACT
+        && b.op == OP_VEXTRACT
+        && a.aux_int == 0
+        && b.aux_int == 1
+        && !a.args.is_empty()
+        && !b.args.is_empty()
+        && a.args[0].id == b.args[0].id
+    {
+        Some(a.args[0])
+    } else {
+        None
+    }
+}
+
+fn is_slp_op(op: Op) -> bool {
+    op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV || op == OP_FSQRT
+}
+
+fn to_vec_op(op: Op) -> Op {
+    match op {
+        OP_FADD => OP_VADD,
+        OP_FSUB => OP_VSUB,
+        OP_FMUL => OP_VMUL,
+        OP_FDIV => OP_VDIV,
+        _ => OP_VSQRT,
+    }
+}
+
+fn is_mem_write(v: Mut<Value>) -> bool {
+    if v.op == OP_INITMEM || v.op == OP_PHI || v.op == OP_COPY {
+        return false;
+    }
+    v.op == OP_STORE
+        || v.op == OP_VSTORE
+        || v.op == OP_MOVE
+        || v.op == OP_ZERO
+        || v.op == OP_PANIC
+        || v.op == OP_RETURN
+        || v.op == OP_ATOMICSTORE
+        || v.op == OP_ATOMICADD
+        || v.op == OP_ATOMICCAS
+        || is_call(v)
+        || v.ty == T_MEM
+}
+
+/// Runs 2-wide `f64` SLP vectorization on blocks with >= 2 `FDiv`/`FSqrt` ops.
+pub fn slp_f64(f: Mut<Func>, simd_width: i64) -> bool {
+    if simd_width < 16 {
+        return false;
+    }
+    let mut changed = false;
+    for bi in 0..f.blocks.len() {
+        let mut rounds = 0;
+        let mut did_block = false;
+        while rounds < 16 {
+            let b = f.blocks[bi];
+            if !slp_block_once(f, b) {
+                break;
+            }
+            changed = true;
+            did_block = true;
+            rounds += 1;
+            copyelim(f);
+            deadcode(f);
+        }
+        if did_block {
+            let mut mrounds = 0;
+            while mrounds < 64 {
+                let b = f.blocks[bi];
+                if !slp_extract_fmuls_once(f, b) {
+                    break;
+                }
+                mrounds += 1;
+                copyelim(f);
+                deadcode(f);
+            }
+        }
+    }
+    changed
+}
+
+fn build_tree(
+    a: Mut<Value>,
+    b: Mut<Value>,
+    depth: usize,
+    pos: &HashMap<u32, usize>,
+    memo: &mut HashMap<(u32, u32), usize>,
+    nodes: &mut Vec<SlpNode>,
+    used_scalar: &mut HashSet<u32>,
+) -> usize {
+    let key = (a.id, b.id);
+    if let Some(idx) = memo.get(&key) {
+        return *idx;
+    }
+    if same_extract_vec(a, b).is_some() {
+        let idx = nodes.len();
+        nodes.push(SlpNode {
+            a,
+            b,
+            vec_op: 1,
+            kids: Vec::new(),
+        });
+        memo.insert(key, idx);
+        return idx;
+    }
+    let can_vec = depth < MAX_DEPTH
+        && a.id != b.id
+        && a.ty == T_F64
+        && b.ty == T_F64
+        && a.op == b.op
+        && is_slp_op(a.op)
+        && pos.contains_key(&a.id)
+        && pos.contains_key(&b.id)
+        && !used_scalar.contains(&a.id)
+        && !used_scalar.contains(&b.id);
+
+    if can_vec {
+        used_scalar.insert(a.id);
+        used_scalar.insert(b.id);
+        let mut kids: Vec<usize> = Vec::with_capacity(a.args.len());
+        for k in 0..a.args.len() {
+            let ki = build_tree(a.args[k], b.args[k], depth + 1, pos, memo, nodes, used_scalar);
+            kids.push(ki);
+        }
+        let idx = nodes.len();
+        nodes.push(SlpNode {
+            a,
+            b,
+            vec_op: to_vec_op(a.op),
+            kids,
+        });
+        memo.insert(key, idx);
+        return idx;
+    }
+
+    let idx = nodes.len();
+    nodes.push(SlpNode {
+        a,
+        b,
+        vec_op: 0,
+        kids: Vec::new(),
+    });
+    memo.insert(key, idx);
+    idx
+}
+
+fn depends_on_any(
+    root: Mut<Value>,
+    min_node_pos: usize,
+    pos: &HashMap<u32, usize>,
+    targets: &HashSet<u32>,
+) -> bool {
+    let mut stack: Vec<Mut<Value>> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    stack.push(root);
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v.id) {
+            continue;
+        }
+        if targets.contains(&v.id) {
+            return true;
+        }
+        let Some(p) = pos.get(&v.id) else {
+            continue;
+        };
+        if *p < min_node_pos {
+            continue;
+        }
+        for aa in v.args.iter() {
+            stack.push(*aa);
+        }
+    }
+    false
+}
+
+fn collect_hoist_leaf(
+    lf: Mut<Value>,
+    min_ext_use: usize,
+    first_mem_write: usize,
+    pos: &HashMap<u32, usize>,
+    hoist: &mut HashSet<u32>,
+) -> bool {
+    let Some(lp) = pos.get(&lf.id) else {
+        return true;
+    };
+    if *lp < min_ext_use {
+        return true;
+    }
+    if lf.op == OP_CONST {
+        hoist.insert(lf.id);
+        return true;
+    }
+    if lf.op == OP_LOAD && *lp < first_mem_write && lf.args.len() >= 2 {
+        let mem = lf.args[1];
+        if let Some(mp) = pos.get(&mem.id) {
+            if *mp >= min_ext_use {
+                return false;
+            }
+        }
+        // Trace optional `OffPtr` chain on the pointer operand.
+        let mut ptr = lf.args[0];
+        let mut ptr_chain: Vec<u32> = Vec::new();
+        let mut hops = 0;
+        while hops < 16 {
+            hops += 1;
+            let Some(pp) = pos.get(&ptr.id) else {
+                break;
+            };
+            if *pp < min_ext_use {
+                break;
+            }
+            if ptr.op == OP_OFFPTR && !ptr.args.is_empty() {
+                ptr_chain.push(ptr.id);
+                ptr = ptr.args[0];
+            } else {
+                return false;
+            }
+        }
+        for id in ptr_chain.iter() {
+            hoist.insert(*id);
+        }
+        hoist.insert(lf.id);
+        return true;
+    }
+    false
+}
+
+fn slp_block_once(f: Mut<Func>, b: Mut<Block>) -> bool {
+    let nv = b.values.len();
+    let mut seeds: Vec<Mut<Value>> = Vec::new();
+    for vv in b.values.iter() {
+        let v = *vv;
+        if v.ty == T_F64 && (v.op == OP_FDIV || v.op == OP_FSQRT) {
+            seeds.push(v);
+        }
+    }
+    if seeds.len() < 2 {
+        return false;
+    }
+
+    let mut pos: HashMap<u32, usize> = HashMap::with_capacity(nv);
+    let mut first_mem_write = nv;
+    for i in 0..nv {
+        let v = b.values[i];
+        pos.insert(v.id, i);
+        if first_mem_write == nv && is_mem_write(v) {
+            first_mem_write = i;
+        }
+    }
+
+    // Prefer `FDiv` seeds first (which pull `FSqrt` and `FSub`/`FMul`/`FAdd`
+    // into a single unified vector tree), then remaining `FSqrt` seeds.
+    let mut div_seeds: Vec<Mut<Value>> = Vec::new();
+    let mut sqrt_seeds: Vec<Mut<Value>> = Vec::new();
+    for s in seeds.iter() {
+        if s.op == OP_FDIV {
+            div_seeds.push(*s);
+        } else {
+            sqrt_seeds.push(*s);
+        }
+    }
+
+    for group in [&div_seeds, &sqrt_seeds].iter() {
+        let mut si = 0;
+        while si < group.len() {
+            let r0 = group[si];
+            let mut sj = si + 1;
+            while sj < group.len() {
+                let r1 = group[sj];
+                if try_pair(f, b, r0, r1, &pos, first_mem_write, 2) {
+                    return true;
+                }
+                sj += 1;
+            }
+            si += 1;
+        }
+    }
+    false
+}
+
+/// Pairs `FMul` instructions whose operands come from lane 0 and lane 1 of an
+/// already-vectorized `VExtract` pair (e.g. `mass * mag`, `dx * mj`, `dx * mi`).
+fn slp_extract_fmuls_once(f: Mut<Func>, b: Mut<Block>) -> bool {
+    let nv = b.values.len();
+    let mut pos: HashMap<u32, usize> = HashMap::with_capacity(nv);
+    let mut first_mem_write = nv;
+    let mut fmuls: Vec<Mut<Value>> = Vec::new();
+    for i in 0..nv {
+        let v = b.values[i];
+        pos.insert(v.id, i);
+        if first_mem_write == nv && is_mem_write(v) {
+            first_mem_write = i;
+        }
+        if v.op == OP_FMUL
+            && v.ty == T_F64
+            && v.args.len() == 2
+            && (v.args[0].op == OP_VEXTRACT || v.args[1].op == OP_VEXTRACT)
+        {
+            fmuls.push(v);
+        }
+    }
+    if fmuls.len() < 2 {
+        return false;
+    }
+    let mut si = 0;
+    while si < fmuls.len() {
+        let m0 = fmuls[si];
+        let mut sj = si + 1;
+        while sj < fmuls.len() {
+            let m1 = fmuls[sj];
+            let shares_vec = same_extract_vec(m0.args[0], m1.args[0]).is_some()
+                || same_extract_vec(m0.args[1], m1.args[1]).is_some();
+            if shares_vec && try_pair(f, b, m0, m1, &pos, first_mem_write, 1) {
+                return true;
+            }
+            sj += 1;
+        }
+        si += 1;
+    }
+    false
+}
+
+fn try_pair(
+    mut f: Mut<Func>,
+    mut b: Mut<Block>,
+    r0: Mut<Value>,
+    r1: Mut<Value>,
+    pos: &HashMap<u32, usize>,
+    first_mem_write: usize,
+    min_internal: usize,
+) -> bool {
+    let nv = b.values.len();
+    let mut memo: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut nodes: Vec<SlpNode> = Vec::new();
+    let mut used_scalar: HashSet<u32> = HashSet::new();
+    let _root = build_tree(r0, r1, 0, pos, &mut memo, &mut nodes, &mut used_scalar);
+
+    let mut internal_cnt = 0usize;
+    let mut min_node_pos = nv;
+    for nd in nodes.iter() {
+        if nd.vec_op > 1 {
+            internal_cnt += 1;
+            let p0 = pos[&nd.a.id];
+            let p1 = pos[&nd.b.id];
+            if p0 < min_node_pos {
+                min_node_pos = p0;
+            }
+            if p1 < min_node_pos {
+                min_node_pos = p1;
+            }
+        }
+    }
+    if internal_cnt < min_internal {
+        return false;
+    }
+
+    // Verify no leaf depends on any internal node in `used_scalar`.
+    for nd in nodes.iter() {
+        if nd.vec_op == 0 {
+            if depends_on_any(nd.a, min_node_pos, pos, &used_scalar)
+                || depends_on_any(nd.b, min_node_pos, pos, &used_scalar)
+            {
+                return false;
+            }
+        } else if nd.vec_op == 1 {
+            let vsrc = nd.a.args[0];
+            if depends_on_any(vsrc, min_node_pos, pos, &used_scalar) {
+                return false;
+            }
+        }
+    }
+
+    // Find earliest external user in `b` of any scalar value in `used_scalar`,
+    // and track which scalar values have external users (including other blocks).
+    let mut ext_used: HashSet<u32> = HashSet::new();
+    let mut min_ext_use = nv;
+    for i in 0..nv {
+        let v = b.values[i];
+        if used_scalar.contains(&v.id) {
+            continue;
+        }
+        for aa in v.args.iter() {
+            if used_scalar.contains(&aa.id) {
+                ext_used.insert(aa.id);
+                if i < min_ext_use {
+                    min_ext_use = i;
+                }
+            }
+        }
+    }
+    if let Some(ctrl) = b.control {
+        if used_scalar.contains(&ctrl.id) {
+            ext_used.insert(ctrl.id);
+        }
+    }
+    // Check uses in other blocks.
+    for ob in f.blocks.iter() {
+        if ob.id == b.id {
+            continue;
+        }
+        if let Some(ctrl) = ob.control {
+            if used_scalar.contains(&ctrl.id) {
+                ext_used.insert(ctrl.id);
+            }
+        }
+        for vv in ob.values.iter() {
+            for aa in vv.args.iter() {
+                if used_scalar.contains(&aa.id) {
+                    ext_used.insert(aa.id);
+                }
+            }
+        }
+    }
+
+    // Check every leaf is defined before `min_ext_use`, or can be safely hoisted
+    // (pure loads before any store in `b`, or constants).
+    let mut hoist: HashSet<u32> = HashSet::new();
+    for nd in nodes.iter() {
+        if nd.vec_op == 0 {
+            if !collect_hoist_leaf(nd.a, min_ext_use, first_mem_write, pos, &mut hoist)
+                || !collect_hoist_leaf(nd.b, min_ext_use, first_mem_write, pos, &mut hoist)
+            {
+                return false;
+            }
+        } else if nd.vec_op == 1 {
+            let vsrc = nd.a.args[0];
+            if let Some(vp) = pos.get(&vsrc.id) {
+                if *vp >= min_ext_use {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Emit vectorized instructions in postorder (`nodes` is already postorder
+    // because kids are pushed before their parent!).
+    let mut emitted: Vec<Mut<Value>> = Vec::with_capacity(nodes.len() * 2);
+    let mut node_val: Vec<Mut<Value>> = Vec::with_capacity(nodes.len());
+    for nd in nodes.iter() {
+        if nd.vec_op == 1 {
+            node_val.push(nd.a.args[0]);
+        } else if nd.vec_op == 0 {
+            if nd.a.id == nd.b.id {
+                let mut sp = f.new_value(OP_VSPLAT, T_V128, T_F64 as i64);
+                sp.add_arg(nd.a);
+                sp.pos = nd.a.pos;
+                sp.block = Some(b);
+                emitted.push(sp);
+                node_val.push(sp);
+            } else {
+                let mut pk = f.new_value(OP_VPACK2, T_V128, T_F64 as i64);
+                pk.add_arg(nd.a);
+                pk.add_arg(nd.b);
+                pk.pos = nd.a.pos;
+                pk.block = Some(b);
+                emitted.push(pk);
+                node_val.push(pk);
+            }
+        } else {
+            let mut vv = f.new_value(nd.vec_op, T_V128, T_F64 as i64);
+            for ki in nd.kids.iter() {
+                vv.add_arg(node_val[*ki]);
+            }
+            vv.pos = nd.a.pos;
+            vv.block = Some(b);
+            emitted.push(vv);
+            node_val.push(vv);
+            if ext_used.contains(&nd.a.id) {
+                let mut ex0 = f.new_value(OP_VEXTRACT, T_F64, 0);
+                ex0.add_arg(vv);
+                ex0.pos = nd.a.pos;
+                ex0.block = Some(b);
+                emitted.push(ex0);
+                let mut sa = nd.a;
+                sa.become_copy(ex0);
+            }
+            if ext_used.contains(&nd.b.id) {
+                let mut ex1 = f.new_value(OP_VEXTRACT, T_F64, 1);
+                ex1.add_arg(vv);
+                ex1.pos = nd.b.pos;
+                ex1.block = Some(b);
+                emitted.push(ex1);
+                let mut sb = nd.b;
+                sb.become_copy(ex1);
+            }
+        }
+    }
+
+    // Splice hoisted leaves + emitted vector instructions right before `min_ext_use`.
+    let mut new_vals: Vec<Mut<Value>> = Vec::with_capacity(nv + emitted.len());
+    for i in 0..min_ext_use {
+        new_vals.push(b.values[i]);
+    }
+    if !hoist.is_empty() {
+        for i in min_ext_use..nv {
+            if hoist.contains(&b.values[i].id) {
+                new_vals.push(b.values[i]);
+            }
+        }
+    }
+    for ev in emitted.iter() {
+        new_vals.push(*ev);
+    }
+    for i in min_ext_use..nv {
+        if !hoist.contains(&b.values[i].id) {
+            new_vals.push(b.values[i]);
+        }
+    }
+    b.values = new_vals;
+    true
+}

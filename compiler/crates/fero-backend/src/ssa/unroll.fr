@@ -1,0 +1,427 @@
+//! Bounded constant-trip-count loop full unrolling.
+//!
+//! Unrolls small single-entry, single-exit counted loops whose induction
+//! variable starts at a constant, steps by a positive constant, and terminates
+//! at a constant bound with `trip_count <= 8` (and bounded cloned value count).
+//! Running two rounds with `fold` + `fuse` in between cleanly unrolls small
+//! fixed nested loops (e.g. 5x5 N-Body pairs or 4x4 matrices) into straight-line
+//! code with constant offsets.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::Mut,
+    ssa::{dom, opt, regalloc::is_call, *},
+};
+
+const MAX_TRIP: i64 = 8;
+const MAX_BODY_BLOCKS: usize = 6;
+const MAX_UNROLLED_VALS: usize = 640;
+const MAX_FUNC_VALS: usize = 4000;
+
+/// Attempts to fully unroll small constant-count loops in `f`.
+/// Returns `true` if at least one loop was unrolled.
+pub fn unroll(f: Mut<Func>, fold_magic: bool) -> bool {
+    let mut changed = false;
+    // Up to 16 individual loop unrolls per function (caps compile time even in
+    // functions with many tiny loops).
+    let mut rounds = 0;
+    while rounds < 16 {
+        if f.values.len() > MAX_FUNC_VALS || f.blocks.len() < 3 {
+            break;
+        }
+        deadcode(f);
+        if !unroll_one(f) {
+            break;
+        }
+        changed = true;
+        rounds += 1;
+        opt::fold(f, fold_magic);
+        opt::fuse(f);
+    }
+    changed
+}
+
+fn match_const_step(v: Mut<Value>, iv: Mut<Value>) -> Option<i64> {
+    if v.op != OP_ADD || (v.aux_int & 1) != 0 || v.args.len() != 2 {
+        return None;
+    }
+    let a = v.args[0];
+    let b = v.args[1];
+    if a.id == iv.id && b.op == OP_CONST && b.aux_int > 0 && b.aux_int <= 16 {
+        return Some(b.aux_int);
+    }
+    if b.id == iv.id && a.op == OP_CONST && a.aux_int > 0 && a.aux_int <= 16 {
+        return Some(a.aux_int);
+    }
+    None
+}
+
+fn unroll_one(mut f: Mut<Func>) -> bool {
+    let d = dom::dominators(f);
+    let nb = f.blocks.len();
+    let mut in_loop: Vec<bool> = Vec::new();
+    in_loop.resize(nb, false);
+    let mut work: Vec<Mut<Block>> = Vec::new();
+
+    for hh in d.rpo.iter() {
+        let h = *hh;
+        if h.kind != B_IF || h.preds.len() != 2 || h.succs.len() != 2 {
+            continue;
+        }
+        let p0_dom = d.order[h.preds[0].id as usize] >= 0 && d.dominates(h.id, h.preds[0].id);
+        let p1_dom = d.order[h.preds[1].id as usize] >= 0 && d.dominates(h.id, h.preds[1].id);
+        let (ph_idx, latch_idx) = if !p0_dom && p1_dom {
+            (0usize, 1usize)
+        } else if p0_dom && !p1_dom {
+            (1usize, 0usize)
+        } else {
+            continue;
+        };
+        let ph = h.preds[ph_idx];
+        let latch = h.preds[latch_idx];
+        if ph.kind != B_PLAIN || ph.succs.len() != 1 || ph.succs[0].id != h.id {
+            continue;
+        }
+        // `latch` may be B_PLAIN or B_IF (e.g. an inner loop header exiting
+        // directly to the outer loop header before split_critical). Find the
+        // unique successor index of `latch` that targets `h`.
+        let mut latch_succ_idx: i64 = -1;
+        let mut latch_h_edges = 0;
+        for si in 0..latch.succs.len() {
+            if latch.succs[si].id == h.id {
+                latch_succ_idx = si as i64;
+                latch_h_edges += 1;
+            }
+        }
+        if latch_h_edges != 1 {
+            continue;
+        }
+        let latch_succ_idx = latch_succ_idx as usize;
+
+        // Collect all blocks in the natural loop.
+        for k in 0..nb {
+            in_loop[k] = false;
+        }
+        in_loop[h.id as usize] = true;
+        if !in_loop[latch.id as usize] {
+            in_loop[latch.id as usize] = true;
+            work.push(latch);
+        }
+        while let Some(b) = work.pop() {
+            for p in b.preds.iter() {
+                if !in_loop[p.id as usize] && d.order[p.id as usize] >= 0 {
+                    in_loop[p.id as usize] = true;
+                    work.push(*p);
+                }
+            }
+        }
+
+        let body_entry = h.succs[0];
+        let exit = h.succs[1];
+        if !in_loop[body_entry.id as usize]
+            || body_entry.id == h.id
+            || in_loop[exit.id as usize]
+        {
+            continue;
+        }
+
+        // Match constant counted loop header condition: `iv < lim` or `iv <= lim`.
+        let Some(c) = h.control else {
+            continue;
+        };
+        if (c.op != OP_LT && c.op != OP_LE) || c.args.len() != 2 {
+            continue;
+        }
+        let iv = c.args[0];
+        let lim = c.args[1];
+        if iv.op != OP_PHI || !iv.block.is_some_and(|b| b.id == h.id) || lim.op != OP_CONST {
+            continue;
+        }
+        let start_v = iv.args[ph_idx];
+        if start_v.op != OP_CONST {
+            continue;
+        }
+        let Some(step) = match_const_step(iv.args[latch_idx], iv) else {
+            continue;
+        };
+        let start_val = start_v.aux_int;
+        let lim_val = lim.aux_int;
+        let unsigned = c.aux_int != 0;
+        if unsigned {
+            if start_val < 0 || lim_val < 0 || lim_val > 1_000_000 {
+                continue;
+            }
+        } else if start_val < -1_000_000 || start_val > 1_000_000 || lim_val < -1_000_000 || lim_val > 1_000_000 {
+            continue;
+        }
+        let trip: i64 = if c.op == OP_LT {
+            if start_val >= lim_val {
+                0
+            } else {
+                (lim_val - start_val + step - 1) / step
+            }
+        } else if start_val > lim_val {
+            0
+        } else {
+            (lim_val - start_val) / step + 1
+        };
+        if trip > MAX_TRIP {
+            continue;
+        }
+
+        // Verify header contains only PHIs, constants, and the branch condition,
+        // and build the ordered list of body blocks (with `body_entry` first).
+        let mut h_ok = true;
+        let mut h_phis: Vec<Mut<Value>> = Vec::new();
+        for vv in h.values.iter() {
+            let v = *vv;
+            if v.op == OP_PHI {
+                h_phis.push(v);
+            } else if v.op != OP_CONST && v.op != OP_COPY && v.id != c.id {
+                h_ok = false;
+                break;
+            }
+        }
+        if !h_ok {
+            continue;
+        }
+
+        let mut body_list: Vec<Mut<Block>> = Vec::new();
+        body_list.push(body_entry);
+        for bb in d.rpo.iter() {
+            let b = *bb;
+            if in_loop[b.id as usize] && b.id != h.id && b.id != body_entry.id {
+                body_list.push(b);
+            }
+        }
+        if body_list.len() > MAX_BODY_BLOCKS {
+            continue;
+        }
+
+        // Verify single-entry, single-exit, single backedge (only from `latch`),
+        // no calls/panics/frame-ptrs, and size budget.
+        let mut body_ok = true;
+        let mut body_vals: usize = 0;
+        for bb in body_list.iter() {
+            let b = *bb;
+            if b.kind != B_PLAIN && b.kind != B_IF {
+                body_ok = false;
+                break;
+            }
+            for p in b.preds.iter() {
+                if !in_loop[p.id as usize] {
+                    body_ok = false;
+                    break;
+                }
+            }
+            for s in b.succs.iter() {
+                if !in_loop[s.id as usize] {
+                    body_ok = false;
+                    break;
+                }
+                if s.id == h.id && b.id != latch.id {
+                    body_ok = false;
+                    break;
+                }
+            }
+            if !body_ok {
+                break;
+            }
+            for vv in b.values.iter() {
+                let v = *vv;
+                if is_call(v)
+                    || v.op == OP_PANIC
+                    || v.op == OP_FRAMEADDR
+                    || v.op == OP_STACKPTR
+                    || v.op == OP_CALLERLOC
+                {
+                    body_ok = false;
+                    break;
+                }
+                if v.op != OP_CONST && v.op != OP_COPY && v.op != OP_OFFPTR {
+                    body_vals += 1;
+                }
+            }
+            if !body_ok {
+                break;
+            }
+        }
+        if !body_ok {
+            continue;
+        }
+        let cloned_vals = body_vals * (trip as usize);
+        if cloned_vals > MAX_UNROLLED_VALS || f.values.len() + cloned_vals > MAX_FUNC_VALS {
+            continue;
+        }
+
+        // Ensure no value defined inside `in_loop` (except `h`'s PHIs) escapes
+        // to any block outside `in_loop`.
+        let mut escapes = false;
+        for bi in 0..nb {
+            if in_loop[bi] {
+                continue;
+            }
+            let b = f.blocks[bi];
+            if let Some(ctrl) = b.control {
+                if let Some(cb) = ctrl.block {
+                    if in_loop[cb.id as usize] && !(cb.id == h.id && ctrl.op == OP_PHI) {
+                        escapes = true;
+                        break;
+                    }
+                }
+            }
+            for vv in b.values.iter() {
+                for aa in vv.args.iter() {
+                    if let Some(ab) = aa.block {
+                        if in_loop[ab.id as usize] && !(ab.id == h.id && aa.op == OP_PHI) {
+                            escapes = true;
+                            break;
+                        }
+                    }
+                }
+                if escapes {
+                    break;
+                }
+            }
+            if escapes {
+                break;
+            }
+        }
+        if escapes {
+            continue;
+        }
+
+        // Perform full unrolling of `h`!
+        let mut cur_phi_val: Vec<Mut<Value>> = Vec::with_capacity(h_phis.len());
+        for p in h_phis.iter() {
+            cur_phi_val.push(p.args[ph_idx]);
+        }
+
+        // Map original body block id -> index in `body_list`.
+        let mut bidx: HashMap<u32, usize> = HashMap::new();
+        for k in 0..body_list.len() {
+            bidx.insert(body_list[k].id, k);
+        }
+        let latch_pos = bidx[&latch.id];
+
+        let mut prev_tail = ph;
+        let mut prev_succ_idx: usize = 0;
+        for iter in 0..trip {
+            let mut clones: Vec<Mut<Block>> = Vec::with_capacity(body_list.len());
+            for orig in body_list.iter() {
+                let mut cb = f.new_block(orig.kind);
+                cb.pos = orig.pos;
+                clones.push(cb);
+            }
+
+            let mut vmap: HashMap<u32, Mut<Value>> = HashMap::new();
+            for pi in 0..h_phis.len() {
+                let hp = h_phis[pi];
+                if hp.id == iv.id {
+                    let mut c_iv = f.new_value(OP_CONST, iv.ty, start_val + iter * step);
+                    c_iv.block = Some(clones[0]);
+                    clones[0].m().values.push(c_iv);
+                    vmap.insert(hp.id, c_iv);
+                } else {
+                    vmap.insert(hp.id, cur_phi_val[pi]);
+                }
+            }
+
+            // Pass 1: create cloned values so inner-loop PHI backedges resolve.
+            for k in 0..body_list.len() {
+                let orig = body_list[k];
+                let mut cb = clones[k];
+                for vv in orig.values.iter() {
+                    let v = *vv;
+                    let mut nv = f.new_value(v.op, v.ty, v.aux_int);
+                    nv.aux = v.aux.clone();
+                    nv.pos = v.pos;
+                    nv.block = Some(cb);
+                    cb.values.push(nv);
+                    vmap.insert(v.id, nv);
+                }
+            }
+
+            // Pass 2: wire cloned value arguments and block controls.
+            for k in 0..body_list.len() {
+                let orig = body_list[k];
+                let mut cb = clones[k];
+                for vv in orig.values.iter() {
+                    let v = *vv;
+                    let mut nv = vmap[&v.id];
+                    for aa in v.args.iter() {
+                        let mapped = vmap.get(&aa.id).copied().unwrap_or(*aa);
+                        nv.add_arg(mapped);
+                    }
+                }
+                if let Some(ctrl) = orig.control {
+                    let mut mc = vmap.get(&ctrl.id).copied().unwrap_or(ctrl);
+                    mc.uses += 1;
+                    cb.control = Some(mc);
+                }
+            }
+
+            // Pass 3: wire CFG preds (matching original pred order for inner PHIs)
+            // and succs (keeping slot order for B_IF latches).
+            for k in 0..body_list.len() {
+                let orig = body_list[k];
+                let mut cb = clones[k];
+                for p in orig.preds.iter() {
+                    if p.id == h.id {
+                        cb.preds.push(prev_tail);
+                    } else {
+                        cb.preds.push(clones[bidx[&p.id]]);
+                    }
+                }
+                for s in orig.succs.iter() {
+                    if s.id == h.id {
+                        // Placeholder overwritten by the next iteration or `exit`.
+                        cb.succs.push(exit);
+                    } else {
+                        cb.succs.push(clones[bidx[&s.id]]);
+                    }
+                }
+            }
+            prev_tail.m().succs[prev_succ_idx] = clones[0];
+
+            // Advance outer-loop PHI values for the next iteration.
+            for pi in 0..h_phis.len() {
+                let lv = h_phis[pi].args[latch_idx];
+                cur_phi_val[pi] = vmap.get(&lv.id).copied().unwrap_or(lv);
+            }
+            prev_tail = clones[latch_pos];
+            prev_succ_idx = latch_succ_idx;
+        }
+
+        // Connect the final tail directly to `exit`, replacing `h` in `exit.preds`,
+        // and detach `h` from `exit` so `prune` does not try to remove a missing edge.
+        prev_tail.m().succs[prev_succ_idx] = exit;
+        let mut ex = exit;
+        for ek in 0..ex.preds.len() {
+            if ex.preds[ek].id == h.id {
+                ex.preds[ek] = prev_tail;
+                break;
+            }
+        }
+        let mut hm = h;
+        hm.succs.clear();
+        hm.preds.clear();
+
+        // Redirect any outside uses of `h`'s PHIs before pruning the original loop.
+        for pi in 0..h_phis.len() {
+            let mut hp = h_phis[pi];
+            let mut tgt = cur_phi_val[pi];
+            while tgt.op == OP_COPY && tgt.id != hp.id {
+                tgt = tgt.args[0];
+            }
+            if tgt.id != hp.id {
+                hp.become_copy(tgt);
+            }
+        }
+        copyelim(f);
+        opt::prune(f);
+        return true;
+    }
+    false
+}
