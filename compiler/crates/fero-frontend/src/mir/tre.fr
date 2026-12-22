@@ -294,6 +294,96 @@ fn frame_tainted(f: Mut<Func>) -> Option<Vec<bool>> {
     Some(v.t)
 }
 
+/// Checks if block 0 is a simple single-switch entry guard splitting a pure
+/// early-return base case (`exit_blk`) from the recursive body (`body_blk`),
+/// so TRE can rotate the loop (entry guard -> fast leaf return or preheader ->
+/// bottom-tested loop with conditional backedge).
+fn can_rotate_entry(
+    f: Mut<Func>,
+    sites: &Vec<TailSite>,
+    target_used: &Vec<bool>,
+    is_tail_block: &Vec<bool>,
+) -> Option<(usize, usize)> {
+    if sites.len() == 0 || sites.len() > 2 || is_tail_block[0] {
+        return None;
+    }
+    let b0 = f.blocks[0];
+    if b0.stmts.len() > 8 {
+        return None;
+    }
+    for s in b0.stmts.iter() {
+        match s {
+            Stmt::StorageLive(_) | Stmt::StorageDead(_) => {}
+            Stmt::Assign { place, rv } => {
+                if place.proj.len() != 0 {
+                    return None;
+                }
+                match rv {
+                    Rvalue::Use(_)
+                    | Rvalue::Bin { .. }
+                    | Rvalue::Un { .. }
+                    | Rvalue::Cast { .. } => {}
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (t0, t1) = match &b0.term {
+        Term::Switch { targets, els, .. } if targets.len() == 1 && targets[0] != *els => {
+            (targets[0], *els)
+        }
+        _ => return None,
+    };
+    if t0 == 0 || t1 == 0 {
+        return None;
+    }
+    let mut preds: Vec<usize> = Vec::new();
+    preds.resize(f.blocks.len(), 0);
+    for b in f.blocks.iter() {
+        match &b.term {
+            Term::Goto(x) => preds[*x] += 1,
+            Term::Switch { targets, els, .. } => {
+                for x in targets.iter() {
+                    preds[*x] += 1;
+                }
+                preds[*els] += 1;
+            }
+            Term::Call { target, .. } => {
+                if *target >= 0 {
+                    preds[*target as usize] += 1;
+                }
+            }
+            Term::Drop { target, unwind, .. } => {
+                preds[*target] += 1;
+                if let Some(u) = unwind {
+                    preds[*u] += 1;
+                }
+            }
+            Term::Assert { target, .. } => preds[*target] += 1,
+            _ => {}
+        }
+    }
+    if preds[0] != 0 {
+        return None;
+    }
+    let is_exit = |bi: usize| {
+        matches!(f.blocks[bi].term, Term::Return)
+            && preds[bi] == 1
+            && !target_used[bi]
+            && !is_tail_block[bi]
+    };
+    let e0 = is_exit(t0);
+    let e1 = is_exit(t1);
+    if e0 && !e1 && preds[t1] == 1 {
+        Some((t0, t1))
+    } else if e1 && !e0 && preds[t0] == 1 {
+        Some((t1, t0))
+    } else {
+        None
+    }
+}
+
 /// Eliminates direct self-recursive tail calls (and unsigned-addition
 /// accumulator tail calls) in `f`. Returns true if `f` was modified.
 pub fn eliminate(mut f: Mut<Func>) -> bool {
@@ -381,6 +471,144 @@ pub fn eliminate(mut f: Mut<Func>) -> bool {
     is_tail_block.resize(f.blocks.len(), false);
     for s in sites.iter() {
         is_tail_block[s.block] = true;
+    }
+    let mut add_checked = false;
+    let mut add_pos: Pos = 0;
+    for s in sites.iter() {
+        if let Some((_, ch, p)) = &s.acc_add {
+            if *ch {
+                add_checked = true;
+            }
+            if add_pos == 0 {
+                add_pos = *p;
+            }
+        }
+    }
+    // Rotated TRE: keep block 0 as the entry guard (fast leaf return without
+    // touching the accumulator) and duplicate the small guard at each tail-call
+    // latch so the loop has a single conditional backedge and no unconditional
+    // jump.
+    if let Some((exit_blk, body_blk)) = can_rotate_entry(f, &sites, &target_used, &is_tail_block) {
+        let old_nb = f.blocks.len();
+        let guard_stmts = f.blocks[0].stmts.clone();
+        let guard_term = f.blocks[0].term.clone();
+        let b0_depth = f.blocks[0].depth;
+        let exit_depth = f.blocks[exit_blk].depth;
+        let mut acc_local: usize = 0;
+        let mut latch_exit = exit_blk;
+        if needs_acc {
+            acc_local = f.locals.len();
+            f.locals.push(alloc_mut(Local {
+                ty: ret_ty,
+                name: String::new(),
+                depth: 0,
+                mutable: true,
+            }));
+            // Preheader between entry guard and loop body initializes `acc = 0`.
+            let preheader = f.blocks.len();
+            f.blocks.push(alloc_mut(Block {
+                stmts: vec![
+                    Stmt::StorageLive(acc_local),
+                    Stmt::Assign {
+                        place: local_place(acc_local),
+                        rv: Rvalue::Use(int_const(C_INT, 0, ret_ty)),
+                    },
+                ],
+                term: Term::Goto(body_blk),
+                depth: b0_depth,
+            }));
+            redirect_term_block(&mut f.blocks[0].m().term, body_blk, preheader);
+            // Cloned exit block for the loop exit adds `acc` before returning.
+            let mut acc_exit_stmts = f.blocks[exit_blk].stmts.clone();
+            acc_exit_stmts.push(Stmt::Assign {
+                place: local_place(0),
+                rv: Rvalue::Bin {
+                    op: ADD,
+                    x: Operand::Copy(local_place(0)),
+                    y: Operand::Copy(local_place(acc_local)),
+                    ty: ret_ty,
+                    pos: add_pos,
+                    checked: add_checked,
+                },
+            });
+            latch_exit = f.blocks.len();
+            f.blocks.push(alloc_mut(Block {
+                stmts: acc_exit_stmts,
+                term: Term::Return,
+                depth: exit_depth,
+            }));
+            // Any other reachable return block inside the body also adds `acc`.
+            for bi in 1..old_nb {
+                if bi == exit_blk || target_used[bi] || !matches!(f.blocks[bi].term, Term::Return) {
+                    continue;
+                }
+                f.blocks[bi].m().stmts.push(Stmt::Assign {
+                    place: local_place(0),
+                    rv: Rvalue::Bin {
+                        op: ADD,
+                        x: Operand::Copy(local_place(0)),
+                        y: Operand::Copy(local_place(acc_local)),
+                        ty: ret_ty,
+                        pos: add_pos,
+                        checked: add_checked,
+                    },
+                });
+            }
+        }
+        let mut latch_term = guard_term;
+        if latch_exit != exit_blk {
+            redirect_term_block(&mut latch_term, exit_blk, latch_exit);
+        }
+        for s in sites.iter() {
+            let mut b = f.blocks[s.block];
+            let old_term = std::mem::replace(&mut b.term, latch_term.clone());
+            let Term::Call { args, .. } = old_term else {
+                continue;
+            };
+            if let Some((other_op, checked, pos)) = &s.acc_add {
+                b.stmts.push(Stmt::Assign {
+                    place: local_place(acc_local),
+                    rv: Rvalue::Bin {
+                        op: ADD,
+                        x: Operand::Copy(local_place(acc_local)),
+                        y: other_op.clone(),
+                        ty: ret_ty,
+                        pos: *pos,
+                        checked: *checked,
+                    },
+                });
+            }
+            let mut temps: Vec<usize> = Vec::new();
+            for k in 0..args.len() {
+                let p_ty = f.locals[1 + k].ty;
+                let t = f.locals.len();
+                f.locals.push(alloc_mut(Local {
+                    ty: p_ty,
+                    name: String::new(),
+                    depth: b.depth,
+                    mutable: true,
+                }));
+                b.stmts.push(Stmt::StorageLive(t));
+                b.stmts.push(Stmt::Assign {
+                    place: local_place(t),
+                    rv: Rvalue::Use(args[k].clone()),
+                });
+                temps.push(t);
+            }
+            for k in 0..temps.len() {
+                let t = temps[k];
+                b.stmts.push(Stmt::Assign {
+                    place: local_place(1 + k),
+                    rv: Rvalue::Use(Operand::Move(local_place(t))),
+                });
+                b.stmts.push(Stmt::StorageDead(t));
+            }
+            for gs in guard_stmts.iter() {
+                b.stmts.push(gs.clone());
+            }
+        }
+        f.fill_pos();
+        return true;
     }
     // Check that we don't have a recursive call with args that contain Move
     // of a non-Copy type? Since we verified no Term::Drop in the entire

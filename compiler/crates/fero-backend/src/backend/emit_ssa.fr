@@ -201,6 +201,156 @@ impl FnGen {
         (self.ssa_in(a, scratch), off)
     }
 
+    /// Checks whether a block is completely frame-free (uses no stack frame,
+    /// spill slots, callee-saved registers, memory ops, calls, or panics), so
+    /// it can safely execute before `ssa_prologue` during entry shrink-wrapping.
+    fn block_is_frame_free(&mut self, sf: Mut<crate::ssa::Func>, bi: usize) -> bool {
+        let al = self.ssa_alloc;
+        let b = sf.blocks[bi];
+        let reg_ok = |r: i32| -> bool {
+            if r < 0 {
+                return true;
+            }
+            let ru = r as Reg;
+            if ru == FP || ru == SP || (ru >= S0 && ru <= GREG) {
+                return false;
+            }
+            true
+        };
+        for vv in b.values.iter() {
+            let v = *vv;
+            let id = v.id as usize;
+            if al.slot[id] >= 0 || !reg_ok(al.reg[id]) {
+                return false;
+            }
+            for a in v.args.iter() {
+                let ai = a.id as usize;
+                if al.slot[ai] >= 0 || !reg_ok(al.reg[ai]) {
+                    return false;
+                }
+                if al.reg[ai] < 0
+                    && crate::ssa::regalloc::remat(*a)
+                    && a.op != crate::ssa::OP_CONST
+                    && a.op != crate::ssa::OP_CONSTPARAM
+                {
+                    return false;
+                }
+            }
+            match v.op {
+                crate::ssa::OP_INITMEM
+                | crate::ssa::OP_ARG
+                | crate::ssa::OP_CONST
+                | crate::ssa::OP_CONSTPARAM
+                | crate::ssa::OP_COPY
+                | crate::ssa::OP_RETYPE
+                | crate::ssa::OP_ZEXT
+                | crate::ssa::OP_SEXT
+                | crate::ssa::OP_TRUNC
+                | crate::ssa::OP_NOT
+                | crate::ssa::OP_EQ
+                | crate::ssa::OP_NE
+                | crate::ssa::OP_LT
+                | crate::ssa::OP_LE => {}
+                crate::ssa::OP_ADD
+                | crate::ssa::OP_SUB
+                | crate::ssa::OP_MUL
+                | crate::ssa::OP_NEG
+                | crate::ssa::OP_AND
+                | crate::ssa::OP_OR
+                | crate::ssa::OP_XOR
+                | crate::ssa::OP_SHL
+                | crate::ssa::OP_SHR => {
+                    if v.aux_int & 1 != 0 {
+                        return false;
+                    }
+                }
+                crate::ssa::OP_RETURN => {
+                    if self.sig.ret_words > 0 {
+                        if v.args.len() <= 1 {
+                            return false;
+                        }
+                    } else if self.size(self.ltypes[0]) > 0 {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if b.kind == crate::ssa::B_IF {
+            if let Some(c) = b.control {
+                let ci = c.id as usize;
+                if al.slot[ci] >= 0 || !reg_ok(al.reg[ci]) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Enables entry shrink-wrapping on native targets (ARM64 and AMD64) when
+    /// block 0 is a frame-free guard jumping directly to a frame-free
+    /// early-return block (`fast_bi`) or falling through into the unique
+    /// slow-path entry (`slow_bi`).
+    fn plan_shrink_wrap(
+        &mut self,
+        sf: Mut<crate::ssa::Func>,
+        lay: &crate::backend::blocklayout::BlockLayout,
+    ) {
+        self.shrink_slow = -1;
+        self.shrink_fast = -1;
+        if self.g.ti.wasm
+            || self.keeps_ret()
+            || (self.sig.ret_words > 0 && !self.fast_ret())
+            || self.keeps_loc()
+            || self.has_stack_params()
+            || !self.param_copies.is_empty()
+            || !self.f.unwinds.is_empty()
+            || (self.frame == 0 && self.saved.is_empty())
+            || sf.blocks.len() < 3
+            || lay.order.len() < 2
+            || lay.order[0] != 0
+        {
+            return;
+        }
+        let first = self.first_arg();
+        for k in 0..self.sig.params.len() {
+            if self.sig.params[k].reg >= 0 && !sf.is_var[first + k] {
+                return;
+            }
+        }
+        let b0 = sf.blocks[0];
+        if !b0.preds.is_empty() || b0.kind != crate::ssa::B_IF || b0.succs.len() != 2 {
+            return;
+        }
+        let s0 = b0.succs[0].id as usize;
+        let s1 = b0.succs[1].id as usize;
+        if s0 == s1 || s0 == 0 || s1 == 0 {
+            return;
+        }
+        let is_fast_ret = |bi: usize| {
+            sf.blocks[bi].kind == crate::ssa::B_RET && sf.blocks[bi].preds.len() == 1
+        };
+        let (fast_bi, slow_bi) = if is_fast_ret(s0) && !is_fast_ret(s1) {
+            (s0, s1)
+        } else if is_fast_ret(s1) && !is_fast_ret(s0) {
+            (s1, s0)
+        } else {
+            return;
+        };
+        if sf.blocks[slow_bi].preds.len() != 1
+            || lay.to[slow_bi] != slow_bi
+            || lay.order[1] != slow_bi
+            || lay.to[fast_bi] != fast_bi
+        {
+            return;
+        }
+        if !self.block_is_frame_free(sf, 0) || !self.block_is_frame_free(sf, fast_bi) {
+            return;
+        }
+        self.shrink_slow = slow_bi as i64;
+        self.shrink_fast = fast_bi as i64;
+    }
+
     /// The blocks' code, in the layout's order (blocklayout).
     pub(crate) fn ssa_blocks(&mut self, sf: Mut<crate::ssa::Func>, fused: &Vec<bool>) {
         let mut m = self.m;
@@ -210,13 +360,21 @@ impl FnGen {
             labels.push(m.new_label());
         }
         let lay = crate::backend::blocklayout::layout(sf, al);
+        self.plan_shrink_wrap(sf, &lay);
+        if self.shrink_slow < 0 {
+            self.ssa_prologue();
+        }
         let to = lay.to;
         let order = lay.order;
         let mut oi = 0;
         while oi < order.len() {
             let bi = order[oi];
+            self.cur_ssa_bi = bi;
             let b = sf.blocks[bi];
             m.bind(labels[bi]);
+            if bi as i64 == self.shrink_slow {
+                self.ssa_prologue();
+            }
             if bi == 0 {
                 self.ssa_entry_args(sf, b);
             }
