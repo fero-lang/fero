@@ -28,9 +28,8 @@ use crate::{
 };
 
 pub fn run(cx: &mut LintCtx) {
-    let target_crate = match find_crate(cx) {
-        Some(c) => c,
-        None => return,
+    let Some(target_crate) = find_crate(cx) else {
+        return;
     };
 
     // 1. Collect crate-wide reference sets for `dead_code` and `unused_imports`.
@@ -982,9 +981,8 @@ fn check_dead_def(
     if name.len() == 0 || name == "main" || name.starts_with('_') {
         return;
     }
-    let d = match cx.info.res.get_def_of(node_id) {
-        Some(d) => d,
-        None => return,
+    let Some(d) = cx.info.res.get_def_of(node_id) else {
+        return;
     };
     if used_defs.contains_key(&d.id) {
         return;
@@ -1013,9 +1011,8 @@ fn check_dead_def(
 
 fn check_ptr_arg(cx: &mut LintCtx, file: Ref<File>, f: Mut<FnDecl>) {
     for p in f.params.iter() {
-        let ty = match p.ty {
-            Some(t) => t,
-            None => continue,
+        let Some(ty) = p.ty else {
+            continue;
         };
         if let TypeKind::Ref {
             is_mut: false,
@@ -1066,13 +1063,11 @@ fn check_large_enum_variant(
     if e.generics.params.len() > 0 || e.variants.len() < 2 {
         return;
     }
-    let d = match cx.info.res.get_def_of(e.base.id) {
-        Some(d) => d,
-        None => return,
+    let Some(d) = cx.info.res.get_def_of(e.base.id) else {
+        return;
     };
-    let ai = match cx.info.get_adt(d) {
-        Some(a) => a,
-        None => return,
+    let Some(ai) = cx.info.get_adt(d) else {
+        return;
     };
     if ai.variants.len() < 2 {
         return;
@@ -1392,6 +1387,7 @@ fn check_body_expr(
                 match &**s {
                     Stmt::Let(ls) => {
                         if let Some(init) = ls.init {
+                            check_manual_let_else(cx, file, binfo, *ls, init);
                             check_body_expr(cx, file, owner, binfo, init);
                             if expr_diverges(binfo, init) {
                                 diverged = true;
@@ -1680,9 +1676,8 @@ fn check_len_zero(
     } else {
         None
     };
-    let r = match recv {
-        Some(r) => r,
-        None => return,
+    let Some(r) = recv else {
+        return;
     };
     let rty = match binfo.types.get(&r.id) {
         Some(t) => *t,
@@ -1711,6 +1706,383 @@ fn peel_refs(ty: Ref<Type>) -> Ref<Type> {
         t = t.el();
     }
     t
+}
+
+fn check_manual_let_else(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    binfo: Mut<BodyInfo>,
+    ls: Ref<LetStmt>,
+    init_raw: Ref<Expr>,
+) {
+    if ls.els.is_some() || ls.ty.is_some() {
+        return;
+    }
+    let Some(lhs_arity) = simple_let_lhs_arity(ls.pat) else {
+        return;
+    };
+    let init = peel_trivial(init_raw);
+    match &init.kind {
+        ExprKind::If {
+            cond,
+            then,
+            els: Some(els_expr),
+            ..
+        } => {
+            let (pat, scrut) = match &cond.kind {
+                ExprKind::Let { pat, x, .. } => (*pat, *x),
+                _ => return,
+            };
+            if is_block_like_scrutinee(scrut) {
+                return;
+            }
+            let els_blk = match &els_expr.kind {
+                ExprKind::Block(b) => *b,
+                _ => return,
+            };
+            if !expr_or_block_diverges(binfo, *els_expr) {
+                return;
+            }
+            let then_blk = match &then.kind {
+                ExprKind::Block(b) => *b,
+                _ => return,
+            };
+            let val_expr = match block_single_expr(then_blk) {
+                Some(v) => peel_trivial(v),
+                None => return,
+            };
+            if !pat_is_refutable(cx, pat) {
+                return;
+            }
+            if !extracts_pat_bindings(cx, binfo, pat, val_expr, lhs_arity) {
+                return;
+            }
+            // De-duplicate with `question_mark` (`if let Some(v) = opt { v } else { return None;
+            // }`).
+            if is_option_expr(cx, binfo, scrut) {
+                if let Some((loc_id, _)) = pat_variant_ident(cx, binfo, pat, "Some") {
+                    if expr_is_local(cx, val_expr, loc_id)
+                        && !binfo.adjust.contains_key(&val_expr.id)
+                    {
+                        if let Some(et) = block_single_expr(els_blk) {
+                            let et = peel_trivial(et);
+                            if !matches!(et.kind, ExprKind::Block(_)) && is_return_none(et) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            cx.emit_user(
+                "manual_let_else",
+                Some(file),
+                ls.pos,
+                "this `if let` can be rewritten as `let ... else`".to_string(),
+                Some("consider using `let <pat> = ... else { ... };`".to_string()),
+            );
+        }
+        ExprKind::Match { x: scrut, arms, .. } => {
+            if arms.len() < 2 || is_block_like_scrutinee(*scrut) {
+                return;
+            }
+            let mut val_idx: Option<usize> = None;
+            let mut first_div_body: Option<Ref<Expr>> = None;
+            for (i, arm) in arms.iter().enumerate() {
+                if arm.guard.is_some() {
+                    return;
+                }
+                if expr_or_block_diverges(binfo, arm.body) {
+                    if pat_bindings_used_in_expr(cx, arm.pat, arm.body) {
+                        return;
+                    }
+                    match first_div_body {
+                        None => first_div_body = Some(arm.body),
+                        Some(fb) => {
+                            if !expr_eq(arm.body, fb) {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    if val_idx.is_some() {
+                        return;
+                    }
+                    val_idx = Some(i);
+                }
+            }
+            let Some(vi) = val_idx else {
+                return;
+            };
+            let val_arm = arms[vi];
+            if !pat_is_refutable(cx, val_arm.pat) {
+                return;
+            }
+            // If any diverging arm precedes `val_arm`, ensure it is a disjoint
+            // enum variant so rewriting to `let <val_pat> = ... else` cannot
+            // change matching semantics.
+            if vi > 0 {
+                let Some(val_var) = pat_variant_def(cx, val_arm.pat) else {
+                    return;
+                };
+                for i in 0..vi {
+                    match pat_variant_def(cx, arms[i].pat) {
+                        Some(dv) if dv != val_var => {}
+                        _ => return,
+                    }
+                }
+            }
+            let val_expr = match &val_arm.body.kind {
+                ExprKind::Block(b) => match block_single_expr(*b) {
+                    Some(v) => peel_trivial(v),
+                    None => return,
+                },
+                _ => peel_trivial(val_arm.body),
+            };
+            if !extracts_pat_bindings(cx, binfo, val_arm.pat, val_expr, lhs_arity) {
+                return;
+            }
+            // De-duplicate with `question_mark` (`match opt { Some(v) => v, None => return None
+            // }`).
+            if arms.len() == 2 && is_option_expr(cx, binfo, *scrut) {
+                let div_arm = arms[1 - vi];
+                if let Some((loc_id, _)) = pat_variant_ident(cx, binfo, val_arm.pat, "Some") {
+                    let sb = peel_trivial(val_arm.body);
+                    let nb = peel_trivial(div_arm.body);
+                    if is_none_or_wild(cx, div_arm.pat)
+                        && !matches!(sb.kind, ExprKind::Block(_))
+                        && !matches!(nb.kind, ExprKind::Block(_))
+                        && expr_is_local(cx, sb, loc_id)
+                        && !binfo.adjust.contains_key(&sb.id)
+                        && is_return_none(nb)
+                    {
+                        return;
+                    }
+                }
+            }
+            cx.emit_user(
+                "manual_let_else",
+                Some(file),
+                ls.pos,
+                "this `match` can be rewritten as `let ... else`".to_string(),
+                Some("consider using `let <pat> = ... else { ... };`".to_string()),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn simple_let_lhs_arity(p: Ref<Pat>) -> Option<usize> {
+    match &p.kind {
+        PatKind::Ident {
+            sub: None,
+            by_ref: false,
+            ..
+        } => Some(1),
+        PatKind::Tuple { elems, .. } if elems.len() > 0 => {
+            for e in elems.iter() {
+                if !matches!(
+                    e.kind,
+                    PatKind::Ident {
+                        sub: None,
+                        by_ref: false,
+                        ..
+                    }
+                ) {
+                    return None;
+                }
+            }
+            Some(elems.len())
+        }
+        _ => None,
+    }
+}
+
+fn is_block_like_scrutinee(e: Ref<Expr>) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::If { .. }
+            | ExprKind::Match { .. }
+            | ExprKind::Block(_)
+            | ExprKind::Loop { .. }
+            | ExprKind::While { .. }
+            | ExprKind::For { .. }
+            | ExprKind::StructLit { .. }
+    )
+}
+
+fn is_option_expr(cx: &LintCtx, binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
+    binfo
+        .types
+        .get(&e.id)
+        .is_some_and(|t| t.kind == types::K_ADT && cx.info.lang_name(t.d()) == "Option")
+}
+
+fn expr_or_block_diverges(binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
+    if expr_diverges(binfo, e) {
+        return true;
+    }
+    if let ExprKind::Block(blk) = &e.kind {
+        for s in blk.stmts.iter() {
+            match &**s {
+                Stmt::Expr { x, .. } => {
+                    if expr_or_block_diverges(binfo, *x) {
+                        return true;
+                    }
+                }
+                Stmt::Let(ls) => {
+                    if let Some(init) = ls.init {
+                        if expr_or_block_diverges(binfo, init) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = blk.tail {
+            return expr_or_block_diverges(binfo, t);
+        }
+    }
+    false
+}
+
+fn collect_pat_bindings(cx: &LintCtx, p: Ref<Pat>, out: &mut Vec<u32>) {
+    crate::syntax::walk::inspect_pat(p, |v| {
+        if let crate::syntax::walk::Visit::Pat(q) = v {
+            if let PatKind::Ident { .. } = &q.kind {
+                if let Some(loc) = cx.info.res.get_binding(q.id) {
+                    if !out.contains(&loc.id) {
+                        out.push(loc.id);
+                    }
+                }
+            }
+        }
+        true
+    });
+}
+
+fn pat_bindings_used_in_expr(cx: &LintCtx, p: Ref<Pat>, e: Ref<Expr>) -> bool {
+    let mut binds: Vec<u32> = Vec::new();
+    collect_pat_bindings(cx, p, &mut binds);
+    for id in binds.iter() {
+        if expr_uses_local(cx, e, *id) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pat_variant_def(cx: &LintCtx, p: Ref<Pat>) -> Option<u32> {
+    let path_id = match &p.kind {
+        PatKind::Path(path) | PatKind::TupleStruct { path, .. } | PatKind::Struct { path, .. } => {
+            Some(path.id)
+        }
+        PatKind::Ident { .. } => {
+            if cx.info.res.get_binding(p.id).is_some() {
+                return None;
+            }
+            return cx.info.res.pat_consts.get(&p.id).and_then(|r| {
+                if r.kind == resolve::RES_DEF {
+                    r.def.and_then(|d| {
+                        if d.kind == resolve::DEF_VARIANT {
+                            Some(d.id)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            });
+        }
+        _ => None,
+    };
+    let pid = path_id?;
+    cx.info.res.get_path(pid).and_then(|r| {
+        if r.kind == resolve::RES_DEF {
+            r.def.and_then(|d| {
+                if d.kind == resolve::DEF_VARIANT {
+                    Some(d.id)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        }
+    })
+}
+
+fn pat_is_refutable(cx: &LintCtx, p: Ref<Pat>) -> bool {
+    match &p.kind {
+        PatKind::Wild(_) | PatKind::Rest(_) => false,
+        PatKind::Ident { sub, .. } => {
+            if cx.info.res.get_binding(p.id).is_none() {
+                return true;
+            }
+            sub.is_some_and(|s| pat_is_refutable(cx, s))
+        }
+        PatKind::Tuple { elems, .. } => elems.iter().any(|e| pat_is_refutable(cx, *e)),
+        PatKind::Ref { pat, .. } => pat_is_refutable(cx, *pat),
+        PatKind::TupleStruct { path, elems } => {
+            let is_var = cx.info.res.get_path(path.id).is_some_and(|r| {
+                r.kind == resolve::RES_DEF && r.def.is_some_and(|d| d.kind == resolve::DEF_VARIANT)
+            });
+            is_var || elems.iter().any(|e| pat_is_refutable(cx, *e))
+        }
+        PatKind::Struct { path, fields, .. } => {
+            let is_var = cx.info.res.get_path(path.id).is_some_and(|r| {
+                r.kind == resolve::RES_DEF && r.def.is_some_and(|d| d.kind == resolve::DEF_VARIANT)
+            });
+            is_var || fields.iter().any(|f| pat_is_refutable(cx, f.pat))
+        }
+        PatKind::Lit(_)
+        | PatKind::Range { .. }
+        | PatKind::Path(_)
+        | PatKind::Slice { .. }
+        | PatKind::Or(_)
+        | PatKind::MacroCall(_) => true,
+    }
+}
+
+fn extracts_pat_bindings(
+    cx: &LintCtx,
+    binfo: Mut<BodyInfo>,
+    pat: Ref<Pat>,
+    val_expr: Ref<Expr>,
+    lhs_arity: usize,
+) -> bool {
+    let mut binds: Vec<u32> = Vec::new();
+    collect_pat_bindings(cx, pat, &mut binds);
+    if binds.len() != lhs_arity {
+        return false;
+    }
+    if lhs_arity == 1 {
+        return expr_is_local(cx, val_expr, binds[0]) && !binfo.adjust.contains_key(&val_expr.id);
+    }
+    let elems = match &val_expr.kind {
+        ExprKind::Tuple { elems, .. } if elems.len() == lhs_arity => elems,
+        _ => return false,
+    };
+    let mut seen: Vec<u32> = Vec::with_capacity(lhs_arity);
+    for el in elems.iter() {
+        let pe = peel_trivial(*el);
+        if binfo.adjust.contains_key(&pe.id) {
+            return false;
+        }
+        let mut matched: Option<u32> = None;
+        for id in binds.iter() {
+            if expr_is_local(cx, pe, *id) {
+                matched = Some(*id);
+                break;
+            }
+        }
+        match matched {
+            Some(id) if !seen.contains(&id) => seen.push(id),
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn check_typed_let_pattern(
@@ -2255,9 +2627,8 @@ fn callee_trait_is(cx: &LintCtx, binfo: Mut<BodyInfo>, expr_id: u32, lang_trait:
         Some(c) => *c,
         None => return false,
     };
-    let parent = match cal.def.parent {
-        Some(p) => p,
-        None => return false,
+    let Some(parent) = cal.def.parent else {
+        return false;
     };
     if parent.kind == resolve::DEF_TRAIT {
         return cx.info.lang_name(parent) == lang_trait;
@@ -2788,9 +3159,8 @@ fn defines_combinators(cx: &LintCtx, owner: Mut<Def>) -> bool {
         Some(p) if p.kind == resolve::DEF_IMPL => p,
         _ => return false,
     };
-    let ii = match cx.info.get_impl(p) {
-        Some(ii) => ii,
-        None => return false,
+    let Some(ii) = cx.info.get_impl(p) else {
+        return false;
     };
     if ii.trait_ref.is_some() || ii.self_ty.kind != types::K_ADT {
         return false;
