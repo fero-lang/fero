@@ -5,7 +5,7 @@ HTML documentation generator for a crate, its dependencies, and `std` (modeled o
 ## Command
 
 ```sh
-fero doc [path] [-p name] [--workspace] [--exclude name] [-F/--features list] [--all-features] [--no-default-features] [--no-deps] [--target target] [--open] [-o dir] [--show-coverage] [--show-missing]
+fero doc [path] [-p name] [--workspace] [--exclude name] [-F/--features list] [--all-features] [--no-default-features] [--no-deps] [--target target] [--open] [-o dir] [--show-coverage] [--show-missing] [-D warnings]
 ```
 
 - Documents the crate (or workspace members, or `-p name`), all dependencies, and `std` into `target/doc/` (or `-o dir`). `--no-deps` documents only the target crate (omitting links to dependencies).
@@ -14,7 +14,7 @@ fero doc [path] [-p name] [--workspace] [--exclude name] [-F/--features list] [-
 - Multi-target documentation merging prunes redundant target resolves by grouping platforms not distinguished by `#[cfg(...)]` predicates, and resolves crates in signature-only (`doc_only`) mode without resolving function bodies.
 - `--open` opens `target/doc/<crate>/index.html` in the default browser (`open`, `xdg-open`, `start`).
 - `--show-coverage` reports documentation and example coverage per file; `--show-missing` lists undocumented public items.
-- Emits warnings for broken intra-doc links in the documented crate (not in its dependencies; running `fero doc` in `lib/std` checks `std`'s links).
+- Emits warnings for broken intra-doc links in the documented crate (not in its dependencies; running `fero doc` in `lib/std` checks `std`'s links). Pass `-D warnings` (or `-D broken_intra_doc_links`) to treat broken links as errors and exit non-zero in CI.
 
 ## What Is Documented
 

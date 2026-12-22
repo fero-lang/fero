@@ -125,7 +125,7 @@ Ensure `fero.toml` and top-level documentation are ready for discovery and publi
 Verify HTML documentation generation before releasing or merging API changes:
 
 ```sh
-fero doc --no-deps
+fero doc --no-deps -D warnings
 ```
 
 - When the crate defines features, configure `[doc]` in `fero.toml` (e.g., `all-features = true`) or verify with `--all-features` so optional APIs and their feature badges are documented.
@@ -139,7 +139,7 @@ Every library repository should configure CI to validate all of the following on
 2. **Static analysis & lints**: `fero check --all-targets -D warnings` (or `fero test --check -D warnings`)
 3. **Tests (unit, integration, and doctests)**: `fero test`
 4. **Feature matrix** (when `[features]` exist): test `--no-default-features`, default features, and `--all-features` (plus any important individual feature combinations)
-5. **Documentation**: `fero doc --no-deps` (confirming clean generation with no broken links)
+5. **Documentation**: `fero doc --no-deps -D warnings` (confirming clean generation with no broken links)
 
 ### Example Checklist
 
@@ -149,5 +149,5 @@ fero check --all-targets -D warnings
 fero test
 fero test --all-features        # when [features] are defined
 fero test --no-default-features # when default features are non-empty
-fero doc --no-deps
+fero doc --no-deps -D warnings
 ```
