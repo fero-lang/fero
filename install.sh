@@ -54,10 +54,12 @@ fi
 [ -n "$want" ] && [ "$want" = "$got" ] || fail "checksum mismatch for $pkg.tar.gz"
 tar xzf "$tmp/$pkg.tar.gz" -C "$tmp"
 
-# The new bin and lib replace the old ones (an upgrade leaves no old std).
-mkdir -p "$home"
-rm -rf "$home/bin" "$home/lib"
-mv "$tmp/$pkg/bin" "$tmp/$pkg/lib" "$home/"
+# Replace fero and lib/std while preserving other user-installed binaries in $home/bin.
+mkdir -p "$home/bin"
+rm -rf "$home/lib"
+mv "$tmp/$pkg/lib" "$home/lib"
+rm -f "$home/bin/fero"
+mv "$tmp/$pkg/bin/fero" "$home/bin/fero"
 echo "fero $version installed in $home"
 
 case ":$PATH:" in

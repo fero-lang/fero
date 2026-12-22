@@ -1,0 +1,757 @@
+//! `fero install` and `fero uninstall`: installs and removes Fero binary
+//! executables from the Fero registry, git repositories, or local paths into
+//! `$FERO_HOME/bin` (default `~/.fero/bin`, overridable via `--root`).
+
+use std::{fs, path::Path, process::Command};
+
+use json;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    arena::Ref,
+    cli::{InstallArgs, UninstallArgs},
+    deps, driver,
+    project::{self, Member, Project},
+    registry, util,
+};
+
+const TRACKER_FILE: &'static str = ".fero-crates.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstalledPkg {
+    name: String,
+    version: String,
+    source: String,
+    bins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstallManifest {
+    version: u32,
+    #[serde(default)]
+    installs: Vec<InstalledPkg>,
+}
+
+impl InstallManifest {
+    fn empty() -> InstallManifest {
+        InstallManifest {
+            version: 1,
+            installs: Vec::new(),
+        }
+    }
+}
+
+/// Entry point for `fero install`.
+pub(crate) fn install_command(a: &InstallArgs) -> i32 {
+    match run_install(a) {
+        Ok(()) => 0,
+        Err(e) => {
+            let color = term::supports_color(term::Stream::Stderr);
+            let prefix = term::Style::new()
+                .red()
+                .bold()
+                .paint_if(color, "fero install:");
+            eprintln!("{} {}", prefix, e);
+            1
+        }
+    }
+}
+
+/// Entry point for `fero uninstall`.
+pub(crate) fn uninstall_command(a: &UninstallArgs) -> i32 {
+    match run_uninstall(a) {
+        Ok(()) => 0,
+        Err(e) => {
+            let color = term::supports_color(term::Stream::Stderr);
+            let prefix = term::Style::new()
+                .red()
+                .bold()
+                .paint_if(color, "fero uninstall:");
+            eprintln!("{} {}", prefix, e);
+            1
+        }
+    }
+}
+
+fn resolve_install_root(opt: Option<&str>) -> Result<String, String> {
+    if let Some(r) = opt {
+        let trimmed = r.trim();
+        if trimmed.len() == 0 {
+            return Err("--root cannot be empty".to_string());
+        }
+        let p = util::arg_path(trimmed);
+        return Ok(abs_path(p.as_str()));
+    }
+    if let Ok(v) = std::env::var("FERO_HOME") {
+        let trimmed = v.trim();
+        if trimmed.len() > 0 {
+            return Ok(abs_path(trimmed));
+        }
+    }
+    let home = home_dir_env()?;
+    Ok(util::path_join(home.as_str(), ".fero"))
+}
+
+#[cfg(target_os = "windows")]
+fn home_dir_env() -> Result<String, String> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|_| "could not determine home directory (set FERO_HOME or --root)".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn home_dir_env() -> Result<String, String> {
+    std::env::var("HOME")
+        .map_err(|_| "could not determine home directory (set FERO_HOME or --root)".to_string())
+}
+
+fn abs_path(p: &str) -> String {
+    if Path::new(p).is_absolute() {
+        return p.to_string();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => util::path_join(cwd.to_string_lossy().as_ref(), p),
+        Err(_) => p.to_string(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn exe_file_name(bin_name: &str) -> String {
+    if bin_name.ends_with(".exe") {
+        bin_name.to_string()
+    } else {
+        format!("{}.exe", bin_name)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn exe_file_name(bin_name: &str) -> String {
+    bin_name.to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn remove_dest_if_windows(dest: &str) {
+    let _ = fs::remove_file(dest);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn remove_dest_if_windows(_dest: &str) {}
+
+fn load_manifest(root: &str) -> InstallManifest {
+    let p = util::path_join(root, TRACKER_FILE);
+    let Ok(text) = fs::read_to_string(p.as_str()) else {
+        return InstallManifest::empty();
+    };
+    json::from_str(text.as_str()).unwrap_or_else(|_| InstallManifest::empty())
+}
+
+fn save_manifest(root: &str, m: &mut InstallManifest) -> Result<(), String> {
+    m.installs.sort_by(|a, b| a.name.cmp(&b.name));
+    fs::create_dir_all(root).map_err(|e| format!("{}: {}", root, e))?;
+    let p = util::path_join(root, TRACKER_FILE);
+    let mut text =
+        json::to_string_pretty(m).map_err(|e| format!("serialize {}: {}", TRACKER_FILE, e))?;
+    text.push('\n');
+    fs::write(p.as_str(), text.as_bytes()).map_err(|e| format!("{}: {}", p, e))
+}
+
+fn run_install(a: &InstallArgs) -> Result<(), String> {
+    let root = resolve_install_root(a.root.as_deref())?;
+    let bin_dir = util::path_join(root.as_str(), "bin");
+
+    if a.list {
+        let m = load_manifest(root.as_str());
+        for pkg in m.installs.iter() {
+            let ver = if pkg.version.len() > 0 {
+                format!(" v{}", pkg.version)
+            } else {
+                String::new()
+            };
+            let src = if pkg.source.len() > 0 && pkg.source != "registry" {
+                format!(" ({})", pkg.source)
+            } else {
+                String::new()
+            };
+            println!("{}{}{}:", pkg.name, ver, src);
+            for b in pkg.bins.iter() {
+                println!("    {}", b);
+            }
+        }
+        return Ok(());
+    }
+
+    if a.path.is_some() && a.git.is_some() {
+        return Err("cannot specify both `--path` and `--git`".to_string());
+    }
+    if (a.branch.is_some() || a.tag.is_some() || a.rev.is_some()) && a.git.is_none() {
+        return Err("`--branch`, `--tag`, and `--rev` can only be used with `--git`".to_string());
+    }
+    if a.version.is_some() && (a.path.is_some() || a.git.is_some()) {
+        return Err("`--version` cannot be used with `--path` or `--git`".to_string());
+    }
+    if a.version.is_some() && a.crates.len() > 1 {
+        return Err(
+            "`--version` can only be used with a single crate (use `name@version` for multiple)"
+                .to_string(),
+        );
+    }
+
+    if a.path.is_none() && a.git.is_none() && a.crates.len() == 0 {
+        return Err(
+            "specify a crate to install, `--path <dir>`, `--git <url>`, or `--list`".to_string(),
+        );
+    }
+
+    let mut manifest = load_manifest(root.as_str());
+    let mut installed_any = false;
+
+    if let Some(local_path) = &a.path {
+        if a.crates.len() > 0 {
+            return Err(
+                "cannot specify crate names with `--path` (use `-p <name>` for a workspace member)"
+                    .to_string(),
+            );
+        }
+        let dir = project::canonical(util::arg_path(local_path.as_str()).as_str())?;
+        let source = format!("path+{}", dir);
+        let did = install_from_dir(
+            a,
+            dir.as_str(),
+            None,
+            source.as_str(),
+            root.as_str(),
+            bin_dir.as_str(),
+            &mut manifest,
+        )?;
+        installed_any = installed_any || did;
+    } else if let Some(git_url) = &a.git {
+        let branch = a.branch.as_deref().unwrap_or("");
+        let tag = a.tag.as_deref().unwrap_or("");
+        let rev = a.rev.as_deref().unwrap_or("");
+        let (checkout_dir, commit) = deps::checkout_git_repo(git_url.as_str(), branch, tag, rev)?;
+        let source = format!("git+{}#{}", git_url, &commit[0..commit.len().min(12)]);
+        if a.crates.len() > 0 {
+            for name in a.crates.iter() {
+                let did = install_from_dir(
+                    a,
+                    checkout_dir.as_str(),
+                    Some(name.as_str()),
+                    source.as_str(),
+                    root.as_str(),
+                    bin_dir.as_str(),
+                    &mut manifest,
+                )?;
+                installed_any = installed_any || did;
+            }
+        } else {
+            let did = install_from_dir(
+                a,
+                checkout_dir.as_str(),
+                None,
+                source.as_str(),
+                root.as_str(),
+                bin_dir.as_str(),
+                &mut manifest,
+            )?;
+            installed_any = installed_any || did;
+        }
+    } else {
+        for spec in a.crates.iter() {
+            let (name, req) = parse_crate_spec(spec.as_str(), a.version.as_deref())?;
+            let idx = registry::fetch_crate_index(name.as_str())?;
+            let ver = registry::resolve_version(&idx, req.as_str())?;
+            // Fast-path skip if exact same registry crate+version is already installed
+            if !a.force && a.bin.is_none() && a.example.is_none() && !a.examples {
+                if let Some(existing) = manifest.installs.iter().find(|p| p.name == idx.name) {
+                    if existing.version == ver.vers
+                        && existing.source == "registry"
+                        && existing.bins.len() > 0
+                        && all_bins_present(bin_dir.as_str(), &existing.bins)
+                    {
+                        status_note(
+                            a.quiet,
+                            "Ignored",
+                            format!(
+                                "package `{} v{}`, already installed (use --force to overwrite)",
+                                idx.name, ver.vers
+                            )
+                                .as_str(),
+                        );
+                        continue;
+                    }
+                }
+            }
+            let unpacked = registry::download_and_unpack(
+                idx.name.as_str(),
+                ver.vers.as_str(),
+                ver.archive.as_str(),
+                ver.sha256.as_str(),
+                false,
+            )?;
+            let did = install_from_dir(
+                a,
+                unpacked.as_str(),
+                None,
+                "registry",
+                root.as_str(),
+                bin_dir.as_str(),
+                &mut manifest,
+            )?;
+            installed_any = installed_any || did;
+        }
+    }
+
+    if installed_any && !a.quiet && !dir_in_path(bin_dir.as_str()) {
+        let color = term::supports_color(term::Stream::Stderr);
+        let warn = term::Style::new()
+            .yellow()
+            .bold()
+            .paint_if(color, "warning:");
+        eprintln!(
+            "{} be sure to add `{}` to your PATH to be able to run the installed binaries",
+            warn, bin_dir
+        );
+    }
+
+    Ok(())
+}
+
+fn parse_crate_spec(spec: &str, cli_ver: Option<&str>) -> Result<(String, String), String> {
+    if let Some((name, ver)) = spec.split_once('@') {
+        if cli_ver.is_some() {
+            return Err(format!(
+                "cannot specify both `{}@{}` and `--version`",
+                name, ver
+            ));
+        }
+        if name.len() == 0 || ver.len() == 0 {
+            return Err(format!("invalid crate spec '{}'", spec));
+        }
+        return Ok((name.to_string(), ver.to_string()));
+    }
+    let req = cli_ver.unwrap_or("*");
+    Ok((spec.to_string(), req.to_string()))
+}
+
+fn all_bins_present(bin_dir: &str, bins: &Vec<String>) -> bool {
+    for b in bins.iter() {
+        let p = util::path_join(bin_dir, b.as_str());
+        if !Path::new(p.as_str()).exists() {
+            return false;
+        }
+    }
+    true
+}
+
+fn select_install_member(
+    proj: Ref<Project>,
+    explicit_pkg: Option<&str>,
+    cli_p: &Option<Option<String>>,
+    dir: &str,
+) -> Result<Ref<Member>, String> {
+    if matches!(cli_p, Some(None)) {
+        return Err(project::missing_package_error(dir));
+    }
+    let want = match explicit_pkg {
+        Some(n) => Some(n),
+        None => match cli_p {
+            Some(Some(n)) => Some(n.as_str()),
+            _ => None,
+        },
+    };
+    if let Some(name) = want {
+        for m in proj.members.iter() {
+            if m.manifest.name == name || m.name == name {
+                return Ok(*m);
+            }
+        }
+        let mut names: Vec<String> = proj
+            .members
+            .iter()
+            .map(|m| m.manifest.name.clone())
+            .collect();
+        names.sort();
+        return Err(format!(
+            "package '{}' not found (available: {})",
+            name,
+            names.join(", ")
+        ));
+    }
+    if proj.selected.len() == 1 {
+        return Ok(proj.selected[0]);
+    }
+    // In a workspace root, if exactly one member has binaries, install it.
+    let with_bins: Vec<Ref<Member>> = proj
+        .selected
+        .iter()
+        .copied()
+        .filter(|m| m.bins.len() > 0)
+        .collect();
+    if with_bins.len() == 1 {
+        return Ok(with_bins[0]);
+    }
+    let mut names: Vec<String> = proj
+        .selected
+        .iter()
+        .map(|m| m.manifest.name.clone())
+        .collect();
+    names.sort();
+    Err(format!(
+        "multiple packages in workspace; select one with `-p <name>` (available: {})",
+        names.join(", ")
+    ))
+}
+
+struct InstallTarget {
+    name: String,
+    is_example: bool,
+}
+
+fn select_targets(a: &InstallArgs, m: Ref<Member>) -> Result<Vec<InstallTarget>, String> {
+    if matches!(&a.bin, Some(None)) {
+        if m.bins.len() == 0 {
+            return Err(format!("package '{}' has no binary targets", m.manifest.name));
+        }
+        return Err(format!(
+            "\"--bin\" takes one argument.\nAvailable binaries: {}",
+            m.bin_names()
+        ));
+    }
+    if matches!(&a.example, Some(None)) {
+        if m.examples.len() == 0 {
+            return Err(format!("package '{}' has no example targets", m.manifest.name));
+        }
+        return Err(format!(
+            "\"--example\" takes one argument.\nAvailable examples: {}",
+            m.example_names()
+        ));
+    }
+
+    let mut out: Vec<InstallTarget> = Vec::new();
+    let explicit = a.bin.is_some() || a.bins || a.example.is_some() || a.examples;
+
+    if let Some(Some(bname)) = &a.bin {
+        if m.bin(bname.as_str()).is_none() {
+            return Err(format!(
+                "no binary '{}' in package '{}' (available: {})",
+                bname,
+                m.manifest.name,
+                m.bin_names()
+            ));
+        }
+        out.push(InstallTarget {
+            name: bname.clone(),
+            is_example: false,
+        });
+    }
+    if a.bins || !explicit {
+        for b in m.bins.iter() {
+            if !out.iter().any(|t| !t.is_example && t.name == b.name) {
+                out.push(InstallTarget {
+                    name: b.name.clone(),
+                    is_example: false,
+                });
+            }
+        }
+    }
+    if let Some(Some(ename)) = &a.example {
+        if m.example(ename.as_str()).is_none() {
+            return Err(format!(
+                "no example '{}' in package '{}' (available: {})",
+                ename,
+                m.manifest.name,
+                m.example_names()
+            ));
+        }
+        out.push(InstallTarget {
+            name: ename.clone(),
+            is_example: true,
+        });
+    }
+    if a.examples {
+        for ex in m.examples.iter() {
+            if !out.iter().any(|t| t.is_example && t.name == ex.name) {
+                out.push(InstallTarget {
+                    name: ex.name.clone(),
+                    is_example: true,
+                });
+            }
+        }
+    }
+
+    if out.len() == 0 {
+        return Err(format!(
+            "package '{}' has no binary targets to install (expected src/main.fr or src/bin/*.fr)",
+            m.manifest.name
+        ));
+    }
+    Ok(out)
+}
+
+fn install_from_dir(
+    a: &InstallArgs,
+    dir: &str,
+    explicit_pkg: Option<&str>,
+    source: &str,
+    root: &str,
+    bin_dir: &str,
+    manifest: &mut InstallManifest,
+) -> Result<bool, String> {
+    let proj = project::find(dir)?;
+    let member = select_install_member(proj, explicit_pkg, &a.p, dir)?;
+    let targets = select_targets(a, member)?;
+
+    let pkg_name = member.manifest.name.clone();
+    let pkg_ver = member.info.version.clone();
+
+    // Check for collisions with existing binaries before building.
+    if !a.force {
+        for t in targets.iter() {
+            let fname = exe_file_name(t.name.as_str());
+            let dest = util::path_join(bin_dir, fname.as_str());
+            if Path::new(dest.as_str()).exists() {
+                let owner = manifest
+                    .installs
+                    .iter()
+                    .find(|p| p.bins.contains(&fname))
+                    .map(|p| p.name.clone());
+                match owner {
+                    Some(other) if other != pkg_name => {
+                        return Err(format!(
+                            "binary `{}` already exists in `{}` (installed by package `{}`; use --force to overwrite)",
+                            fname, bin_dir, other
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "binary `{}` already exists in `{}` (use --force to overwrite)",
+                            fname, bin_dir
+                        ));
+                    }
+                    Some(_) => {
+                        // Same package already owns this binary; require --force
+                        // unless exact version/source match was handled above.
+                        return Err(format!(
+                            "binary `{}` is already installed in `{}` (use --force to overwrite)",
+                            fname, bin_dir
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fs::create_dir_all(bin_dir).map_err(|e| format!("{}: {}", bin_dir, e))?;
+    let me = driver::exe_path().unwrap_or_else(|| "fero".to_string());
+
+    if pkg_ver.len() > 0 {
+        status_note(
+            a.quiet,
+            "Installing",
+            format!("{} v{} ({})", pkg_name, pkg_ver, source).as_str(),
+        );
+    } else {
+        status_note(
+            a.quiet,
+            "Installing",
+            format!("{} ({})", pkg_name, source).as_str(),
+        );
+    }
+
+    let mut installed_files: Vec<String> = Vec::with_capacity(targets.len());
+    for t in targets.iter() {
+        let fname = exe_file_name(t.name.as_str());
+        let dest = util::path_join(bin_dir, fname.as_str());
+        let tmp = util::path_join(
+            bin_dir,
+            format!(".{}.tmp.{}", fname, std::process::id()).as_str(),
+        );
+        let _ = fs::remove_file(tmp.as_str());
+
+        let mut cmd = Command::new(me.as_str());
+        cmd.arg("build");
+        if !a.debug {
+            cmd.arg("-s");
+        }
+        if a.quiet {
+            cmd.arg("-q");
+        }
+        if let Some(j) = a.jobs {
+            cmd.arg("-j");
+            cmd.arg(j.to_string());
+        }
+        if a.feat.all_features {
+            cmd.arg("--all-features");
+        }
+        if a.feat.no_default_features {
+            cmd.arg("--no-default-features");
+        }
+        for f in a.feat.features.iter() {
+            cmd.arg("-F");
+            cmd.arg(f.as_str());
+        }
+        if t.is_example {
+            cmd.arg("--example");
+        } else {
+            cmd.arg("--bin");
+        }
+        cmd.arg(t.name.as_str());
+        cmd.arg("-o");
+        cmd.arg(tmp.as_str());
+        cmd.arg(member.dir.as_str());
+
+        let status = std::task::block_on(async { cmd.status().await })
+            .map_err(|e| format!("failed to run {}: {}", me.as_str(), e))?;
+        if !status.success() {
+            let _ = fs::remove_file(tmp.as_str());
+            return Err(format!("failed to compile `{}` ({})", pkg_name, t.name));
+        }
+
+        // Replace destination atomically (remove first on Windows).
+        remove_dest_if_windows(dest.as_str());
+        if let Err(e) = fs::rename(tmp.as_str(), dest.as_str()) {
+            let _ = fs::remove_file(tmp.as_str());
+            return Err(format!("failed to install {}: {}", dest, e));
+        }
+        installed_files.push(fname);
+    }
+
+    // Remove overwritten binaries from any previous owner in manifest.
+    for pkg in manifest.installs.iter_mut() {
+        if pkg.name != pkg_name {
+            pkg.bins.retain(|b| !installed_files.contains(b));
+        }
+    }
+    manifest
+        .installs
+        .retain(|p| p.bins.len() > 0 || p.name == pkg_name);
+
+    // Record or update this package's entry.
+    if let Some(existing) = manifest.installs.iter_mut().find(|p| p.name == pkg_name) {
+        existing.version = pkg_ver.clone();
+        existing.source = source.to_string();
+        for b in installed_files.iter() {
+            if !existing.bins.contains(b) {
+                existing.bins.push(b.clone());
+            }
+        }
+        existing.bins.sort();
+    } else {
+        let mut bins = installed_files.clone();
+        bins.sort();
+        manifest.installs.push(InstalledPkg {
+            name: pkg_name.clone(),
+            version: pkg_ver.clone(),
+            source: source.to_string(),
+            bins,
+        });
+    }
+    save_manifest(root, manifest)?;
+
+    let execs = installed_files.join(", ");
+    if pkg_ver.len() > 0 {
+        status_note(
+            a.quiet,
+            "Installed",
+            format!("package `{} v{}` (executable `{}`)", pkg_name, pkg_ver, execs).as_str(),
+        );
+    } else {
+        status_note(
+            a.quiet,
+            "Installed",
+            format!("package `{}` (executable `{}`)", pkg_name, execs).as_str(),
+        );
+    }
+    Ok(true)
+}
+
+fn run_uninstall(a: &UninstallArgs) -> Result<(), String> {
+    if a.specs.len() == 0 {
+        return Err("specify one or more packages to uninstall".to_string());
+    }
+    let root = resolve_install_root(a.root.as_deref())?;
+    let bin_dir = util::path_join(root.as_str(), "bin");
+    let mut manifest = load_manifest(root.as_str());
+
+    let wanted_bins: Vec<String> = a.bin.iter().map(|b| exe_file_name(b.as_str())).collect();
+
+    for spec in a.specs.iter() {
+        let idx = manifest.installs.iter().position(|p| p.name == *spec);
+        let Some(i) = idx else {
+            return Err(format!("package `{}` is not installed in `{}`", spec, root));
+        };
+        let to_remove: Vec<String> = if wanted_bins.len() > 0 {
+            let mut list: Vec<String> = Vec::new();
+            for wb in wanted_bins.iter() {
+                if !manifest.installs[i].bins.contains(wb) {
+                    return Err(format!(
+                        "binary `{}` is not installed for package `{}`",
+                        wb, spec
+                    ));
+                }
+                list.push(wb.clone());
+            }
+            list
+        } else {
+            manifest.installs[i].bins.clone()
+        };
+
+        for b in to_remove.iter() {
+            let p = util::path_join(bin_dir.as_str(), b.as_str());
+            if Path::new(p.as_str()).exists() {
+                fs::remove_file(p.as_str()).map_err(|e| format!("{}: {}", p.as_str(), e))?;
+            }
+            status_note(false, "Removing", p.as_str());
+        }
+        manifest.installs[i].bins.retain(|b| !to_remove.contains(b));
+        if manifest.installs[i].bins.len() == 0 {
+            manifest.installs.remove(i);
+        }
+    }
+
+    save_manifest(root.as_str(), &mut manifest)?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn path_sep() -> char {
+    ';'
+}
+
+#[cfg(not(target_os = "windows"))]
+fn path_sep() -> char {
+    ':'
+}
+
+#[cfg(target_os = "windows")]
+fn path_entry_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn path_entry_eq(a: &str, b: &str) -> bool {
+    a == b
+}
+
+fn dir_in_path(dir: &str) -> bool {
+    let Ok(path_env) = std::env::var("PATH") else {
+        return false;
+    };
+    let want = dir.trim_end_matches('/').trim_end_matches('\\');
+    for entry in path_env.split(path_sep()) {
+        let e = entry.trim_end_matches('/').trim_end_matches('\\');
+        if path_entry_eq(e, want) {
+            return true;
+        }
+    }
+    false
+}
+
+fn status_note(quiet: bool, action: &str, msg: &str) {
+    if quiet {
+        return;
+    }
+    let color = term::supports_color(term::Stream::Stderr);
+    let styled = term::Style::new().green().bold().paint_if(color, action);
+    eprintln!("{:>12} {}", styled, msg);
+}

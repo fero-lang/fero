@@ -66,13 +66,14 @@ try {
     if ($want -eq "" -or $want -ne $got) { throw "fero install: checksum mismatch for $pkg.zip" }
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
 
-    # The new bin and lib replace the old ones (an upgrade leaves no old std).
-    New-Item -ItemType Directory -Force -Path $ferohome | Out-Null
-    foreach ($d in @("bin", "lib")) {
-        $dst = Join-Path $ferohome $d
-        if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
-        Move-Item (Join-Path (Join-Path $tmp $pkg) $d) $dst
-    }
+    # Replace bin\fero.exe and lib\std while preserving other user-installed binaries in bin\.
+    New-Item -ItemType Directory -Force -Path (Join-Path $ferohome "bin") | Out-Null
+    $dstLib = Join-Path $ferohome "lib"
+    if (Test-Path $dstLib) { Remove-Item -Recurse -Force $dstLib }
+    Move-Item (Join-Path (Join-Path $tmp $pkg) "lib") $dstLib
+    $dstBin = Join-Path (Join-Path $ferohome "bin") "fero.exe"
+    if (Test-Path $dstBin) { Remove-Item -Force $dstBin }
+    Move-Item (Join-Path (Join-Path (Join-Path $tmp $pkg) "bin") "fero.exe") $dstBin
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
