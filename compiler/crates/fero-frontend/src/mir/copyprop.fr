@@ -19,6 +19,8 @@ struct Info {
     // The value of its single whole assignment `l = v`, if v is a copy of a
     // whole local or a constant.
     value: Vec<Option<Operand>>,
+    // Whether any statement contains a CAST_FN_ENV cast.
+    has_fn_env_cast: bool,
 }
 
 // Whether a place is the local's own storage (not behind a pointer).
@@ -84,6 +86,7 @@ fn scan(f: Mut<Func>) -> Info {
         uses: Vec::new(),
         pinned: Vec::new(),
         value: Vec::new(),
+        has_fn_env_cast: false,
     };
     info.defs.resize(n, 0);
     info.uses.resize(n, 0);
@@ -115,12 +118,16 @@ fn scan(f: Mut<Func>) -> Info {
         for s in b.stmts.iter() {
             visit::walk_stmt(&mut info, s);
             if let Stmt::Assign { place, rv } = s {
-                if place.proj.len() == 0 {
-                    if let Rvalue::Use(x) = rv {
-                        if !x.is_place() || x.place().proj.len() == 0 {
+                match rv {
+                    Rvalue::Use(x) => {
+                        if place.proj.len() == 0 && (!x.is_place() || x.place().proj.len() == 0) {
                             info.value[place.local] = Some(x.clone());
                         }
                     }
+                    Rvalue::Cast { kind, .. } if *kind == CAST_FN_ENV => {
+                        info.has_fn_env_cast = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -257,26 +264,14 @@ fn pure(rv: &Rvalue) -> bool {
 // gives of it is the environment it was made with (crate::mir::mono),
 // so the value itself may become dead (escape analysis then does not see
 // a closure keep the captures: docs/refactor.md D5).
-fn fold_closure_envs(f: Mut<Func>) {
-    let info = scan(f);
+fn fold_closure_envs(f: Mut<Func>, info: &Info) -> bool {
     let n = f.locals.len();
     // By local: the operand of the closure value it was made from.
-    let mut env: Vec<Option<Operand>> = Vec::new();
+    let mut env: Vec<Option<Operand>> = Vec::with_capacity(n);
     for _ in 0..n {
         env.push(None);
     }
     let mut any = false;
-    // Landing pads read their locals and drop flags directly from the frame.
-    for u in f.unwinds.iter() {
-        for d in u.drops.iter() {
-            info.pinned[d.place.local] = true;
-            info.uses[d.place.local] += 1;
-            if let Some(fl) = d.flag {
-                info.pinned[fl] = true;
-                info.uses[fl] += 1;
-            }
-        }
-    }
     for b in f.blocks.iter() {
         for s in b.stmts.iter() {
             if let Stmt::Assign { place, rv } = s {
@@ -309,8 +304,9 @@ fn fold_closure_envs(f: Mut<Func>) {
         }
     }
     if !any {
-        return;
+        return false;
     }
+    let mut changed = false;
     for bi in 0..f.blocks.len() {
         let mut b = f.blocks[bi];
         let mut si = 0;
@@ -330,35 +326,43 @@ fn fold_closure_envs(f: Mut<Func>) {
             }
             if let Some(r) = repl {
                 b.stmts[si] = r;
+                changed = true;
             }
             si += 1;
         }
     }
+    changed
 }
 
 /// Propagates copies and constants in f and removes dead assignments.
-pub fn propagate(f: Mut<Func>) {
-    propagate_some(f, true);
+/// Returns whether f was modified.
+pub fn propagate(f: Mut<Func>) -> bool {
+    propagate_some(f, true)
 }
 
 /// propagate before escape analysis and boxing: results are not forwarded
 /// into their destinations there (moving where a value is made past the
 /// StorageLive of a variable declared in a loop broke what boxing keeps
 /// per iteration: two http tests crashed).
-pub fn propagate_early(f: Mut<Func>) {
-    propagate_some(f, false);
+pub fn propagate_early(f: Mut<Func>) -> bool {
+    propagate_some(f, false)
 }
 
-fn propagate_some(f: Mut<Func>, forward: bool) {
+fn propagate_some(f: Mut<Func>, forward: bool) -> bool {
     let n = f.locals.len();
     if n == 0 {
-        return;
+        return false;
     }
-    fold_closure_envs(f);
-    let info = scan(f);
+    let mut info = scan(f);
+    let mut changed = false;
+    let mut dirty = false;
+    if info.has_fn_env_cast && fold_closure_envs(f, &info) {
+        changed = true;
+        info = scan(f);
+    }
     let mut to_local: Vec<i64> = Vec::new();
     to_local.resize(n, -1);
-    let mut to_const: Vec<Option<Operand>> = Vec::new();
+    let mut to_const: Vec<Option<Operand>> = Vec::with_capacity(n);
     let mut i = 0;
     while i < n {
         to_const.push(None);
@@ -406,13 +410,33 @@ fn propagate_some(f: Mut<Func>, forward: bool) {
             changed: false,
         };
         rewrite(f, &mut rw);
-        // (Copies replaced may have made a closure value's reads its own.)
-        fold_closure_envs(f);
+        if rw.changed {
+            changed = true;
+            dirty = true;
+            // (Copies replaced may have made a closure value's reads its own.)
+            if info.has_fn_env_cast {
+                info = scan(f);
+                dirty = false;
+                if fold_closure_envs(f, &info) {
+                    dirty = true;
+                }
+            }
+        }
     }
     if forward {
-        forward_dest(f);
+        if dirty {
+            info = scan(f);
+            dirty = false;
+        }
+        if forward_dest(f, &info) {
+            changed = true;
+            dirty = true;
+        }
     }
-    remove_dead(f);
+    if remove_dead(f, info, dirty) {
+        changed = true;
+    }
+    changed
 }
 
 // Whether rv reads only constants and its own locals' storage, none of
@@ -469,11 +493,24 @@ fn place_mentions(p: &Place, l: usize) -> bool {
 // nothing p could be: only constants and locals' own storage, not p's
 // local. The value is made where it goes (an inlined constructor's
 // result, an aggregate's temporary, no longer copied).
-fn forward_dest(f: Mut<Func>) {
-    let info = scan(f);
+fn forward_dest(f: Mut<Func>, info: &Info) -> bool {
+    let mut changed = false;
+    let mut has_call_cand = false;
     let mut bi = 0;
     while bi < f.blocks.len() {
         let b = f.blocks[bi];
+        if let Term::Call { dest, target, .. } = &b.term {
+            let t = dest.local;
+            if *target >= 0
+                && dest.proj.len() == 0
+                && t > f.nargs
+                && info.defs[t] == 1
+                && info.uses[t] == 1
+                && !info.pinned[t]
+            {
+                has_call_cand = true;
+            }
+        }
         let n = b.stmts.len();
         // (index of t = rv, index of p = t) pairs, in order.
         let mut pairs: Vec<(usize, usize)> = Vec::new();
@@ -562,8 +599,12 @@ fn forward_dest(f: Mut<Func>) {
                 si += 1;
             }
             bm.stmts = stmts;
+            changed = true;
         }
         bi += 1;
+    }
+    if !has_call_cand {
+        return changed;
     }
     // The same for a call's result: `t = call ...` then, first in the
     // block it continues to, `p = t` (p a whole local): only when nb has a
@@ -647,6 +688,7 @@ fn forward_dest(f: Mut<Func>) {
                                 nbm.stmts.remove(j);
                                 let mut bm = f.blocks[bi];
                                 bm.term = term;
+                                changed = true;
                             }
                         }
                     }
@@ -655,6 +697,7 @@ fn forward_dest(f: Mut<Func>) {
         }
         bi += 1;
     }
+    changed
 }
 
 // Whether the block reads or writes a replaced local.
@@ -705,37 +748,149 @@ fn rewrite(f: Mut<Func>, rw: &mut Rw) {
     }
 }
 
+struct DecUses<'a> {
+    uses: &'a mut Vec<u32>,
+    pinned: &'a Vec<bool>,
+    nargs: usize,
+    zeroed: bool,
+}
+
+impl<'a> visit::Visitor for DecUses<'a> {
+    fn place(&mut self, p: &Place, how: visit::Access) {
+        if how == visit::WRITE && own_storage(p) {
+            for pr in p.proj.iter() {
+                if pr.kind == P_INDEX {
+                    self.dec(pr.index);
+                }
+            }
+            return;
+        }
+        self.dec(p.local);
+        for pr in p.proj.iter() {
+            if pr.kind == P_INDEX {
+                self.dec(pr.index);
+            }
+        }
+    }
+}
+
+impl<'a> DecUses<'a> {
+    fn dec(&mut self, l: usize) {
+        if self.uses[l] > 0 {
+            self.uses[l] -= 1;
+            if self.uses[l] == 0 && l > self.nargs && !self.pinned[l] {
+                self.zeroed = true;
+            }
+        }
+    }
+}
+
+fn compact_dead(f: Mut<Func>, dead_blocks: &mut Vec<Vec<bool>>) {
+    for bi in 0..dead_blocks.len() {
+        if dead_blocks[bi].len() == 0 {
+            continue;
+        }
+        let mut b = f.blocks[bi];
+        let flags = &dead_blocks[bi];
+        let mut live = 0;
+        for d in flags.iter() {
+            if !*d {
+                live += 1;
+            }
+        }
+        let mut out: Vec<Stmt> = Vec::with_capacity(live);
+        for si in 0..b.stmts.len() {
+            if !flags[si] {
+                out.push(b.stmts[si].clone());
+            }
+        }
+        b.stmts = out;
+    }
+}
+
 // Removes `l = rv` for locals nothing reads (rv pure, l a whole local that
 // is neither the result, an argument, borrowed nor boxed), until none is
 // left.
-fn remove_dead(f: Mut<Func>) {
+fn remove_dead(f: Mut<Func>, mut info: Info, dirty: bool) -> bool {
+    if dirty {
+        info = scan(f);
+    }
+    let nb = f.blocks.len();
+    let mut dead_blocks: Vec<Vec<bool>> = Vec::new();
+    let mut any_removed = false;
     for _ in 0..8 {
-        let info = scan(f);
         let mut removed = false;
-        for bi in 0..f.blocks.len() {
-            let mut b = f.blocks[bi];
-            let mut si = b.stmts.len();
+        let mut removed_ref = false;
+        let mut zeroed = false;
+        for bi in 0..nb {
+            let b = f.blocks[bi];
+            let ns = b.stmts.len();
+            let mut si = ns;
             while si > 0 {
                 si -= 1;
-                let dead = match &b.stmts[si] {
+                if dead_blocks.len() > 0 && dead_blocks[bi].len() > 0 && dead_blocks[bi][si] {
+                    continue;
+                }
+                let (dead, is_ref) = match &b.stmts[si] {
                     Stmt::Assign { place, rv } => {
                         let l = place.local;
-                        place.proj.len() == 0
+                        let d = place.proj.len() == 0
                             && l > f.nargs
                             && info.uses[l] == 0
                             && !info.pinned[l]
-                            && pure(rv)
+                            && pure(rv);
+                        let r = match rv {
+                            Rvalue::Ref { .. } => true,
+                            _ => false,
+                        };
+                        (d, r)
                     }
-                    _ => false,
+                    _ => (false, false),
                 };
                 if dead {
-                    b.stmts.remove(si);
+                    if dead_blocks.len() == 0 {
+                        for _ in 0..nb {
+                            dead_blocks.push(Vec::new());
+                        }
+                    }
+                    if dead_blocks[bi].len() == 0 {
+                        dead_blocks[bi].resize(ns, false);
+                    }
+                    dead_blocks[bi][si] = true;
                     removed = true;
+                    any_removed = true;
+                    if is_ref {
+                        removed_ref = true;
+                    } else {
+                        let mut du = DecUses {
+                            uses: &mut info.uses,
+                            pinned: &info.pinned,
+                            nargs: f.nargs,
+                            zeroed: false,
+                        };
+                        visit::walk_stmt(&mut du, &b.stmts[si]);
+                        if du.zeroed {
+                            zeroed = true;
+                        }
+                    }
                 }
             }
         }
         if !removed {
             break;
         }
+        if removed_ref {
+            compact_dead(f, &mut dead_blocks);
+            dead_blocks = Vec::new();
+            info = scan(f);
+            continue;
+        }
+        if !zeroed {
+            break;
+        }
     }
+    if dead_blocks.len() > 0 {
+        compact_dead(f, &mut dead_blocks);
+    }
+    any_removed
 }

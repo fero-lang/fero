@@ -451,7 +451,8 @@ pub(crate) fn compile_crate_command(args: &Vec<String>) -> i32 {
         eprintln!("internal error: fero compile-crate: the cache key of crate {} is not the build's", last.name);
         return 1;
     }
-    let (info, errs) = check_specs_opt(host_config(), &specs, false);
+    PIPELINE_NOTIFY = std::env::var("FERO_PIPELINE").is_ok();
+    let (info, errs) = check_specs_for_crate(host_config(), &specs);
     if report(&errs) {
         return 1;
     }
@@ -550,18 +551,48 @@ static mut TIMEOUT_TEXT: String = "10m".to_string();
 // What fero test passes the test programs after its "--".
 static mut HARNESS_ARGS: Vec<String> = Vec::new();
 
+// Set when `fero compile-crate` runs under pipelined build-graph scheduling:
+// after storing `.feroh`, emits a sentinel line on stdout so downstream crates
+// can start compiling while this crate finishes mono/opt/codegen.
+static mut PIPELINE_NOTIFY: bool = false;
+
+/// Runs the front end for `fero compile-crate` (where `split_keys` was already
+/// computed and `graph::run` already ensured upstream `.feroh` files exist).
+fn check_specs_for_crate(
+    cfg: Config,
+    specs: &Vec<Ref<CrateSpec>>,
+) -> (Mut<types::collect::Info>, Vec<Error>) {
+    phase("start");
+    let order = split_order_specs(specs);
+    phase("keys");
+    let _ = preload_opt(&order, false, false, true);
+    phase("export data");
+    check_prepared(cfg, specs)
+}
+
 /// Runs the front end over the given crates.
 pub(crate) fn check_specs(
     cfg: Config,
     specs: &Vec<Ref<CrateSpec>>,
 ) -> (Mut<types::collect::Info>, Vec<Error>) {
-    check_specs_opt(cfg, specs, true)
+    check_specs_opt(cfg, specs, true, false)
+}
+
+/// Runs the front end over the given crates, pipelining the top crate on top
+/// of dependency `.feroh` readiness; callers must call `graph::wait_deps()`
+/// before linking or returning on error.
+fn check_specs_pipelined(
+    cfg: Config,
+    specs: &Vec<Ref<CrateSpec>>,
+) -> (Mut<types::collect::Info>, Vec<Error>) {
+    check_specs_opt(cfg, specs, true, true)
 }
 
 fn check_specs_opt(
     cfg: Config,
     specs: &Vec<Ref<CrateSpec>>,
     prefetch_libs: bool,
+    pipeline_top: bool,
 ) -> (Mut<types::collect::Info>, Vec<Error>) {
     phase("start");
     // (The keys, the crates the cache has not compiled, then those read
@@ -569,7 +600,7 @@ fn check_specs_opt(
     let order = split_keys(specs);
     phase("keys");
     let top_pending = STATUS_VERB.len() > 0 && specs.len() > 0;
-    let dep_done = crate::graph::build_deps(specs, top_pending);
+    let (dep_done, pipelined) = crate::graph::build_deps_opt(specs, top_pending, pipeline_top);
     if top_pending {
         let top = specs[specs.len() - 1];
         let verb = STATUS_VERB.clone();
@@ -592,9 +623,9 @@ fn check_specs_opt(
         STATUS_VERB = String::new();
         STATUS_LABEL = String::new();
     }
-    let preloaded_keys = preload(&order, false, prefetch_libs);
+    let preloaded_keys = preload_opt(&order, false, prefetch_libs && !pipelined, pipelined);
     phase("export data");
-    if prefetch_libs {
+    if prefetch_libs && !pipelined {
         crate::libcache::prefetch_start(preloaded_keys);
     }
     check_prepared(cfg, specs)
@@ -722,6 +753,15 @@ fn split_prepare(specs: &Vec<Ref<CrateSpec>>, editor: bool) {
 // marking it preloaded so `code_split` cannot miss on a concurrent cache
 // overwrite. Returns the keys of the crates preloaded (in dependency order).
 fn preload(order: &Vec<Ref<CrateSpec>>, editor: bool, pin_libs: bool) -> Vec<String> {
+    preload_opt(order, editor, pin_libs, false)
+}
+
+fn preload_opt(
+    order: &Vec<Ref<CrateSpec>>,
+    editor: bool,
+    pin_libs: bool,
+    feroh_only: bool,
+) -> Vec<String> {
     let mut keys_out: Vec<String> = Vec::new();
     if crate::dflags::on("checkstd") {
         return keys_out;
@@ -744,7 +784,7 @@ fn preload(order: &Vec<Ref<CrateSpec>>, editor: bool, pin_libs: bool) -> Vec<Str
             Some(k) => k.clone(),
             None => continue,
         };
-        let lib_ok = if editor {
+        let lib_ok = if editor || feroh_only {
             true
         } else if pin_libs {
             crate::libcache::pin(key.as_str())
@@ -767,12 +807,34 @@ fn preload(order: &Vec<Ref<CrateSpec>>, editor: bool, pin_libs: bool) -> Vec<Str
                 crate::feroh::preload_crate(c.name.as_str(), pre);
                 loaded.insert(c.name.clone(), true);
                 keys_out.push(key);
-            } else if !editor && pin_libs {
+            } else if !editor && !feroh_only && pin_libs {
                 crate::libcache::unpin(key.as_str());
             }
         }
     }
     keys_out
+}
+
+fn split_order_specs(specs: &Vec<Ref<CrateSpec>>) -> Vec<Ref<CrateSpec>> {
+    let mut out: Vec<Ref<CrateSpec>> = Vec::new();
+    if specs.len() == 0 {
+        return out;
+    }
+    let mut by_name: std::collections::HashMap<String, Ref<CrateSpec>> =
+        std::collections::HashMap::new();
+    for s in specs.iter() {
+        by_name.insert(s.name.clone(), *s);
+    }
+    let top = specs[specs.len() - 1];
+    let order = deps_first(top.name.as_str(), |n: &str| -> Vec<String> {
+        by_name
+            .get(&n.to_string())
+            .map_or_else(|| Vec::new(), |c| spec_deps(*c))
+    });
+    for name in order.iter() {
+        out.push(by_name[name]);
+    }
+    out
 }
 
 /// The cache keys of the crates specs' last depends on (SPLIT_KEYS: none
@@ -1210,9 +1272,15 @@ fn code_split(
     dwarf: bool,
 ) -> Result<Mut<crate::obj::Object>, String> {
     let mut done: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    let mut libs: Vec<Mut<crate::obj::Object>> = Vec::new();
     let order = split_order(info);
+    let mut eager_libs: Vec<Option<Mut<crate::obj::Object>>> = Vec::with_capacity(order.len());
     for c in order.iter() {
+        if c.preloaded {
+            done.insert(c.name.clone(), true);
+            eager_libs.push(None);
+            continue;
+        }
+        crate::graph::wait_deps();
         let key = SPLIT_KEYS.get(&c.name).map(|k| k.clone());
         let cached = match &key {
             Some(k) => crate::libcache::load(k.as_str(), dwarf),
@@ -1220,17 +1288,8 @@ fn code_split(
         };
         let mut o = match cached {
             Some(x) => x,
-            None => {
-                if c.preloaded {
-                    return Err(
-                        format!("internal error: crate {} was read from its export data, but its object is not in the cache", c.name),
-                    );
-                }
-                compile_alone(info, *c, &done, key)?
-            }
+            None => compile_alone(info, *c, &done, key)?,
         };
-        // (Crates are compiled with debug information: left out here if
-        // the program is built without.)
         if !dwarf {
             o.lines = Vec::new();
             o.funcs = Vec::new();
@@ -1239,7 +1298,7 @@ fn code_split(
             }
         }
         done.insert(c.name.clone(), true);
-        libs.push(o);
+        eager_libs.push(Some(o));
         phase(c.name.as_str());
     }
     let mut roots: Vec<Mut<resolve::Def>> = Vec::new();
@@ -1306,10 +1365,40 @@ fn code_split(
     release_type_bodies(info);
     let o = backend(plan, dwarf)?;
     phase("codegen");
-    let mut parts: Vec<Mut<crate::obj::Object>> = Vec::new();
+    // Wait for any pipelined dependency crates still finishing their `.lib`
+    // objects, then load them for merging.
+    crate::graph::wait_deps();
+    let mut parts: Vec<Mut<crate::obj::Object>> = Vec::with_capacity(order.len() + 1);
     parts.push(o);
-    for l in libs.iter() {
-        parts.push(*l);
+    for (ci, c) in order.iter().enumerate() {
+        if let Some(eo) = eager_libs[ci] {
+            parts.push(eo);
+            continue;
+        }
+        let key = SPLIT_KEYS.get(&c.name).map(|k| k.clone());
+        let mut lo = match &key {
+            Some(k) => match crate::libcache::load(k.as_str(), dwarf) {
+                Some(x) => x,
+                None => {
+                    return Err(
+                        format!("internal error: crate {} was read from its export data, but its object is not in the cache", c.name),
+                    );
+                }
+            },
+            None => {
+                return Err(
+                    format!("internal error: crate {} was read from its export data, but its object is not in the cache", c.name),
+                );
+            }
+        };
+        if !dwarf {
+            lo.lines = Vec::new();
+            lo.funcs = Vec::new();
+            if let Some(mut pre) = lo.pre {
+                pre.dwarf = false;
+            }
+        }
+        parts.push(lo);
     }
     crate::merge::merge(&parts)
 }
@@ -1397,6 +1486,27 @@ fn crate_mir_export_defs(
     out
 }
 
+fn crate_has_proc_macro(info: Mut<types::collect::Info>, c: Mut<resolve::Crate>) -> bool {
+    // `std` defines `FromAttrs`/`wasm_export`, handled via `needs_std_lib`
+    // in `graph.fr` so normal crates can pipeline off `std`'s `.feroh`.
+    if c.is_std {
+        return false;
+    }
+    for d in info.res.r().defs.iter() {
+        if d.krate.name != c.name || d.kind != resolve::DEF_FN {
+            continue;
+        }
+        if let resolve::Node::Item(crate::syntax::ast::Item::Fn(f)) = &d.node {
+            if crate::macros::macro_decl(&f.base.attrs).is_some()
+                || crate::macros::attr_macro_decl(&f.base.attrs).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Compiles crate c alone (its dependencies done), and stores it in the
 // cache under key.
 fn compile_alone(
@@ -1423,20 +1533,27 @@ fn compile_alone(
     }
     let (lib, all) = crate::mir::build::build_before_mono(info, Some(mir_roots), ext, true);
     lazy_errors(info)?;
-    let feroh_data = match &key {
-        Some(_) => Some(crate::feroh::encode_crate_with_mir(info, c, Some(lib))),
-        None => None,
-    };
+    if let Some(k) = &key {
+        let feroh_data = crate::feroh::encode_crate_with_mir(info, c, Some(lib));
+        crate::feroh::store_bytes(k.as_str(), &feroh_data);
+        crate::cache::store_macro_deps(k.as_str(), c.name.as_str());
+        if PIPELINE_NOTIFY {
+            use std::io::Write;
+            let tag: &[u8] = if crate_has_proc_macro(info, c) {
+                b"\x1ePROC_MACRO\n"
+            } else {
+                b"\x1eFEROH_READY\n"
+            };
+            let _ = std::io::stdout().write_all(tag);
+            let _ = std::io::stdout().flush();
+        }
+    }
     phase("feroh");
     let lib = crate::mir::build::finish_mono(lib, all);
     let plan = crate::codegen::build_library_plan(lib, c.name.as_str(), &roots);
     let o = backend(plan, true)?;
     if let Some(k) = key {
         crate::libcache::store(k.as_str(), o.r());
-        if let Some(data) = feroh_data {
-            crate::feroh::store_bytes(k.as_str(), &data);
-        }
-        crate::cache::store_macro_deps(k.as_str(), c.name.as_str());
     }
     Ok(o)
 }
@@ -2688,11 +2805,12 @@ fn build_unit(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
         }
     }
     set_pending_status("Compiling", unit_label(u));
-    let (info, mut errs) = check_specs(host_config(), &u.specs);
+    let (info, mut errs) = check_specs_pipelined(host_config(), &u.specs);
     clear_pending_status();
     apply_inline_lint(info, u.name.as_str(), u.bin, &mut errs);
     let (warnings, failed) = diagnostics(&errs);
     if failed {
+        crate::graph::wait_deps();
         progress_finish();
         if warnings.len() > 0 {
             eprintln!("{}", warnings.as_str());
@@ -2705,6 +2823,7 @@ fn build_unit(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
     let main = match find_main(info, u.name.as_str()) {
         Some(m) => m,
         None => {
+            crate::graph::wait_deps();
             progress_finish();
             return Err(format!("{}: no main function", u.root));
         }
@@ -2937,11 +3056,12 @@ fn build_wasm_lib(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
         }
     }
     set_pending_status("Compiling", unit_label(u));
-    let (info, mut errs) = check_specs(host_config(), &u.specs);
+    let (info, mut errs) = check_specs_pipelined(host_config(), &u.specs);
     clear_pending_status();
     apply_inline_lint(info, u.name.as_str(), u.bin, &mut errs);
     let (warnings, failed) = diagnostics(&errs);
     if failed {
+        crate::graph::wait_deps();
         progress_finish();
         if warnings.len() > 0 {
             eprintln!("{}", warnings.as_str());
@@ -2952,6 +3072,7 @@ fn build_wasm_lib(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
         print_above(format!("{}\n", warnings.as_str()).as_str());
     }
     if find_main(info, u.name.as_str()).is_some() {
+        crate::graph::wait_deps();
         progress_finish();
         return Err(
             format!("{}: js-wasm32 builds libraries: JS calls what it exports, no main runs; put the code in src/lib.fr and export it with #[wasm_export]", u.root),
@@ -4186,7 +4307,7 @@ fn build_harness(
     let mut cfg = host_config();
     cfg.test = true;
     let lint_this = LINT_ON && !name.ends_with("_doctests");
-    let (info, mut errs) = check_specs(cfg, &specs);
+    let (info, mut errs) = check_specs_pipelined(cfg, &specs);
     if lint_this {
         let top_is_bin = specs
             .last()
@@ -4199,6 +4320,7 @@ fn build_harness(
         eprintln!("{}", warnings.as_str());
     }
     if failed {
+        crate::graph::wait_deps();
         return 1;
     }
     let attr = if bench { "bench" } else { "test" };

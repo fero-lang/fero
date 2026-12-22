@@ -6,6 +6,8 @@
 //! another) come apart into scalars, which the SSA construction keeps in
 //! registers.
 
+use std::collections::HashMap;
+
 use crate::{
     arena::{Mut, Ref, alloc_mut},
     mir::*,
@@ -17,7 +19,7 @@ use crate::{
 };
 
 // The field types of a struct or tuple type, none for others.
-fn fields(info: Mut<Info>, t: Ref<Type>) -> Option<Vec<Ref<Type>>> {
+fn compute_fields(info: Mut<Info>, t: Ref<Type>) -> Option<Vec<Ref<Type>>> {
     if t.kind == types::K_TUPLE {
         if t.elems.len() == 0 {
             return None;
@@ -33,14 +35,36 @@ fn fields(info: Mut<Info>, t: Ref<Type>) -> Option<Vec<Ref<Type>>> {
     if ai.is_enum || ai.is_union || ai.fields.len() == 0 {
         return None;
     }
-    let sub = param_map(Some(ai.generics), &t.args);
-    let mut out: Vec<Ref<Type>> = Vec::new();
-    for f in ai.fields.iter() {
-        // (Not normalized: generic code's projections are resolved when it
-        // is instantiated.)
-        out.push(subst(info.ctx, f.ty, &sub, None));
+    let mut out: Vec<Ref<Type>> = Vec::with_capacity(ai.fields.len());
+    if t.args.len() == 0 {
+        for f in ai.fields.iter() {
+            out.push(f.ty);
+        }
+    } else {
+        let sub = param_map(Some(ai.generics), &t.args);
+        for f in ai.fields.iter() {
+            // (Not normalized: generic code's projections are resolved when it
+            // is instantiated.)
+            out.push(subst(info.ctx, f.ty, &sub, None));
+        }
     }
     Some(out)
+}
+
+fn fields(
+    info: Mut<Info>,
+    t: Ref<Type>,
+    cache: &mut HashMap<u32, Option<Vec<Ref<Type>>>>,
+) -> Option<Vec<Ref<Type>>> {
+    if t.kind != types::K_ADT && t.kind != types::K_TUPLE {
+        return None;
+    }
+    if let Some(cached) = cache.get(&t.id) {
+        return cached.clone();
+    }
+    let res = compute_fields(info, t);
+    cache.insert(t.id, res.clone());
+    res
 }
 
 // Whether t is a struct whose layout the program may rely on
@@ -148,7 +172,9 @@ pub fn split_closure_holders(info: Mut<Info>, f: Mut<Func>) -> bool {
 fn split_some(info: Mut<Info>, f: Mut<Func>, closures: bool) -> bool {
     let mut any = false;
     let mut round = 0;
-    while round < 6 && split_round(info, f, closures) {
+    let mut already_split: Vec<bool> = Vec::new();
+    let mut fcache: HashMap<u32, Option<Vec<Ref<Type>>>> = HashMap::new();
+    while round < 6 && split_round(info, f, closures, &mut already_split, &mut fcache) {
         any = true;
         round += 1;
     }
@@ -156,17 +182,22 @@ fn split_some(info: Mut<Info>, f: Mut<Func>, closures: bool) -> bool {
 }
 
 // Whether t is or holds (in its fields, recursively) a closure's own type.
-fn holds_closure(info: Mut<Info>, t: Ref<Type>, depth: usize) -> bool {
+fn holds_closure(
+    info: Mut<Info>,
+    t: Ref<Type>,
+    depth: usize,
+    fcache: &mut HashMap<u32, Option<Vec<Ref<Type>>>>,
+) -> bool {
     if t.kind == types::K_CLOSURE {
         return true;
     }
     if depth > 4 {
         return false;
     }
-    match fields(info, t) {
+    match fields(info, t, fcache) {
         Some(fs) => {
             for x in fs.iter() {
-                if holds_closure(info, *x, depth + 1) {
+                if holds_closure(info, *x, depth + 1, fcache) {
                     return true;
                 }
             }
@@ -176,23 +207,132 @@ fn holds_closure(info: Mut<Info>, t: Ref<Type>, depth: usize) -> bool {
     }
 }
 
-fn split_round(mut info: Mut<Info>, mut f: Mut<Func>, closures: bool) -> bool {
+struct SplitTouch<'a> {
+    sp: &'a Split,
+    hit: bool,
+}
+
+impl<'a> visit::Visitor for SplitTouch<'a> {
+    fn place(&mut self, p: &Place, _how: visit::Access) {
+        if self.sp.fl[p.local].len() > 0 {
+            self.hit = true;
+        }
+    }
+}
+
+fn block_touched(b: Mut<Block>, sp: &Split) -> bool {
+    let mut t = SplitTouch { sp, hit: false };
+    for s in b.stmts.iter() {
+        match s {
+            Stmt::StorageLive(x) | Stmt::StorageDead(x) => {
+                if sp.fl[*x].len() > 0 {
+                    return true;
+                }
+            }
+            _ => {
+                visit::walk_stmt(&mut t, s);
+                if t.hit {
+                    return true;
+                }
+            }
+        }
+    }
+    visit::walk_term(&mut t, &b.term);
+    t.hit
+}
+
+struct MarkUsed<'a> {
+    used: &'a mut Vec<bool>,
+}
+
+impl<'a> visit::Visitor for MarkUsed<'a> {
+    fn place(&mut self, p: &Place, _how: visit::Access) {
+        self.used[p.local] = true;
+        for pr in p.proj.iter() {
+            if pr.kind == P_INDEX {
+                self.used[pr.index] = true;
+            }
+        }
+    }
+}
+
+fn split_round(
+    mut info: Mut<Info>,
+    mut f: Mut<Func>,
+    closures: bool,
+    already_split: &mut Vec<bool>,
+    fcache: &mut HashMap<u32, Option<Vec<Ref<Type>>>>,
+) -> bool {
     let n = f.locals.len();
-    let mut ftys: Vec<Option<Vec<Ref<Type>>>> = Vec::new();
-    let mut cand: Vec<bool> = Vec::new();
+    if already_split.len() < n {
+        already_split.resize(n, false);
+    }
+    let mut ftys: Vec<Option<Vec<Ref<Type>>>> = Vec::with_capacity(n);
+    let mut cand: Vec<bool> = Vec::with_capacity(n);
+    let mut any_cand = false;
     let mut l = 0;
     while l < n {
         let lc = f.locals[l];
-        let ft = if l == 0 || l <= f.nargs || info.needs_drop(None, lc.ty) {
-            None
-        } else if closures && !holds_closure(info, lc.ty, 0) {
+        let ft = if l == 0
+            || l <= f.nargs
+            || already_split[l]
+            || (lc.ty.kind != types::K_ADT && lc.ty.kind != types::K_TUPLE)
+        {
             None
         } else {
-            fields(info, lc.ty)
+            match fields(info, lc.ty, fcache) {
+                None => None,
+                Some(fs) => {
+                    if info.needs_drop(None, lc.ty) {
+                        None
+                    } else if closures && !holds_closure(info, lc.ty, 0, fcache) {
+                        None
+                    } else {
+                        Some(fs)
+                    }
+                }
+            }
         };
-        cand.push(ft.is_some());
+        let ok = ft.is_some();
+        if ok {
+            any_cand = true;
+        }
+        cand.push(ok);
         ftys.push(ft);
         l += 1;
+    }
+    if !any_cand {
+        return false;
+    }
+    let mut used: Vec<bool> = Vec::new();
+    used.resize(n, false);
+    {
+        let mut mu = MarkUsed { used: &mut used };
+        for b in f.blocks.iter() {
+            for s in b.stmts.iter() {
+                match s {
+                    Stmt::StorageLive(_) | Stmt::StorageDead(_) => {}
+                    _ => visit::walk_stmt(&mut mu, s),
+                }
+            }
+            visit::walk_term(&mut mu, &b.term);
+        }
+    }
+    any_cand = false;
+    l = 0;
+    while l < n {
+        if cand[l] {
+            if !used[l] {
+                cand[l] = false;
+                already_split[l] = true;
+            } else {
+                any_cand = true;
+            }
+        }
+        l += 1;
+    }
+    if !any_cand {
+        return false;
     }
     for u in f.unwinds.iter() {
         for d in u.drops.iter() {
@@ -311,14 +451,32 @@ fn split_round(mut info: Mut<Info>, mut f: Mut<Func>, closures: bool) -> bool {
             _ => {}
         }
     }
-    let mut again = true;
-    while again {
-        again = false;
+    if flows.len() > 0 {
+        let mut rev: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for _ in 0..n {
+            rev.push(Vec::new());
+        }
+        let mut queue: Vec<usize> = Vec::new();
         for fl in flows.iter() {
             let (into, from) = *fl;
-            if !cand[into] && cand[from] {
-                cand[from] = false;
-                again = true;
+            if !cand[into] {
+                if cand[from] {
+                    cand[from] = false;
+                    queue.push(from);
+                }
+            } else if cand[from] {
+                rev[into].push(from);
+            }
+        }
+        let mut qi = 0;
+        while qi < queue.len() {
+            let cur = queue[qi];
+            qi += 1;
+            for prev in rev[cur].iter() {
+                if cand[*prev] {
+                    cand[*prev] = false;
+                    queue.push(*prev);
+                }
             }
         }
     }
@@ -332,6 +490,7 @@ fn split_round(mut info: Mut<Info>, mut f: Mut<Func>, closures: bool) -> bool {
         let mut v: Vec<usize> = Vec::new();
         let mut kind = AGG_ADT;
         if cand[l] {
+            already_split[l] = true;
             let t = f.locals[l].ty;
             if t.kind == types::K_TUPLE {
                 kind = AGG_TUPLE;
@@ -370,7 +529,10 @@ fn split_round(mut info: Mut<Info>, mut f: Mut<Func>, closures: bool) -> bool {
     while bi < f.blocks.len() {
         let mut b = f.blocks[bi];
         bi += 1;
-        let mut out: Vec<Stmt> = Vec::new();
+        if !block_touched(b, &sp) {
+            continue;
+        }
+        let mut out: Vec<Stmt> = Vec::with_capacity(b.stmts.len());
         for s in b.stmts.iter() {
             let mut rw = SplitRw {
                 sp: &sp,

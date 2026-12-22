@@ -38,6 +38,9 @@ pub struct Program {
     /// the bodies their export data keeps: inlined, never generated (calls
     /// left are to the crate's symbols), as Rust's cross-crate #[inline].
     pub templates: HashMap<u32, Mut<Func>>,
+    /// External functions already checked for cross-crate template decoding
+    /// (prevents repeatedly decoding external functions that contain closures).
+    tried_templates: HashMap<u32, bool>,
     /// Lang functions used by lowering, found by std path.
     lang_fns: HashMap<String, Mut<Def>>,
     /// The closure bodies created while lowering, in creation order.
@@ -150,6 +153,7 @@ pub fn new_program(info: Mut<Info>, ext: Option<Mut<Ext>>) -> Mut<Program> {
         stubs: HashMap::new(),
         funcs: HashMap::new(),
         templates: HashMap::new(),
+        tried_templates: HashMap::new(),
         lang_fns: HashMap::new(),
         closures: Vec::new(),
         closure_base: 0,
@@ -349,11 +353,41 @@ pub fn finish_mono(mut p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
         }
         mircheck(&conc, "inline");
         crate::env::phase("mir: inline");
-        crate::util::par_for(conc.len(), 16, |i| {
-            crate::mir::builtin::lower_builtin_calls(info.ctx, conc[i]);
-            crate::mir::simplify::simplify(conc[i]);
-            if !crate::dflags::on("nocopyprop") {
-                crate::mir::copyprop::propagate(conc[i]);
+        // External templates were kept in `conc` so `inline_program` could
+        // inline them into local callers (and into each other bottom-up);
+        // they are never emitted by codegen, so drop them before `mir: opt`.
+        if p.templates.len() > 0 && crate::dflags::value("mirdump").is_none() {
+            let mut keep: Vec<Mut<Func>> = Vec::with_capacity(conc.len());
+            for f in conc.iter() {
+                let is_tmpl = !f.mono
+                    && !f.shim
+                    && !f.closure
+                    && f.def
+                        .is_some_and(|d| p.templates.get(&d.id).is_some_and(|t| t.is_same(*f)));
+                if !is_tmpl {
+                    keep.push(*f);
+                }
+            }
+            conc = keep;
+        }
+        // Schedule largest functions first (LPT) with small chunks so a single
+        // huge function never tail-stalls the parallel optimization passes.
+        if conc.len() > 1 {
+            conc.sort_by(|a, b| {
+                let cmp = b.blocks.len().cmp(&a.blocks.len());
+                if cmp == std::cmp::Ordering::Equal {
+                    a.id.cmp(&b.id)
+                } else {
+                    cmp
+                }
+            });
+        }
+        let opt_chunk = if conc.len() >= 8 { 1 } else { 8 };
+        crate::util::par_for(conc.len(), opt_chunk, |i| {
+            if crate::mir::builtin::lower_builtin_calls(info.ctx, conc[i]) {
+                crate::mir::simplify::simplify(conc[i]);
+            }
+            if !crate::dflags::on("nocopyprop") && crate::mir::copyprop::propagate(conc[i]) {
                 crate::mir::simplify::simplify(conc[i]);
             }
             crate::mir::refprop::forward_refs(conc[i]);
@@ -363,11 +397,12 @@ pub fn finish_mono(mut p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
         });
         mircheck(&conc, "cleanup");
     }
+    let opt_chunk = if conc.len() >= 8 { 1 } else { 8 };
     // Before sroa: a local's type is then still its declared one (sroa makes
     // a Cell's field a local of the field's type, written through a shared
     // borrow cast to *mut).
     if !crate::dflags::on("noshadowref") {
-        crate::util::par_for(conc.len(), 16, |i| {
+        crate::util::par_for(conc.len(), opt_chunk, |i| {
             crate::mir::shadowref::shadow_refs(conc[i]);
         });
         mircheck(&conc, "shadowref");
@@ -376,7 +411,7 @@ pub fn finish_mono(mut p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
         let mut ctx = info.ctx;
         ctx.enter_threads();
         let only = crate::dflags::value("sroaonly");
-        crate::util::par_for(conc.len(), 16, |i| {
+        crate::util::par_for(conc.len(), opt_chunk, |i| {
             if let Some(w) = &only {
                 let mut hit = false;
                 for part in w.split('+') {
@@ -607,25 +642,30 @@ impl Program {
         let mut work: Vec<Mut<Def>> = Vec::new();
         let mut seen: HashMap<u32, bool> = HashMap::new();
         let mut seen_traits: HashMap<u32, bool> = HashMap::new();
-        // The runtime functions generated code calls by name (see
-        // codegen::build_plan); the rest of std::rt is reached through
-        // calls, intrinsics included.
-        for name in OWN_RUNTIME_ROOTS.iter() {
-            if let Some(d) = self.native_fn(*name) {
-                work.push(d);
+        let std_ext = self
+            .ext
+            .is_some_and(|x| x.crates.contains_key(&"std".to_string()));
+        if !std_ext {
+            // The runtime functions generated code calls by name (see
+            // codegen::build_plan); the rest of std::rt is reached through
+            // calls, intrinsics included.
+            for name in OWN_RUNTIME_ROOTS.iter() {
+                if let Some(d) = self.native_fn(*name) {
+                    work.push(d);
+                }
             }
-        }
-        // The helpers that builtin and derived impls (built later, during
-        // planning) call, so that they get escape analysis and inlining.
-        for d in self.info.res.defs.iter() {
-            if d.kind == resolve::DEF_FN && d.krate.is_std && has_body(*d) && shim_helper(*d) {
-                work.push(*d);
+            // The helpers that builtin and derived impls (built later, during
+            // planning) call, so that they get escape analysis and inlining.
+            for d in self.info.res.defs.iter() {
+                if d.kind == resolve::DEF_FN && d.krate.is_std && has_body(*d) && shim_helper(*d) {
+                    work.push(*d);
+                }
             }
-        }
-        for entry in LANG_FNS.iter() {
-            let name = entry.split('=').next().unwrap();
-            if let Some(d) = self.lang_fn(name) {
-                work.push(d);
+            for entry in LANG_FNS.iter() {
+                let name = entry.split('=').next().unwrap();
+                if let Some(d) = self.lang_fn(name) {
+                    work.push(d);
+                }
             }
         }
         for r in roots.iter() {
@@ -636,42 +676,29 @@ impl Program {
         let par = true;
         while work.len() > 0 {
             let mut level: Vec<Mut<Def>> = Vec::new();
-            let mut template: Vec<bool> = Vec::new();
             for d in work.iter() {
                 if seen.contains_key(&d.id) {
                     continue;
                 }
                 seen.insert(d.id, true);
-                // (A separately compiled crate's: called, not built; built
-                // as a template only if #[inline] and its body is there.)
+                // (A separately compiled crate's: called, not built here;
+                // monomorphization loads cross-inline templates on demand
+                // only when a concrete function actually calls them.)
                 if self.is_external(*d) {
-                    if !self.optimized
-                        && !crate::dflags::on("noinline")
-                        && cross_inline(*d)
-                        && body_kept(*d)
-                    {
-                        level.push(*d);
-                        template.push(true);
-                    }
                     continue;
                 }
                 if !self.funcs.contains_key(&d.id) {
                     level.push(*d);
-                    template.push(false);
                 }
             }
             work = Vec::new();
-            let mut built: Vec<Option<(Mut<Func>, Vec<Mut<Func>>)>> = Vec::new();
+            let mut built = crate::feroh_mir::decode_fns_par(self.info, &level);
             let mut ast_idxs: Vec<usize> = Vec::new();
             let mut ast_defs: Vec<Mut<Def>> = Vec::new();
             for li in 0..level.len() {
-                let d = level[li];
-                if let Some(pair) = crate::feroh_mir::decode_fn(self.info, d) {
-                    built.push(Some(pair));
-                } else {
-                    built.push(None);
+                if built[li].is_none() {
                     ast_idxs.push(li);
-                    ast_defs.push(d);
+                    ast_defs.push(level[li]);
                 }
             }
             if ast_defs.len() > 0 {
@@ -716,20 +743,11 @@ impl Program {
             }
             for i in 0..level.len() {
                 if let Some((f, cs)) = built[i].take() {
-                    if template[i] {
-                        // (One with closures is never inlined: dropped, not
-                        // to generate its closures here.)
-                        if cs.len() == 0 {
-                            self.templates.insert(level[i].id, f);
-                            self.refs(f, &mut work, &mut seen_traits);
-                        }
-                    } else {
-                        self.funcs.insert(level[i].id, f);
-                        for c in cs.iter() {
-                            self.closures.push(*c);
-                        }
-                        self.refs(f, &mut work, &mut seen_traits);
+                    self.funcs.insert(level[i].id, f);
+                    for c in cs.iter() {
+                        self.closures.push(*c);
                     }
+                    self.refs(f, &mut work, &mut seen_traits);
                 }
             }
         }
@@ -796,6 +814,7 @@ impl Program {
             shims: HashMap::new(),
             auto_errs: HashMap::new(),
             templates: HashMap::new(),
+            tried_templates: HashMap::new(),
             instances: HashMap::new(),
             inst_depth: HashMap::new(),
             late: None,
@@ -928,7 +947,7 @@ impl Program {
         let t = m.parent.unwrap();
         for ii in self.info.impls_of_trait(t.id).iter() {
             if let Some(it) = ii.items.get(&m.name) {
-                if it.krate.preloaded && !self.is_external(*it) {
+                if it.krate.preloaded {
                     continue;
                 }
                 work.push(*it);
@@ -976,12 +995,14 @@ impl Program {
             // on a concrete type): its template now, as build_reachable
             // makes those it reaches, monomorphized and cleaned up too.
             if self.late.is_some()
+                && !self.tried_templates.contains_key(&def.id)
                 && !self.templates.contains_key(&def.id)
                 && !self.optimized
                 && !crate::dflags::on("noinline")
                 && cross_inline(def)
                 && body_kept(def)
             {
+                self.tried_templates.insert(def.id, true);
                 if let Some((t, cs)) = crate::feroh_mir::decode_fn(self.info, def) {
                     if cs.len() == 0 {
                         self.templates.insert(def.id, t);

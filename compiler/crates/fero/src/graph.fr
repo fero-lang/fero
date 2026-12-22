@@ -15,13 +15,131 @@ pub(crate) fn jobs() -> usize {
 }
 
 /// A crate to compile: its key, short crate name, display label, the keys of
-/// those it needs compiled first, and its specs (driver::crate_specs_text).
+/// those it needs compiled first, estimated source weight in bytes, and its
+/// specs (driver::crate_specs_text).
 pub(crate) struct Job {
     pub(crate) key: String,
     pub(crate) name: String,
     pub(crate) label: String,
     pub(crate) needs: Vec<String>,
+    pub(crate) weight: u64,
+    pub(crate) needs_std_lib: bool,
     pub(crate) text: String,
+}
+
+fn dir_scan_fr(path: &str) -> (u64, bool) {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return (0, false);
+    };
+    let mut sum = 0u64;
+    let mut uses_std_macro = false;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let Ok(md) = std::fs::metadata(p.as_path()) else {
+            continue;
+        };
+        if md.is_dir() {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if name == "tests" || name == "examples" || name == "benches" || name == "target" {
+                    continue;
+                }
+            }
+            if let Some(ps) = p.to_str() {
+                let (s, m) = dir_scan_fr(ps);
+                sum += s;
+                if m {
+                    uses_std_macro = true;
+                }
+            }
+        } else if p.to_str().is_some_and(|s| s.ends_with(".fr")) {
+            sum += md.len();
+            if !uses_std_macro {
+                if let Ok(text) = std::fs::read_to_string(p.as_path()) {
+                    if text.contains("FromAttrs")
+                        || text.contains("wasm_export")
+                        || text.contains("wasm_import")
+                        || text.contains("ToJs")
+                        || text.contains("FromJs")
+                    {
+                        uses_std_macro = true;
+                    }
+                }
+            }
+        }
+    }
+    (sum, uses_std_macro)
+}
+
+fn crate_metrics(spec: Ref<CrateSpec>) -> (u64, bool) {
+    let base = if spec.fs_root.len() > 0 {
+        spec.fs_root.as_str()
+    } else {
+        spec.dir.as_str()
+    };
+    let (b, m) = dir_scan_fr(base);
+    (if b > 0 { b } else { 4096 }, m)
+}
+
+static mut BG_DEPS: Option<std::thread::JoinHandle<Vec<String>>> = None;
+
+/// Waits for any pipelined background dependency builds to finish storing
+/// their `.lib` objects before linking, flushing any warnings/timings they
+/// produced while running concurrently with the top crate.
+pub(crate) fn wait_deps() {
+    if let Some(h) = BG_DEPS.take() {
+        if let Ok(msgs) = h.join() {
+            for text in msgs.iter() {
+                if text.len() > 0 {
+                    driver::print_above(text.as_str());
+                }
+            }
+        }
+    }
+}
+
+/// Starts compiling missing dependency crates; when `pipeline_top` is true,
+/// returns as soon as every dependency crate has written its `.feroh` (and
+/// any proc-macro crates have finished `.lib`) so the top crate can compile
+/// in parallel while dependencies finish codegen. Call `wait_deps()` before
+/// loading `.lib` objects.
+pub(crate) fn build_deps_opt(
+    specs: &Vec<Ref<CrateSpec>>,
+    has_top: bool,
+    pipeline_top: bool,
+) -> (usize, bool) {
+    wait_deps();
+    let mut jobs: Vec<Ref<Job>> = Vec::new();
+    let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    plan(specs, &mut jobs, &mut seen);
+    if jobs.len() == 0 {
+        return (0, false);
+    }
+    if !pipeline_top {
+        return (run(&jobs, has_top), false);
+    }
+    let top_uses_std_macro = specs.last().is_some_and(|s| crate_metrics(*s).1);
+    let (rtx, rrx) = std::sync::mpsc::channel::<(usize, bool)>();
+    let jobs_bg = jobs;
+    let h =
+        std::thread::spawn(move || run_inner(&jobs_bg, has_top, Some((rtx, top_uses_std_macro))).1);
+    match rrx.recv() {
+        Ok((done_now, pipelined)) => {
+            if pipelined {
+                BG_DEPS = Some(h);
+            } else if let Ok(msgs) = h.join() {
+                for text in msgs.iter() {
+                    if text.len() > 0 {
+                        driver::print_above(text.as_str());
+                    }
+                }
+            }
+            (done_now, pipelined)
+        }
+        Err(_) => {
+            let _ = h.join();
+            (0, false)
+        }
+    }
 }
 
 /// Compiles the crates specs' last depends on whose object or export data
@@ -29,10 +147,7 @@ pub(crate) struct Job {
 /// completed. One that fails is left for the build to compile from its source,
 /// which reports its errors as always (those depending on it are left too).
 pub(crate) fn build_deps(specs: &Vec<Ref<CrateSpec>>, has_top: bool) -> usize {
-    let mut jobs: Vec<Ref<Job>> = Vec::new();
-    let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    plan(specs, &mut jobs, &mut seen);
-    run(&jobs, has_top)
+    build_deps_opt(specs, has_top, false).0
 }
 
 /// Adds to jobs the crates specs' last depends on that the cache has not
@@ -81,43 +196,169 @@ pub(crate) fn plan(
             cs.push(by_name[n]);
         }
         cs.push(by_name[name]);
+        let (weight, needs_std_lib) = crate_metrics(by_name[name]);
         jobs.push(alloc(Job {
             key: key.clone(),
             name: name.clone(),
             label: driver::crate_label(by_name[name]),
             needs,
+            weight,
+            needs_std_lib,
             text: driver::crate_specs_text(&cs, key.as_str()),
         }));
     }
+}
+
+enum Msg {
+    FerohReady(usize),
+    ProcMacro(usize),
+    Done(usize, bool, String),
+}
+
+// Computes critical-path scheduling metrics for each job:
+// - `cp[i]`: weighted critical-path bytes (`weight[i] + max child cp`)
+// - `depth[i]`: length of the longest dependency chain from `i` to a sink
+// - `desc[i]`: number of transitive dependents of `i`
+// - `all_deps[i]`: all transitive dependencies of `i` within `todo`
+fn schedule_metrics(
+    todo: &Vec<Ref<Job>>,
+    needs: &Vec<Vec<usize>>,
+) -> (Vec<u64>, Vec<usize>, Vec<usize>, Vec<Vec<usize>>) {
+    let n = needs.len();
+    let mut rdeps: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for _ in 0..n {
+        rdeps.push(Vec::new());
+    }
+    for i in 0..n {
+        for j in needs[i].iter() {
+            rdeps[*j].push(i);
+        }
+    }
+    // `todo` is already in topological order (deps before dependents), so
+    // walking in reverse computes exact longest-path metrics in one pass.
+    let mut cp: Vec<u64> = Vec::new();
+    cp.resize(n, 0);
+    let mut depth: Vec<usize> = Vec::new();
+    depth.resize(n, 1);
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let mut best_cp = 0u64;
+        let mut best_d = 0usize;
+        for c in rdeps[i].iter() {
+            if cp[*c] > best_cp {
+                best_cp = cp[*c];
+            }
+            if depth[*c] > best_d {
+                best_d = depth[*c];
+            }
+        }
+        cp[i] = todo[i].weight + best_cp;
+        depth[i] = 1 + best_d;
+    }
+    let mut desc: Vec<usize> = Vec::with_capacity(n);
+    let mut seen: Vec<bool> = Vec::new();
+    for s in 0..n {
+        seen.clear();
+        seen.resize(n, false);
+        let mut stack: Vec<usize> = Vec::new();
+        for c in rdeps[s].iter() {
+            if !seen[*c] {
+                seen[*c] = true;
+                stack.push(*c);
+            }
+        }
+        let mut cnt = 0usize;
+        while let Some(u) = stack.pop() {
+            cnt += 1;
+            for c in rdeps[u].iter() {
+                if !seen[*c] {
+                    seen[*c] = true;
+                    stack.push(*c);
+                }
+            }
+        }
+        desc.push(cnt);
+    }
+    let mut all_deps: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for s in 0..n {
+        seen.clear();
+        seen.resize(n, false);
+        let mut stack: Vec<usize> = Vec::new();
+        let mut out: Vec<usize> = Vec::new();
+        for d in needs[s].iter() {
+            if !seen[*d] {
+                seen[*d] = true;
+                stack.push(*d);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            out.push(u);
+            for d in needs[u].iter() {
+                if !seen[*d] {
+                    seen[*d] = true;
+                    stack.push(*d);
+                }
+            }
+        }
+        all_deps.push(out);
+    }
+    (cp, depth, desc, all_deps)
 }
 
 /// Compiles todo (plan's jobs), -j at a time; returns the number of finished
 /// jobs. When `has_top` is true, reserves +1 in the progress bar total for the
 /// top crate compiled immediately after and leaves the bar active for it.
 pub(crate) fn run(todo: &Vec<Ref<Job>>, has_top: bool) -> usize {
+    run_inner(todo, has_top, None).0
+}
+
+fn run_inner(
+    todo: &Vec<Ref<Job>>,
+    has_top: bool,
+    mut top_ready_tx: Option<(std::sync::mpsc::Sender<(usize, bool)>, bool)>,
+) -> (usize, Vec<String>) {
     if todo.len() == 0 {
-        return 0;
+        if let Some((tx, _)) = top_ready_tx.take() {
+            let _ = tx.send((0, false));
+        }
+        return (0, Vec::new());
     }
     let me = match driver::exe_path() {
         Some(p) => p,
-        None => return 0,
+        None => {
+            if let Some((tx, _)) = top_ready_tx.take() {
+                let _ = tx.send((0, false));
+            }
+            return (0, Vec::new());
+        }
     };
     let dir = util::path_join(
         std::env::temp_dir().to_str().unwrap_or("."),
         format!("fero-crates-{}", std::process::id()).as_str(),
     );
     if std::fs::create_dir_all(dir.as_str()).is_err() {
-        return 0;
+        if let Some((tx, _)) = top_ready_tx.take() {
+            let _ = tx.send((0, false));
+        }
+        return (0, Vec::new());
     }
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (i, j) in todo.iter().enumerate() {
         index.insert(j.key.clone(), i);
     }
-    // (0 waiting, 1 compiling, 2 done, 3 failed or left.)
+    // 0: waiting, 1: compiling (no .feroh yet), 2: .feroh ready (finishing
+    // mono/codegen/.lib), 3: done (.feroh + .lib), 4: failed or left.
     let mut state: Vec<u8> = Vec::new();
+    let mut is_proc_macro: Vec<bool> = Vec::new();
     let mut needs: Vec<Vec<usize>> = Vec::new();
-    for j in todo.iter() {
+    let mut std_idx: Option<usize> = None;
+    for (i, j) in todo.iter().enumerate() {
+        if j.name == "std" {
+            std_idx = Some(i);
+        }
         state.push(0);
+        is_proc_macro.push(false);
         let mut ns: Vec<usize> = Vec::new();
         for k in j.needs.iter() {
             if let Some(x) = index.get(k) {
@@ -126,42 +367,143 @@ pub(crate) fn run(todo: &Vec<Ref<Job>>, has_top: bool) -> usize {
         }
         needs.push(ns);
     }
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, bool, String)>();
+    let (cp, depth, desc, all_deps) = schedule_metrics(todo, &needs);
+    let (tx, rx) = std::sync::mpsc::channel::<Msg>();
     let mut running = 0;
     let mut done: usize = 0;
     let total = todo.len() + if has_top { 1 } else { 0 };
     let mut active_names: Vec<String> = Vec::new();
+    let mut top_released = false;
+    let mut deferred_out: Vec<String> = Vec::new();
     driver::progress_start("Building", total);
     let limit = jobs();
+    // Reserve part of the jobserver pool for intra-crate parallelism (`par_for`
+    // and parallel codegen) so large critical-path crates never stall on 1 core.
+    let proc_limit = if limit >= 6 { (limit * 3) / 5 } else { limit };
     let mut implicit_owner: Option<usize> = None;
     let mut held: Vec<Option<jobserver::Tokens>> = Vec::with_capacity(todo.len());
     for _ in todo.iter() {
         held.push(None);
     }
     loop {
-        // Those that may start (their dependencies compiled): how many
-        // compile at once now.
+        // Release the top crate early as soon as all dependencies have
+        // `.feroh` ready (and all proc-macro crates + their deps have `.lib`).
+        if let Some((_, top_needs_std)) = &top_ready_tx {
+            let mut all_ready = true;
+            for j in 0..todo.len() {
+                if state[j] == 4 {
+                    all_ready = false;
+                    break;
+                }
+                if is_proc_macro[j] {
+                    if state[j] != 3 {
+                        all_ready = false;
+                        break;
+                    }
+                    for d in all_deps[j].iter() {
+                        if state[*d] != 3 {
+                            all_ready = false;
+                            break;
+                        }
+                    }
+                } else if state[j] != 2 && state[j] != 3 {
+                    all_ready = false;
+                    break;
+                }
+                if !all_ready {
+                    break;
+                }
+            }
+            if all_ready && *top_needs_std {
+                if let Some(si) = std_idx {
+                    if state[si] != 3 {
+                        all_ready = false;
+                    }
+                }
+            }
+            if all_ready && running > 0 {
+                let (rtx, _) = top_ready_tx.take().unwrap();
+                top_released = true;
+                let _ = rtx.send((done, true));
+            }
+        }
+        // Those that may start: every direct dependency has `.feroh` ready
+        // (state 2 or 3), and any proc-macro dependency plus its transitive
+        // dependencies have finished `.lib` (state 3) so `macro-build` gets
+        // full cache hits.
         let mut ready: Vec<usize> = Vec::new();
         for i in 0..todo.len() {
             if state[i] != 0 {
                 continue;
             }
             let mut ok = true;
-            for j in needs[i].iter() {
-                if state[*j] == 3 {
-                    state[i] = 3;
+            if todo[i].needs_std_lib {
+                if let Some(si) = std_idx {
+                    if si != i {
+                        if state[si] == 4 {
+                            state[i] = 4;
+                            ok = false;
+                        } else if state[si] != 3 {
+                            ok = false;
+                        }
+                    }
                 }
-                if state[*j] != 2 {
-                    ok = false;
+            }
+            if ok {
+                for j in needs[i].iter() {
+                    let j = *j;
+                    if state[j] == 4 {
+                        state[i] = 4;
+                        ok = false;
+                        break;
+                    }
+                    if is_proc_macro[j] {
+                        if state[j] != 3 {
+                            ok = false;
+                        } else {
+                            for d in all_deps[j].iter() {
+                                if state[*d] == 4 {
+                                    state[i] = 4;
+                                    ok = false;
+                                    break;
+                                }
+                                if state[*d] != 3 {
+                                    ok = false;
+                                }
+                            }
+                        }
+                    } else if state[j] != 2 && state[j] != 3 {
+                        ok = false;
+                    }
                 }
             }
             if ok && state[i] == 0 {
                 ready.push(i);
             }
         }
+        // Critical-path scheduling: launch crates with the highest weighted
+        // critical-path bytes (then longest chain and most dependents) first.
+        if ready.len() > 1 {
+            ready.sort_by(|a, b| {
+                let c0 = cp[*b].cmp(&cp[*a]);
+                if c0 != std::cmp::Ordering::Equal {
+                    return c0;
+                }
+                let c1 = depth[*b].cmp(&depth[*a]);
+                if c1 != std::cmp::Ordering::Equal {
+                    return c1;
+                }
+                let c2 = desc[*b].cmp(&desc[*a]);
+                if c2 != std::cmp::Ordering::Equal {
+                    return c2;
+                }
+                a.cmp(b)
+            });
+        }
+        let mut blocked_on_token = false;
         for i in ready.iter() {
             let i = *i;
-            if running >= limit {
+            if running >= proc_limit {
                 break;
             }
             // The first concurrent child uses this parent's implicit token
@@ -174,13 +516,16 @@ pub(crate) fn run(todo: &Vec<Ref<Job>>, has_top: bool) -> usize {
             } else {
                 match jobserver::try_acquire() {
                     Some(t) => Some(t),
-                    None => break,
+                    None => {
+                        blocked_on_token = true;
+                        break;
+                    }
                 }
             };
             let file = util::path_join(dir.as_str(), format!("{}.specs", i).as_str());
             let out = util::path_join(dir.as_str(), format!("{}.out", i).as_str());
             if std::fs::write(file.as_str(), todo[i].text.as_bytes()).is_err() {
-                state[i] = 3;
+                state[i] = 4;
                 continue;
             }
             if used_implicit {
@@ -190,59 +535,93 @@ pub(crate) fn run(todo: &Vec<Ref<Job>>, has_top: bool) -> usize {
             }
             state[i] = 1;
             running += 1;
-            driver::status_line("Compiling", todo[i].label.as_str());
-            active_names.push(todo[i].name.clone());
-            driver::progress_update(done, &active_names);
+            if !top_released {
+                driver::status_line("Compiling", todo[i].label.as_str());
+                active_names.push(todo[i].name.clone());
+                driver::progress_update(done, &active_names);
+            }
             let me = me.clone();
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let (ok, text) = compile(me.as_str(), file.as_str(), out.as_str());
-                let _ = tx.send((i, ok, text));
+                compile(i, me.as_str(), file.as_str(), out.as_str(), &tx);
             });
         }
         if running == 0 {
             break;
         }
-        let (i, ok, text) = match rx.recv() {
-            Ok(x) => x,
-            Err(_) => break,
+        let msg = if blocked_on_token {
+            match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(x) => x,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(x) => x,
+                Err(_) => break,
+            }
         };
-        running -= 1;
-        if implicit_owner == Some(i) {
-            implicit_owner = None;
-            // Hand our implicit token to another still-running child and
-            // immediately return its pool token so active builds can use it.
-            for k in 0..held.len() {
-                if held[k].is_some() {
-                    implicit_owner = Some(k);
-                    held[k] = None;
-                    break;
+        match msg {
+            Msg::FerohReady(i) => {
+                if state[i] == 1 {
+                    state[i] = 2;
                 }
             }
-        } else {
-            held[i] = None;
-        }
-        let finished_name = &todo[i].name;
-        if let Some(pos) = active_names.iter().position(|n| n == finished_name) {
-            active_names.remove(pos);
-        }
-        done += 1;
-        if ok {
-            state[i] = 2;
-            // (Its warnings.)
-            if text.len() > 0 {
-                driver::print_above(text.as_str());
+            Msg::ProcMacro(i) => {
+                is_proc_macro[i] = true;
             }
-        } else {
-            state[i] = 3;
+            Msg::Done(i, ok, text) => {
+                running -= 1;
+                if implicit_owner == Some(i) {
+                    implicit_owner = None;
+                    // Hand our implicit token to another still-running child
+                    // and immediately return its pool token so active builds
+                    // can use it.
+                    for k in 0..held.len() {
+                        if held[k].is_some() {
+                            implicit_owner = Some(k);
+                            held[k] = None;
+                            break;
+                        }
+                    }
+                } else {
+                    held[i] = None;
+                }
+                let finished_name = &todo[i].name;
+                if let Some(pos) = active_names.iter().position(|n| n == finished_name) {
+                    active_names.remove(pos);
+                }
+                done += 1;
+                if ok {
+                    state[i] = 3;
+                    // (Its warnings / timings.)
+                    if text.len() > 0 {
+                        if top_released {
+                            deferred_out.push(text);
+                        } else {
+                            driver::print_above(text.as_str());
+                        }
+                    }
+                } else {
+                    state[i] = 4;
+                    if top_released && text.len() > 0 {
+                        deferred_out.push(text);
+                    }
+                }
+                if !top_released {
+                    driver::progress_update(done, &active_names);
+                }
+            }
         }
-        driver::progress_update(done, &active_names);
     }
-    if !has_top {
+    if let Some((rtx, _)) = top_ready_tx.take() {
+        let _ = rtx.send((done, false));
+    }
+    if !has_top && !top_released {
         driver::progress_finish();
     }
     crate::util::remove_temp_dir(dir.as_str());
-    done
+    (done, deferred_out)
 }
 
 /// fero test's paths (docs/build-graph.md step 2): the crates their units
@@ -272,11 +651,35 @@ pub(crate) fn prepare_tests(
     run(&jobs, false);
 }
 
-// fero compile-crate file, its output (stdout and stderr) in out; whether
-// it compiled, and the output.
-fn compile(me: &str, file: &str, out: &str) -> (bool, String) {
+// Strips pipeline sentinel lines (`\x1eFEROH_READY\n` / `\x1ePROC_MACRO\n`)
+// from a streaming stdout buffer, forwarding events immediately on `tx` and
+// keeping normal output bytes in `clean`.
+fn scan_pipeline_lines(
+    idx: usize,
+    pending: &mut Vec<u8>,
+    clean: &mut Vec<u8>,
+    tx: &std::sync::mpsc::Sender<Msg>,
+) {
+    while let Some(nl) = pending.iter().position(|b| *b == b'\n') {
+        let line = &pending[..nl];
+        if line == b"\x1eFEROH_READY" {
+            let _ = tx.send(Msg::FerohReady(idx));
+        } else if line == b"\x1ePROC_MACRO" {
+            let _ = tx.send(Msg::ProcMacro(idx));
+        } else {
+            clean.extend_from_slice(&pending[..nl + 1]);
+        }
+        pending.drain(..nl + 1);
+    }
+}
+
+// fero compile-crate file, streaming pipeline readiness events on `tx` and
+// sending final status and combined output on completion.
+fn compile(idx: usize, me: &str, file: &str, out: &str, tx: &std::sync::mpsc::Sender<Msg>) {
+    use std::io::AsyncReadExt;
     let mut cmd = std::process::Command::new(me);
     jobserver::configure_command(&mut cmd);
+    cmd.env("FERO_PIPELINE", "1");
     cmd.arg("compile-crate").arg(file);
     if driver::timings() {
         cmd.arg("--timings");
@@ -285,16 +688,68 @@ fn compile(me: &str, file: &str, out: &str) -> (bool, String) {
         cmd.arg(a.as_str());
     }
     cmd.stdin(std::process::Stdio::null());
-    let res = std::task::block_on(async { cmd.output().await });
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let tx_out = tx.clone();
+    let res = std::task::block_on(async {
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let out_task = std::task::spawn(async move {
+            let mut clean: Vec<u8> = Vec::new();
+            let mut pending: Vec<u8> = Vec::new();
+            if let Some(mut p) = out_pipe {
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match p.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            pending.extend_from_slice(&tmp[..n]);
+                            scan_pipeline_lines(idx, &mut pending, &mut clean, &tx_out);
+                        }
+                    }
+                }
+            }
+            if pending.len() > 0 {
+                clean.extend_from_slice(pending.as_slice());
+            }
+            clean
+        });
+        let err_task = std::task::spawn(async move {
+            let mut buf: Vec<u8> = Vec::new();
+            if let Some(mut p) = err_pipe {
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match p.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            }
+            buf
+        });
+        let status = match child.wait().await {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+        let ob = out_task.await.unwrap_or_default();
+        let eb = err_task.await.unwrap_or_default();
+        Some((status.success(), ob, eb))
+    });
     match res {
-        Ok(o) => {
-            let mut text = String::from_utf8_lossy(o.stdout.as_slice()).into_owned();
-            text.push_str(String::from_utf8_lossy(o.stderr.as_slice()).as_ref());
+        Some((ok, ob, eb)) => {
+            let mut text = String::from_utf8_lossy(ob.as_slice()).into_owned();
+            text.push_str(String::from_utf8_lossy(eb.as_slice()).as_ref());
             if crate::dflags::on("keeptemps") {
                 let _ = std::fs::write(out, text.as_bytes());
             }
-            (o.status.success(), text)
+            let _ = tx.send(Msg::Done(idx, ok, text));
         }
-        Err(_) => (false, String::new()),
+        None => {
+            let _ = tx.send(Msg::Done(idx, false, String::new()));
+        }
     }
 }
