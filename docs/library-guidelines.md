@@ -114,6 +114,7 @@ Ensure `fero.toml` and top-level documentation are ready for discovery and publi
   - Prefer a runnable doctest when the primary workflow is self-contained.
   - When the primary workflow cannot run in an isolated test environment (e.g., it requires external files, network access, a window, or a GPU), **still write the realistic primary-workflow example using ```` ```fero,no_run ````** so `fero test --doc` still compile-checks it — never substitute a contrived snippet of a secondary helper type just to make a doctest execute at runtime.
 - Keep `README.md` concise, accurate, and aligned with the crate's `//!` documentation and examples.
+- **Separating library and binary docs**: When a crate contains both a library (`src/lib.fr`) and one or more binaries (`src/main.fr`, `src/bin/<name>.fr`, or `src/bin/<name>/main.fr`), keep the package-root `README.md` (and `src/lib.fr`'s `//!` overview) focused exclusively on the **library**. Put each binary's usage and CLI documentation in the top-level `//!` comments of that binary's entry file (`src/main.fr`, `src/bin/<name>.fr`, or `src/bin/<name>/main.fr` — or in its own `src/bin/<name>/README.md` / `src/bin/<name>.md`), which `fero doc` automatically surfaces in the crate's **Binaries** section and each binary's dedicated `<crate>/bin.<name>.html` page.
 
 ## 11. Keep Dependencies Lean and Cross-Platform Friendly
 

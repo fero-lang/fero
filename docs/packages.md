@@ -36,7 +36,7 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 - **Package model**: `project::Member` represents a package with an optional `lib` root and an ordered list of `bins` (main binary first, remaining binaries sorted by name). `driver::Unit` corresponds to a single build target, while `-p` continues to select packages.
 - **Cache keys**: For crates whose root lies under `src/`, `libcache::key` hashes only files under `src/` (excluding `tests/` and `target/`). Library cache keys also exclude `src/main.fr` and `src/bin/`, so editing a binary does not invalidate the library cache.
 - **Tooling behavior**:
-  - `fero doc`: documents the library when a package has one, lists all package binaries in a **Binaries** section on the crate root page, and renders a dedicated `<crate>/bin.<name>.html` page for each binary (see [doc.md](doc.md)).
+  - `fero doc`: documents the library when a package has one, lists all package binaries in a **Binaries** section on the crate root page, and renders a dedicated `<crate>/bin.<name>.html` page for each binary (see [doc.md](doc.md)). In a package with both a library and binaries, keep the package-root `README.md` focused solely on the library and place each binary's documentation in its own `main.fr` / `<name>.fr` top-level `//!` comments (or per-binary README).
   - `fero fmt`: treats root files under `src/bin/` as crate roots, formats member targets alongside `build.fr`, `tests/`, and `benches/`, and supports `-p`, `--workspace` (`--all`), and `--exclude` while keeping standalone file/directory formatting when given explicit non-manifest paths.
   - LSP: analyzes the library if present, otherwise the main binary.
   - `js-wasm32`: builds only the library when present, skipping binaries.
