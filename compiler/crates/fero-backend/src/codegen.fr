@@ -253,6 +253,8 @@ pub struct Plan {
     pub desc_list: Vec<Mut<Desc>>,
     /// String literal -> symbol.
     pub strings: HashMap<Vec<u8>, String>,
+    /// Used string symbol names (collision guard for content-addressed names).
+    str_syms_used: HashMap<String, bool>,
     /// The string literals in creation order.
     pub string_list: Vec<Vec<u8>>,
     pub errors: Vec<String>,
@@ -282,6 +284,10 @@ pub struct Plan {
     /// [profile] panic = "abort": the entry's _fero_panic_abort says so to
     /// std's panics.
     pub panic_abort: bool,
+    /// Symbols of root functions and statics (for incremental live-set pruning).
+    pub root_syms: Vec<String>,
+    root_insts: Vec<Mut<Inst>>,
+    root_static_keys: Vec<String>,
 }
 
 /// What the walk in order does for an instance a thread has drafted, in
@@ -362,6 +368,7 @@ fn new_plan(mut prog: Mut<Program>) -> Mut<Plan> {
         descs: HashMap::new(),
         desc_list: Vec::new(),
         strings: HashMap::new(),
+        str_syms_used: HashMap::new(),
         string_list: Vec::new(),
         errors: Vec::new(),
         runtime: HashMap::new(),
@@ -377,6 +384,9 @@ fn new_plan(mut prog: Mut<Program>) -> Mut<Plan> {
         canon: crate::symbols::new_canon(),
         depth: 0,
         panic_abort: false,
+        root_syms: Vec::new(),
+        root_insts: Vec::new(),
+        root_static_keys: Vec::new(),
     });
     p.find_native();
     for name in crate::mir::build::OWN_RUNTIME_ROOTS.iter() {
@@ -413,6 +423,7 @@ pub fn build_plan(
     };
     let main_inst = p.inst(mdef, Vec::new(), None, mf);
     p.main = Some(main_inst);
+    p.root_insts.push(main_inst);
     // The global allocator's functions, the #[global_allocator]'s or std's;
     // the entry defines the symbols std's code calls them by.
     for name in crate::mir::build::ALLOCATOR_FNS.iter() {
@@ -431,6 +442,16 @@ pub fn build_plan(
     // (Statics kept whatever uses them: #[register]'s.)
     for d in statics.iter() {
         p.static_def(*d);
+        p.root_static_keys.push(item_key(*d));
+    }
+    // Also plan frontend-dirty top-crate functions (without adding them to
+    // `root_syms`) so calls from frontend-skipped callers resolve to their
+    // newly compiled bodies while truly dead functions remain pruned.
+    let dirty_defs = p.info.fe_dirty.clone();
+    for d in dirty_defs.iter() {
+        if let Some(f) = p.func_of(*d) {
+            let _ = p.inst(Some(*d), Vec::new(), None, f);
+        }
     }
     p.finish_plan();
     p
@@ -445,10 +466,12 @@ pub fn build_library_plan(prog: Mut<Program>, name: &str, roots: &Vec<Mut<Def>>)
     for d in roots.iter() {
         if d.kind == resolve::DEF_STATIC {
             p.static_def(*d);
+            p.root_static_keys.push(item_key(*d));
             continue;
         }
         if let Some(f) = p.func_of(*d) {
-            p.inst(Some(*d), Vec::new(), None, f);
+            let i = p.inst(Some(*d), Vec::new(), None, f);
+            p.root_insts.push(i);
         }
     }
     p.finish_plan();
@@ -458,6 +481,21 @@ pub fn build_library_plan(prog: Mut<Program>, name: &str, roots: &Vec<Mut<Def>>)
 impl Plan {
     fn finish_plan(&mut self) {
         self.walk_pending();
+        for i in self.root_insts.iter() {
+            if let Some(g) = i.group {
+                self.root_syms.push(g.sym.clone());
+            }
+        }
+        for (_, i) in self.runtime.iter() {
+            if let Some(g) = i.group {
+                self.root_syms.push(g.sym.clone());
+            }
+        }
+        for k in self.root_static_keys.iter() {
+            if let Some(st) = self.static_by_key.get(k) {
+                self.root_syms.push(st.sym.clone());
+            }
+        }
         // (-d mircheck: every function is built and optimized before code
         // generation: docs/refactor.md D3, D4.)
         if crate::dflags::on("mircheck") {
@@ -516,12 +554,31 @@ impl Plan {
         inst.vtables[key]
     }
 
-    /// The symbol of a string literal.
+    /// Clears pre-registered string symbols before lowering so only strings
+    /// referenced by live code/data are emitted.
+    pub fn clear_strings(&mut self) {
+        self.strings.clear();
+        self.str_syms_used.clear();
+        self.string_list.clear();
+    }
+
+    /// The symbol of a string literal (content-addressed so symbol names do
+    /// not depend on registration order across cold vs incremental builds).
     pub fn str_sym(&mut self, s: &Vec<u8>) -> String {
         if let Some(sym) = self.strings.get(s) {
             return sym.clone();
         }
-        let sym = format!("_fero_str{}", self.strings.len());
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in s.iter() {
+            h = (h ^ (*b as u64)).wrapping_mul(0x100000001b3);
+        }
+        let mut v = h & 0xffffffffffff;
+        let mut sym = format!("_fero_str{}", v);
+        while self.str_syms_used.contains_key(&sym) {
+            v = v.wrapping_add(1);
+            sym = format!("_fero_str{}", v);
+        }
+        self.str_syms_used.insert(sym.clone(), true);
         self.strings.insert(s.clone(), sym.clone());
         self.string_list.push(s.clone());
         sym
@@ -682,6 +739,7 @@ impl Plan {
             descs: HashMap::new(),
             desc_list: Vec::new(),
             strings: HashMap::new(),
+            str_syms_used: HashMap::new(),
             string_list: Vec::new(),
             errors: Vec::new(),
             runtime: HashMap::new(),
@@ -697,6 +755,9 @@ impl Plan {
             canon: crate::symbols::new_canon(),
             depth: 0,
             panic_abort: self.panic_abort,
+            root_syms: Vec::new(),
+            root_insts: Vec::new(),
+            root_static_keys: Vec::new(),
         })
     }
 
@@ -1387,7 +1448,8 @@ impl Plan {
         let mut order: Vec<Mut<Static>> = Vec::new();
         let mut state: HashMap<String, i32> = HashMap::new();
         let mut seen: HashMap<String, bool> = HashMap::new();
-        let statics = self.statics.clone();
+        let mut statics = self.statics.clone();
+        statics.sort_by(|a, b| a.sym.cmp(&b.sym));
         for st in statics.iter() {
             self.visit_static(st.key.as_str(), &mut state, &mut seen, &mut order);
         }

@@ -109,8 +109,9 @@ pub struct Gen {
     /// leaves it out.
     pub(crate) dwarf: bool,
     pub(crate) lay: Mut<Computer>,
-    /// The locations merge has named (_fero_loc<n>), for gen_data.
+    /// The locations merge has named (_fero_loc<h>), for gen_data.
     pub(crate) loc_list: Vec<LocData>,
+    loc_syms_used: HashMap<String, bool>,
     // Each source file's module path (built when a location first needs it).
     file_mods: Option<HashMap<String, String>>,
     /// Symbol numbers of locations (by key) and strings, given by merge.
@@ -159,6 +160,20 @@ pub struct Gen {
     pub(crate) flibs: Vec<(String, String)>,
     /// The symbol numbers given before the workers started (read only, shared).
     pub(crate) main_ids: Option<Ref<HashMap<String, u32>>>,
+    /// Optional previous `ferolib5` cache for single-crate incremental reuse.
+    pub(crate) prev_inc: Option<(Mut<crate::lazylib::LazyLib>, Ref<crate::lazylib::IncIndex>)>,
+    /// Unpadded machine-code length recorded for each emitted function symbol.
+    pub(crate) code_lens: HashMap<String, u32>,
+    /// True if the current function embeds a literal source line in code.
+    pub(crate) cur_has_code_line: bool,
+    /// Per-emitted-function `has_code_line` flag for `ferolib5` metadata.
+    pub(crate) code_has_line: HashMap<String, bool>,
+    /// Pulled-in non-TEXT atoms `(sym, sec, atom)` from `prev_inc` referenced
+    /// by reconstructed cached functions (emitted during `gen_data`).
+    pub(crate) extra_data: Vec<(String, obj::Section, usize)>,
+    /// Pulled-in TEXT function metadata copied from `prev_inc` so chained
+    /// incremental builds keep them indexed in `ferolib5`.
+    pub(crate) extra_inc_funcs: Vec<obj::IncFuncMeta>,
 }
 
 pub(crate) fn round8(n: i64) -> i64 {
@@ -236,6 +251,7 @@ pub(crate) fn new_gen(
         dwarf,
         lay: p.lay,
         loc_list: Vec::new(),
+        loc_syms_used: HashMap::new(),
         file_mods: None,
         loc_ids: HashMap::new(),
         str_ids: HashMap::new(),
@@ -292,6 +308,12 @@ pub(crate) fn new_gen(
         ssa_ra: crate::ssa::regalloc::empty(),
         cur_reg_off: 0,
         cur_c_off: -1,
+        prev_inc: None,
+        code_lens: HashMap::new(),
+        cur_has_code_line: false,
+        code_has_line: HashMap::new(),
+        extra_data: Vec::new(),
+        extra_inc_funcs: Vec::new(),
     })
 }
 
@@ -309,7 +331,22 @@ pub fn generate<M: RtRoutines + 'static, F: FnMut() -> Mut<Box<dyn Machine>>>(
 ) -> Result<Mut<Object>, String> {
     let m = into_machine(main);
     let rt: &mut dyn RtRoutines = main.m();
-    generate_dyn(p, m, rt, &mut new_m, tgt, dwarf)
+    generate_dyn(p, m, rt, &mut new_m, tgt, dwarf, None)
+}
+
+/// Like `generate`, reusing cached function code from `prev_inc` (`ferolib5`)
+/// for functions that hit incremental fingerprinting.
+pub fn generate_inc<M: RtRoutines + 'static, F: FnMut() -> Mut<Box<dyn Machine>>>(
+    p: Mut<Plan>,
+    main: Mut<M>,
+    mut new_m: F,
+    tgt: TargetConv,
+    dwarf: bool,
+    prev_inc: Option<(Mut<crate::lazylib::LazyLib>, Ref<crate::lazylib::IncIndex>)>,
+) -> Result<Mut<Object>, String> {
+    let m = into_machine(main);
+    let rt: &mut dyn RtRoutines = main.m();
+    generate_dyn(p, m, rt, &mut new_m, tgt, dwarf, prev_inc)
 }
 
 // generate, new_m called through a reference (one copy of it for every
@@ -321,21 +358,81 @@ fn generate_dyn(
     new_m: &mut dyn FnMut() -> Mut<Box<dyn Machine>>,
     tgt: TargetConv,
     dwarf: bool,
+    prev_inc: Option<(Mut<crate::lazylib::LazyLib>, Ref<crate::lazylib::IncIndex>)>,
 ) -> Result<Mut<Object>, String> {
     if p.errors.len() > 0 {
         return Err(p.errors.join("\n"));
     }
     check_symbols(p)?;
+    // Re-register only strings actually referenced by live code/data (never
+    // dead strings left over from pre-inline MIR walking in `Plan::replay`).
+    p.clear_strings();
     let lock = alloc(Mutex::new(()));
     let loc_def = p.info.lang_def("Location").unwrap();
     let loc_ty = p.info.ctx.adt(loc_def, Vec::new());
     let mut g = new_gen(p, m, tgt, dwarf, lock, loc_ty);
+    g.prev_inc = prev_inc;
     g.name_statics();
     let mut jobs = g.jobs();
     g.number_symbols(&jobs);
     g.lower_all(&mut jobs, new_m);
     g.gen_runtime(rt);
     g.gen_data();
+    // Attach incremental metadata for `ferolib5` caching.
+    if p.mir.inc_hashes.len() > 0 || g.extra_inc_funcs.len() > 0 || p.info.fe_sig_hash.len() > 0 {
+        g.o.inc_dwarf = dwarf;
+        // Belt-and-suspenders soundness guard: if any function treated as a
+        // frontend hole actually qualified as MIR-inlinable, omit `fe_sig_hash`
+        // so callers cannot skip frontend and observe stale inlined code.
+        let hole_inlinable = p
+            .info
+            .fe_bodies
+            .iter()
+            .any(|(sym, _)| p.mir.inlinable_syms.contains_key(sym));
+        if !hole_inlinable {
+            g.o.fe_sig_hash = p.info.fe_sig_hash.clone();
+            g.o.fe_bodies = p.info.fe_bodies.clone();
+        }
+        let mut seen_inc: HashMap<String, bool> = HashMap::new();
+        for grp in p.groups.iter() {
+            if grp.external {
+                continue;
+            }
+            if let Some((sym, h1, h2, start_line, file)) = p.mir.inc_hashes.get(&grp.rep.func.id) {
+                if *sym == grp.sym {
+                    let code_len = g.code_lens.get(&grp.sym).copied().unwrap_or(0);
+                    let has_code_line = g.code_has_line.get(&grp.sym).copied().unwrap_or(false);
+                    seen_inc.insert(sym.clone(), true);
+                    g.o.inc_funcs.push(obj::IncFuncMeta {
+                        sym: sym.clone(),
+                        hash: *h1,
+                        hash2: *h2,
+                        start_line: *start_line,
+                        code_len,
+                        has_code_line,
+                        file: file.clone(),
+                    });
+                }
+            }
+        }
+        let extra_inc = std::mem::take(&mut g.extra_inc_funcs);
+        for ef in extra_inc.into_iter() {
+            if !seen_inc.contains_key(&ef.sym) {
+                seen_inc.insert(ef.sym.clone(), true);
+                g.o.inc_funcs.push(ef);
+            }
+        }
+        let mut o = g.o;
+        for l in g.loc_list.iter() {
+            o.inc_locs.push(obj::IncLocMeta {
+                sym: l.sym.clone(),
+                file: l.file.clone(),
+                line: l.line,
+                col: l.col,
+                args: l.args.clone(),
+            });
+        }
+    }
     // Release lowered MIR bodies before linking.
     for job in jobs.iter() {
         let mut f = job.f;
@@ -598,10 +695,30 @@ impl Gen {
         k
     }
 
-    /// The symbol of a location merge meets first (_fero_loc<n>; its data
-    /// is gen_data's).
+    /// The symbol of a location merge meets first (_fero_loc<h>; content-
+    /// addressed so symbol names do not depend on registration order).
     pub(crate) fn loc_symbol(&mut self, l: &LocData) -> String {
-        let s = format!("_fero_loc{}", self.loc_list.len());
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in l.file.as_bytes().iter() {
+            h = (h ^ (*b as u64)).wrapping_mul(0x100000001b3);
+        }
+        h = (h ^ 0xff).wrapping_mul(0x100000001b3);
+        for k in 0..8 {
+            h = (h ^ (((l.line as u64) >> (k * 8)) & 0xff)).wrapping_mul(0x100000001b3);
+        }
+        for k in 0..8 {
+            h = (h ^ (((l.col as u64) >> (k * 8)) & 0xff)).wrapping_mul(0x100000001b3);
+        }
+        for b in l.args.as_bytes().iter() {
+            h = (h ^ (*b as u64)).wrapping_mul(0x100000001b3);
+        }
+        let mut v = h & 0xffffffffffff;
+        let mut s = format!("_fero_loc{}", v);
+        while self.loc_syms_used.contains_key(&s) {
+            v = v.wrapping_add(1);
+            s = format!("_fero_loc{}", v);
+        }
+        self.loc_syms_used.insert(s.clone(), true);
         let module = self.module_of_file(l.file.as_str());
         self.p.str_sym(&module.as_bytes().to_vec());
         self.loc_list.push(LocData {
@@ -713,6 +830,7 @@ impl Gen {
     fn gen_func_once(&mut self, grp: Mut<Group>, f: Mut<Func>) {
         self.m.begin();
         self.cur_reg_off = 0;
+        self.cur_has_code_line = false;
         self.cur_lines = Vec::new();
         self.cur_file = f.file;
         self.cur_name = f.name.clone();

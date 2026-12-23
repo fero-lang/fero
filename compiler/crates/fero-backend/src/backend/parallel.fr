@@ -63,6 +63,10 @@ pub(crate) struct FuncOut {
     lines: Vec<(u64, Ref<File>, u32, i64)>,
     /// The calls inlined into it (function, parent, file, line).
     inl: Vec<(String, i64, Ref<File>, u32)>,
+    /// Reconstructed DWARF lines/inlines from incremental `ferolib5` cache
+    /// (carrying already-formatted display file paths).
+    lines_raw: Vec<(u64, String, u32, i64)>,
+    inl_raw: Vec<(String, i64, String, u32)>,
     /// The stack map (see stack_meta), with the calls' masks.
     meta: Vec<u64>,
     file: Option<Ref<File>>,
@@ -73,6 +77,7 @@ pub(crate) struct FuncOut {
     libs: Vec<(String, String)>,
     errs: Vec<String>,
     failed: bool,
+    has_code_line: bool,
 }
 
 /// A function to lower, in the order of the object.
@@ -118,12 +123,12 @@ pub(crate) fn run_jobs(
             continue;
         }
         let start = next_small.fetch_add(CHUNK, Ordering::Relaxed);
-        if start >= jobs.len() {
+        if start >= order.len() {
             return;
         }
         let mut k = start;
         let mut done: Vec<(usize, Box<FuncOut>)> = Vec::with_capacity(CHUNK);
-        while k < start + CHUNK && k < jobs.len() {
+        while k < start + CHUNK && k < order.len() {
             let j = order[k];
             let job = &jobs[j];
             let fo = w.gen_func(job.grp, job.f, job.sym.clone());
@@ -136,9 +141,10 @@ pub(crate) fn run_jobs(
 
 // The order the jobs are taken in: the largest functions first (as Go
 // does): a large one taken last would keep the others waiting.
-fn job_order(jobs: &Vec<Job>) -> Vec<usize> {
-    let mut sizes: Vec<(usize, usize)> = Vec::new();
-    for ji in 0..jobs.len() {
+fn job_order_subset(jobs: &Vec<Job>, indices: &Vec<usize>) -> Vec<usize> {
+    let mut sizes: Vec<(usize, usize)> = Vec::with_capacity(indices.len());
+    for ji in indices.iter() {
+        let ji = *ji;
         let mut n = 0;
         for b in jobs[ji].f.blocks.iter() {
             n += b.stmts.len() + 1;
@@ -152,7 +158,7 @@ fn job_order(jobs: &Vec<Job>) -> Vec<usize> {
             a.1.cmp(&b.1)
         }
     });
-    let mut order: Vec<usize> = Vec::new();
+    let mut order: Vec<usize> = Vec::with_capacity(sizes.len());
     for (_, j) in sizes.iter() {
         order.push(*j);
     }
@@ -215,84 +221,635 @@ impl Gen {
         let _ = jobs;
     }
 
+    /// Reconstructs a cached `FuncOut` directly from a previous `ferolib5`
+    /// entry, patching line numbers by `lines.1 - lines.0` for locations/lines
+    /// inside `fn_file` (leaving synthetic `pos == 0` `(1, 1)` spans unshifted).
+    fn reconstruct_cached(
+        &self,
+        prev: Mut<crate::lazylib::LazyLib>,
+        idx: Ref<crate::lazylib::IncIndex>,
+        sym: &str,
+        lines: (u32, u32),
+        fn_file: &str,
+        ids: Ref<HashMap<String, u32>>,
+    ) -> Option<Box<FuncOut>> {
+        let prev_sl = lines.0;
+        let line_delta = lines.1 as i64 - lines.0 as i64;
+        if idx.dwarf != self.dwarf {
+            return None;
+        }
+        let (_, sec, atom) = prev.find_def(sym)?;
+        if sec != obj::TEXT {
+            return None;
+        }
+        let atom_start = prev.atom_start(obj::TEXT, atom);
+        let raw_code = prev.atom_bytes(obj::TEXT, atom);
+        let code_len = match idx.code_lens.get(&sym.to_string()) {
+            Some(cl) if (*cl as usize) <= raw_code.len() && *cl > 0 => *cl as usize,
+            _ => raw_code.len(),
+        };
+        let code = raw_code[..code_len].to_vec();
+        let sym_s = sym.to_string();
+        let rsym_s = format!("{}.r", sym);
+        let csym_s = format!("{}.c", sym);
+        let mut global = false;
+        let mut reg_off = 0i64;
+        let mut c_off = -1i64;
+        let (sa, sb) = prev.sym_range(obj::TEXT, atom);
+        for si in sa..sb {
+            let (_, nid, off, gl) = prev.sym_at(obj::TEXT, si);
+            let nm = prev.name_str(nid);
+            if nm == sym {
+                global = gl;
+            } else if nm == rsym_s.as_str() {
+                reg_off = (off - atom_start) as i64;
+            } else if nm == csym_s.as_str() {
+                c_off = (off - atom_start) as i64;
+            }
+        }
+        let mut strs: Vec<Vec<u8>> = Vec::new();
+        let mut str_ix: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut locs: Vec<LocData> = Vec::new();
+        let mut loc_ix: HashMap<String, usize> = HashMap::new();
+        let mut undef: Vec<String> = Vec::new();
+        let mut undef_seen: HashMap<String, bool> = HashMap::new();
+        let mut libs: Vec<(String, String)> = Vec::new();
+        let (ra, rb) = prev.reloc_range(obj::TEXT, atom);
+        let mut relocs: Vec<OutReloc> = Vec::with_capacity(rb - ra);
+        for ri in ra..rb {
+            let (r_off, r_kind, r_nid) = prev.reloc_at(obj::TEXT, ri);
+            let rel_off = r_off - atom_start as u32;
+            let r_name = prev.name_str(r_nid);
+            let is_local = (prev.name_flags(r_nid) & crate::lazylib::NAME_PART_LOCAL) != 0;
+            if is_local && r_name.starts_with("_fero_str") {
+                let (ok, ssec, satom) = prev.local_def(r_nid);
+                if ok < 0 {
+                    return None;
+                }
+                let sb_raw = prev.atom_bytes(ssec, satom);
+                // `objdata.fr` appends a trailing NUL byte to every RO_DATA string.
+                let sb_slice =
+                    if ssec == obj::RO_DATA && sb_raw.len() > 0 && sb_raw[sb_raw.len() - 1] == 0 {
+                        &sb_raw[..sb_raw.len() - 1]
+                    } else {
+                        sb_raw
+                    };
+                let sv = sb_slice.to_vec();
+                let ix = match str_ix.get(&sv) {
+                    Some(k) => *k,
+                    None => {
+                        let k = strs.len();
+                        str_ix.insert(sv.clone(), k);
+                        strs.push(sv);
+                        k
+                    }
+                };
+                relocs.push(OutReloc {
+                    off: rel_off,
+                    kind: r_kind,
+                    id: -1,
+                    ph: 1,
+                    ix,
+                    name: String::new(),
+                });
+                continue;
+            }
+            if is_local && r_name.starts_with("_fero_loc") {
+                let lm = idx.locs.get(&r_name.to_string())?;
+                let line = if fn_file.len() > 0
+                    && lm.file == fn_file
+                    && (prev_sl <= 1 || lm.line > 1 || lm.col > 1)
+                {
+                    lm.line + line_delta
+                } else {
+                    lm.line
+                };
+                let key = if lm.args.len() == 0 {
+                    format!("{}:{}:{}", lm.file, line, lm.col)
+                } else {
+                    format!("{}:{}:{}:{}", lm.file, line, lm.col, lm.args)
+                };
+                let ix = match loc_ix.get(&key) {
+                    Some(k) => *k,
+                    None => {
+                        let k = locs.len();
+                        loc_ix.insert(key.clone(), k);
+                        locs.push(LocData {
+                            sym: key,
+                            file: lm.file.clone(),
+                            line,
+                            col: lm.col,
+                            module: String::new(),
+                            args: lm.args.clone(),
+                        });
+                        k
+                    }
+                };
+                relocs.push(OutReloc {
+                    off: rel_off,
+                    kind: r_kind,
+                    id: -1,
+                    ph: 2,
+                    ix,
+                    name: String::new(),
+                });
+                continue;
+            }
+            let r_name_s = r_name.to_string();
+            if idx.undef_set.contains_key(&r_name_s) && !undef_seen.contains_key(&r_name_s) {
+                undef_seen.insert(r_name_s.clone(), true);
+                undef.push(r_name_s.clone());
+                if let Some(lib) = idx.lib_map.get(&r_name_s) {
+                    libs.push((r_name_s.clone(), lib.clone()));
+                }
+            }
+            let id = ids.get(&r_name_s).map_or(-1, |i| *i as i64);
+            relocs.push(OutReloc {
+                off: rel_off,
+                kind: r_kind,
+                id,
+                ph: 0,
+                ix: 0,
+                name: r_name_s,
+            });
+        }
+        let (fra, frb) = prev.frame_range(atom);
+        let frame = if fra < frb {
+            prev.frame_at(fra).3 as i64
+        } else {
+            -1
+        };
+        let mut meta: Vec<u64> = Vec::new();
+        let (fta, ftb) = prev.ftab_range(atom);
+        if fta < ftb {
+            let (_, _, _, moff, mend) = prev.ftab_entry_at(fta);
+            let mb = prev.map_slice(moff, mend);
+            let mut k = 0usize;
+            while k + 8 <= mb.len() {
+                meta.push(crate::lazylib::rd_u64(mb, k));
+                k += 8;
+            }
+        }
+        let mut name = sym_s.clone();
+        let mut lines_raw: Vec<(u64, String, u32, i64)> = Vec::new();
+        let mut inl_raw: Vec<(String, i64, String, u32)> = Vec::new();
+        if self.dwarf {
+            let (fua, fub) = prev.func_range(atom);
+            if fua < fub {
+                let (_, fr) = prev.decode_func(fua);
+                name = fr.name;
+                for n in fr.inl.into_iter() {
+                    let fstr = prev.file_str(n.file).to_string();
+                    let line =
+                        if fn_file.len() > 0 && fstr == fn_file && (prev_sl <= 1 || n.line > 1) {
+                            (n.line as i64 + line_delta) as u32
+                        } else {
+                            n.line
+                        };
+                    inl_raw.push((n.name, n.parent, fstr, line));
+                }
+            }
+            let (la, lb) = prev.line_range(atom);
+            for li in la..lb {
+                let (loff, lfile, lline, linl) = prev.line_at(li);
+                let fstr = prev.file_str(lfile).to_string();
+                let line = if fn_file.len() > 0 && fstr == fn_file && (prev_sl <= 1 || lline > 1) {
+                    (lline as i64 + line_delta) as u32
+                } else {
+                    lline
+                };
+                lines_raw.push((loff - atom_start, fstr, line, linl));
+            }
+        }
+        let has_code_line = idx.funcs.get(&sym_s).map_or(false, |x| x.4);
+        let sym_id = ids.get(&sym_s).map_or(-1, |i| *i as i64);
+        let rsym_id = ids.get(&rsym_s).map_or(-1, |i| *i as i64);
+        Some(Box::new(FuncOut {
+            sym: sym_s,
+            rsym: rsym_s,
+            sym_id,
+            rsym_id,
+            global,
+            frame,
+            reg_off,
+            c_off,
+            name,
+            code,
+            relocs,
+            lines: Vec::new(),
+            inl: Vec::new(),
+            lines_raw,
+            inl_raw,
+            meta,
+            file: None,
+            strs,
+            locs,
+            undef,
+            libs,
+            errs: Vec::new(),
+            failed: false,
+            has_code_line,
+        }))
+    }
+
     /// Lowers the jobs using tokens from the global `-j` jobserver,
-    /// placing each function in the object in order.
+    /// placing each function in the object in deterministic symbol order.
     pub(crate) fn lower_all(
         &mut self,
         jobs: &mut Vec<Job>,
         new_m: &mut dyn FnMut() -> Mut<Box<dyn Machine>>,
     ) {
         let mut p = self.p;
-        let mut want = jobserver::limit();
-        if want > jobs.len() / CHUNK {
-            want = jobs.len() / CHUNK;
-        }
-        let mut held_tokens: Vec<jobserver::Tokens> = Vec::new();
-        let nw = if want > 1 {
-            let toks = jobserver::acquire_up_to(want - 1);
-            let n = 1 + toks.count();
-            held_tokens.push(toks);
-            n
-        } else {
-            want
-        };
-        let split = if want * 4 < jobs.len() {
-            want * 4
-        } else {
-            jobs.len()
-        };
-        let next_big = Arc::new(AtomicUsize::new(0));
-        let next_small = Arc::new(AtomicUsize::new(split));
-        let order = job_order(jobs);
-        // Functions are placed in the order they are taken, each as soon as
-        // it is done (while the workers lower the rest).
         let ids = crate::arena::alloc(self.o.ids.clone());
-        let (tx, rx) = channel::<Vec<(usize, Box<FuncOut>)>>();
-        let mut hs = Vec::new();
-        p.info.flush_lazy();
-        let lay_snap = crate::arena::alloc(self.p.lay.snapshot_cache());
-        let parallel = want > 1;
-        if parallel {
-            p.info.ctx.enter_threads();
-        }
-        let jobs_ref = Ref::from_ref(jobs);
-        let order_ref = Ref::from_ref(&order);
-        let mut spawned = 0usize;
-        while spawned < nw || spawned == 0 {
-            let mut w = self.worker_gen(new_m(), ids);
-            w.base_lays = Some(lay_snap);
-            if !parallel {
-                run_jobs(
-                    w,
-                    jobs_ref,
-                    order_ref,
-                    split,
-                    next_big.clone(),
-                    next_small.clone(),
-                    tx.clone(),
-                );
-            } else {
-                let nb_c = next_big.clone();
-                let ns_c = next_small.clone();
-                let tx_c = tx.clone();
-                hs.push(thread::spawn(move || {
-                    run_jobs(w, jobs_ref, order_ref, split, nb_c, ns_c, tx_c);
-                }));
-            }
-            spawned += 1;
-        }
-        // The start of the text (the stack map table counts from it).
-        self.o.define("_fero_text0", obj::TEXT, 4, false);
-        let mut outs: Vec<Option<Box<FuncOut>>> = Vec::new();
-        for _ in jobs.iter() {
+        let mut outs: Vec<Option<Box<FuncOut>>> = Vec::with_capacity(jobs.len());
+        for _ in 0..jobs.len() {
             outs.push(None);
         }
-        for j in order.iter() {
-            while outs[*j].is_none() {
+        let mut live_job: Vec<bool> = Vec::with_capacity(jobs.len());
+        let mut miss_indices: Vec<usize> = Vec::new();
+        let mut extra_outs: Vec<Box<FuncOut>> = Vec::new();
+        // Compute the true reachable set starting from roots for BOTH cold and
+        // incremental builds so both produce identical live sets (dropping dead
+        // folded static initializers and inlined-away helpers from cached callers):
+        // - For cache-hit functions, follow their actual compiled relocations in `prev_lib` (NOT
+        //   their pre-inline MIR).
+        // - For cache-miss functions, follow their post-inline MIR plan edges.
+        // - Pull any missing TEXT/data atoms from `prev_lib` referenced by reconstructed cached
+        //   functions, excluding runtime/asm/data symbols.
+        for _ in 0..jobs.len() {
+            live_job.push(false);
+        }
+        let mut job_by_sym: HashMap<String, usize> = HashMap::new();
+        for ji in 0..jobs.len() {
+            job_by_sym.insert(jobs[ji].sym.clone(), ji);
+        }
+        let mut vtable_by_sym: HashMap<String, Mut<crate::codegen::Vtable>> = HashMap::new();
+        for v in p.vtable_list.iter() {
+            vtable_by_sym.insert(v.sym.clone(), *v);
+        }
+        let mut static_by_sym: HashMap<String, Mut<crate::codegen::Static>> = HashMap::new();
+        for st in p.statics.iter() {
+            static_by_sym.insert(st.sym.clone(), *st);
+        }
+        let mut desc_by_sym: HashMap<String, bool> = HashMap::new();
+        for d in p.desc_list.iter() {
+            desc_by_sym.insert(d.sym.clone(), true);
+        }
+        let mut have_sym: HashMap<String, bool> = HashMap::new();
+        let mut cur_line_by_sym: HashMap<String, u32> = HashMap::new();
+        if self.prev_inc.is_some() {
+            for grp in p.groups.iter() {
+                if !grp.external {
+                    have_sym.insert(grp.sym.clone(), true);
+                }
+            }
+            for v in p.vtable_list.iter() {
+                have_sym.insert(v.sym.clone(), true);
+            }
+            for d in p.desc_list.iter() {
+                have_sym.insert(d.sym.clone(), true);
+            }
+            for st in p.statics.iter() {
+                have_sym.insert(st.sym.clone(), true);
+                if let Some(sd) = st.data {
+                    for k in 0..sd.objs.len() {
+                        have_sym.insert(format!("{}.a{}", st.sym, k), true);
+                    }
+                }
+            }
+            for (_, sym) in self.statics.iter() {
+                have_sym.insert(sym.clone(), true);
+            }
+            for sym in RUNTIME_SYMS.iter() {
+                have_sym.insert((*sym).to_string(), true);
+            }
+            if p.library.len() == 0 {
+                have_sym.insert(format!("{}main", self.tgt.c_prefix), true);
+                have_sym.insert("_fero_entry".to_string(), true);
+                have_sym.insert("_fero_idle".to_string(), true);
+                have_sym.insert("_fero_jscb".to_string(), true);
+                have_sym.insert("_fero_argc".to_string(), true);
+                have_sym.insert("_fero_argv".to_string(), true);
+                for (asym, _) in self.own_allocator_syms().into_iter() {
+                    have_sym.insert(asym, true);
+                }
+            } else {
+                have_sym.insert(crate::backend::rtgen::INIT_NOP.to_string(), true);
+                have_sym.insert(
+                    crate::backend::rtgen::crate_init_sym(p.library.as_str()),
+                    true,
+                );
+                have_sym.insert(
+                    crate::backend::rtgen::crate_init_rt_sym(p.library.as_str()),
+                    true,
+                );
+                for st in p.statics.iter() {
+                    have_sym.insert(
+                        crate::backend::rtgen::static_init_sym(st.sym.as_str()),
+                        true,
+                    );
+                }
+            }
+            for d in p.info.res.defs.iter() {
+                if (d.kind == crate::resolve::DEF_FN || d.kind == crate::resolve::DEF_ASSOC_FN)
+                    && crate::codegen::fn_has_attr(*d, "asm")
+                {
+                    have_sym.insert(asm_sym(*d), true);
+                }
+            }
+            for (_, (sym, _, _, sl, _)) in p.mir.inc_hashes.iter() {
+                cur_line_by_sym.insert(sym.clone(), *sl);
+            }
+            for (sym, sl) in p.info.fe_skipped_lines.iter() {
+                cur_line_by_sym.insert(sym.clone(), *sl);
+            }
+        }
+        let mut visited: HashMap<String, bool> = HashMap::new();
+        let mut queue: Vec<String> = Vec::new();
+        for rs in p.root_syms.iter() {
+            queue.push(rs.clone());
+        }
+        // Keep `std::rt::native::LSE` alive for standalone arm64 builds.
+        if let Some(d) = crate::resolve::std_item(
+            &p.info.res.crates,
+            "rt::native::LSE",
+            crate::resolve::VALUE_NS,
+        ) {
+            queue.push(crate::symbols::symbol(
+                "_fero_s_",
+                d.name.as_str(),
+                crate::symbols::def_id(d).as_str(),
+            ));
+        }
+        let push_target = |t: Mut<crate::codegen::Target>,
+        q: &mut Vec<String>,
+        plan: Mut<crate::codegen::Plan>| {
+            if t.kind == crate::codegen::T_INST {
+                if let Some(i) = t.inst {
+                    q.push(i.grp().sym.clone());
+                }
+            } else if t.kind == crate::codegen::T_INTRINSIC && t.type_args.len() == 1 {
+                if t.intrinsic == "type_desc" {
+                    if let Some(d) = plan.descs.get(&t.type_args[0].id) {
+                        q.push(d.sym.clone());
+                    }
+                } else if t.intrinsic == "type_info" {
+                    if let Some(d) = plan.descs.get(&crate::codegen::info_key(t.type_args[0])) {
+                        q.push(d.sym.clone());
+                    }
+                }
+            }
+        };
+        while let Some(raw_sym) = queue.pop() {
+            let base_sym = if raw_sym.ends_with(".r") || raw_sym.ends_with(".c") {
+                raw_sym[..raw_sym.len() - 2].to_string()
+            } else {
+                raw_sym
+            };
+            if visited.contains_key(&base_sym) {
+                continue;
+            }
+            visited.insert(base_sym.clone(), true);
+            if let Some(&ji) = job_by_sym.get(&base_sym) {
+                live_job[ji] = true;
+                let mut hit_out: Option<Box<FuncOut>> = None;
+                if let Some((prev_lib, prev_idx)) = self.prev_inc {
+                    let fid = jobs[ji].f.id;
+                    if let Some((hit_sym, prev_sl, prev_file)) = p.mir.inc_hits.get(&fid) {
+                        if *hit_sym == jobs[ji].sym {
+                            let cur_sl = p.mir.inc_hashes.get(&fid).map_or(*prev_sl, |x| x.3);
+                            hit_out = self.reconstruct_cached(
+                                prev_lib,
+                                prev_idx,
+                                jobs[ji].sym.as_str(),
+                                (*prev_sl, cur_sl),
+                                prev_file.as_str(),
+                                ids,
+                            );
+                        }
+                    }
+                }
+                if let Some(fo) = hit_out {
+                    for r in fo.relocs.iter() {
+                        if r.ph == 0 {
+                            queue.push(r.name.clone());
+                        }
+                    }
+                    outs[ji] = Some(fo);
+                } else {
+                    for inst in jobs[ji].grp.insts.iter() {
+                        for (_, t) in inst.targets.iter() {
+                            push_target(*t, &mut queue, p);
+                        }
+                        for (_, v) in inst.vtables.iter() {
+                            queue.push(v.sym.clone());
+                        }
+                        for sk in inst.statics.iter() {
+                            if let Some(st) = p.static_by_key.get(sk) {
+                                queue.push(st.sym.clone());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(&v) = vtable_by_sym.get(&base_sym) {
+                if let Some(d) = v.drop {
+                    push_target(d, &mut queue, p);
+                }
+                for m in v.methods.iter() {
+                    push_target(*m, &mut queue, p);
+                }
+                continue;
+            }
+            if let Some(&st) = static_by_sym.get(&base_sym) {
+                if st.data.is_none() {
+                    if let Some(init) = st.init {
+                        queue.push(init.grp().sym.clone());
+                    }
+                }
+                if let Some(sd) = st.data {
+                    let mut all_relocs: Vec<&crate::staticdata::DataReloc> = Vec::new();
+                    for r in sd.relocs.iter() {
+                        all_relocs.push(r);
+                    }
+                    for ob in sd.objs.iter() {
+                        for r in ob.relocs.iter() {
+                            all_relocs.push(r);
+                        }
+                    }
+                    for r in all_relocs.into_iter() {
+                        if r.kind == crate::staticdata::R_STATIC
+                            || r.kind == crate::staticdata::R_OBJ
+                        {
+                            if let Some(st2) = p.static_by_key.get(&r.key) {
+                                queue.push(st2.sym.clone());
+                            }
+                        } else if r.kind == crate::staticdata::R_FN {
+                            if let Some(t) = r.target {
+                                push_target(t, &mut queue, p);
+                            }
+                        } else if r.kind == crate::staticdata::R_VTABLE {
+                            if let Some(v) = r.vtable {
+                                queue.push(v.sym.clone());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some((prev_lib, prev_idx)) = self.prev_inc else {
+                continue;
+            };
+            if desc_by_sym.contains_key(&base_sym) || have_sym.contains_key(&base_sym) {
+                continue;
+            }
+            let Some((_, sec, atom)) = prev_lib.find_def(base_sym.as_str()) else {
+                continue;
+            };
+            if sec == obj::TEXT {
+                let (lines, fn_file, meta_opt) = match prev_idx.funcs.get(&base_sym) {
+                    Some((h1, h2, psl, pfile, hcl)) => {
+                        let cur_sl = cur_line_by_sym.get(&base_sym).copied().unwrap_or(*psl);
+                        let cl = prev_idx.code_lens.get(&base_sym).copied().unwrap_or(0);
+                        (
+                            (*psl, cur_sl),
+                            pfile.clone(),
+                            Some(obj::IncFuncMeta {
+                                sym: base_sym.clone(),
+                                hash: *h1,
+                                hash2: *h2,
+                                start_line: cur_sl,
+                                code_len: cl,
+                                has_code_line: *hcl,
+                                file: pfile.clone(),
+                            }),
+                        )
+                    }
+                    None => ((0u32, 0u32), String::new(), None),
+                };
+                if let Some(fo) = self.reconstruct_cached(
+                    prev_lib,
+                    prev_idx,
+                    base_sym.as_str(),
+                    lines,
+                    fn_file.as_str(),
+                    ids,
+                ) {
+                    for r in fo.relocs.iter() {
+                        if r.ph == 0 {
+                            queue.push(r.name.clone());
+                        }
+                    }
+                    if let Some(mut m) = meta_opt {
+                        m.code_len = fo.code.len() as u32;
+                        self.extra_inc_funcs.push(m);
+                    }
+                    extra_outs.push(fo);
+                }
+            } else {
+                self.extra_data.push((base_sym.clone(), sec, atom));
+                let (ra, rb) = prev_lib.reloc_range(sec, atom);
+                for ri in ra..rb {
+                    let (_, _, r_nid) = prev_lib.reloc_at(sec, ri);
+                    if (prev_lib.name_flags(r_nid) & crate::lazylib::NAME_PART_LOCAL) == 0 {
+                        queue.push(prev_lib.name_str(r_nid).to_string());
+                    }
+                }
+            }
+        }
+        for ji in 0..jobs.len() {
+            if live_job[ji] && outs[ji].is_none() {
+                miss_indices.push(ji);
+            }
+        }
+        // Prune dead vtables, descriptors, and statics that are not reachable.
+        let mut keep_vt: Vec<Mut<crate::codegen::Vtable>> = Vec::new();
+        for v in p.vtable_list.iter() {
+            if visited.contains_key(&v.sym) {
+                keep_vt.push(*v);
+            }
+        }
+        p.vtable_list = keep_vt;
+        let mut keep_desc: Vec<Mut<crate::codegen::Desc>> = Vec::new();
+        for d in p.desc_list.iter() {
+            if visited.contains_key(&d.sym) {
+                keep_desc.push(*d);
+            }
+        }
+        p.desc_list = keep_desc;
+        let mut keep_st: Vec<Mut<crate::codegen::Static>> = Vec::new();
+        for st in p.statics.iter() {
+            if visited.contains_key(&st.sym) {
+                keep_st.push(*st);
+            }
+        }
+        p.statics = keep_st;
+        extra_outs.sort_by(|a, b| a.sym.cmp(&b.sym));
+        // The start of the text (the stack map table counts from it).
+        self.o.define("_fero_text0", obj::TEXT, 4, false);
+        if miss_indices.len() > 0 {
+            let mut want = jobserver::limit();
+            if want > miss_indices.len() / CHUNK {
+                want = miss_indices.len() / CHUNK;
+            }
+            let mut held_tokens: Vec<jobserver::Tokens> = Vec::new();
+            let nw = if want > 1 {
+                let toks = jobserver::acquire_up_to(want - 1);
+                let n = 1 + toks.count();
+                held_tokens.push(toks);
+                n
+            } else {
+                want
+            };
+            let split = if want * 4 < miss_indices.len() {
+                want * 4
+            } else {
+                miss_indices.len()
+            };
+            let next_big = Arc::new(AtomicUsize::new(0));
+            let next_small = Arc::new(AtomicUsize::new(split));
+            let order = job_order_subset(jobs, &miss_indices);
+            let (tx, rx) = channel::<Vec<(usize, Box<FuncOut>)>>();
+            let mut hs = Vec::new();
+            p.info.flush_lazy();
+            let lay_snap = crate::arena::alloc(self.p.lay.snapshot_cache());
+            let parallel = want > 1;
+            if parallel {
+                p.info.ctx.enter_threads();
+            }
+            let jobs_ref = Ref::from_ref(jobs);
+            let order_ref = Ref::from_ref(&order);
+            let mut spawned = 0usize;
+            while spawned < nw || spawned == 0 {
+                let mut w = self.worker_gen(new_m(), ids);
+                w.base_lays = Some(lay_snap);
+                if !parallel {
+                    run_jobs(
+                        w,
+                        jobs_ref,
+                        order_ref,
+                        split,
+                        next_big.clone(),
+                        next_small.clone(),
+                        tx.clone(),
+                    );
+                } else {
+                    let nb_c = next_big.clone();
+                    let ns_c = next_small.clone();
+                    let tx_c = tx.clone();
+                    hs.push(thread::spawn(move || {
+                        run_jobs(w, jobs_ref, order_ref, split, nb_c, ns_c, tx_c);
+                    }));
+                }
+                spawned += 1;
+            }
+            let mut remaining = miss_indices.len();
+            while remaining > 0 {
                 let can_scale = parallel
                     && spawned < want
                     && (next_big.load(Ordering::Relaxed) < split
-                        || next_small.load(Ordering::Relaxed) < jobs.len());
+                        || next_small.load(Ordering::Relaxed) < order.len());
                 if can_scale {
                     let extra = jobserver::acquire_up_to(want - spawned);
                     let ec = extra.count();
@@ -314,6 +871,7 @@ impl Gen {
                         Ok(batch) => {
                             for (d, o) in batch.into_iter() {
                                 outs[d] = Some(o);
+                                remaining -= 1;
                             }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -322,19 +880,182 @@ impl Gen {
                 } else {
                     for (d, o) in rx.recv().unwrap().into_iter() {
                         outs[d] = Some(o);
+                        remaining -= 1;
                     }
                 }
             }
-            let out = outs[*j].take().unwrap();
+            for h in hs.into_iter() {
+                let _ = h.join();
+            }
+            drop(held_tokens);
+            if parallel {
+                p.info.ctx.leave_threads();
+                p.info.flush_lazy();
+            }
+        }
+        // Post-lowering reachability BFS using *actual* compiled relocations
+        // (`FuncOut::relocs`) so functions/vtables/descs/statics whose only
+        // references were dead-code-eliminated by SSA are pruned identically
+        // in both cold and incremental builds.
+        let mut extra_by_sym: HashMap<String, usize> = HashMap::new();
+        for ei in 0..extra_outs.len() {
+            extra_by_sym.insert(extra_outs[ei].sym.clone(), ei);
+        }
+        let mut extra_data_by_sym: HashMap<String, (obj::Section, usize)> = HashMap::new();
+        for (bs, sec, atom) in self.extra_data.iter() {
+            extra_data_by_sym.insert(bs.clone(), (*sec, *atom));
+        }
+        let mut pvis: HashMap<String, bool> = HashMap::new();
+        let mut pq: Vec<String> = Vec::new();
+        for rs in p.root_syms.iter() {
+            pq.push(rs.clone());
+        }
+        if let Some(d) = crate::resolve::std_item(
+            &p.info.res.crates,
+            "rt::native::LSE",
+            crate::resolve::VALUE_NS,
+        ) {
+            pq.push(crate::symbols::symbol(
+                "_fero_s_",
+                d.name.as_str(),
+                crate::symbols::def_id(d).as_str(),
+            ));
+        }
+        while let Some(raw_sym) = pq.pop() {
+            let base_sym = if raw_sym.ends_with(".r") || raw_sym.ends_with(".c") {
+                raw_sym[..raw_sym.len() - 2].to_string()
+            } else {
+                raw_sym
+            };
+            if pvis.contains_key(&base_sym) {
+                continue;
+            }
+            pvis.insert(base_sym.clone(), true);
+            if let Some(&ji) = job_by_sym.get(&base_sym) {
+                if let Some(fo) = &outs[ji] {
+                    for r in fo.relocs.iter() {
+                        if r.ph == 0 {
+                            pq.push(r.name.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(&ei) = extra_by_sym.get(&base_sym) {
+                for r in extra_outs[ei].relocs.iter() {
+                    if r.ph == 0 {
+                        pq.push(r.name.clone());
+                    }
+                }
+                continue;
+            }
+            if let Some(&v) = vtable_by_sym.get(&base_sym) {
+                if let Some(d) = v.drop {
+                    push_target(d, &mut pq, p);
+                }
+                for m in v.methods.iter() {
+                    push_target(*m, &mut pq, p);
+                }
+                continue;
+            }
+            if let Some(&st) = static_by_sym.get(&base_sym) {
+                if st.data.is_none() {
+                    if let Some(init) = st.init {
+                        pq.push(init.grp().sym.clone());
+                    }
+                }
+                if let Some(sd) = st.data {
+                    let mut all_relocs: Vec<&crate::staticdata::DataReloc> = Vec::new();
+                    for r in sd.relocs.iter() {
+                        all_relocs.push(r);
+                    }
+                    for ob in sd.objs.iter() {
+                        for r in ob.relocs.iter() {
+                            all_relocs.push(r);
+                        }
+                    }
+                    for r in all_relocs.into_iter() {
+                        if r.kind == crate::staticdata::R_STATIC
+                            || r.kind == crate::staticdata::R_OBJ
+                        {
+                            if let Some(st2) = p.static_by_key.get(&r.key) {
+                                pq.push(st2.sym.clone());
+                            }
+                        } else if r.kind == crate::staticdata::R_FN {
+                            if let Some(t) = r.target {
+                                push_target(t, &mut pq, p);
+                            }
+                        } else if r.kind == crate::staticdata::R_VTABLE {
+                            if let Some(v) = r.vtable {
+                                pq.push(v.sym.clone());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(&(sec, atom)) = extra_data_by_sym.get(&base_sym) {
+                if let Some((prev_lib, _)) = self.prev_inc {
+                    let (ra, rb) = prev_lib.reloc_range(sec, atom);
+                    for ri in ra..rb {
+                        let (_, _, r_nid) = prev_lib.reloc_at(sec, ri);
+                        if (prev_lib.name_flags(r_nid) & crate::lazylib::NAME_PART_LOCAL) == 0 {
+                            pq.push(prev_lib.name_str(r_nid).to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut keep_vt: Vec<Mut<crate::codegen::Vtable>> = Vec::new();
+        for v in p.vtable_list.iter() {
+            if pvis.contains_key(&v.sym) {
+                keep_vt.push(*v);
+            }
+        }
+        p.vtable_list = keep_vt;
+        let mut keep_desc: Vec<Mut<crate::codegen::Desc>> = Vec::new();
+        for d in p.desc_list.iter() {
+            if pvis.contains_key(&d.sym) {
+                keep_desc.push(*d);
+            }
+        }
+        p.desc_list = keep_desc;
+        let mut keep_st: Vec<Mut<crate::codegen::Static>> = Vec::new();
+        for st in p.statics.iter() {
+            if pvis.contains_key(&st.sym) {
+                keep_st.push(*st);
+            }
+        }
+        p.statics = keep_st;
+        let old_extra_data = std::mem::take(&mut self.extra_data);
+        for item in old_extra_data.into_iter() {
+            if pvis.contains_key(&item.0) {
+                self.extra_data.push(item);
+            }
+        }
+        let old_extra_inc = std::mem::take(&mut self.extra_inc_funcs);
+        for m in old_extra_inc.into_iter() {
+            if pvis.contains_key(&m.sym) {
+                self.extra_inc_funcs.push(m);
+            }
+        }
+        // Merge all post-live `outs` + `extra_outs` in deterministic `sym` order.
+        let mut all_outs: Vec<Box<FuncOut>> = Vec::with_capacity(jobs.len() + extra_outs.len());
+        for j in 0..jobs.len() {
+            if let Some(fo) = outs[j].take() {
+                if pvis.contains_key(&fo.sym) || fo.failed || fo.errs.len() > 0 {
+                    all_outs.push(fo);
+                }
+            }
+        }
+        for ef in extra_outs.into_iter() {
+            if pvis.contains_key(&ef.sym) {
+                all_outs.push(ef);
+            }
+        }
+        all_outs.sort_by(|a, b| a.sym.cmp(&b.sym));
+        for out in all_outs.into_iter() {
             self.merge(out);
-        }
-        for h in hs.into_iter() {
-            let _ = h.join();
-        }
-        drop(held_tokens);
-        if parallel {
-            p.info.ctx.leave_threads();
-            p.info.flush_lazy();
         }
     }
 
@@ -391,32 +1112,65 @@ impl Gen {
             return;
         }
         // Each string and location of the function gets its symbol number
-        // once; relocations refer to them by index.
-        let mut strs: Vec<u32> = Vec::new();
-        for s in out.strs.iter() {
+        // once in canonical content order (independent of lowering vs
+        // relocation order); relocations refer to them by original index.
+        let mut s_ord: Vec<usize> = Vec::with_capacity(out.strs.len());
+        for i in 0..out.strs.len() {
+            s_ord.push(i);
+        }
+        s_ord.sort_by(|a, b| out.strs[*a].cmp(&out.strs[*b]));
+        let mut strs: Vec<u32> = Vec::with_capacity(out.strs.len());
+        for _ in 0..out.strs.len() {
+            strs.push(0);
+        }
+        for i in s_ord.into_iter() {
+            let s = &out.strs[i];
             let id = match self.str_ids.get(s) {
-                Some(i) => *i,
+                Some(id) => *id,
                 None => {
                     let sym = self.p.str_sym(s);
-                    let i = self.o.id_s(&sym);
-                    self.str_ids.insert(s.clone(), i);
-                    i
+                    let id = self.o.id_s(&sym);
+                    self.str_ids.insert(s.clone(), id);
+                    id
                 }
             };
-            strs.push(id);
+            strs[i] = id;
         }
-        let mut locs: Vec<u32> = Vec::new();
-        for l in out.locs.iter() {
+        let mut l_ord: Vec<usize> = Vec::with_capacity(out.locs.len());
+        for i in 0..out.locs.len() {
+            l_ord.push(i);
+        }
+        l_ord.sort_by(|a, b| {
+            let la = &out.locs[*a];
+            let lb = &out.locs[*b];
+            let c = la.file.cmp(&lb.file);
+            if c != std::cmp::Ordering::Equal {
+                return c;
+            }
+            if la.line != lb.line {
+                return la.line.cmp(&lb.line);
+            }
+            if la.col != lb.col {
+                return la.col.cmp(&lb.col);
+            }
+            la.args.cmp(&lb.args)
+        });
+        let mut locs: Vec<u32> = Vec::with_capacity(out.locs.len());
+        for _ in 0..out.locs.len() {
+            locs.push(0);
+        }
+        for i in l_ord.into_iter() {
+            let l = &out.locs[i];
             let id = match self.loc_ids.get(&l.sym) {
-                Some(i) => *i,
+                Some(id) => *id,
                 None => {
                     let sym = self.loc_symbol(l);
-                    let i = self.o.id_s(&sym);
-                    self.loc_ids.insert(l.sym.clone(), i);
-                    i
+                    let id = self.o.id_s(&sym);
+                    self.loc_ids.insert(l.sym.clone(), id);
+                    id
                 }
             };
-            locs.push(id);
+            locs[i] = id;
         }
         self.declare(&out.undef, &out.libs);
         let sym_id = if out.sym_id >= 0 {
@@ -448,6 +1202,10 @@ impl Gen {
             self.o
                 .define_at(csym.as_str(), obj::TEXT, off + out.c_off as u64, false);
         }
+        self.code_lens
+            .insert(out.sym.clone(), out.code.len() as u32);
+        self.code_has_line
+            .insert(out.sym.clone(), out.has_code_line);
         self.o.append(obj::TEXT, out.code.as_slice());
         if out.frame >= 0 {
             self.o
@@ -473,6 +1231,14 @@ impl Gen {
                     line: *line,
                 });
             }
+            for (name, parent, fstr, line) in out.inl_raw.iter() {
+                inl.push(obj::InlNode {
+                    name: name.clone(),
+                    parent: *parent,
+                    file: self.o.file_id(fstr),
+                    line: *line,
+                });
+            }
             self.o.funcs.push(obj::FuncRange {
                 name: out.name.clone(),
                 off,
@@ -481,6 +1247,15 @@ impl Gen {
             });
             for (o, f, line, n) in out.lines.iter() {
                 let fi = self.obj_file_id(*f);
+                self.o.lines.push(obj::Line {
+                    off: off + *o,
+                    file: fi,
+                    line: *line,
+                    inl: *n,
+                });
+            }
+            for (o, fstr, line, n) in out.lines_raw.iter() {
+                let fi = self.o.file_id(fstr);
                 self.o.lines.push(obj::Line {
                     off: off + *o,
                     file: fi,
@@ -553,6 +1328,8 @@ impl Gen {
                 m.get(&rsym_s).map_or(-1, |i| *i as i64),
             )
         });
+        let has_code_line = self.cur_has_code_line;
+        self.cur_has_code_line = false;
         let mut out = Box::new(FuncOut {
             sym: sym_s,
             rsym: rsym_s,
@@ -567,6 +1344,8 @@ impl Gen {
             relocs,
             lines: Vec::new(),
             inl: Vec::new(),
+            lines_raw: Vec::new(),
+            inl_raw: Vec::new(),
             meta,
             file: self.cur_file,
             strs: std::mem::take(&mut self.fstrs),
@@ -575,6 +1354,7 @@ impl Gen {
             libs: std::mem::take(&mut self.flibs),
             errs: std::mem::take(&mut self.errs),
             failed: false,
+            has_code_line,
         });
         if c.err.len() > 0 {
             out.errs.push(format!("{}: {}", sym, c.err));
@@ -596,6 +1376,114 @@ impl Gen {
         self.floc_ix = HashMap::new();
         self.floc_pos = HashMap::new();
         out
+    }
+
+    /// Emits a single non-TEXT data atom pulled from `prev_inc` for
+    /// reconstructed cached functions (vtables, type descriptors, or promoted
+    /// constants).
+    pub(crate) fn emit_extra_inc_atom(
+        &mut self,
+        base_sym: &str,
+        sec: obj::Section,
+        atom: usize,
+        is_vtable: bool,
+    ) {
+        let Some((prev_lib, prev_idx)) = self.prev_inc else {
+            return;
+        };
+        let atom_start = prev_lib.atom_start(sec, atom);
+        let mut bytes = prev_lib.atom_bytes(sec, atom).to_vec();
+        let (ra, rb) = prev_lib.reloc_range(sec, atom);
+        if is_vtable {
+            // `own_vtable` emits an 8-byte zero separator before each vtable,
+            // so a non-last vtable's atom in `prev_lib` includes the next
+            // vtable's leading 8 zero bytes at its tail; trim them before
+            // emitting our own leading separator.
+            if bytes.len() >= 32 {
+                let tail = bytes.len() - 8;
+                let mut all_zero = true;
+                for i in tail..bytes.len() {
+                    if bytes[i] != 0 {
+                        all_zero = false;
+                        break;
+                    }
+                }
+                if all_zero {
+                    let mut has_tail_reloc = false;
+                    for ri in ra..rb {
+                        let (r_off, _, _) = prev_lib.reloc_at(sec, ri);
+                        if (r_off - atom_start as u32) as usize >= tail {
+                            has_tail_reloc = true;
+                            break;
+                        }
+                    }
+                    if !has_tail_reloc {
+                        bytes.truncate(tail);
+                    }
+                }
+            }
+            self.o.zeros(obj::DATA_CONST, 8);
+        }
+        let align = if sec == obj::RO_DATA { 1 } else { 8 };
+        let off = self.o.define(base_sym, sec, align, false);
+        let (sa, sb) = prev_lib.sym_range(sec, atom);
+        for si in sa..sb {
+            let (_, nid, soff, gl) = prev_lib.sym_at(sec, si);
+            let nm = prev_lib.name_str(nid);
+            if nm != base_sym {
+                self.o.define_at(nm, sec, off + (soff - atom_start), gl);
+            }
+        }
+        self.o.append(sec, bytes.as_slice());
+        for ri in ra..rb {
+            let (r_off, r_kind, r_nid) = prev_lib.reloc_at(sec, ri);
+            let rel_off = off as u32 + (r_off - atom_start as u32);
+            let r_name = prev_lib.name_str(r_nid);
+            let is_local = (prev_lib.name_flags(r_nid) & crate::lazylib::NAME_PART_LOCAL) != 0;
+            let target_sym = if is_local && r_name.starts_with("_fero_str") {
+                let (ok, ssec, satom) = prev_lib.local_def(r_nid);
+                if ok < 0 {
+                    continue;
+                }
+                let sb_raw = prev_lib.atom_bytes(ssec, satom);
+                let sb_slice =
+                    if ssec == obj::RO_DATA && sb_raw.len() > 0 && sb_raw[sb_raw.len() - 1] == 0 {
+                        &sb_raw[..sb_raw.len() - 1]
+                    } else {
+                        sb_raw
+                    };
+                self.p.str_sym(&sb_slice.to_vec())
+            } else if is_local && r_name.starts_with("_fero_loc") {
+                let Some(lm) = prev_idx.locs.get(&r_name.to_string()) else {
+                    continue;
+                };
+                let key = if lm.args.len() == 0 {
+                    format!("{}:{}:{}", lm.file, lm.line, lm.col)
+                } else {
+                    format!("{}:{}:{}:{}", lm.file, lm.line, lm.col, lm.args)
+                };
+                let ld = LocData {
+                    sym: key.clone(),
+                    file: lm.file.clone(),
+                    line: lm.line,
+                    col: lm.col,
+                    module: String::new(),
+                    args: lm.args.clone(),
+                };
+                match self.loc_ids.get(&key) {
+                    Some(id) => self.o.names[*id as usize].clone(),
+                    None => {
+                        let sym = self.loc_symbol(&ld);
+                        let id = self.o.id_s(&sym);
+                        self.loc_ids.insert(key, id);
+                        sym
+                    }
+                }
+            } else {
+                r_name.to_string()
+            };
+            self.o.reloc(sec, rel_off, r_kind, target_sym.as_str());
+        }
     }
 
     /// Places the machine's current function (the main thread's) in the

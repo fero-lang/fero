@@ -23,49 +23,45 @@ use crate::{
 };
 
 // The format of an entry (a different one is a miss).
-const MAGIC: &str = "ferolib3";
+const MAGIC: &str = "ferolib5";
 
-/// The key of crate name, whose files are under root, compiled for target
-/// on dependencies with the given keys ("name key" each, sorted): known
-/// before the crate is read (its export data, crate::feroh, is found by
-/// it). Every .fr (and .s) file under root counts, or, for a package's
-/// crate (root_file in src/), under root/src, but a library's programs'
-/// (the files read are noted for the program's own cache, crate::cache),
-/// with the files its include_str and include_bytes calls name and those
-/// its last compilation read beyond them (cache::deps_key).
-/// The object is made with debug information (a build without leaves it
-/// out when merging).
-pub(crate) fn key(
+/// Computes a crate's cache `(slot, src_stamp)` from its own source files,
+/// compiler identity, target, features, dflags, build info, and build script
+/// (independent of dependency stamps/ABIs).
+pub(crate) fn source_key(
     name: &str,
     root: &str,
     root_file: &str,
     target: &str,
-    deps: &Vec<String>,
     features: &Vec<String>,
-) -> Option<String> {
+) -> Option<(String, String)> {
+    source_key_tagged(name, root, root_file, target, features, "")
+}
+
+/// Like `source_key`, with an optional `tag` (e.g. `"top-bin"` for a binary
+/// target's cached object) mixed into both the slot and source stamp so top
+/// binary objects never collide with library crates.
+pub(crate) fn source_key_tagged(
+    name: &str,
+    root: &str,
+    root_file: &str,
+    target: &str,
+    features: &Vec<String>,
+    tag: &str,
+) -> Option<(String, String)> {
     let cid = cache::compiler_id()?;
     let dflags_key = crate::dflags::key();
     let mut feats = features.clone();
     feats.sort();
     feats.dedup();
     let feats_key = feats.join(",");
-    // Path-addressed filename slot (scoped to the running compiler binary):
-    // independent of source contents and upstream dependency hashes so editing
-    // code replaces `<slot>.lib` / `<slot>.feroh` in place, while concurrent
-    // invocations of different compiler binaries (e.g. bootstrap vs target in
-    // tests, or a dev build alongside `fero lsp`) or different feature sets
-    // never clobber each other's entries. Stale slots from old compilers are
-    // reaped by `cache::trim`.
     let slot_text = format!(
-        "{}\ncompiler {}\ncrate {}\nroot {}\nentry {}\ntarget {}\nfeatures {}\n{}",
-        MAGIC, cid, name, root, root_file, target, feats_key, dflags_key
+        "{}\ntag {}\ncompiler {}\ncrate {}\nroot {}\nentry {}\ntarget {}\nfeatures {}\n{}",
+        MAGIC, tag, cid, name, root, root_file, target, feats_key, dflags_key
     );
     let slot = cache::hex(&sha256::sum(slot_text.as_bytes()));
     let mut paths: Vec<String> = Vec::new();
-    // A package's crate (its root in src/): the files of src/ (its modules
-    // are there), not tests/ or target/; its library's, not its programs'
-    // (src/main.fr, src/bin/): changing a program does not make its
-    // library another (docs/packages.md).
+    let root_path = util::path_join(root, root_file);
     if root_file.starts_with("src/") {
         let src = util::path_join(root, "src");
         let mut all: Vec<String> = Vec::new();
@@ -78,26 +74,18 @@ pub(crate) fn key(
             }
             paths.push(p);
         }
+    } else if tag.len() > 0 {
+        paths.push(root_path.clone());
     } else {
         source_files(root, &mut paths);
     }
     paths.sort();
-    // Content + compiler + dependency stamp stored inside the `.lib`/`.feroh`
-    // file header.
     let mut text = format!(
-        "{}\ncompiler {}\ncrate {}\ntarget {}\nfeatures {}\n",
-        MAGIC, cid, name, target, feats_key
+        "{}\ntag {}\ncompiler {}\ncrate {}\ntarget {}\nfeatures {}\n",
+        MAGIC, tag, cid, name, target, feats_key
     );
-    // The compiler's switches that change the code it makes.
     text.push_str(dflags_key.as_str());
-    for d in deps.iter() {
-        let _ = std::fmt::write(&mut text, format_args!("dep {}\n", d));
-    }
     let mut uses_build = false;
-    // Fast path: stat index cache (Cargo/Go-style). When every file's
-    // (size, mtime) in the crate matches the cached index and is strictly
-    // older than the current second (preventing coarse-mtime races), reuse
-    // the exact source manifest without reading or hashing any file.
     if !cache::has_overlay() {
         if let Some((cached_text, cached_uses_build, covered)) =
             stat_cache_try(name, root, root_file, &paths)
@@ -107,14 +95,11 @@ pub(crate) fn key(
             uses_build = cached_uses_build;
             text.push_str(crate::driver::build_info_key(name, uses_build).as_str());
             text.push_str(crate::buildscript::key_line(root).as_str());
-            let stamp = cache::hex(&sha256::sum(text.as_bytes()));
-            return Some(format!("{}.{}", slot, stamp));
+            let src_stamp = cache::hex(&sha256::sum(text.as_bytes()));
+            return Some((slot, src_stamp));
         }
     }
-    // The files modules' #[path]s name outside those (and what they
-    // declare), as the source's are.
     let mut extra: Vec<String> = Vec::new();
-    let root_path = util::path_join(root, root_file);
     let mut parts_vec: Vec<Option<KeyPart>> = Vec::with_capacity(paths.len());
     for _ in paths.iter() {
         parts_vec.push(None);
@@ -123,7 +108,6 @@ pub(crate) fn key(
     let is_std = name == "std";
     util::par_for(paths.len(), 1, |i| {
         let p = &paths[i];
-        // (As parsing reads it: an editor's unsaved text counts.)
         let Ok(src) = cache::read_source(p.as_str()) else {
             return;
         };
@@ -135,8 +119,6 @@ pub(crate) fn key(
             crate::resolve::load::module_paths(p.as_str(), src.as_str(), *p == root_path, false);
         let mut inc_lines: Vec<String> = Vec::new();
         let mut inc_entries: Vec<(String, String, bool)> = Vec::new();
-        // The files its include_str and include_bytes calls read (or that
-        // one is not there: made later, it changes the key).
         for inc in crate::include::scan(src.as_str()).iter() {
             let ip = crate::include::path_of(p.as_str(), inc.as_str());
             let (h, exists) = match std::fs::read(ip.as_str()) {
@@ -217,21 +199,69 @@ pub(crate) fn key(
         );
     }
     text.push_str(src_text.as_str());
-    // The files its last compilation read that those above leave out (an
-    // include_str called through a renamed import or a macro's expansion,
-    // which the scan does not see; a file a macro reads).
     let covered: Vec<String> = stat_files.iter().map(|f| f.0.clone()).collect();
     text.push_str(cache::deps_key(slot.as_str(), &covered).as_str());
-    // What std::build gives the crate: its package (derives call it too),
-    // the --var values if its source may name std::build (others are not
-    // compiled again for another --var). A call through another crate's
-    // re-export changes with that crate's key, a dependency's. std defines
-    // the module and calls none.
     text.push_str(crate::driver::build_info_key(name, uses_build).as_str());
-    // What its package's build script made (crate::buildscript).
     text.push_str(crate::buildscript::key_line(root).as_str());
+    let src_stamp = cache::hex(&sha256::sum(text.as_bytes()));
+    Some((slot, src_stamp))
+}
+
+/// Combines a crate's `(slot, src_stamp)` with its sorted dependency ABI
+/// entries (`"dep_name dep_abi"`) into the final `<slot>.<compile_stamp>` key.
+pub(crate) fn combine_key(slot: &str, src_stamp: &str, dep_abis: &Vec<String>) -> String {
+    let mut text = String::with_capacity(src_stamp.len() + 1 + dep_abis.len() * 80);
+    text.push_str(src_stamp);
+    text.push('\n');
+    for d in dep_abis.iter() {
+        text.push_str("dep ");
+        text.push_str(d.as_str());
+        text.push('\n');
+    }
     let stamp = cache::hex(&sha256::sum(text.as_bytes()));
-    Some(format!("{}.{}", slot, stamp))
+    format!("{}.{}", slot, stamp)
+}
+
+/// The key of crate name, whose files are under root, compiled for target
+/// on dependencies with the given keys ("name key" each, sorted).
+pub(crate) fn key(
+    name: &str,
+    root: &str,
+    root_file: &str,
+    target: &str,
+    deps: &Vec<String>,
+    features: &Vec<String>,
+) -> Option<String> {
+    let (slot, src_stamp) = source_key(name, root, root_file, target, features)?;
+    Some(combine_key(slot.as_str(), src_stamp.as_str(), deps))
+}
+
+/// Stores cached compiler warnings alongside a top-crate cached `.lib` entry.
+pub(crate) fn store_warnings(key: &str, warnings: &str) {
+    let Some(d) = cache::dir() else {
+        return;
+    };
+    let (slot, stamp) = cache::split_key(key);
+    let p = util::path_join(d.as_str(), format!("{}.w", slot).as_str());
+    let mut text = format!("{}\n", stamp);
+    text.push_str(warnings);
+    let _ = write_whole(p.as_str(), &text.into_bytes());
+}
+
+/// Reads cached compiler warnings for a top-crate cached `.lib` entry.
+pub(crate) fn read_warnings(key: &str) -> String {
+    let Some(d) = cache::dir() else {
+        return String::new();
+    };
+    let (slot, stamp) = cache::split_key(key);
+    let p = util::path_join(d.as_str(), format!("{}.w", slot).as_str());
+    let Ok(text) = std::fs::read_to_string(p.as_str()) else {
+        return String::new();
+    };
+    match text.split_once('\n') {
+        Some((s, rest)) if s == stamp => rest.to_string(),
+        _ => String::new(),
+    }
 }
 
 struct KeyPart {
@@ -433,6 +463,22 @@ fn source_files(dir: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Removes a cached `.lib` file for `key`'s slot if present.
+pub(crate) fn remove(key: &str) {
+    if let Some(p) = path(key) {
+        let _ = std::fs::remove_file(p.as_str());
+    }
+}
+
+/// Whether a previous `.lib` cache file exists for `slot` (regardless of
+/// current content stamp), indicating an incremental rebuild is likely.
+pub(crate) fn has_prev_slot(slot: &str) -> bool {
+    let Some(p) = path(slot) else {
+        return false;
+    };
+    std::path::Path::new(p.as_str()).exists()
+}
+
 fn path(key: &str) -> Option<String> {
     let d = cache::dir()?;
     let (slot, _) = cache::split_key(key);
@@ -608,6 +654,17 @@ pub(crate) fn load(key: &str, dwarf: bool) -> Option<Mut<Object>> {
         return decode_pinned(key, data, dwarf);
     }
     load_direct(key, dwarf)
+}
+
+/// Loads a previous `ferolib5` cache entry for `key`'s slot (ignoring stamp
+/// mismatch) along with its decoded incremental function/location index.
+pub(crate) fn load_prev_inc(key: &str) -> Option<(Mut<LazyLib>, crate::lazylib::IncIndex)> {
+    let p = path(key)?;
+    let data = std::fs::read(p.as_str()).ok()?;
+    let o = decode_lazy_opt(data, None, true)?;
+    let pre = o.pre?;
+    let idx = pre.decode_inc_index()?;
+    Some((pre, idx))
 }
 
 fn decode_pinned(key: &str, data: Vec<u8>, dwarf: bool) -> Option<Mut<Object>> {
@@ -1116,6 +1173,36 @@ fn encode(w: &mut Vec<u8>, o: &Object) {
             u64w(w, *push);
         }
     }
+    // 7. Optional tail incremental metadata (skipped completely by `decode_lazy`
+    // during normal downstream linking; only decoded by `load_prev_inc`).
+    if o.inc_funcs.len() > 0 {
+        u32w(w, if o.inc_dwarf { 1 } else { 0 });
+        u64w(w, o.inc_funcs.len() as u64);
+        for f in o.inc_funcs.iter() {
+            strw(w, f.sym.as_str());
+            u64w(w, f.hash);
+            u64w(w, f.hash2);
+            u32w(w, f.start_line);
+            u32w(w, f.code_len);
+            u32w(w, if f.has_code_line { 1 } else { 0 });
+            strw(w, f.file.as_str());
+        }
+        u64w(w, o.inc_locs.len() as u64);
+        for l in o.inc_locs.iter() {
+            strw(w, l.sym.as_str());
+            strw(w, l.file.as_str());
+            u64w(w, l.line as u64);
+            u64w(w, l.col as u64);
+            strw(w, l.args.as_str());
+        }
+        u32w(w, if o.fe_has_warnings { 1 } else { 0 });
+        strw(w, o.fe_sig_hash.as_str());
+        u64w(w, o.fe_bodies.len() as u64);
+        for (sym, bh) in o.fe_bodies.iter() {
+            strw(w, sym.as_str());
+            u64w(w, *bh);
+        }
+    }
 }
 
 struct Reader {
@@ -1198,6 +1285,10 @@ impl Reader {
 }
 
 fn decode_lazy(data: Vec<u8>, want_stamp: &str, dwarf: bool) -> Option<Mut<Object>> {
+    decode_lazy_opt(data, Some(want_stamp), dwarf)
+}
+
+fn decode_lazy_opt(data: Vec<u8>, want_stamp: Option<&str>, dwarf: bool) -> Option<Mut<Object>> {
     let mut r = Reader {
         b: data,
         at: 0,
@@ -1206,7 +1297,13 @@ fn decode_lazy(data: Vec<u8>, want_stamp: &str, dwarf: bool) -> Option<Mut<Objec
     if r.str() != MAGIC {
         return None;
     }
-    if r.str() != want_stamp || r.bad {
+    let file_stamp = r.str();
+    if let Some(ws) = want_stamp {
+        if file_stamp != ws {
+            return None;
+        }
+    }
+    if r.bad {
         return None;
     }
     let arch = r.str();
@@ -1315,9 +1412,10 @@ fn decode_lazy(data: Vec<u8>, want_stamp: &str, dwarf: bool) -> Option<Mut<Objec
     let nframes = r.count(28);
     let frames_at = r.skip(nframes as u64 * 28);
 
-    if r.bad || r.at != r.b.len() {
+    if r.bad {
         return None;
     }
+    let inc_at = if r.at < r.b.len() { r.at } else { 0 };
     o.pre = Some(alloc_mut(LazyLib {
         raw: r.b,
         dwarf,
@@ -1358,6 +1456,7 @@ fn decode_lazy(data: Vec<u8>, want_stamp: &str, dwarf: bool) -> Option<Mut<Objec
         funcs_blob_at,
         frame_first_at,
         frames_at,
+        inc_at,
     }));
     Some(o)
 }

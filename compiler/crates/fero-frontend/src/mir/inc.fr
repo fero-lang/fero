@@ -1,0 +1,1547 @@
+//! Single-crate function-level incremental fingerprinting: computes
+//! deterministic, layout-aware, transitive-inlinable-callee hashes right
+//! after monomorphization so unchanged functions skip `mir: inline`,
+//! `mir: opt`, and backend SSA/codegen, reusing their compiled TEXT atoms
+//! directly from the previous `ferolib5` cache entry.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref},
+    layout::{self, Computer},
+    mir::{build::Program, *},
+    resolve::{self, Def},
+    symbols::{self, Canon},
+    syntax::source::Pos,
+    types::{self, Type, collect::Info},
+};
+
+/// Result of comparing post-mono concrete functions against a previous
+/// `ferolib5` incremental index.
+pub struct IncResult {
+    /// Whether `conc[i]` matched the previous `ferolib5` entry and can skip
+    /// `mir: opt` and backend codegen.
+    pub is_hit: Vec<bool>,
+    /// Subset of `conc` that must run `mir: inline` (all dirty functions plus
+    /// any potentially-inlinable callees transitively reachable from them).
+    pub run_inline: Vec<bool>,
+}
+
+fn hash128(b: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf29ce484222325 ^ (b.len() as u64);
+    let mut h2: u64 = 0x84222325cbf29ce4 ^ ((b.len() as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    let mut i = 0usize;
+    let n = b.len();
+    while i + 8 <= n {
+        let w = (b[i] as u64)
+            | ((b[i + 1] as u64) << 8)
+            | ((b[i + 2] as u64) << 16)
+            | ((b[i + 3] as u64) << 24)
+            | ((b[i + 4] as u64) << 32)
+            | ((b[i + 5] as u64) << 40)
+            | ((b[i + 6] as u64) << 48)
+            | ((b[i + 7] as u64) << 56);
+        h1 = (h1 ^ w).wrapping_mul(0x9e3779b97f4a7c15);
+        h1 = h1 ^ (h1 >> 30);
+        h2 = (h2 ^ w.wrapping_mul(0xbf58476d1ce4e5b9)).wrapping_mul(0x94d049bb133111eb);
+        h2 = h2 ^ (h2 >> 31);
+        i += 8;
+    }
+    while i < n {
+        let c = b[i] as u64;
+        h1 = (h1 ^ c).wrapping_mul(0x100000001b3);
+        h2 = (h2 ^ (c.wrapping_add(0x9e3779b9))).wrapping_mul(0x94d049bb133111eb);
+        i += 1;
+    }
+    h1 = (h1 ^ (h1 >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    h1 = (h1 ^ (h1 >> 27)).wrapping_mul(0x94d049bb133111eb);
+    h1 = h1 ^ (h1 >> 31);
+    h2 = (h2 ^ (h2 >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    h2 = (h2 ^ (h2 >> 27)).wrapping_mul(0x94d049bb133111eb);
+    h2 = h2 ^ (h2 >> 31);
+    (h1, h2)
+}
+
+fn push_u8(b: &mut Vec<u8>, v: u8) {
+    b.push(v);
+}
+
+fn push_bool(b: &mut Vec<u8>, v: bool) {
+    b.push(if v { 1 } else { 0 });
+}
+
+fn push_u32(b: &mut Vec<u8>, v: u32) {
+    b.push((v & 0xff) as u8);
+    b.push(((v >> 8) & 0xff) as u8);
+    b.push(((v >> 16) & 0xff) as u8);
+    b.push(((v >> 24) & 0xff) as u8);
+}
+
+fn push_u64(b: &mut Vec<u8>, v: u64) {
+    push_u32(b, v as u32);
+    push_u32(b, (v >> 32) as u32);
+}
+
+fn push_i64(b: &mut Vec<u8>, v: i64) {
+    push_u64(b, v as u64);
+}
+
+fn push_str(b: &mut Vec<u8>, s: &str) {
+    push_u32(b, s.len() as u32);
+    b.extend_from_slice(s.as_bytes());
+}
+
+fn push_bytes(b: &mut Vec<u8>, s: &[u8]) {
+    push_u32(b, s.len() as u32);
+    b.extend_from_slice(s);
+}
+
+fn rd_u64(b: &[u8], a: usize) -> u64 {
+    let lo = (b[a] as u32)
+        | ((b[a + 1] as u32) << 8)
+        | ((b[a + 2] as u32) << 16)
+        | ((b[a + 3] as u32) << 24);
+    let hi = (b[a + 4] as u32)
+        | ((b[a + 5] as u32) << 8)
+        | ((b[a + 6] as u32) << 16)
+        | ((b[a + 7] as u32) << 24);
+    (lo as u64) | ((hi as u64) << 32)
+}
+
+fn in_trait(d: Mut<Def>) -> bool {
+    d.parent.is_some_and(|p| p.kind == resolve::DEF_TRAIT)
+}
+
+/// Computes the canonical linker symbol for `f`, matching
+/// `codegen::Plan::add_to_group` identically.
+pub fn func_sym(p: Mut<Program>, mut canon: Mut<Canon>, f: Mut<Func>) -> String {
+    if f.shim || f.closure || f.promoted || f.def.is_none() {
+        let name = if f.name.len() > 0 {
+            f.name.as_str()
+        } else {
+            "anon"
+        };
+        let mut what = format!("{}/{}(", canon.def_id_opt(f.owner), f.name);
+        let mut i = 0;
+        while i <= f.nargs && i < f.locals.len() {
+            what.push_str(canon.ty(f.locals[i].ty).as_str());
+            what.push(',');
+            i += 1;
+        }
+        what.push(')');
+        for t in f.inst_of.iter() {
+            what.push('<');
+            what.push_str(canon.ty(*t).as_str());
+        }
+        return symbols::symbol("_fero_", name, what.as_str());
+    }
+    let d = f.def.unwrap();
+    let mut what = canon.def_id(d);
+    if f.mono {
+        if let Some((args, self_ty)) = p.inst_meta.get(&f.id) {
+            for a in args.iter() {
+                what.push('<');
+                what.push_str(canon.ty(*a).as_str());
+            }
+            if in_trait(d) {
+                if let Some(st) = self_ty {
+                    what.push_str("<self ");
+                    what.push_str(canon.ty(*st).as_str());
+                }
+            }
+        }
+    }
+    symbols::symbol("_fero_", d.name.as_str(), what.as_str())
+}
+
+/// Returns `(start_line, display_file)` for `f` (used for relative line hashing
+/// and incremental line-offset shifting when lines are inserted above `f`).
+pub fn func_origin(f: Mut<Func>) -> (u32, String) {
+    match f.file {
+        Some(ff) => {
+            let df = crate::util::display_path(ff.name.as_str());
+            let sl = match f.def.or(f.owner) {
+                Some(d) if d.file.is_some_and(|of| of.is_same(ff)) => ff.line_of(d.pos),
+                _ => 0,
+            };
+            (sl, df)
+        }
+        None => (0, String::new()),
+    }
+}
+
+fn might_inline(f: Mut<Func>) -> bool {
+    if f.closure {
+        return true;
+    }
+    if f.shim && f.shim_for.is_some() {
+        return true;
+    }
+    let Some(d) = f.def else {
+        return false;
+    };
+    if !d.has_body_flag() || d.is_intrinsic() || d.is_inline_never() || d.is_asm() {
+        return false;
+    }
+    if d.is_inline_always() || d.is_inline_hint() {
+        return true;
+    }
+    if f.blocks.len() > 24 {
+        return false;
+    }
+    let mut n = 0usize;
+    for b in f.blocks.iter() {
+        n += b.stmts.len() + 1;
+        if n > 128 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_eligible(f: Mut<Func>, is_tmpl: bool) -> bool {
+    if is_tmpl || f.promoted {
+        return false;
+    }
+    if f.name == "fero_main"
+        || f.name == "fero_test_main"
+        || f.name == "fero_bench_main"
+        || f.name == "fero_lib_main"
+    {
+        return false;
+    }
+    if let Some(d) = f.def {
+        if d.kind == resolve::DEF_STATIC
+            || d.kind == resolve::DEF_CONST
+            || d.kind == resolve::DEF_ASSOC_CONST
+            || d.is_asm()
+            || d.is_intrinsic()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+struct HashMaps<'a> {
+    env_hash: u64,
+    by_id: &'a HashMap<u32, usize>,
+    by_def: &'a HashMap<u32, usize>,
+    syms: &'a Vec<String>,
+}
+
+struct WorkerHasher {
+    p: Mut<Program>,
+    info: Mut<Info>,
+    lay: Mut<Computer>,
+    canon: Mut<Canon>,
+    shallow: HashMap<u32, (u64, Vec<Ref<Type>>)>,
+    lay_hash: HashMap<u32, u64>,
+}
+
+impl WorkerHasher {
+    fn new(p: Mut<Program>) -> WorkerHasher {
+        WorkerHasher {
+            p,
+            info: p.info,
+            lay: layout::new_computer(p.info),
+            canon: symbols::new_canon(),
+            shallow: HashMap::new(),
+            lay_hash: HashMap::new(),
+        }
+    }
+
+    fn shallow_type(&mut self, t0: Ref<Type>) -> (u64, Vec<Ref<Type>>) {
+        if let Some((h, kids)) = self.shallow.get(&t0.id) {
+            return (*h, kids.clone());
+        }
+        let n = self.info.normalize(None, t0);
+        let t = self.info.reveal_all(n);
+        let mut b: Vec<u8> = Vec::with_capacity(96);
+        let mut kids: Vec<Ref<Type>> = Vec::new();
+        push_str(&mut b, self.canon.ty(t).as_str());
+        if !crate::mir::inline::concrete(t)
+            || t.kind == 0
+            || t.kind == types::K_NEVER
+            || t.kind == types::K_INFER
+            || t.kind == types::K_REGION
+            || t.kind == types::K_CONST
+        {
+            let d = crate::sha256::sum(b.as_slice());
+            let h = rd_u64(&d, 0);
+            self.shallow.insert(t0.id, (h, kids.clone()));
+            return (h, kids);
+        }
+        push_bool(&mut b, self.info.needs_drop(None, t));
+        let l = self.lay.of(t);
+        push_i64(&mut b, l.size);
+        push_i64(&mut b, l.align);
+        push_bool(&mut b, l.unsized);
+        push_u8(&mut b, l.tag);
+        push_i64(&mut b, l.tag_off);
+        push_i64(&mut b, l.tag_size);
+        push_u32(&mut b, l.untagged as u32);
+        push_u32(&mut b, l.niche_first as u32);
+        push_u32(&mut b, l.niche_count as u32);
+        push_u64(&mut b, l.niche_value);
+        push_u32(&mut b, l.fields.len() as u32);
+        for off in l.fields.iter() {
+            push_i64(&mut b, *off);
+        }
+        push_u32(&mut b, l.variants.len() as u32);
+        for v in l.variants.iter() {
+            push_u32(&mut b, v.len() as u32);
+            for off in v.iter() {
+                push_i64(&mut b, *off);
+            }
+        }
+        push_u32(&mut b, l.ptrs.len() as u32);
+        for ptr in l.ptrs.iter() {
+            push_i64(&mut b, *ptr);
+        }
+        match t.kind {
+            types::K_REF | types::K_PTR | types::K_SLICE => {
+                kids.push(t.el());
+            }
+            types::K_TUPLE => {
+                push_u32(&mut b, t.elems.len() as u32);
+                for e in t.elems.iter() {
+                    kids.push(*e);
+                }
+            }
+            types::K_ARRAY => {
+                push_i64(&mut b, t.len);
+                kids.push(t.el());
+            }
+            types::K_FN => {
+                push_str(&mut b, t.abi.as_str());
+                push_u32(&mut b, t.elems.len() as u32);
+                for e in t.elems.iter() {
+                    kids.push(*e);
+                }
+                if let Some(r) = t.ret {
+                    kids.push(r);
+                }
+            }
+            types::K_ADT => {
+                let ai = self.info.adt_of(t.d());
+                let pm = types::lower::param_map(Some(ai.generics), &t.args);
+                push_u32(&mut b, ai.fields.len() as u32);
+                for fl in ai.fields.iter() {
+                    let ft = types::lower::subst(self.info.ctx, fl.ty, &pm, None);
+                    kids.push(ft);
+                }
+                push_u32(&mut b, ai.variants.len() as u32);
+                for v in ai.variants.iter() {
+                    push_i64(&mut b, v.discr);
+                    push_u32(&mut b, v.fields.len() as u32);
+                    for fl in v.fields.iter() {
+                        let ft = types::lower::subst(self.info.ctx, fl.ty, &pm, None);
+                        kids.push(ft);
+                    }
+                }
+            }
+            types::K_CLOSURE if !t.is_self => {
+                if let Some(env_ty) = self.info.closure_env(t) {
+                    push_u8(&mut b, 1);
+                    kids.push(env_ty);
+                } else {
+                    push_u8(&mut b, 0);
+                }
+            }
+            types::K_DYN => {
+                push_u32(&mut b, t.bounds.len() as u32);
+                for tr in t.bounds.iter() {
+                    for a in tr.args.iter() {
+                        kids.push(*a);
+                    }
+                    if let Some(td) = tr.tdef {
+                        push_str(&mut b, self.canon.def_id(td).as_str());
+                        if let Some(ti) = self.info.traits.get(&td.id) {
+                            push_u32(&mut b, ti.supers.len() as u32);
+                            for sp in ti.supers.iter() {
+                                if let Some(sd) = sp.tdef {
+                                    push_str(&mut b, self.canon.def_id(sd).as_str());
+                                }
+                            }
+                            push_u32(&mut b, ti.order.len() as u32);
+                            for it in ti.order.iter() {
+                                push_str(&mut b, self.canon.def_id(*it).as_str());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let d = crate::sha256::sum(b.as_slice());
+        let h = rd_u64(&d, 0);
+        self.shallow.insert(t0.id, (h, kids.clone()));
+        (h, kids)
+    }
+
+    fn type_fingerprint(&mut self, t0: Ref<Type>) -> u64 {
+        if let Some(h) = self.lay_hash.get(&t0.id) {
+            return *h;
+        }
+        // Cycle-safe deterministic BFS over all reachable types (including
+        // pointees of `&T` / `*mut T` / `&[T]` and `K_ADT` / `K_DYN` fields)
+        // so editing a struct's fields invalidates methods taking `&self`.
+        let mut seen: HashMap<u32, bool> = HashMap::new();
+        let mut queue: Vec<Ref<Type>> = Vec::new();
+        seen.insert(t0.id, true);
+        queue.push(t0);
+        let mut b: Vec<u8> = Vec::with_capacity(64);
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let (sh, kids) = self.shallow_type(cur);
+            push_u64(&mut b, sh);
+            for k in kids.into_iter() {
+                if !seen.contains_key(&k.id) {
+                    seen.insert(k.id, true);
+                    queue.push(k);
+                }
+            }
+        }
+        let d = crate::sha256::sum(b.as_slice());
+        let h = rd_u64(&d, 0);
+        self.lay_hash.insert(t0.id, h);
+        h
+    }
+
+    fn hash_pos(&self, b: &mut Vec<u8>, f: Mut<Func>, start_line: u32, pos: Pos) {
+        if pos == 0 {
+            push_u8(b, 0);
+            return;
+        }
+        let (pf, pp) = f.file_pos(pos);
+        let inl = f.inl_of(pos);
+        push_i64(b, inl);
+        match pf {
+            None => push_u8(b, 0),
+            Some(file) => {
+                let (line, col) = file.line_col(pp);
+                if f.file.is_some_and(|ff| ff.is_same(file)) {
+                    push_u8(b, 1);
+                    push_i64(b, line as i64 - start_line as i64);
+                    push_u32(b, col);
+                } else {
+                    push_u8(b, 2);
+                    push_str(b, crate::util::display_path(file.name.as_str()).as_str());
+                    push_u32(b, line);
+                    push_u32(b, col);
+                }
+            }
+        }
+    }
+
+    fn hash_place(&self, b: &mut Vec<u8>, p: &Place) {
+        push_u32(b, p.local as u32);
+        push_u32(b, p.proj.len() as u32);
+        for pr in p.proj.iter() {
+            push_u8(b, pr.kind);
+            match pr.kind {
+                P_FIELD => push_u32(b, pr.field as u32),
+                P_INDEX => push_u32(b, pr.index as u32),
+                P_DOWNCAST => push_u32(b, pr.variant as u32),
+                _ => {}
+            }
+        }
+    }
+
+    fn hash_fn_ref(
+        &mut self,
+        b: &mut Vec<u8>,
+        r: Ref<FnRef>,
+        by_id: &HashMap<u32, usize>,
+        by_def: &HashMap<u32, usize>,
+        syms: &Vec<String>,
+        callees: &mut Vec<usize>,
+    ) {
+        push_bool(b, r.ctor);
+        push_u32(b, r.args.len() as u32);
+        for a in r.args.iter() {
+            let th = self.type_fingerprint(*a);
+            push_u64(b, th);
+        }
+        match r.self_ty {
+            None => push_u8(b, 0),
+            Some(st) => {
+                push_u8(b, 1);
+                let th = self.type_fingerprint(st);
+                push_u64(b, th);
+            }
+        }
+        if let Some(cf) = r.closure {
+            push_u8(b, 1);
+            if let Some(ci) = by_id.get(&cf.id) {
+                callees.push(*ci);
+                push_str(b, syms[*ci].as_str());
+            } else {
+                push_str(b, func_sym(self.p, self.canon, cf).as_str());
+            }
+            return;
+        }
+        if let Some(g) = r.inst {
+            push_u8(b, 2);
+            if let Some(gi) = by_id.get(&g.id) {
+                callees.push(*gi);
+                push_str(b, syms[*gi].as_str());
+            } else {
+                push_str(b, func_sym(self.p, self.canon, g).as_str());
+            }
+            if let Some(d) = g.def.or(r.def) {
+                self.hash_callee_def_abi(b, d);
+            }
+            return;
+        }
+        if let Some(d) = r.def {
+            push_u8(b, 3);
+            let did = self.canon.def_id(d);
+            push_str(b, did.as_str());
+            self.hash_callee_def_abi(b, d);
+            if r.args.len() == 0 && !in_trait(d) {
+                if let Some(di) = by_def.get(&d.id) {
+                    callees.push(*di);
+                }
+            }
+            if in_trait(d) {
+                if let Some(st) = r.self_ty {
+                    if st.kind == types::K_DYN {
+                        let ms = crate::mir::mono::dyn_methods_args(self.info, st);
+                        push_u32(b, ms.len() as u32);
+                        for (m, _) in ms.iter() {
+                            let md = self.canon.def_id(*m);
+                            push_str(b, md.as_str());
+                        }
+                    }
+                }
+            }
+        } else {
+            push_u8(b, 0);
+        }
+    }
+
+    fn hash_callee_def_abi(&mut self, b: &mut Vec<u8>, d: Mut<Def>) {
+        push_u8(b, d.kind);
+        push_bool(b, d.is_intrinsic());
+        push_bool(b, d.is_track_caller());
+        push_bool(b, d.is_caller_args());
+        push_bool(b, d.is_c_entry());
+        push_bool(b, d.is_allocator_entry());
+        push_bool(b, d.nonblocking);
+        push_str(b, d.link.as_str());
+        push_str(b, d.link_name.as_str());
+        push_bool(b, self.p.is_external_crate(d));
+    }
+
+    fn hash_const(
+        &mut self,
+        b: &mut Vec<u8>,
+        c: Ref<Const>,
+        by_id: &HashMap<u32, usize>,
+        by_def: &HashMap<u32, usize>,
+        syms: &Vec<String>,
+        callees: &mut Vec<usize>,
+    ) {
+        push_u8(b, c.kind);
+        match c.ty {
+            None => push_u8(b, 0),
+            Some(t) => {
+                push_u8(b, 1);
+                let th = self.type_fingerprint(t);
+                push_u64(b, th);
+            }
+        }
+        match c.kind {
+            C_INT | C_BOOL | C_CHAR => push_i64(b, c.int),
+            C_FLOAT => push_u64(b, c.float.to_bits()),
+            C_STR | C_BYTES => push_bytes(b, c.bytes.as_slice()),
+            C_FN => {
+                if let Some(r) = c.fn_ref {
+                    push_u8(b, 1);
+                    self.hash_fn_ref(b, r, by_id, by_def, syms, callees);
+                } else {
+                    push_u8(b, 0);
+                }
+            }
+            C_STATIC => {
+                if let Some(r) = c.fn_ref {
+                    push_u8(b, 1);
+                    self.hash_fn_ref(b, r, by_id, by_def, syms, callees);
+                } else if let Some(sd) = c.static_def {
+                    push_u8(b, 2);
+                    let sdid = self.canon.def_id(sd);
+                    push_str(b, sdid.as_str());
+                    push_u8(b, sd.kind);
+                    push_str(b, sd.link.as_str());
+                    push_str(b, sd.link_name.as_str());
+                    push_bool(b, self.p.is_external_crate(sd));
+                } else {
+                    push_u8(b, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hash_op(
+        &mut self,
+        b: &mut Vec<u8>,
+        o: &Operand,
+        by_id: &HashMap<u32, usize>,
+        by_def: &HashMap<u32, usize>,
+        syms: &Vec<String>,
+        callees: &mut Vec<usize>,
+    ) {
+        match o {
+            Operand::Copy(p) => {
+                push_u8(b, 0);
+                self.hash_place(b, p);
+            }
+            Operand::Move(p) => {
+                push_u8(b, 1);
+                self.hash_place(b, p);
+            }
+            Operand::Const(c) => {
+                push_u8(b, 2);
+                self.hash_const(b, *c, by_id, by_def, syms, callees);
+            }
+        }
+    }
+
+    fn hash_func(
+        &mut self,
+        f: Mut<Func>,
+        sym: &str,
+        start_line: u32,
+        disp_file: &str,
+        maps: &HashMaps,
+    ) -> ((u64, u64), Vec<usize>) {
+        let env_hash = maps.env_hash;
+        let by_id = maps.by_id;
+        let by_def = maps.by_def;
+        let syms = maps.syms;
+        let mut b: Vec<u8> = Vec::with_capacity(512);
+        let mut callees: Vec<usize> = Vec::new();
+        push_str(&mut b, "inc1");
+        push_u64(&mut b, env_hash);
+        push_str(&mut b, sym);
+        push_str(&mut b, f.name.as_str());
+        push_str(&mut b, disp_file);
+        push_u32(&mut b, f.nargs as u32);
+        push_bool(&mut b, f.closure);
+        push_bool(&mut b, f.shim);
+        push_bool(&mut b, f.promoted);
+        push_bool(&mut b, f.mono);
+        if let Some(d) = f.def {
+            self.hash_callee_def_abi(&mut b, d);
+            push_bool(&mut b, d.is_inline_hint());
+            push_bool(&mut b, d.is_inline_always());
+            push_bool(&mut b, d.is_inline_never());
+        }
+        push_u32(&mut b, f.captures.len() as u32);
+        for ct in f.captures.iter() {
+            let th = self.type_fingerprint(*ct);
+            push_u64(&mut b, th);
+        }
+        push_u32(&mut b, f.locals.len() as u32);
+        for l in f.locals.iter() {
+            let th = self.type_fingerprint(l.ty);
+            push_u64(&mut b, th);
+            push_u32(&mut b, l.depth);
+            push_bool(&mut b, l.mutable);
+        }
+        push_u32(&mut b, f.blocks.len() as u32);
+        for blk in f.blocks.iter() {
+            push_u32(&mut b, blk.depth);
+            push_u32(&mut b, blk.stmts.len() as u32);
+            for s in blk.stmts.iter() {
+                match s {
+                    Stmt::Assign { place, rv } => {
+                        push_u8(&mut b, 0);
+                        self.hash_place(&mut b, place);
+                        match rv {
+                            Rvalue::Use(o) => {
+                                push_u8(&mut b, 0);
+                                self.hash_op(&mut b, o, by_id, by_def, syms, &mut callees);
+                            }
+                            Rvalue::Ref {
+                                is_mut,
+                                place,
+                                kind,
+                            } => {
+                                push_u8(&mut b, 1);
+                                push_bool(&mut b, *is_mut);
+                                push_u8(&mut b, *kind);
+                                self.hash_place(&mut b, place);
+                            }
+                            Rvalue::Bin {
+                                op,
+                                x,
+                                y,
+                                ty,
+                                pos,
+                                checked,
+                            } => {
+                                push_u8(&mut b, 2);
+                                push_u8(&mut b, *op);
+                                push_bool(&mut b, *checked);
+                                let th = self.type_fingerprint(*ty);
+                                push_u64(&mut b, th);
+                                self.hash_pos(&mut b, f, start_line, *pos);
+                                self.hash_op(&mut b, x, by_id, by_def, syms, &mut callees);
+                                self.hash_op(&mut b, y, by_id, by_def, syms, &mut callees);
+                            }
+                            Rvalue::Un {
+                                op,
+                                x,
+                                ty,
+                                pos,
+                                checked,
+                            } => {
+                                push_u8(&mut b, 3);
+                                push_u8(&mut b, *op);
+                                push_bool(&mut b, *checked);
+                                let th = self.type_fingerprint(*ty);
+                                push_u64(&mut b, th);
+                                self.hash_pos(&mut b, f, start_line, *pos);
+                                self.hash_op(&mut b, x, by_id, by_def, syms, &mut callees);
+                            }
+                            Rvalue::Cast { kind, x, from, to } => {
+                                push_u8(&mut b, 4);
+                                push_u8(&mut b, *kind);
+                                let fh = self.type_fingerprint(*from);
+                                let th = self.type_fingerprint(*to);
+                                push_u64(&mut b, fh);
+                                push_u64(&mut b, th);
+                                self.hash_op(&mut b, x, by_id, by_def, syms, &mut callees);
+                            }
+                            Rvalue::Aggregate {
+                                kind,
+                                ty,
+                                variant,
+                                ops,
+                                closure,
+                            } => {
+                                push_u8(&mut b, 5);
+                                push_u8(&mut b, *kind);
+                                let th = self.type_fingerprint(*ty);
+                                push_u64(&mut b, th);
+                                push_u32(&mut b, *variant as u32);
+                                if let Some(cf) = closure {
+                                    push_u8(&mut b, 1);
+                                    if let Some(ci) = by_id.get(&cf.id) {
+                                        callees.push(*ci);
+                                        push_str(&mut b, syms[*ci].as_str());
+                                    } else {
+                                        push_str(
+                                            &mut b,
+                                            func_sym(self.p, self.canon, *cf).as_str(),
+                                        );
+                                    }
+                                } else {
+                                    push_u8(&mut b, 0);
+                                }
+                                push_u32(&mut b, ops.len() as u32);
+                                for o in ops.iter() {
+                                    self.hash_op(&mut b, o, by_id, by_def, syms, &mut callees);
+                                }
+                            }
+                            Rvalue::Discr(p) => {
+                                push_u8(&mut b, 6);
+                                self.hash_place(&mut b, p);
+                            }
+                            Rvalue::Len(p) => {
+                                push_u8(&mut b, 7);
+                                self.hash_place(&mut b, p);
+                            }
+                            Rvalue::Unsize { x, len, to } => {
+                                push_u8(&mut b, 8);
+                                push_i64(&mut b, *len);
+                                let th = self.type_fingerprint(*to);
+                                push_u64(&mut b, th);
+                                self.hash_op(&mut b, x, by_id, by_def, syms, &mut callees);
+                            }
+                            Rvalue::MakeDyn { x, concrete, to } => {
+                                push_u8(&mut b, 9);
+                                let ch = self.type_fingerprint(*concrete);
+                                let th = self.type_fingerprint(*to);
+                                push_u64(&mut b, ch);
+                                push_u64(&mut b, th);
+                                self.hash_op(&mut b, x, by_id, by_def, syms, &mut callees);
+                            }
+                        }
+                    }
+                    Stmt::SetDiscr { place, variant } => {
+                        push_u8(&mut b, 1);
+                        self.hash_place(&mut b, place);
+                        push_u32(&mut b, *variant as u32);
+                    }
+                    Stmt::StorageLive(l) => {
+                        push_u8(&mut b, 2);
+                        push_u32(&mut b, *l as u32);
+                    }
+                    Stmt::StorageDead(l) => {
+                        push_u8(&mut b, 3);
+                        push_u32(&mut b, *l as u32);
+                    }
+                }
+            }
+            match &blk.term {
+                Term::None => push_u8(&mut b, 0),
+                Term::Goto(t) => {
+                    push_u8(&mut b, 1);
+                    push_u32(&mut b, *t as u32);
+                }
+                Term::Switch {
+                    x,
+                    ty,
+                    vals,
+                    targets,
+                    els,
+                } => {
+                    push_u8(&mut b, 2);
+                    self.hash_op(&mut b, x, by_id, by_def, syms, &mut callees);
+                    let th = self.type_fingerprint(*ty);
+                    push_u64(&mut b, th);
+                    push_u32(&mut b, vals.len() as u32);
+                    for i in 0..vals.len() {
+                        push_i64(&mut b, vals[i]);
+                        push_u32(&mut b, targets[i] as u32);
+                    }
+                    push_u32(&mut b, *els as u32);
+                }
+                Term::Return => push_u8(&mut b, 3),
+                Term::Unreachable => push_u8(&mut b, 4),
+                Term::Call {
+                    fn_op,
+                    args,
+                    dest,
+                    target,
+                    pos,
+                } => {
+                    push_u8(&mut b, 5);
+                    self.hash_op(&mut b, fn_op, by_id, by_def, syms, &mut callees);
+                    push_u32(&mut b, args.len() as u32);
+                    for a in args.iter() {
+                        self.hash_op(&mut b, a, by_id, by_def, syms, &mut callees);
+                    }
+                    self.hash_place(&mut b, dest);
+                    push_i64(&mut b, *target);
+                    self.hash_pos(&mut b, f, start_line, *pos);
+                }
+                Term::Drop {
+                    place,
+                    target,
+                    unwind,
+                } => {
+                    push_u8(&mut b, 6);
+                    self.hash_place(&mut b, place);
+                    push_u32(&mut b, *target as u32);
+                    push_u32(&mut b, unwind.map_or(0, |u| u as u32 + 1));
+                }
+                Term::Assert {
+                    cond,
+                    msg,
+                    target,
+                    pos,
+                    bounds,
+                } => {
+                    push_u8(&mut b, 7);
+                    self.hash_op(&mut b, cond, by_id, by_def, syms, &mut callees);
+                    push_str(&mut b, msg.as_str());
+                    push_u32(&mut b, *target as u32);
+                    self.hash_pos(&mut b, f, start_line, *pos);
+                    if let Some((x, y)) = bounds {
+                        push_u8(&mut b, 1);
+                        self.hash_op(&mut b, x, by_id, by_def, syms, &mut callees);
+                        self.hash_op(&mut b, y, by_id, by_def, syms, &mut callees);
+                    } else {
+                        push_u8(&mut b, 0);
+                    }
+                }
+            }
+        }
+        push_u32(&mut b, f.unwinds.len() as u32);
+        for u in f.unwinds.iter() {
+            push_u32(&mut b, u.block as u32);
+            push_u32(&mut b, u.drops.len() as u32);
+            for ud in u.drops.iter() {
+                self.hash_place(&mut b, &ud.place);
+                push_u32(&mut b, ud.flag.map_or(0, |fl| fl as u32 + 1));
+                if let Some(g) = &ud.glue {
+                    push_u8(&mut b, 1);
+                    self.hash_op(&mut b, g, by_id, by_def, syms, &mut callees);
+                } else {
+                    push_u8(&mut b, 0);
+                }
+            }
+        }
+        push_u32(&mut b, f.inl.len() as u32);
+        for ic in f.inl.iter() {
+            push_str(&mut b, ic.name.as_str());
+            push_i64(&mut b, ic.parent);
+            self.hash_pos(&mut b, f, start_line, ic.pos);
+        }
+        push_u32(&mut b, f.arg_texts.len() as u32);
+        for (af, ap, at) in f.arg_texts.iter() {
+            let (line, col) = af.line_col(*ap);
+            if f.file.is_some_and(|ff| ff.is_same(*af)) {
+                push_u8(&mut b, 1);
+                push_i64(&mut b, line as i64 - start_line as i64);
+                push_u32(&mut b, col);
+            } else {
+                push_u8(&mut b, 2);
+                push_str(&mut b, crate::util::display_path(af.name.as_str()).as_str());
+                push_u32(&mut b, line);
+                push_u32(&mut b, col);
+            }
+            push_str(&mut b, at.as_str());
+        }
+        callees.sort();
+        callees.dedup();
+        (hash128(b.as_slice()), callees)
+    }
+}
+
+/// Computes canonical pre-inline hashes for every function in `conc`, stores
+/// them in `p.inc_hashes`, and (when `prev_hashes` is provided) classifies
+/// which functions hit the previous `ferolib5` cache and which must run
+/// `mir: inline`.
+pub fn plan_incremental(
+    mut p: Mut<Program>,
+    conc: &Vec<Mut<Func>>,
+    env_hash: u64,
+    prev_hashes: Option<&HashMap<String, (u64, u64, u32, String, bool)>>,
+) -> Option<IncResult> {
+    let n = conc.len();
+    if n == 0 {
+        return None;
+    }
+    let mut by_id: HashMap<u32, usize> = HashMap::with_capacity(n);
+    let mut by_def: HashMap<u32, usize> = HashMap::with_capacity(n);
+    let mut is_tmpl: Vec<bool> = Vec::with_capacity(n);
+    let mut syms: Vec<String> = Vec::with_capacity(n);
+    let mut origins: Vec<(u32, String)> = Vec::with_capacity(n);
+    let mut mi: Vec<bool> = Vec::with_capacity(n);
+    let canon = symbols::new_canon();
+    for i in 0..n {
+        let f = conc[i];
+        by_id.insert(f.id, i);
+        let tmpl = !f.mono
+            && !f.shim
+            && !f.closure
+            && f.def
+                .is_some_and(|d| p.templates.get(&d.id).is_some_and(|t| t.is_same(f)));
+        is_tmpl.push(tmpl);
+        if let Some(d) = f.def {
+            if !f.mono {
+                by_def.insert(d.id, i);
+            }
+        }
+        syms.push(func_sym(p, canon, f));
+        origins.push(func_origin(f));
+        mi.push(might_inline(f));
+    }
+    // Parallel per-function hashing (each worker gets its own layout computer
+    // and Canon cache; info.ctx is shared read-only).
+    let mut self_hashes: Vec<(u64, u64)> = Vec::with_capacity(n);
+    let mut callees: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for _ in 0..n {
+        self_hashes.push((0, 0));
+        callees.push(Vec::new());
+    }
+    p.info.flush_lazy();
+    let nw = crate::util::max_workers();
+    let mut workers: Vec<WorkerHasher> = Vec::with_capacity(nw);
+    for _ in 0..nw {
+        workers.push(WorkerHasher::new(p));
+    }
+    let mut ctx = p.info.ctx;
+    ctx.enter_threads();
+    let maps = HashMaps {
+        env_hash,
+        by_id: &by_id,
+        by_def: &by_def,
+        syms: &syms,
+    };
+    let chunk = if n < 16 { 1 } else { 4 };
+    crate::util::par_for_w(n, chunk, |w, i| {
+        let f = conc[i];
+        let (h, cs) = workers[w].hash_func(
+            f,
+            syms[i].as_str(),
+            origins[i].0,
+            origins[i].1.as_str(),
+            &maps,
+        );
+        self_hashes[i] = h;
+        callees[i] = cs;
+    });
+    ctx.leave_threads();
+    p.info.flush_lazy();
+
+    // Fold transitively reachable potentially-inlinable callees into each
+    // function's final 128-bit fingerprint.
+    let mut final_hashes: Vec<(u64, u64)> = Vec::with_capacity(n);
+    let mut seen: Vec<u32> = Vec::new();
+    seen.resize(n, 0);
+    let mut stamp: u32 = 0;
+    for i in 0..n {
+        if mi[i] {
+            p.inlinable_syms.insert(syms[i].clone(), true);
+        }
+        stamp += 1;
+        seen[i] = stamp;
+        let mut queue: Vec<(usize, u8)> = Vec::new();
+        for c in callees[i].iter() {
+            let c = *c;
+            if seen[c] != stamp && (mi[c] || is_tmpl[c]) {
+                seen[c] = stamp;
+                queue.push((c, 1));
+            }
+        }
+        let mut reached: Vec<usize> = Vec::new();
+        let mut head = 0usize;
+        while head < queue.len() {
+            let (u, depth) = queue[head];
+            head += 1;
+            reached.push(u);
+            if depth >= 6 {
+                continue;
+            }
+            for c in callees[u].iter() {
+                let c = *c;
+                if seen[c] != stamp && (mi[c] || is_tmpl[c]) {
+                    seen[c] = stamp;
+                    queue.push((c, depth + 1));
+                }
+            }
+        }
+        if reached.len() == 0 {
+            final_hashes.push(self_hashes[i]);
+        } else {
+            reached.sort_by(|a, b| syms[*a].cmp(&syms[*b]));
+            let mut buf: Vec<u8> = Vec::with_capacity(16 + reached.len() * 48);
+            push_u64(&mut buf, self_hashes[i].0);
+            push_u64(&mut buf, self_hashes[i].1);
+            for u in reached.iter() {
+                push_str(&mut buf, syms[*u].as_str());
+                push_u64(&mut buf, self_hashes[*u].0);
+                push_u64(&mut buf, self_hashes[*u].1);
+                // Track line-shift compatibility for inlined callees:
+                // - Same file: mix relative line offset so an edit between `f` and `u` invalidates
+                //   `f` (a single scalar `line_delta` cannot shift both sides of an edit
+                //   differently).
+                // - Different file: mix `u`'s file + absolute start line so line shifts in another
+                //   file invalidate `f` cleanly.
+                if origins[*u].1 == origins[i].1 {
+                    push_i64(&mut buf, origins[*u].0 as i64 - origins[i].0 as i64);
+                } else {
+                    push_str(&mut buf, origins[*u].1.as_str());
+                    push_u32(&mut buf, origins[*u].0);
+                }
+            }
+            final_hashes.push(hash128(buf.as_slice()));
+        }
+        if !is_tmpl[i] {
+            let (h1, h2) = final_hashes[i];
+            p.inc_hashes.insert(
+                conc[i].id,
+                (syms[i].clone(), h1, h2, origins[i].0, origins[i].1.clone()),
+            );
+        }
+    }
+
+    let Some(prev) = prev_hashes else {
+        return None;
+    };
+    let mut is_hit: Vec<bool> = Vec::with_capacity(n);
+    let mut run_inline: Vec<bool> = Vec::with_capacity(n);
+    let mut dirty_q: Vec<usize> = Vec::new();
+    let mut hit_count = 0usize;
+    for i in 0..n {
+        let mut hit = false;
+        if is_eligible(conc[i], is_tmpl[i]) {
+            if let Some((ph1, ph2, psl, pfile, has_code_line)) = prev.get(&syms[i]) {
+                let (h1, h2) = final_hashes[i];
+                if *ph1 == h1
+                    && *ph2 == h2
+                    && *pfile == origins[i].1
+                    && (!*has_code_line || *psl == origins[i].0)
+                {
+                    hit = true;
+                    hit_count += 1;
+                    p.inc_hits
+                        .insert(conc[i].id, (syms[i].clone(), *psl, pfile.clone()));
+                }
+            }
+        }
+        is_hit.push(hit);
+        let dirty = !hit && !is_tmpl[i];
+        run_inline.push(dirty);
+        if dirty {
+            dirty_q.push(i);
+        }
+    }
+    if hit_count == 0 {
+        return None;
+    }
+    // Any potentially-inlinable callee (or external template) transitively
+    // reachable from a dirty function must also run `mir: inline` so bottom-up
+    // inlining into dirty callers matches a cold build identically.
+    let mut qh = 0usize;
+    while qh < dirty_q.len() {
+        let u = dirty_q[qh];
+        qh += 1;
+        for c in callees[u].iter() {
+            let c = *c;
+            if !run_inline[c] && (mi[c] || is_tmpl[c]) {
+                run_inline[c] = true;
+                dirty_q.push(c);
+            }
+        }
+    }
+    Some(IncResult { is_hit, run_inline })
+}
+
+// ============================================================================
+// Single-crate frontend incremental skipping (before `typeck` / `borrowck`)
+// ============================================================================
+
+fn fe_has_impl_ty(t: Ref<crate::syntax::ast::Type>) -> bool {
+    use crate::syntax::ast::TypeKind;
+    match &t.kind {
+        TypeKind::Impl { .. } => true,
+        TypeKind::Ref { elem, .. }
+        | TypeKind::Ptr { elem, .. }
+        | TypeKind::Slice { elem, .. }
+        | TypeKind::Array { elem, .. } => fe_has_impl_ty(*elem),
+        TypeKind::Tuple { elems, .. } => elems.iter().any(|e| fe_has_impl_ty(*e)),
+        TypeKind::Fn { params, result, .. } => {
+            params.iter().any(|p| fe_has_impl_ty(*p)) || result.is_some_and(fe_has_impl_ty)
+        }
+        TypeKind::Path(p) => {
+            for seg in p.segments.iter() {
+                if let Some(a) = seg.args {
+                    if a.args.iter().any(|x| fe_has_impl_ty(*x))
+                        || a.bindings.iter().any(|bd| fe_has_impl_ty(bd.ty))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn fe_disallowed_attr(attrs: &Vec<Ref<crate::syntax::ast::Attr>>) -> bool {
+    for a in attrs.iter() {
+        if a.path.segments.len() != 1 {
+            continue;
+        }
+        let nm = a.path.segments[0].name.value.as_str();
+        if nm == "inline" {
+            if !a.args.iter().any(|t| t.text == "never") {
+                return true;
+            }
+            continue;
+        }
+        if nm == "test"
+            || nm == "bench"
+            || nm == "intrinsic"
+            || nm == "asm"
+            || nm == "track_caller"
+            || nm == "caller_args"
+            || nm == "allocator_entry"
+            || nm == "macro_export"
+            || nm == "no_mangle"
+            || nm == "export_name"
+            || nm == "link_section"
+            || nm == "derive_macro"
+            || nm == "attr_macro"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn fe_body_is_ineligible(
+    f: Mut<crate::syntax::ast::FnDecl>,
+    body: Ref<crate::syntax::ast::Expr>,
+) -> bool {
+    use crate::syntax::{
+        ast::{ExprKind, Stmt},
+        walk::{self, Visit},
+    };
+    let mut inline_never = false;
+    for a in f.base.attrs.iter() {
+        if a.path.segments.len() == 1
+            && a.path.segments[0].name.value == "inline"
+            && a.args.iter().any(|t| t.text == "never")
+        {
+            inline_never = true;
+            break;
+        }
+    }
+    let mut special = false;
+    let mut mir_ops = 0usize;
+    walk::inspect_expr(body, |v: Visit| -> bool {
+        match v {
+            Visit::Stmt(s) => match s.r() {
+                Stmt::Item(_) => special = true,
+                Stmt::Let(_) => mir_ops += 1,
+                _ => {}
+            },
+            Visit::Expr(e) => match &e.kind {
+                ExprKind::Closure { .. } | ExprKind::Async { .. } | ExprKind::MacroCall(_) => {
+                    special = true;
+                }
+                ExprKind::Block(blk) if blk.is_const => {
+                    special = true;
+                }
+                ExprKind::Binary { .. }
+                | ExprKind::Assign { .. }
+                | ExprKind::Call { .. }
+                | ExprKind::MethodCall { .. }
+                | ExprKind::If { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::Loop { .. }
+                | ExprKind::While { .. }
+                | ExprKind::For { .. } => {
+                    mir_ops += 1;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        !special
+    });
+    if special {
+        return true;
+    }
+    // `mir::inline` inlines non-#[inline(never)] functions up to MAX_SIZE = 48
+    // MIR statements; require a generous margin of guaranteed MIR ops so an
+    // inlinable body is never treated as a hole in `sig_hash`.
+    !inline_never && mir_ops <= 64
+}
+
+fn fe_body_has_env_or_pos_macro(slice: &str) -> bool {
+    slice.contains("line!")
+        || slice.contains("column!")
+        || slice.contains("file!")
+        || slice.contains("include_str!")
+        || slice.contains("include_bytes!")
+        || slice.contains("include!")
+        || slice.contains("env!")
+        || slice.contains("option_env!")
+        || slice.contains("module_path!")
+        || slice.contains("concat!")
+}
+
+fn fnv1a_64_pair(tag: &str, bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for c in tag.as_bytes().iter() {
+        h = (h ^ (*c as u64)).wrapping_mul(0x100000001b3);
+    }
+    h = (h ^ 0xffu64).wrapping_mul(0x100000001b3);
+    for c in bytes.iter() {
+        h = (h ^ (*c as u64)).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+struct EligibleFn {
+    def: Mut<Def>,
+    sym: String,
+    body_hash: u64,
+    start_line: u32,
+    display_file: String,
+}
+
+fn collect_eligible_fns(
+    fn_defs: &HashMap<u32, Mut<Def>>,
+    file: Ref<crate::syntax::source::File>,
+    rel_path: &str,
+    display_file: &str,
+    items: &Vec<crate::syntax::ast::Item>,
+    holes: &mut Vec<(usize, usize)>,
+    out: &mut Vec<EligibleFn>,
+) {
+    use crate::syntax::ast::{ExprKind, Item};
+    let src = file.r().src.as_str();
+    let sb = src.as_bytes();
+    for it in items.iter() {
+        match it {
+            Item::Mod(m) => {
+                collect_eligible_fns(fn_defs, file, rel_path, display_file, &m.items, holes, out);
+            }
+            Item::Impl(im) => {
+                if im.generics.params.len() == 0 {
+                    collect_eligible_fns(
+                        fn_defs,
+                        file,
+                        rel_path,
+                        display_file,
+                        &im.items,
+                        holes,
+                        out,
+                    );
+                }
+            }
+            Item::Fn(f) => {
+                let f = *f;
+                let Some(body) = f.body else {
+                    continue;
+                };
+                if f.is_const || f.is_async || f.generics.params.len() > 0 {
+                    continue;
+                }
+                if fe_disallowed_attr(&f.base.attrs) {
+                    continue;
+                }
+                if f.result.is_some_and(fe_has_impl_ty)
+                    || f.params.iter().any(|p| p.ty.is_some_and(fe_has_impl_ty))
+                {
+                    continue;
+                }
+                let Some(&d) = fn_defs.get(&f.base.id) else {
+                    continue;
+                };
+                if !d.file.is_some_and(|df| df.is_same(file)) {
+                    continue;
+                }
+                let ExprKind::Block(blk) = &body.kind else {
+                    continue;
+                };
+                if blk.lbrace < 0 || blk.rbrace <= blk.lbrace || (blk.rbrace as usize) >= sb.len() {
+                    continue;
+                }
+                let lo = blk.lbrace as usize;
+                let hi = blk.rbrace as usize + 1;
+                if sb[lo] != b'{' || sb[hi - 1] != b'}' {
+                    continue;
+                }
+                if fe_body_is_ineligible(f, body) {
+                    continue;
+                }
+                let body_str = &src[lo..hi];
+                if fe_body_has_env_or_pos_macro(body_str) {
+                    continue;
+                }
+                let sym = symbols::symbol("_fero_", d.name.as_str(), symbols::def_id(d).as_str());
+                let body_hash = fnv1a_64_pair(rel_path, body_str.as_bytes());
+                let start_line = file.line_of(d.pos);
+                holes.push((lo, hi));
+                out.push(EligibleFn {
+                    def: d,
+                    sym,
+                    body_hash,
+                    start_line,
+                    display_file: display_file.to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hash_non_hole_tokens(
+    buf: &mut Vec<u8>,
+    file: Ref<crate::syntax::source::File>,
+    holes: &Vec<(usize, usize)>,
+) {
+    let src: &'static str = file.r().src.as_str();
+    let errs = crate::syntax::source::Errors::new(file);
+    let mut lex = crate::syntax::lexer::Lexer::new(src, 0, errs);
+    let mut hi_idx = 0usize;
+    loop {
+        while hi_idx < holes.len() && lex.off >= holes[hi_idx].1 {
+            hi_idx += 1;
+        }
+        if hi_idx < holes.len() && lex.off >= holes[hi_idx].0 {
+            push_u8(buf, 0xff);
+            lex.off = holes[hi_idx].1;
+            hi_idx += 1;
+            continue;
+        }
+        let t = lex.next();
+        if t.kind == crate::syntax::token::EOF {
+            break;
+        }
+        let t_off = t.pos as usize;
+        if hi_idx < holes.len() && t_off >= holes[hi_idx].0 {
+            push_u8(buf, 0xff);
+            lex.off = holes[hi_idx].1;
+            hi_idx += 1;
+            continue;
+        }
+        push_u8(buf, t.kind);
+        push_str(buf, t.text);
+    }
+}
+
+/// Computes the top crate's frontend signature fingerprint (`fe_sig_hash`) and
+/// eligible non-inline function body hashes (`fe_bodies`) right before
+/// `Collector::check_bodies`. When `fin` supplies a matching previous
+/// `ferolib5` entry, unchanged eligible functions are marked in
+/// `info.fe_skipped` so `typeck`, `borrowck`, `mir: build`, `mir: mono`, and
+/// backend codegen skip them completely and reuse their compiled atoms from
+/// `prev_inc`.
+pub fn plan_frontend_inc(mut info: Mut<Info>, fin: &crate::types::collect::FrontendIncInput) {
+    let crates = &info.res.r().crates;
+    if crates.len() == 0 {
+        return;
+    }
+    let top = crates[crates.len() - 1];
+    if top.is_std || top.preloaded {
+        return;
+    }
+    let top_root_def = top.root.and_then(|r| r.def);
+    let mut fn_defs: HashMap<u32, Mut<Def>> = HashMap::new();
+    for d in info.res.r().defs.iter() {
+        if !d.krate.is_same(top) {
+            continue;
+        }
+        if d.kind != resolve::DEF_FN && d.kind != resolve::DEF_ASSOC_FN {
+            continue;
+        }
+        if d.name == "main" && resolve::same_def(d.parent, top_root_def) {
+            continue;
+        }
+        if info.m().generics_of(*d).all().len() > 0 {
+            continue;
+        }
+        if let resolve::Node::Item(crate::syntax::ast::Item::Fn(f)) = &d.node {
+            fn_defs.insert(f.base.id, *d);
+        }
+    }
+
+    let mut paths: Vec<String> = Vec::with_capacity(top.sources.len());
+    for (p, _) in top.sources.iter() {
+        paths.push(p.clone());
+    }
+    paths.sort();
+
+    let nf = paths.len();
+    let mut sfs: Vec<Ref<crate::syntax::ast::SourceFile>> = Vec::with_capacity(nf);
+    for p in paths.iter() {
+        sfs.push(top.sources[p]);
+    }
+    let mut per_file_sig: Vec<Vec<u8>> = Vec::with_capacity(nf);
+    let mut per_file_el: Vec<Vec<EligibleFn>> = Vec::with_capacity(nf);
+    for _ in 0..nf {
+        per_file_sig.push(Vec::new());
+        per_file_el.push(Vec::new());
+    }
+    crate::util::par_for(nf, 1, |pi| {
+        let p = &paths[pi];
+        let sf = sfs[pi];
+        let mut fb: Vec<u8> = Vec::new();
+        push_str(&mut fb, p.as_str());
+        if sf.file.origin.is_some() || sf.file.has_directives() {
+            push_u8(&mut fb, 1);
+            push_str(&mut fb, sf.file.src.as_str());
+            per_file_sig[pi] = fb;
+            return;
+        }
+        push_u8(&mut fb, 0);
+        let disp = crate::util::display_path(sf.file.name.as_str());
+        let mut holes: Vec<(usize, usize)> = Vec::new();
+        let mut el: Vec<EligibleFn> = Vec::new();
+        collect_eligible_fns(
+            &fn_defs,
+            sf.file,
+            p.as_str(),
+            disp.as_str(),
+            &sf.items,
+            &mut holes,
+            &mut el,
+        );
+        holes.sort_by_key(|h| h.0);
+        let mut clean_holes: Vec<(usize, usize)> = Vec::with_capacity(holes.len());
+        let mut last_end = 0usize;
+        for (lo, hi) in holes.into_iter() {
+            if lo >= last_end {
+                clean_holes.push((lo, hi));
+                last_end = hi;
+            }
+        }
+        hash_non_hole_tokens(&mut fb, sf.file, &clean_holes);
+        per_file_sig[pi] = fb;
+        per_file_el[pi] = el;
+    });
+
+    let mut sig_buf: Vec<u8> = Vec::with_capacity(4096);
+    push_str(&mut sig_buf, "feinc1");
+    push_u64(&mut sig_buf, fin.env_hash);
+    push_bool(&mut sig_buf, fin.dwarf);
+    push_str(&mut sig_buf, top.name.as_str());
+    let mut feats = top.features.clone();
+    feats.sort();
+    push_u32(&mut sig_buf, feats.len() as u32);
+    for f in feats.iter() {
+        push_str(&mut sig_buf, f.as_str());
+    }
+    let mut dabis = fin.dep_abis.clone();
+    dabis.sort();
+    push_u32(&mut sig_buf, dabis.len() as u32);
+    for da in dabis.iter() {
+        push_str(&mut sig_buf, da.as_str());
+    }
+    push_u32(&mut sig_buf, nf as u32);
+    let mut eligible: Vec<EligibleFn> = Vec::new();
+    for pi in 0..nf {
+        sig_buf.extend_from_slice(per_file_sig[pi].as_slice());
+        for ef in per_file_el[pi].drain(..) {
+            eligible.push(ef);
+        }
+    }
+
+    let sig_hash = crate::cache::hex(&crate::sha256::sum(sig_buf.as_slice()));
+    let mut bodies: Vec<(String, u64)> = Vec::with_capacity(eligible.len());
+    for ef in eligible.iter() {
+        bodies.push((ef.sym.clone(), ef.body_hash));
+    }
+    bodies.sort_by(|a, b| a.0.cmp(&b.0));
+    info.fe_sig_hash = sig_hash.clone();
+    info.fe_bodies = bodies;
+
+    if fin.prev_has_warnings {
+        return;
+    }
+    let Some(prev_sig) = fin.prev_sig_hash else {
+        return;
+    };
+    if prev_sig != sig_hash.as_str() {
+        return;
+    }
+    let (Some(prev_bodies), Some(prev_funcs)) = (fin.prev_fe_bodies, fin.prev_funcs) else {
+        return;
+    };
+    for ef in eligible.iter() {
+        let mut skipped = false;
+        if let Some(&prev_bh) = prev_bodies.get(&ef.sym) {
+            if prev_bh == ef.body_hash {
+                if let Some((_, _, prev_sl, prev_file, has_code_line)) = prev_funcs.get(&ef.sym) {
+                    if *prev_file == ef.display_file
+                        && (!*has_code_line || *prev_sl == ef.start_line)
+                    {
+                        info.fe_skipped.insert(ef.def.id, ef.sym.clone());
+                        info.fe_skipped_lines.insert(ef.sym.clone(), ef.start_line);
+                        skipped = true;
+                    }
+                }
+            }
+        }
+        if !skipped {
+            info.fe_dirty.push(ef.def);
+        }
+    }
+}

@@ -14,17 +14,19 @@ pub(crate) fn jobs() -> usize {
     jobserver::limit()
 }
 
-/// A crate to compile: its key, short crate name, display label, the keys of
-/// those it needs compiled first, estimated source weight in bytes, and its
-/// specs (driver::crate_specs_text).
+/// A crate to compile (or check for early cutoff once its dependencies'
+/// ABI hashes are known).
 pub(crate) struct Job {
-    pub(crate) key: String,
+    pub(crate) slot: String,
+    pub(crate) src_stamp: String,
     pub(crate) name: String,
     pub(crate) label: String,
     pub(crate) needs: Vec<String>,
+    pub(crate) all_dep_names: Vec<String>,
+    pub(crate) dep_seeds: Vec<(String, String, String)>,
+    pub(crate) cs: Vec<Ref<CrateSpec>>,
     pub(crate) weight: u64,
     pub(crate) needs_std_lib: bool,
-    pub(crate) text: String,
 }
 
 fn dir_scan_fr(path: &str) -> (u64, bool) {
@@ -172,45 +174,57 @@ pub(crate) fn plan(
             .get(&n.to_string())
             .map_or_else(|| Vec::new(), |c| driver::spec_deps(*c))
     };
-    let missing = |k: &str| -> bool { !crate::libcache::exists(k) || !crate::feroh::exists(k) };
     for name in driver::deps_first(top.name.as_str(), deps_of).iter() {
-        let Some(key) = driver::split_key(name.as_str()) else {
-            continue;
-        };
-        if seen.contains_key(&key) || !missing(key.as_str()) {
+        // Already a full cache hit (both `.lib` and `.feroh` with ABI hash).
+        if driver::split_abi(name.as_str()).is_some() {
             continue;
         }
-        seen.insert(key.clone(), true);
+        let Some((slot, src_stamp)) = driver::split_src(name.as_str()) else {
+            continue;
+        };
+        if seen.contains_key(&slot) {
+            continue;
+        }
+        seen.insert(slot.clone(), true);
         let mut needs: Vec<String> = Vec::new();
         for d in deps_of(name.as_str()).iter() {
-            if let Some(k) = driver::split_key(d.as_str()) {
-                if missing(k.as_str()) {
-                    needs.push(k);
+            if driver::split_abi(d.as_str()).is_none() {
+                if let Some((ds, _)) = driver::split_src(d.as_str()) {
+                    needs.push(ds);
                 }
             }
         }
-        // Its specs: what it depends on (each after its own), then it.
-        let mut cs: Vec<Ref<CrateSpec>> = Vec::new();
-        for n in driver::deps_first(name.as_str(), deps_of).iter() {
+        let all_dep_names = driver::deps_first(name.as_str(), deps_of);
+        let mut cs: Vec<Ref<CrateSpec>> = Vec::with_capacity(all_dep_names.len() + 1);
+        let mut dep_seeds: Vec<(String, String, String)> = Vec::new();
+        for n in all_dep_names.iter() {
             cs.push(by_name[n]);
+            if let (Some(k), Some(a)) =
+                (driver::split_key(n.as_str()), driver::split_abi(n.as_str()))
+            {
+                dep_seeds.push((n.clone(), k, a));
+            }
         }
         cs.push(by_name[name]);
         let (weight, needs_std_lib) = crate_metrics(by_name[name]);
         jobs.push(alloc(Job {
-            key: key.clone(),
+            slot,
+            src_stamp,
             name: name.clone(),
             label: driver::crate_label(by_name[name]),
             needs,
+            all_dep_names,
+            dep_seeds,
+            cs,
             weight,
             needs_std_lib,
-            text: driver::crate_specs_text(&cs, key.as_str()),
         }));
     }
 }
 
 enum Msg {
-    FerohReady(usize),
-    ProcMacro(usize),
+    FerohReady(usize, String),
+    ProcMacro(usize, String),
     Done(usize, bool, String),
 }
 
@@ -341,11 +355,24 @@ fn run_inner(
     }
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (i, j) in todo.iter().enumerate() {
-        index.insert(j.key.clone(), i);
+        index.insert(j.slot.clone(), i);
+    }
+    let mut key_of = driver::all_split_keys();
+    let mut abi_of = driver::all_split_abis();
+    for j in todo.iter() {
+        for (dn, dk, da) in j.dep_seeds.iter() {
+            if !key_of.contains_key(dn) {
+                key_of.insert(dn.clone(), dk.clone());
+            }
+            if !abi_of.contains_key(dn) {
+                abi_of.insert(dn.clone(), da.clone());
+            }
+        }
     }
     // 0: waiting, 1: compiling (no .feroh yet), 2: .feroh ready (finishing
-    // mono/codegen/.lib), 3: done (.feroh + .lib), 4: failed or left.
+    // mono/codegen/.lib), 3: done (.feroh + .lib, or early cutoff hit), 4: failed.
     let mut state: Vec<u8> = Vec::new();
+    let mut job_key: Vec<String> = Vec::new();
     let mut is_proc_macro: Vec<bool> = Vec::new();
     let mut needs: Vec<Vec<usize>> = Vec::new();
     let mut std_idx: Option<usize> = None;
@@ -354,10 +381,11 @@ fn run_inner(
             std_idx = Some(i);
         }
         state.push(0);
+        job_key.push(String::new());
         is_proc_macro.push(false);
         let mut ns: Vec<usize> = Vec::new();
-        for k in j.needs.iter() {
-            if let Some(x) = index.get(k) {
+        for s in j.needs.iter() {
+            if let Some(x) = index.get(s) {
                 ns.push(*x);
             }
         }
@@ -382,6 +410,71 @@ fn run_inner(
         held.push(None);
     }
     loop {
+        // Early Cutoff cascade: any waiting crate whose dependencies all have
+        // known ABI hashes checks whether its existing cached `.lib` + `.feroh`
+        // already match the new compile key. Hits immediately transition to
+        // state 3 without spawning `fero compile-crate` and cascade downstream.
+        let mut cutoff_any = true;
+        while cutoff_any {
+            cutoff_any = false;
+            for i in 0..todo.len() {
+                if state[i] != 0 {
+                    continue;
+                }
+                let mut deps_ready = true;
+                for j in needs[i].iter() {
+                    let j = *j;
+                    if state[j] == 4 {
+                        state[i] = 4;
+                        deps_ready = false;
+                        break;
+                    }
+                    if state[j] != 2 && state[j] != 3 {
+                        deps_ready = false;
+                        break;
+                    }
+                }
+                if !deps_ready || state[i] != 0 {
+                    continue;
+                }
+                let mut dep_abis: Vec<String> = Vec::with_capacity(todo[i].all_dep_names.len());
+                let mut all_have_abi = true;
+                for dn in todo[i].all_dep_names.iter() {
+                    match abi_of.get(dn) {
+                        Some(a) => dep_abis.push(format!("{} {}", dn, a)),
+                        None => {
+                            all_have_abi = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_have_abi {
+                    continue;
+                }
+                dep_abis.sort();
+                let k = crate::libcache::combine_key(
+                    todo[i].slot.as_str(),
+                    todo[i].src_stamp.as_str(),
+                    &dep_abis,
+                );
+                if crate::libcache::exists(k.as_str()) {
+                    if let Some(cached_abi) = crate::feroh::read_abi_hash(k.as_str()) {
+                        job_key[i] = k.clone();
+                        key_of.insert(todo[i].name.clone(), k.clone());
+                        abi_of.insert(todo[i].name.clone(), cached_abi.clone());
+                        if !top_released {
+                            driver::set_split_key_abi(todo[i].name.as_str(), k, cached_abi);
+                        }
+                        state[i] = 3;
+                        done += 1;
+                        if !top_released {
+                            driver::progress_update(done, &active_names);
+                        }
+                        cutoff_any = true;
+                    }
+                }
+            }
+        }
         // Release the top crate early as soon as all dependencies have
         // `.feroh` ready (and all proc-macro crates + their deps have `.lib`).
         if let Some((_, top_needs_std)) = &top_ready_tx {
@@ -496,6 +589,64 @@ fn run_inner(
                 a.cmp(b)
             });
         }
+        // When only a single dependency crate is ready and nothing else is
+        // running, compile it in-process to avoid child process spawn and
+        // dyld/startup overhead (especially impactful on Early Cutoff builds).
+        if ready.len() == 1 && running == 0 && !top_released {
+            let i = ready[0];
+            let remaining = todo.len() - done;
+            let in_proc = todo[i].name != "std"
+                && (remaining == 1 || crate::libcache::has_prev_slot(todo[i].slot.as_str()));
+            if in_proc {
+                let mut dep_abis: Vec<String> = Vec::with_capacity(todo[i].all_dep_names.len());
+                for dn in todo[i].all_dep_names.iter() {
+                    match abi_of.get(dn) {
+                        Some(a) => dep_abis.push(format!("{} {}", dn, a)),
+                        None => dep_abis.push(format!("{} -", dn)),
+                    }
+                }
+                dep_abis.sort();
+                let k = crate::libcache::combine_key(
+                    todo[i].slot.as_str(),
+                    todo[i].src_stamp.as_str(),
+                    &dep_abis,
+                );
+                job_key[i] = k.clone();
+                key_of.insert(todo[i].name.clone(), k.clone());
+                driver::set_split_key(todo[i].name.as_str(), k.clone());
+                driver::status_line("Compiling", todo[i].label.as_str());
+                active_names.push(todo[i].name.clone());
+                driver::progress_update(done, &active_names);
+                let (ok, abi, is_pm, text) =
+                    driver::compile_crate_in_process(&todo[i].cs, k.as_str(), &key_of, &abi_of);
+                if let Some(pos) = active_names.iter().position(|n| n == &todo[i].name) {
+                    active_names.remove(pos);
+                }
+                done += 1;
+                if is_pm {
+                    is_proc_macro[i] = true;
+                }
+                if ok {
+                    let final_abi = if abi.len() > 0 {
+                        abi
+                    } else {
+                        crate::feroh::read_abi_hash(k.as_str()).unwrap_or_default()
+                    };
+                    if final_abi.len() > 0 {
+                        abi_of.insert(todo[i].name.clone(), final_abi.clone());
+                        driver::set_split_abi(todo[i].name.as_str(), final_abi);
+                    }
+                    state[i] = 3;
+                    if text.len() > 0 {
+                        driver::print_above(text.as_str());
+                    }
+                } else {
+                    state[i] = 4;
+                }
+                driver::progress_update(done, &active_names);
+                continue;
+            }
+        }
         let mut blocked_on_token = false;
         for i in ready.iter() {
             let i = *i;
@@ -518,9 +669,29 @@ fn run_inner(
                     }
                 }
             };
+            let mut dep_abis: Vec<String> = Vec::with_capacity(todo[i].all_dep_names.len());
+            for dn in todo[i].all_dep_names.iter() {
+                match abi_of.get(dn) {
+                    Some(a) => dep_abis.push(format!("{} {}", dn, a)),
+                    None => dep_abis.push(format!("{} -", dn)),
+                }
+            }
+            dep_abis.sort();
+            let k = crate::libcache::combine_key(
+                todo[i].slot.as_str(),
+                todo[i].src_stamp.as_str(),
+                &dep_abis,
+            );
+            job_key[i] = k.clone();
+            key_of.insert(todo[i].name.clone(), k.clone());
+            if !top_released {
+                driver::set_split_key(todo[i].name.as_str(), k.clone());
+            }
+            let specs_text =
+                driver::crate_specs_text_with(&todo[i].cs, k.as_str(), &key_of, &abi_of);
             let file = util::path_join(dir.as_str(), format!("{}.specs", i).as_str());
             let out = util::path_join(dir.as_str(), format!("{}.out", i).as_str());
-            if std::fs::write(file.as_str(), todo[i].text.as_bytes()).is_err() {
+            if std::fs::write(file.as_str(), specs_text.as_bytes()).is_err() {
                 state[i] = 4;
                 continue;
             }
@@ -558,13 +729,25 @@ fn run_inner(
             }
         };
         match msg {
-            Msg::FerohReady(i) => {
+            Msg::FerohReady(i, abi) => {
+                if abi.len() > 0 {
+                    abi_of.insert(todo[i].name.clone(), abi.clone());
+                    if !top_released {
+                        driver::set_split_abi(todo[i].name.as_str(), abi);
+                    }
+                }
                 if state[i] == 1 {
                     state[i] = 2;
                 }
             }
-            Msg::ProcMacro(i) => {
+            Msg::ProcMacro(i, abi) => {
                 is_proc_macro[i] = true;
+                if abi.len() > 0 {
+                    abi_of.insert(todo[i].name.clone(), abi.clone());
+                    if !top_released {
+                        driver::set_split_abi(todo[i].name.as_str(), abi);
+                    }
+                }
             }
             Msg::Done(i, ok, text) => {
                 running -= 1;
@@ -589,6 +772,14 @@ fn run_inner(
                 }
                 done += 1;
                 if ok {
+                    if !abi_of.contains_key(&todo[i].name) && job_key[i].len() > 0 {
+                        if let Some(abi) = crate::feroh::read_abi_hash(job_key[i].as_str()) {
+                            abi_of.insert(todo[i].name.clone(), abi.clone());
+                            if !top_released {
+                                driver::set_split_abi(todo[i].name.as_str(), abi);
+                            }
+                        }
+                    }
                     state[i] = 3;
                     // (Its warnings / timings.)
                     if text.len() > 0 {
@@ -647,9 +838,9 @@ pub(crate) fn prepare_tests(
     run(&jobs, false);
 }
 
-// Strips pipeline sentinel lines (`\x1eFEROH_READY\n` / `\x1ePROC_MACRO\n`)
-// from a streaming stdout buffer, forwarding events immediately on `tx` and
-// keeping normal output bytes in `clean`.
+// Strips pipeline sentinel lines (`\x1eFEROH_READY <abi>\n` /
+// `\x1ePROC_MACRO <abi>\n`) from a streaming stdout buffer, forwarding events
+// immediately on `tx` and keeping normal output bytes in `clean`.
 fn scan_pipeline_lines(
     idx: usize,
     pending: &mut Vec<u8>,
@@ -658,10 +849,20 @@ fn scan_pipeline_lines(
 ) {
     while let Some(nl) = pending.iter().position(|b| *b == b'\n') {
         let line = &pending[..nl];
-        if line == b"\x1eFEROH_READY" {
-            let _ = tx.send(Msg::FerohReady(idx));
-        } else if line == b"\x1ePROC_MACRO" {
-            let _ = tx.send(Msg::ProcMacro(idx));
+        if line.starts_with(b"\x1eFEROH_READY") {
+            let abi = if line.len() > 13 && line[12] == b' ' {
+                String::from_utf8_lossy(&line[13..]).into_owned()
+            } else {
+                String::new()
+            };
+            let _ = tx.send(Msg::FerohReady(idx, abi));
+        } else if line.starts_with(b"\x1ePROC_MACRO") {
+            let abi = if line.len() > 12 && line[11] == b' ' {
+                String::from_utf8_lossy(&line[12..]).into_owned()
+            } else {
+                String::new()
+            };
+            let _ = tx.send(Msg::ProcMacro(idx, abi));
         } else {
             clean.extend_from_slice(&pending[..nl + 1]);
         }

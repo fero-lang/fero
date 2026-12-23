@@ -56,6 +56,19 @@ pub struct Program {
     /// The instances of generic functions (crate::mir::mono), by
     /// definition and type arguments.
     pub instances: HashMap<crate::mir::mono::InstKey, Mut<Func>>,
+    /// `(args, self_ty)` for each monomorphized instance `f.id` (used by
+    /// `mir::inc` to reproduce canonical linker symbols before codegen).
+    pub inst_meta: HashMap<u32, (Vec<Ref<Type>>, Option<Ref<Type>>)>,
+    /// Incremental codegen fingerprints keyed by `f.id`:
+    /// `(sym, h1, h2, start_line, display_file)`.
+    pub inc_hashes: HashMap<u32, (String, u64, u64, u32, String)>,
+    /// Functions in `conc` that hit the previous `ferolib5` cache and skipped
+    /// `mir: opt`: `f.id -> (sym, prev_start_line, prev_file)`.
+    pub inc_hits: HashMap<u32, (String, u32, String)>,
+    /// Symbols in `conc` that MIR considers potentially inlinable (safety
+    /// guard ensuring frontend incremental skipping never treats an inlinable
+    /// body as a hole).
+    pub inlinable_syms: HashMap<String, bool>,
     /// How deep each instance is in a chain of instances made for
     /// instances (by function id).
     pub inst_depth: HashMap<u32, usize>,
@@ -119,6 +132,20 @@ pub fn build_program(
     finish_mono(p, all)
 }
 
+/// Like `build_program`, with function-level incremental caching against
+/// `prev_hashes` (from a previous `ferolib5` entry).
+pub fn build_program_inc(
+    info: Mut<Info>,
+    roots: Option<Vec<Mut<Def>>>,
+    ext: Option<Mut<Ext>>,
+    library: bool,
+    env_hash: u64,
+    prev_hashes: Option<&HashMap<String, (u64, u64, u32, String, bool)>>,
+) -> Mut<Program> {
+    let (p, all) = build_before_mono(info, roots, ext, library);
+    finish_mono_inc(p, all, env_hash, prev_hashes)
+}
+
 /// Builds and simplifies MIR up to (but before) monomorphization, so a
 /// library build can snapshot clean pre-mono MIR into `.feroh` before
 /// `finish_mono` mutates concrete functions in place.
@@ -136,7 +163,7 @@ pub fn build_before_mono(
         Some(rs) => p.build_reachable(rs),
         None => {
             for d in defs.iter() {
-                if has_body(*d) {
+                if has_body(*d) && !p.is_external(*d) {
                     p.func(*d);
                 }
             }
@@ -160,6 +187,10 @@ pub fn new_program(info: Mut<Info>, ext: Option<Mut<Ext>>) -> Mut<Program> {
         shims: HashMap::new(),
         auto_errs: HashMap::new(),
         instances: HashMap::new(),
+        inst_meta: HashMap::new(),
+        inc_hashes: HashMap::new(),
+        inc_hits: HashMap::new(),
+        inlinable_syms: HashMap::new(),
         inst_depth: HashMap::new(),
         late: None,
         optimized: false,
@@ -299,7 +330,19 @@ fn or_into(dst: &mut Vec<bool>, src: &Vec<bool>) {
 
 /// Completes `build_before_mono` with monomorphization, MIR optimizations,
 /// and optional MIR dump.
-pub fn finish_mono(mut p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
+pub fn finish_mono(p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
+    finish_mono_inc(p, all, 0, None)
+}
+
+/// Like `finish_mono`, computing per-function incremental fingerprints when
+/// `env_hash != 0` and skipping `mir: inline` + `mir: opt` for functions
+/// matching `prev_hashes`.
+pub fn finish_mono_inc(
+    mut p: Mut<Program>,
+    all: Vec<Mut<Func>>,
+    env_hash: u64,
+    prev_hashes: Option<&HashMap<String, (u64, u64, u32, String, bool)>>,
+) -> Mut<Program> {
     let mut conc: Vec<Mut<Func>> = Vec::new();
     for f in all.iter() {
         if !crate::mir::mono::is_generic(p, *f) {
@@ -313,6 +356,13 @@ pub fn finish_mono(mut p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
     mircheck(&conc, "mono");
     crate::env::phase("mir: mono");
     let info = p.info;
+    let inc_enabled = env_hash != 0
+        && !crate::dflags::on("noinline")
+        && !crate::dflags::on("mircheck")
+        && crate::dflags::value("mirdump").is_none()
+        && crate::dflags::value("sroaonly").is_none()
+        && crate::dflags::value("ssadump").is_none()
+        && crate::dflags::value("radump").is_none();
     if !crate::dflags::on("noinline") {
         // Lower primitive trait calls (PartialOrd::lt/le, PartialEq, Clone,
         // Step::forward/backward, arithmetic) before inlining so default trait
@@ -322,12 +372,27 @@ pub fn finish_mono(mut p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
                 crate::mir::simplify::simplify(conc[i]);
             }
         });
-        let mut changed = crate::mir::inline::inline_program(info, &conc, None);
+    }
+    let inc_res = if inc_enabled {
+        let r = crate::mir::inc::plan_incremental(p, &conc, env_hash, prev_hashes);
+        crate::env::phase("mir: inc");
+        r
+    } else {
+        None
+    };
+    if !crate::dflags::on("noinline") {
+        let only_opt = inc_res.as_ref().map(|r| &r.run_inline);
+        let mut changed = crate::mir::inline::inline_program(info, &conc, only_opt);
         or_into(
             &mut changed,
-            &crate::mir::inline::inline_closures(info, &conc, None),
+            &crate::mir::inline::inline_closures(info, &conc, only_opt),
         );
         crate::util::par_for(conc.len(), 16, |i| {
+            if let Some(o) = only_opt {
+                if !o[i] {
+                    return;
+                }
+            }
             if crate::mir::builtin::lower_builtin_calls(info.ctx, conc[i]) || changed[i] {
                 crate::mir::simplify::simplify(conc[i]);
             }
@@ -353,19 +418,25 @@ pub fn finish_mono(mut p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
         }
         mircheck(&conc, "inline");
         crate::env::phase("mir: inline");
-        // External templates were kept in `conc` so `inline_program` could
-        // inline them into local callers (and into each other bottom-up);
-        // they are never emitted by codegen, so drop them before `mir: opt`.
-        if p.templates.len() > 0 && crate::dflags::value("mirdump").is_none() {
+        // Drop external templates AND incremental cache-hit functions before
+        // `mir: opt` so unchanged functions skip all MIR optimization passes.
+        if (p.templates.len() > 0 || inc_res.is_some()) && crate::dflags::value("mirdump").is_none()
+        {
             let mut keep: Vec<Mut<Func>> = Vec::with_capacity(conc.len());
-            for f in conc.iter() {
+            for i in 0..conc.len() {
+                if let Some(ir) = &inc_res {
+                    if ir.is_hit[i] {
+                        continue;
+                    }
+                }
+                let f = conc[i];
                 let is_tmpl = !f.mono
                     && !f.shim
                     && !f.closure
                     && f.def
-                        .is_some_and(|d| p.templates.get(&d.id).is_some_and(|t| t.is_same(*f)));
+                        .is_some_and(|d| p.templates.get(&d.id).is_some_and(|t| t.is_same(f)));
                 if !is_tmpl {
-                    keep.push(*f);
+                    keep.push(f);
                 }
             }
             conc = keep;
@@ -751,10 +822,19 @@ impl Program {
         }
     }
 
-    /// Whether d is a function of a crate compiled separately that is not
-    /// built here: not generic (no instance of it depends on this program),
-    /// with a body, outside a trait.
+    /// Whether d is a function not built in this MIR pass: either from a
+    /// separately compiled dependency crate or skipped by frontend incremental
+    /// caching (its compiled atom is pulled from `prev_inc` during lowering).
     pub fn is_external(&mut self, d: Mut<Def>) -> bool {
+        if self.info.fe_skipped.contains_key(&d.id) {
+            return true;
+        }
+        self.is_external_crate(d)
+    }
+
+    /// Whether d is a function of a crate compiled separately (excluding
+    /// same-crate frontend-skipped functions, for stable MIR fingerprinting).
+    pub fn is_external_crate(&mut self, d: Mut<Def>) -> bool {
         let Some(x) = self.ext else {
             return false;
         };
@@ -813,6 +893,10 @@ impl Program {
             templates: HashMap::new(),
             tried_templates: HashMap::new(),
             instances: HashMap::new(),
+            inst_meta: HashMap::new(),
+            inc_hashes: HashMap::new(),
+            inc_hits: HashMap::new(),
+            inlinable_syms: HashMap::new(),
             inst_depth: HashMap::new(),
             late: None,
             optimized: self.optimized,
