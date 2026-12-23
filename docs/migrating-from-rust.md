@@ -119,7 +119,7 @@ Update `fero.toml` to match Fero's manifest conventions (see [docs/packages.md](
 
 - **Remove Cargo-only keys**: `edition`, `rust-version`, `resolver`, `autobins`/`autolib`, and custom `[[bin]]` / `[lib]` path overrides (Fero discovers `src/lib.fr`, `src/main.fr`, `src/bin/<name>.fr`, `examples/<name>.fr`, and `tests/<name>.fr` automatically).
 - **Replace `[profile.*]`**: Fero has a single build mode. Remove `[profile.dev]` / `[profile.release]`; if you need abort-on-panic, use `[profile]` with `panic = "abort"`.
-- **Replace dependencies**: Swap entries in `[dependencies]` and `[dev-dependencies]` for Fero Registry versions or local `path = "..."` dependencies.
+- **Replace dependencies**: Swap entries in `[dependencies]` and `[dev-dependencies]` for Fero Registry versions or local `path = "..."` dependencies. If the Rust crate used `optional = true` dependencies + `required-features` on `[[bin]]` solely to isolate CLI dependencies from library consumers, move those directly into `[bin-dependencies]` or `[bin.<name>.dependencies]` instead.
 - **Check `[features]`**: Keep features additive (avoid gating `pub enum` variants behind `#[cfg(feature = "...")]`). Add `[doc] all-features = true` if you have optional features.
 
 ### Step 3: Iterate with `fero check`

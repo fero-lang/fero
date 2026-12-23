@@ -26,6 +26,7 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 - `fero run --example <name> [-- args...]`: builds and runs the named example target.
 - `fero check --example <name>` / `fero check --examples` / `fero check --all-targets`: runs static lint checks on examples (`--all-targets` includes library, binaries, unit tests, `tests/*.fr`, and `examples/`).
 - `fero test`: runs unit tests for the library and each binary, builds all binaries and sets `FERO_BIN_EXE_<name>` for each, runs integration tests under `tests/` (which depend on the library if present), and runs doctests for the library (collecting only files in the library's module tree, excluding `src/main.fr` and `src/bin/`). `--example <name>` and `--examples` test example targets.
+- `fero install <crate>` / `fero install --path <dir>` / `fero install --git <url>`: installs all binary targets by default, or a subset via repeatable `--bin <name>` (e.g. `fero install mykit --bin server --bin worker`) or `--example <name>`. Passing bare `--bin` lists available binaries.
 
 ### Internal Implementation
 
@@ -35,7 +36,7 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 - **Package model**: `project::Member` represents a package with an optional `lib` root and an ordered list of `bins` (main binary first, remaining binaries sorted by name). `driver::Unit` corresponds to a single build target, while `-p` continues to select packages.
 - **Cache keys**: For crates whose root lies under `src/`, `libcache::key` hashes only files under `src/` (excluding `tests/` and `target/`). Library cache keys also exclude `src/main.fr` and `src/bin/`, so editing a binary does not invalidate the library cache.
 - **Tooling behavior**:
-  - `fero doc`: documents only the library when a package has one.
+  - `fero doc`: documents the library when a package has one, lists all package binaries in a **Binaries** section on the crate root page, and renders a dedicated `<crate>/bin.<name>.html` page for each binary (see [doc.md](doc.md)).
   - `fero fmt`: treats root files under `src/bin/` as crate roots, formats member targets alongside `build.fr`, `tests/`, and `benches/`, and supports `-p`, `--workspace` (`--all`), and `--exclude` while keeping standalone file/directory formatting when given explicit non-manifest paths.
   - LSP: analyzes the library if present, otherwise the main binary.
   - `js-wasm32`: builds only the library when present, skipping binaries.
@@ -171,3 +172,39 @@ all-features = true
 - **CLI flags**: `-F` / `--features <FEATURES>` (comma- or space-separated, repeatable; supports `pkg/feat` and `dep/feat`), `--all-features`, and `--no-default-features` are available on `build`, `check`, `run`, `test`, `bench`, `doc`, and `expand`.
 - **Caching**: Enabled features are folded into crate build-cache slots and build-script directories, so switching feature sets does not clobber cached artifacts.
 - **`[doc]` table**: Optional `all-features`, `features`, and `no-default-features` keys configure default feature selection for `fero doc` (overridden whenever any CLI feature flag is supplied).
+
+## 8. Binary-Only Dependencies (`[bin-dependencies]` and `[bin.<name>.dependencies]`)
+
+Unlike Cargo (which forces library+CLI packages to either split into multiple crates or expose CLI dependencies behind `optional = true` features), Fero supports binary-only dependencies directly in `fero.toml`:
+
+```toml
+[dependencies]
+# Library dependencies (also available to all binaries in the package)
+serde = "0.1"
+
+[bin-dependencies]
+# Shared by all binaries (src/main.fr and src/bin/*), ignored by library consumers
+cli = "0.1"
+term = "0.1"
+
+[bin.server.dependencies]
+# Available only to the `server` binary (src/bin/server.fr or src/bin/server/main.fr)
+http = "0.1"
+
+[bin."my-worker".dependencies]
+# Quoted key when a binary name contains `-`
+queue = { workspace = true }
+```
+
+- **Target isolation**:
+  - The library target (`src/lib.fr`) sees only `[dependencies]`. It cannot import crates from `[bin-dependencies]` or `[bin.<name>.dependencies]`.
+  - Each binary `<name>` sees `[dependencies]`, `[bin-dependencies]`, and `[bin.<name>.dependencies]` (plus the package's own library if present). One binary cannot import another binary's `[bin.<other>.dependencies]`.
+  - Unit tests inside binary `<name>` inherit that binary's dependencies plus `[dev-dependencies]`.
+- **Selective loading & zero downstream overhead**:
+  - When another package depends on this package as a library, `[bin-dependencies]` and `[bin.<name>.dependencies]` are completely ignored—never fetched, resolved, or compiled.
+  - `fero doc` on a library package ignores all binary-only dependencies.
+  - Commands targeting a specific binary (`fero build --bin server`, `fero run --bin server`, `fero check --bin server`, `fero install <pkg> --bin server`) load only `[bin-dependencies]` and `[bin.server.dependencies]`, skipping other binaries' per-bin dependencies.
+- **Validation & publishing**:
+  - Both tables support the same dependency syntax as `[dev-dependencies]` (including `{ workspace = true }`; `optional = true` is only allowed in `[dependencies]`).
+  - Declaring `[bin-dependencies]` in a package with no binary targets, or `[bin.<name>.dependencies]` for a binary name that does not exist, is a manifest error.
+  - `fero publish` verifies that all `[bin-dependencies]` and `[bin.<name>.dependencies]` use registry version dependencies (no local `path` or `git` URLs) so `fero install` works cleanly, without adding them to the registry index's library `deps` list.

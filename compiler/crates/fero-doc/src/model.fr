@@ -322,6 +322,20 @@ pub struct FeatureInfo {
     pub is_default: bool,
 }
 
+/// One binary executable declared by a crate (`src/main.fr`,
+/// `src/bin/<name>.fr`, or `src/bin/<name>/main.fr`).
+#[derive(Clone)]
+pub struct BinInfo {
+    /// Binary name as written (package name for `src/main.fr`, file/dir name for `src/bin/*`).
+    pub name: String,
+    /// Package name used in `fero install <pkg>`.
+    pub pkg_name: String,
+    /// Root source file relative to the crate directory (e.g. `src/main.fr`, `src/bin/foo.fr`).
+    pub root: String,
+    /// Documentation markdown (bin README preferred over top-level `//!` comments).
+    pub docs: String,
+}
+
 pub struct Model {
     pub info: Mut<resolve::Info>,
     /// The crates documented, and the root pages.
@@ -330,6 +344,14 @@ pub struct Model {
     pub pages: Vec<Mut<Page>>,
     /// Declared crate features per documented crate name (from `fero.toml`).
     pub crate_features: HashMap<String, Vec<FeatureInfo>>,
+    /// Package-level README markdown per documented crate name (takes precedence
+    /// over crate-root `//!` docs when present).
+    pub crate_readme: HashMap<String, String>,
+    /// Binary executables per documented crate name (populated for libraries
+    /// with binaries and multi-binary packages).
+    pub crate_bins: HashMap<String, Vec<BinInfo>>,
+    /// Install command for a single-binary crate root (no library).
+    pub crate_install: HashMap<String, String>,
     /// Where each documented definition's page is (by Def id).
     pub loc: HashMap<u32, Mut<Page>>,
     /// Every page in this model indexed by its URL (for multi-target merging).
@@ -449,6 +471,9 @@ impl Model {
             roots: Vec::new(),
             pages: Vec::new(),
             crate_features: HashMap::new(),
+            crate_readme: HashMap::new(),
+            crate_bins: HashMap::new(),
+            crate_install: HashMap::new(),
             loc: HashMap::new(),
             by_url: HashMap::new(),
             extern_urls,
@@ -476,6 +501,16 @@ impl Model {
             let feats = load_crate_features(c.fs_root.as_str());
             if feats.len() > 0 {
                 m.crate_features.insert(c.name.clone(), feats);
+            }
+            let (readme, bins, install) = load_crate_docs_and_bins(c.fs_root.as_str());
+            if let Some(rm) = readme {
+                m.crate_readme.insert(c.name.clone(), rm);
+            }
+            if bins.len() > 0 {
+                m.crate_bins.insert(c.name.clone(), bins);
+            }
+            if let Some(cmd) = install {
+                m.crate_install.insert(c.name.clone(), cmd);
             }
             let Some(root) = c.root else {
                 continue;
@@ -1393,6 +1428,18 @@ pub fn docs_at(file: Option<Ref<File>>, pos: Pos) -> String {
     }
 }
 
+/// Returns `(markdown, from_readme)` for a module or crate-root page.
+/// For a crate root, prefers the package's `README.md` when present, falling
+/// back to the root module's top-level `//!` docs.
+pub fn crate_root_docs(m: Ref<Model>, p: Mut<Page>) -> (String, bool) {
+    if p.parent.is_none() {
+        if let Some(rm) = m.crate_readme.get(&p.krate) {
+            return (rm.clone(), true);
+        }
+    }
+    (module_docs(p), false)
+}
+
 /// A module's documentation: /// on its declaration, then //! in its file.
 pub fn module_docs(p: Mut<Page>) -> String {
     let mut out = String::new();
@@ -1488,4 +1535,127 @@ fn load_crate_features(fs_root: &str) -> Vec<FeatureInfo> {
         }
     });
     out
+}
+
+// Reads `README.md` (with case fallbacks) in `dir`, returning `None` if
+// missing or empty.
+fn read_readme_in(dir: &str) -> Option<String> {
+    let candidates = ["README.md", "readme.md", "README.MD"];
+    for name in candidates.iter() {
+        let p = util::path_join(dir, *name);
+        if let Ok(text) = std::fs::read_to_string(p.as_str()) {
+            if text.trim().len() > 0 {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+// Reads a binary's own README file when present:
+// - `src/bin/<name>/main.fr` -> `src/bin/<name>/README.md`
+// - `src/bin/<name>.fr` -> `src/bin/<name>.md`
+fn read_bin_own_readme(fs_root: &str, bin_root: &str) -> Option<String> {
+    if bin_root.ends_with("/main.fr") {
+        let rel_dir = &bin_root[..bin_root.len() - "/main.fr".len()];
+        let dir = util::path_join(fs_root, rel_dir);
+        return read_readme_in(dir.as_str());
+    }
+    if bin_root.starts_with("src/bin/") && bin_root.ends_with(".fr") {
+        let md_rel = format!("{}.md", &bin_root[..bin_root.len() - 3]);
+        let p = util::path_join(fs_root, md_rel.as_str());
+        if let Ok(text) = std::fs::read_to_string(p.as_str()) {
+            if text.trim().len() > 0 {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn read_file_inner_docs(path: &str) -> String {
+    std::fs::read_to_string(path).map_or_else(|_| String::new(), |src| inner_docs(src.as_str()))
+}
+
+// Discovers package binaries (same rules as `fero_pkg::project`) and resolves
+// README-first documentation for the crate root and each binary target.
+fn load_crate_docs_and_bins(fs_root: &str) -> (Option<String>, Vec<BinInfo>, Option<String>) {
+    if fs_root.len() == 0 {
+        return (None, Vec::new(), None);
+    }
+    let Ok(Some(man)) = fero_pkg::manifest::load(fs_root) else {
+        return (read_readme_in(fs_root), Vec::new(), None);
+    };
+    let pkg_name = man.name.clone();
+    let exists = |rel: &str| -> bool {
+        std::path::Path::new(util::path_join(fs_root, rel).as_str()).exists()
+    };
+    let has_lib = exists("src/lib.fr");
+
+    let mut raw_bins: Vec<(String, String)> = Vec::new();
+    if exists("src/main.fr") && pkg_name.len() > 0 {
+        raw_bins.push((pkg_name.clone(), "src/main.fr".to_string()));
+    }
+    let bin_dir = util::path_join(fs_root, "src/bin");
+    if std::path::Path::new(bin_dir.as_str()).is_dir() {
+        let mut sub_bins: Vec<(String, String)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(bin_dir.as_str()) {
+            for ent in rd {
+                let Ok(e) = ent else {
+                    continue;
+                };
+                let fname = e.file_name().to_string_lossy().into_owned();
+                let full = util::path_join(bin_dir.as_str(), fname.as_str());
+                if std::path::Path::new(full.as_str()).is_dir() {
+                    if std::path::Path::new(util::path_join(full.as_str(), "main.fr").as_str())
+                        .exists()
+                    {
+                        sub_bins.push((fname.clone(), format!("src/bin/{}/main.fr", fname)));
+                    }
+                } else if fname.ends_with(".fr") && fname.len() > 3 {
+                    let bname = fname[..fname.len() - 3].to_string();
+                    sub_bins.push((bname, format!("src/bin/{}", fname)));
+                }
+            }
+        }
+        sub_bins.sort_by(|a, b| a.0.cmp(&b.0));
+        for sb in sub_bins.into_iter() {
+            if !raw_bins.iter().any(|x| x.0 == sb.0) {
+                raw_bins.push(sb);
+            }
+        }
+    }
+
+    // Single-binary crate (no library): prefer the binary's own README (if dir
+    // bin), then the package-root README, falling back to `//!` in its file.
+    if !has_lib && raw_bins.len() == 1 {
+        let readme = read_bin_own_readme(fs_root, raw_bins[0].1.as_str())
+            .or_else(|| read_readme_in(fs_root));
+        let install = if pkg_name.len() > 0 {
+            Some(format!("fero install {}", pkg_name))
+        } else {
+            None
+        };
+        return (readme, Vec::new(), install);
+    }
+
+    // Library (with or without binaries) or multi-binary crate: package-root
+    // README takes precedence for the crate root page.
+    let readme = read_readme_in(fs_root);
+    let mut bins: Vec<BinInfo> = Vec::new();
+    if raw_bins.len() > 0 {
+        for (bname, broot) in raw_bins.into_iter() {
+            let docs = match read_bin_own_readme(fs_root, broot.as_str()) {
+                Some(rm) => rm,
+                None => read_file_inner_docs(util::path_join(fs_root, broot.as_str()).as_str()),
+            };
+            bins.push(BinInfo {
+                name: bname,
+                pkg_name: pkg_name.clone(),
+                root: broot,
+                docs,
+            });
+        }
+    }
+    (readme, bins, None)
 }

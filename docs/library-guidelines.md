@@ -118,6 +118,7 @@ Ensure `fero.toml` and top-level documentation are ready for discovery and publi
 ## 11. Keep Dependencies Lean and Cross-Platform Friendly
 
 - Avoid adding dependencies for trivial helpers that can be written cleanly using `std`.
+- When a library package also ships CLI binaries (`src/main.fr` or `src/bin/*`), put CLI-only dependencies (such as argument parsers or terminal UI crates) in `[bin-dependencies]` or `[bin.<name>.dependencies]` instead of `[dependencies]` so downstream library users never pay for them.
 - Avoid unintentionally tying a library to a single operating system or architecture. When platform-specific code is necessary, isolate it cleanly behind `#[cfg(target_os = "...")]` / `#[cfg(target_arch = "...")]` and consider compatibility across Linux, macOS, Windows, and `js-wasm32`.
 
 ## 12. Verify Documentation Builds Cleanly

@@ -10,6 +10,8 @@ fero doc [path] [-p name] [--workspace] [--exclude name] [-F/--features list] [-
 
 - Documents the crate (or workspace members, or `-p name`), all dependencies, and `std` into `target/doc/` (or `-o dir`). `--no-deps` documents only the target crate (omitting links to dependencies).
 - Feature selection follows `-F/--features`, `--all-features`, and `--no-default-features`. When no feature flags are given on the command line, `fero doc` honors `[doc]` settings (`all-features`, `features`, `no-default-features`) in `fero.toml` if present, otherwise using the package's `default` feature.
+- Crate root pages prefer the package's `README.md` when present, falling back to top-level `//!` comments in `src/lib.fr` (or the main binary for single-binary crates).
+- Packages containing binaries (`src/main.fr`, `src/bin/<name>.fr`, or `src/bin/<name>/main.fr`) list them in a dedicated **Binaries** section on the crate root page and generate an individual `<crate>/bin.<name>.html` page for each binary (with its `fero install` command, source link, and Markdown documentation—preferring the binary's own `README.md` / `<name>.md` over top-level `//!` comments in its entry file). Binaries are also indexed in `search-index.js`.
 - Items, modules, fields, variants, re-exports, `impl` blocks, methods, and implementors gated by `#[cfg(feature = "...")]` automatically display concise feature badges (e.g. `serde`, `serde and extra`, propagated from enclosing modules and deduplicated in child listings), alongside multi-target platform badges. Crate root pages also display a **Features** section listing all declared `[features]` (marking default-enabled features and what each feature enables).
 - Multi-target documentation merging prunes redundant target resolves by grouping platforms not distinguished by `#[cfg(...)]` predicates, and resolves crates in signature-only (`doc_only`) mode without resolving function bodies.
 - `--open` opens `target/doc/<crate>/index.html` in the default browser (`open`, `xdg-open`, `start`).
@@ -34,6 +36,7 @@ target/doc/
   static/style.css, main.js  shared stylesheet and search script
   search-index.js            all crates' items (name, kind, path, summary)
   <crate>/index.html         crate root module
+  <crate>/bin.<name>.html    binary executable page (when package defines binaries)
   <crate>/<mod>/index.html   submodule
   <crate>/<mod>/struct.Name.html  (also enum., trait., fn., type., constant.,
                                    static., derive., primitive.)

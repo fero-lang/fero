@@ -78,6 +78,18 @@ struct Graph {
 const DEV: u8 = 1;
 const BUILD: u8 = 2;
 
+/// Controls which binaries' `[bin-dependencies]` and `[bin.<name>.dependencies]`
+/// are loaded for active workspace members.
+#[derive(Clone, Copy)]
+pub(crate) enum BinLoad<'a> {
+    /// Do not load binary-only dependencies (e.g. `fero doc` on a library).
+    None,
+    /// Load binary-only dependencies for all binaries of active members.
+    All,
+    /// Load binary-only dependencies only for the named binary.
+    Only(&'a str),
+}
+
 /// A package's build script (crate::buildscript): the package, and its
 /// [build-dependencies] loaded, as "alias=crate".
 pub(crate) struct Script {
@@ -250,7 +262,7 @@ pub(crate) fn load_project(
     } else {
         &p.selected
     };
-    load_project_with_features(p, sel, &feat, false, offline, update, dev)
+    load_project_with_features(p, sel, &feat, false, offline, update, dev, BinLoad::All)
 }
 
 /// Loads project `p` with Cargo-style additive feature unification for the
@@ -258,6 +270,7 @@ pub(crate) fn load_project(
 /// When `use_doc_config` is true and `feat` has no explicit CLI flags, each
 /// selected member's `[doc]` table in `fero.toml` supplies its default
 /// feature selection.
+#[allow(too_many_arguments)]
 pub(crate) fn load_project_with_features(
     p: Ref<Project>,
     sel: &Vec<Ref<Member>>,
@@ -266,6 +279,7 @@ pub(crate) fn load_project_with_features(
     offline: bool,
     update: bool,
     dev: bool,
+    bin_load: BinLoad,
 ) -> Result<Ref<Loaded>, String> {
     let lock = util::path_join(p.root.as_str(), "fero.lock");
     let lock_text = match std::fs::read_to_string(lock.as_str()) {
@@ -417,6 +431,38 @@ pub(crate) fn load_project_with_features(
             dev_map.insert(m.dir.clone(), out);
         }
     }
+    // Load binary-only dependencies (`[bin-dependencies]` and
+    // `[bin.<name>.dependencies]`) for active members' selected binaries only.
+    // Never loaded for library dependencies of other packages.
+    let mut bin_shared_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut per_bin_map: HashMap<String, Vec<String>> = HashMap::new();
+    if !matches!(bin_load, BinLoad::None) {
+        for m in active_roots.iter() {
+            let mut active_bins: Vec<&crate::project::Bin> = Vec::new();
+            for b in m.bins.iter() {
+                match bin_load {
+                    BinLoad::All => active_bins.push(b),
+                    BinLoad::Only(target) if b.name == target => active_bins.push(b),
+                    _ => {}
+                }
+            }
+            if active_bins.len() == 0 {
+                continue;
+            }
+            if m.manifest.bin_deps.len() > 0 {
+                let shared = g.load_dep_entries(m.dir.as_str(), &m.manifest.bin_deps)?;
+                bin_shared_map.insert(m.dir.clone(), shared);
+            }
+            for b in active_bins.iter() {
+                if let Some(pbd) = m.manifest.per_bin_deps.iter().find(|x| x.bin == b.name) {
+                    if pbd.deps.len() > 0 {
+                        let extra = g.load_dep_entries(m.dir.as_str(), &pbd.deps)?;
+                        per_bin_map.insert(b.krate.clone(), extra);
+                    }
+                }
+            }
+        }
+    }
     // The build scripts' [build-dependencies] (which may have scripts
     // too: those come after, and run first, crate::buildscript).
     let mut scripts: Vec<Ref<Script>> = Vec::new();
@@ -437,7 +483,8 @@ pub(crate) fn load_project_with_features(
     let ordered_libs = topo_sort_specs(&g.specs)?;
     g.specs = ordered_libs;
     // Append binary crates of active members (each inherits its package's
-    // resolved dependencies and unified features).
+    // resolved dependencies, `[bin-dependencies]`, `[bin.<name>.dependencies]`,
+    // and unified features).
     for m in active_roots.iter() {
         let deps = g.resolved_dep_specs(m.dir.as_str());
         let feats = g.sorted_features(m.dir.as_str());
@@ -445,6 +492,13 @@ pub(crate) fn load_project_with_features(
             let mut bd = deps.clone();
             if m.has_lib() {
                 bd.push(format!("{}={}", m.name, m.name));
+            }
+            if let Some(shared) = bin_shared_map.get(&m.dir) {
+                merge_extra_deps(&mut bd, shared, m.dir.as_str(), "bin-dependency")?;
+            }
+            if let Some(per) = per_bin_map.get(&b.krate) {
+                let lbl = format!("[bin.{}.dependencies]", b.name);
+                merge_extra_deps(&mut bd, per, m.dir.as_str(), lbl.as_str())?;
             }
             crate::driver::note_package(b.krate.as_str(), *m);
             g.specs.push(alloc_mut(CrateSpec {
@@ -879,12 +933,18 @@ impl Graph {
         let Some(m) = self.manifest_of(dir)? else {
             return Ok(Vec::new());
         };
-        let mut out: Vec<String> = Vec::new();
         let list = match which {
             DEV => m.dev_deps.clone(),
             BUILD => m.build_deps.clone(),
             _ => m.deps.clone(),
         };
+        self.load_dep_entries(dir, &list)
+    }
+
+    /// Loads an explicit slice of manifest dependency entries of package `dir`,
+    /// returning `"alias=crate"` bindings.
+    fn load_dep_entries(&mut self, dir: &str, list: &Vec<Ref<Dep>>) -> Result<Vec<String>, String> {
+        let mut out: Vec<String> = Vec::new();
         for dd in list.iter() {
             let d = if dd.workspace {
                 inherited(dir, *dd)?
@@ -1485,6 +1545,34 @@ fn render_lock(used: &Vec<Locked>, used_reg: &Vec<LockedReg>) -> String {
         );
     }
     s
+}
+
+fn merge_extra_deps(
+    base: &mut Vec<String>,
+    extra: &Vec<String>,
+    dir: &str,
+    label: &str,
+) -> Result<(), String> {
+    for x in extra.iter() {
+        let alias = x
+            .split_once('=')
+            .map_or_else(|| String::new(), |(a, _)| a.to_string());
+        let alias_eq = format!("{}=", alias);
+        match base
+            .iter()
+            .find(|n: &&String| -> bool { n.starts_with(alias_eq.as_str()) })
+        {
+            Some(n) if *n != *x => {
+                return Err(format!(
+                    "{}: {} {} is another package than dependency {}",
+                    dir, label, alias, alias
+                ));
+            }
+            Some(_) => {}
+            None => base.push(x.clone()),
+        }
+    }
+    Ok(())
 }
 
 fn is_absolute(p: &str) -> bool {
