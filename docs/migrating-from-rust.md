@@ -57,7 +57,7 @@ Several ubiquitous Rust dependencies are built directly into Fero's language or 
 | `async-trait` | Native `async fn` in traits |
 | `inventory`, `linkme` | Built-in `#[register]` + `std::registry::Registry` |
 | `num_cpus` | `std::thread::cpu_count()` |
-| `thiserror`, `anyhow` | Hand-written `Error` enum implementing `Display` + `Debug` (per [library-guidelines.md](library-guidelines.md#3-use-result-for-recoverable-errors-and-avoid-unnecessary-panics)) |
+| `thiserror`, `anyhow` | Hand-written `Error` enum implementing `Display` + `Debug` (per [library-guidelines.md](library-guidelines.md#4-use-result-for-recoverable-errors-and-avoid-unnecessary-panics)) |
 | `pin-project` / `futures::pin_mut!` | `std::pin::pin(v)` |
 
 ### C. Use Existing Fero Registry Crates

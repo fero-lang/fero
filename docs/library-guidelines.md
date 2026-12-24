@@ -22,7 +22,24 @@ pub use ser::to_string;
 pub use value::Value;
 ```
 
-## 2. Minimize Public Visibility
+## 2. Prefer Methods and Associated Functions Over Top-Level Free Functions
+
+Avoid exposing standalone top-level free functions at the crate root. Attach operations as methods or associated functions on the type they logically belong to so APIs are easy to discover on their owning type and the crate root stays clean.
+
+- **Reserve top-level free functions for genuinely ubiquitous entry points**: Only place a function at the crate root when it is a primary, high-frequency entry point of the entire crate (such as `json::from_str`, `json::to_string`, or `open::that`) where requiring a type prefix every time would add unnecessary friction.
+- **Keep `prelude` free of niche helpers**: Operations scoped to a single type or workflow belong as methods or associated functions on that type rather than as top-level exports.
+
+```fero
+// Prefer: grouped on the owning type
+let locales = Locale::system_all();
+let parsed = Locale::parse_accept_language(header);
+
+// Avoid: cluttering the crate root with type-specific free functions
+let locales = my_crate::system_locales();
+let parsed = my_crate::parse_accept_language(header);
+```
+
+## 3. Minimize Public Visibility
 
 Do not expose internal types, helpers, constants, or modules as `pub` unless there is a clear, deliberate reason for downstream users to depend on them.
 
@@ -31,14 +48,14 @@ Do not expose internal types, helpers, constants, or modules as `pub` unless the
 - Rely on Fero's `unreachable_pub` lint (enabled by default) to catch `pub` items trapped inside private modules.
 - Keep struct fields private when invariants must be maintained, exposing constructors and accessor methods instead.
 
-## 3. Use `Result` for Recoverable Errors and Avoid Unnecessary Panics
+## 4. Use `Result` for Recoverable Errors and Avoid Unnecessary Panics
 
 Public APIs should return `Result<T, Error>` for recoverable failures (invalid input, I/O errors, parse failures, protocol errors) rather than calling `unwrap()` or `panic!()`.
 
 - Provide a clear, descriptive error type that implements `Display` (and `Debug`).
 - Reserve panics for violated programmer contracts (such as out-of-bounds indices), and document panic conditions in a `# Panics` section on the item's doc comment.
 
-## 4. Use `[features]` When Appropriate
+## 5. Use `[features]` When Appropriate
 
 When a library offers optional functionality, alternate backends, or integrations that pull in heavier dependencies, gate them behind `[features]` in `fero.toml` (see [docs/packages.md](packages.md#7-features-and-doc)):
 
@@ -57,7 +74,7 @@ all-features = true
 - Mark optional dependencies `optional = true` so users who do not enable the feature neither fetch nor compile them.
 - Use explicit `"dep:<name>"` entries when you want to avoid exposing an implicit feature with the dependency's name.
 
-## 5. Keep Features Additive (Avoid Mutually Exclusive Features)
+## 6. Keep Features Additive (Avoid Mutually Exclusive Features)
 
 Features should be **purely additive** and never mutually exclusive whenever possible:
 
@@ -66,7 +83,7 @@ Features should be **purely additive** and never mutually exclusive whenever pos
 - Additive features guarantee that dependency feature unification across a workspace and `--all-features` builds, tests, and documentation work cleanly without conflicts.
 - If a rare conflict cannot be avoided, document it clearly and configure `[doc]` in `fero.toml` so `fero doc` and `fero publish` select a valid feature set.
 
-## 6. Enforce `#![deny(missing_docs)]`
+## 7. Enforce `#![deny(missing_docs)]`
 
 Add `#![deny(missing_docs)]` at the top of `src/lib.fr` so every public module, type, trait, field, variant, function, method, constant, and static has documentation:
 
@@ -77,7 +94,7 @@ Add `#![deny(missing_docs)]` at the top of `src/lib.fr` so every public module, 
 - Document intent, arguments, return values, and edge cases rather than restating the signature.
 - Provide focused doc examples on **important or non-trivial/complex functions and methods** (such as key entry points, functions with subtle options/invariants, or multi-step usage); trivial getters and self-explanatory helpers do not need boilerplate examples.
 
-## 7. Provide Sufficient Tests and Benchmarks
+## 8. Provide Sufficient Tests and Benchmarks
 
 Every library crate should have thorough automated verification and performance baselines:
 
@@ -86,7 +103,7 @@ Every library crate should have thorough automated verification and performance 
 - **Doctests** in `///` and `//!` comments (executed by `fero test` / `fero test --doc`).
 - **Benchmarks** (`#[bench]` functions or `benches/*.fr`, executed via `fero bench`) covering performance-sensitive operations and hot paths.
 
-## 8. Include `examples/` When Useful
+## 9. Include `examples/` When Useful
 
 For libraries with non-trivial setup, multi-step workflows, or typical end-to-end use cases, add runnable examples under `examples/<name>.fr` or `examples/<name>/main.fr`:
 
@@ -98,14 +115,14 @@ fero check --examples
 
 Examples can import the crate by its package name alongside `[dependencies]` and `[dev-dependencies]`, serving as both living documentation and compile-checked usage samples.
 
-## 9. Follow Fero's Default Lint Configuration
+## 10. Follow Fero's Default Lint Configuration
 
 Code should compile cleanly under Fero's default lint settings (`fero check --all-targets -D warnings`):
 
 - Do **not** silence warnings with `#[allow(...)]` or `#![allow(...)]` unless there is a compelling, specific reason (and add a brief comment explaining why when an allow is genuinely unavoidable).
 - Keep formatting canonical with `fero fmt`.
 
-## 10. Complete Package Metadata, Crate Docs, and `README.md`
+## 11. Complete Package Metadata, Crate Docs, and `README.md`
 
 Ensure `fero.toml` and top-level documentation are ready for discovery and publishing (`fero search`, `fero publish`, and registry docs):
 
@@ -116,13 +133,13 @@ Ensure `fero.toml` and top-level documentation are ready for discovery and publi
 - Keep `README.md` concise, accurate, and aligned with the crate's `//!` documentation and examples.
 - **Separating library and binary docs**: When a crate contains both a library (`src/lib.fr`) and one or more binaries (`src/main.fr`, `src/bin/<name>.fr`, or `src/bin/<name>/main.fr`), keep the package-root `README.md` (and `src/lib.fr`'s `//!` overview) focused exclusively on the **library**. Put each binary's usage and CLI documentation in the top-level `//!` comments of that binary's entry file (`src/main.fr`, `src/bin/<name>.fr`, or `src/bin/<name>/main.fr` — or in its own `src/bin/<name>/README.md` / `src/bin/<name>.md`), which `fero doc` automatically surfaces in the crate's **Binaries** section and each binary's dedicated `<crate>/bin.<name>.html` page.
 
-## 11. Keep Dependencies Lean and Cross-Platform Friendly
+## 12. Keep Dependencies Lean and Cross-Platform Friendly
 
 - Avoid adding dependencies for trivial helpers that can be written cleanly using `std`.
 - When a library package also ships CLI binaries (`src/main.fr` or `src/bin/*`), put CLI-only dependencies (such as argument parsers or terminal UI crates) in `[bin-dependencies]` or `[bin.<name>.dependencies]` instead of `[dependencies]` so downstream library users never pay for them.
 - Avoid unintentionally tying a library to a single operating system or architecture. When platform-specific code is necessary, isolate it cleanly behind `#[cfg(target_os = "...")]` / `#[cfg(target_arch = "...")]` and consider compatibility across Linux, macOS, Windows, and `js-wasm32`.
 
-## 12. Verify Documentation Builds Cleanly
+## 13. Verify Documentation Builds Cleanly
 
 Verify HTML documentation generation before releasing or merging API changes:
 
@@ -133,7 +150,7 @@ fero doc --no-deps -D warnings
 - When the crate defines features, configure `[doc]` in `fero.toml` (e.g., `all-features = true`) or verify with `--all-features` so optional APIs and their feature badges are documented.
 - Resolve all broken intra-doc link warnings reported by `fero doc`.
 
-## 13. Check Code, Formatting, Tests, and Docs in CI
+## 14. Check Code, Formatting, Tests, and Docs in CI
 
 Every library repository should configure CI to validate all of the following on push and pull requests:
 
