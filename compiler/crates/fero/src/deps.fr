@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use crate::{
     arena::{Mut, Ref, alloc, alloc_mut},
     cli::FeatureArgs,
-    manifest::{Dep, Manifest},
+    manifest::{Dep, Manifest, PatchSet},
     project::{self, Member, Project, canonical},
     resolve::CrateSpec,
     util,
@@ -70,6 +70,10 @@ struct Graph {
     old_reg: Vec<LockedReg>,
     used_reg: Vec<LockedReg>,
     offline: bool,
+    // Root directory and `[patch.<source>]` overrides from the project root manifest.
+    patch_root: String,
+    patches: Vec<PatchSet>,
+    used_patches: Vec<Vec<bool>>,
     // The packages loaded with a build script (members and dependencies).
     scripts: Vec<Ref<Member>>,
 }
@@ -312,10 +316,30 @@ pub(crate) fn load_project_with_features(
         old_reg,
         used_reg: Vec::new(),
         offline,
+        patch_root: p.root.clone(),
+        patches: Vec::new(),
+        used_patches: Vec::new(),
         scripts: Vec::new(),
     };
+    if let Some(root_m) = g.manifest_of(p.root.as_str())? {
+        g.patches = root_m.patches.clone();
+        for ps in g.patches.iter() {
+            let mut flags: Vec<bool> = Vec::with_capacity(ps.deps.len());
+            for _ in ps.deps.iter() {
+                flags.push(false);
+            }
+            g.used_patches.push(flags);
+        }
+    }
     g.names.insert("std".to_string(), true);
     for m in p.members.iter() {
+        if m.dir != p.root && !m.manifest.patches.is_empty() {
+            eprintln!(
+                "warning: {}: [patch] in non-root workspace member is ignored; specify [patch] at workspace root {}",
+                m.manifest.file,
+                util::path_join(p.root.as_str(), "fero.toml")
+            );
+        }
         // (Its targets' crates, and the copies their unit tests may make:
         // Loaded::test_program.)
         for t in m.targets().iter() {
@@ -511,6 +535,9 @@ pub(crate) fn load_project_with_features(
                 features: feats.clone(),
             }));
         }
+    }
+    if !offline && active_roots.len() == p.members.len() {
+        g.warn_unused_patches(&p.members);
     }
     if !offline {
         // Keep previously locked entries (dev-dependencies or inactive optional
@@ -961,6 +988,140 @@ impl Graph {
         Ok(out)
     }
 
+    /// Warns about `[patch]` entries that were never matched during dependency
+    /// resolution and are not declared in any member's optional/dev/bin tables.
+    fn warn_unused_patches(&self, members: &Vec<Ref<Member>>) {
+        for (pi, ps) in self.patches.iter().enumerate() {
+            for (di, pd) in ps.deps.iter().enumerate() {
+                if self.used_patches[pi][di] {
+                    continue;
+                }
+                let target_pkg = if !pd.package.is_empty() {
+                    pd.package.as_str()
+                } else {
+                    pd.alias.as_str()
+                };
+                let want = target_pkg.replace("-", "_");
+                let mut declared_somewhere = false;
+                for m in members.iter() {
+                    let check_list = |list: &Vec<Ref<Dep>>| -> bool {
+                        for d in list.iter() {
+                            let n = if !d.package.is_empty() {
+                                d.package.as_str()
+                            } else {
+                                d.alias.as_str()
+                            };
+                            if n.replace("-", "_") == want {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    if check_list(&m.manifest.deps)
+                        || check_list(&m.manifest.dev_deps)
+                        || check_list(&m.manifest.build_deps)
+                        || check_list(&m.manifest.bin_deps)
+                        || m.manifest.per_bin_deps.iter().any(|b| check_list(&b.deps))
+                    {
+                        declared_somewhere = true;
+                        break;
+                    }
+                }
+                if !declared_somewhere {
+                    eprintln!(
+                        "warning: patch for '{}' in [patch.{}] was not used in the dependency graph",
+                        target_pkg, ps.source
+                    );
+                }
+            }
+        }
+    }
+
+    /// Resolves an optional `[patch.<source>]` override from the root manifest
+    /// for non-path dependency `d` (upstream package name `pkg_name`), returning
+    /// `(patch_dep, patch_source)`.
+    fn find_patch(
+        &mut self,
+        d: Ref<Dep>,
+        pkg_name: &str,
+    ) -> Result<Option<(Ref<Dep>, String)>, String> {
+        if !d.path.is_empty() || self.patches.is_empty() {
+            return Ok(None);
+        }
+        let is_reg = !d.version.is_empty();
+        let want_pkg = pkg_name.replace("-", "_");
+        let want_git = if is_reg {
+            String::new()
+        } else {
+            normalize_git_url(d.git.as_str())
+        };
+        let mut cands: Vec<(usize, usize, Ref<Dep>)> = Vec::new();
+        for (pi, ps) in self.patches.iter().enumerate() {
+            let src_match = if is_reg {
+                ps.source == "registry"
+            } else {
+                ps.source != "registry" && normalize_git_url(ps.source.as_str()) == want_git
+            };
+            if !src_match {
+                continue;
+            }
+            for (di, pd) in ps.deps.iter().enumerate() {
+                let p_pkg = if !pd.package.is_empty() {
+                    pd.package.as_str()
+                } else {
+                    pd.alias.as_str()
+                };
+                if p_pkg.replace("-", "_") == want_pkg {
+                    cands.push((pi, di, *pd));
+                }
+            }
+        }
+        if cands.is_empty() {
+            return Ok(None);
+        }
+        if cands.len() == 1 || !is_reg {
+            let (pi, di, pd) = cands[0];
+            self.used_patches[pi][di] = true;
+            return Ok(Some((pd, self.patches[pi].source.clone())));
+        }
+        // Multiple patches for the same registry package: match by SemVer req.
+        let mut matched: Vec<(usize, usize, Ref<Dep>)> = Vec::new();
+        for &(pi, di, pd) in cands.iter() {
+            let cand_ver = if !pd.version.is_empty() {
+                crate::registry::SemVer::parse(pd.version.as_str()).ok()
+            } else if !pd.path.is_empty() {
+                let p = if is_absolute(pd.path.as_str()) {
+                    pd.path.clone()
+                } else {
+                    util::path_join(self.patch_root.as_str(), pd.path.as_str())
+                };
+                canonical(p.as_str())
+                    .ok()
+                    .and_then(|c| project::crate_at(c.as_str()).ok())
+                    .and_then(|mem| crate::registry::SemVer::parse(mem.info.version.as_str()).ok())
+            } else {
+                None
+            };
+            if let Some(sv) = cand_ver {
+                if crate::registry::version_matches(d.version.as_str(), &sv)? {
+                    matched.push((pi, di, pd));
+                }
+            }
+        }
+        if matched.len() == 1 {
+            let (pi, di, pd) = matched[0];
+            self.used_patches[pi][di] = true;
+            return Ok(Some((pd, self.patches[pi].source.clone())));
+        }
+        if matched.len() > 1 {
+            return Err(format!(
+                "[patch.registry]: multiple patches match {} {}",
+                pkg_name, d.version
+            ));
+        }
+        Ok(None)
+    }
+
     /// Loads dependency `d` of package `dir` if not already loaded, returning
     /// `(crate_name, canonical_dep_dir)`.
     fn ensure_dep_loaded(&mut self, dir: &str, d: Ref<Dep>) -> Result<(String, String), String> {
@@ -969,30 +1130,60 @@ impl Graph {
         } else {
             d.alias.clone()
         };
-        let pdir = if d.path.len() > 0 {
-            let p = if is_absolute(d.path.as_str()) {
-                d.path.clone()
+        let (eff_dir, eff_dep, patch_src) = match self.find_patch(d, pkg_name.as_str())? {
+            Some((pd, src)) => (self.patch_root.clone(), pd, Some(src)),
+            None => (dir.to_string(), d, None),
+        };
+        let eff_pkg = if !eff_dep.package.is_empty() {
+            eff_dep.package.clone()
+        } else {
+            pkg_name.clone()
+        };
+        let pdir = if !eff_dep.path.is_empty() {
+            let p = if is_absolute(eff_dep.path.as_str()) {
+                eff_dep.path.clone()
             } else {
-                util::path_join(dir, d.path.as_str())
+                util::path_join(eff_dir.as_str(), eff_dep.path.as_str())
             };
             match canonical(p.as_str()) {
                 Ok(c) => c,
                 Err(_) => {
-                    return Err(format!("{}: dependency {}: no directory {}", dir, d.alias, p));
+                    return Err(format!(
+                        "{}: dependency {}: no directory {}",
+                        eff_dir, d.alias, p
+                    ));
                 }
             }
-        } else if d.version.len() > 0 {
-            self.checkout_registry(pkg_name.as_str(), d.version.as_str())?
+        } else if !eff_dep.version.is_empty() {
+            self.checkout_registry(eff_pkg.as_str(), eff_dep.version.as_str())?
         } else {
-            project::package_in(self.checkout(d)?.as_str(), pkg_name.as_str())?
+            project::package_in(self.checkout(eff_dep)?.as_str(), eff_pkg.as_str())?
         };
         if let Some(c) = self.by_dir.get(&pdir) {
+            if let Some(psrc) = &patch_src {
+                if let Some(Some(pm)) = self.manifests.get(&pdir) {
+                    if pm.name.replace("-", "_") != eff_pkg.replace("-", "_") {
+                        return Err(format!(
+                            "[patch.{}] {}: path {} is package '{}', expected '{}'",
+                            psrc, eff_dep.alias, pdir, pm.name, eff_pkg
+                        ));
+                    }
+                }
+            }
             if self.stack.contains(&pdir) {
                 return Err(format!("{}: a dependency cycle reaches this crate again", pdir));
             }
             return Ok((c.clone(), pdir));
         }
         let mem = project::crate_at(pdir.as_str())?;
+        if let Some(psrc) = &patch_src {
+            if mem.name != eff_pkg.replace("-", "_") {
+                return Err(format!(
+                    "[patch.{}] {}: path {} is package '{}', expected '{}'",
+                    psrc, eff_dep.alias, pdir, mem.manifest.name, eff_pkg
+                ));
+            }
+        }
         if !mem.has_lib() {
             return Err(
                 format!("{}: dependency {} is not a library (no src/lib.fr)", pdir, d.alias),
@@ -1006,12 +1197,12 @@ impl Graph {
         if let Some(n) = self.members.get(&pdir) {
             name = n.clone();
         } else if self.names.contains_key(&name) {
-            let label = if d.version.len() > 0 {
-                d.version.clone()
-            } else if d.tag.len() > 0 {
-                d.tag.clone()
-            } else if d.rev.len() > 0 {
-                d.rev[0..d.rev.len().min(12)].to_string()
+            let label = if eff_dep.version.len() > 0 {
+                eff_dep.version.clone()
+            } else if eff_dep.tag.len() > 0 {
+                eff_dep.tag.clone()
+            } else if eff_dep.rev.len() > 0 {
+                eff_dep.rev[0..eff_dep.rev.len().min(12)].to_string()
             } else {
                 "path".to_string()
             };
@@ -1573,6 +1764,14 @@ fn merge_extra_deps(
         }
     }
     Ok(())
+}
+
+fn normalize_git_url(url: &str) -> String {
+    let mut s = url.trim().trim_end_matches('/');
+    if let Some(stripped) = s.strip_suffix(".git") {
+        s = stripped;
+    }
+    s.to_string()
 }
 
 fn is_absolute(p: &str) -> bool {

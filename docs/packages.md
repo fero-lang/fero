@@ -208,3 +208,23 @@ queue = { workspace = true }
   - Both tables support the same dependency syntax as `[dev-dependencies]` (including `{ workspace = true }`; `optional = true` is only allowed in `[dependencies]`).
   - Declaring `[bin-dependencies]` in a package with no binary targets, or `[bin.<name>.dependencies]` for a binary name that does not exist, is a manifest error.
   - `fero publish` verifies that all `[bin-dependencies]` and `[bin.<name>.dependencies]` use registry version dependencies (no local `path` or `git` URLs) so `fero install` works cleanly, without adding them to the registry index's library `deps` list.
+
+## 9. Overriding Dependencies (`[patch]`)
+
+Like Cargo's `[patch]` section, a project's root `fero.toml` (the workspace root, or the package's `fero.toml` for standalone packages) can override the source of registry or Git dependencies across the entire dependency graph—including transitive dependencies:
+
+```toml
+[patch.registry]
+# Override a registry dependency with a local checkout
+codegen = { path = "../../fero-crates/codegen" }
+
+[patch."https://github.com/org/repo"]
+# Override a Git dependency with a local path or another Git revision
+foo = { path = "../foo" }
+```
+
+- **Root-only scope**: Only `[patch.*]` in the project root `fero.toml` takes effect; `[patch]` in transitive dependencies is ignored, and `[patch]` in non-root workspace members emits a warning and is ignored.
+- **Relative paths**: Local `path` values in `[patch.*]` are resolved relative to the root `fero.toml` directory.
+- **Source-only override**: Patches override only the dependency's source (`path`, `git`/`tag`/`rev`, or `version`). Features and `default-features` requested by each dependent remain intact and are unified normally; `features` and `default-features` are rejected inside `[patch]`.
+- **Multiple versions**: When a single patch targets a registry package name, it replaces all matching requests (even if the local checkout's version is a newer `-dev` version). When multiple patches target the same registry package (via `package = "..."` under distinct keys), Fero matches each patch by its SemVer version against the requested requirement.
+- **Publishing guard**: `fero publish` rejects publishing while `[patch]` is present in the package or workspace root manifest so verification always runs against real published dependencies.
