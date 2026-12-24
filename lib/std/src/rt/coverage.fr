@@ -1,0 +1,147 @@
+//! Runtime code coverage counter table and profile writer for `fero test --coverage`.
+//!
+//! Instrumented crates register their counter arrays and metadata at startup via
+//! [`register`], increment counters lock-free on every covered basic block/branch via
+//! [`hit`], and `std::rt::testing::test_main` writes the collected profile to
+//! `FERO_COVERAGE_OUT` via [`flush`] before exiting.
+
+use crate::{
+    boxed::Box,
+    option::Option::{None, Some},
+    result::Result::Ok,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    vec::Vec,
+};
+
+const MAX_UNITS: usize = 1024;
+const MAGIC: &[u8] = b"FCOV0001";
+
+#[derive(Clone, Copy)]
+struct UnitSlot {
+    hash: u64,
+    counts_ptr: *const AtomicU64,
+    counts_len: usize,
+    meta_ptr: *const u8,
+    meta_len: usize,
+}
+
+static mut UNITS: [UnitSlot; MAX_UNITS] = [UnitSlot {
+    hash: 0,
+    counts_ptr: 0 as *const AtomicU64,
+    counts_len: 0,
+    meta_ptr: 0 as *const u8,
+    meta_len: 0,
+}; MAX_UNITS];
+
+static UNIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers an instrumented compilation unit's counter table and metadata.
+///
+/// Called from compiler-synthesized startup initializers before `test_main`
+/// runs (single-threaded startup). Duplicate registrations of the same
+/// `unit_hash` are ignored.
+pub(crate) fn register(unit_hash: u64, num_counters: u32, meta: &'static str) {
+    let n = UNIT_COUNT.load(Ordering::Acquire);
+    let mut i = 0usize;
+    while i < n {
+        let existing = unsafe { UNITS[i].hash };
+        if existing == unit_hash {
+            return;
+        }
+        i += 1;
+    }
+    if n >= MAX_UNITS {
+        return;
+    }
+    let count = num_counters as usize;
+    let mut vec: Vec<AtomicU64> = Vec::with_capacity(count);
+    let mut k = 0usize;
+    while k < count {
+        vec.push(AtomicU64::new(0));
+        k += 1;
+    }
+    let boxed: Box<[AtomicU64]> = vec.into_boxed_slice();
+    let ptr = Box::into_raw(boxed) as *const AtomicU64;
+    let mb = meta.as_bytes();
+    unsafe {
+        UNITS[n] = UnitSlot {
+            hash: unit_hash,
+            counts_ptr: ptr,
+            counts_len: count,
+            meta_ptr: mb.as_ptr(),
+            meta_len: mb.len(),
+        };
+    }
+    UNIT_COUNT.store(n + 1, Ordering::Release);
+}
+
+/// Records one execution of `counter_id` in the compilation unit `unit_hash`.
+///
+/// Lock-free and safe to call concurrently from parallel test threads.
+pub(crate) fn hit(unit_hash: u64, counter_id: u32) {
+    let n = UNIT_COUNT.load(Ordering::Acquire);
+    let mut i = 0usize;
+    while i < n {
+        let slot = unsafe { UNITS[i] };
+        if slot.hash == unit_hash {
+            let idx = counter_id as usize;
+            if idx < slot.counts_len {
+                unsafe {
+                    (*slot.counts_ptr.add(idx)).fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+}
+
+fn push_u64_le(out: &mut Vec<u8>, v: u64) {
+    push_u32_le(out, (v & 0xffff_ffff) as u32);
+    push_u32_le(out, (v >> 32) as u32);
+}
+
+/// Writes all registered units' metadata and final hit counts to the file path
+/// specified by `FERO_COVERAGE_OUT` (if set and at least one unit registered).
+pub(crate) fn flush() {
+    let n = UNIT_COUNT.load(Ordering::Acquire);
+    if n == 0 {
+        return;
+    }
+    let path = match crate::env::var("FERO_COVERAGE_OUT") {
+        Ok(p) if !p.is_empty() => p,
+        _ => return,
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(MAGIC);
+    push_u32_le(&mut buf, n as u32);
+    let mut i = 0usize;
+    while i < n {
+        let slot = unsafe { UNITS[i] };
+        push_u64_le(&mut buf, slot.hash);
+        push_u32_le(&mut buf, slot.meta_len as u32);
+        if slot.meta_len > 0 {
+            let meta_slice = unsafe { crate::slice::from_raw_parts(slot.meta_ptr, slot.meta_len) };
+            buf.extend_from_slice(meta_slice);
+        }
+        push_u32_le(&mut buf, slot.counts_len as u32);
+        let mut k = 0usize;
+        while k < slot.counts_len {
+            let val = unsafe { (*slot.counts_ptr.add(k)).load(Ordering::Relaxed) };
+            push_u64_le(&mut buf, val);
+            k += 1;
+        }
+        i += 1;
+    }
+    if let Some(parent) = crate::path::Path::new(path.as_str()).parent() {
+        let _ = crate::fs::create_dir_all(parent);
+    }
+    let _ = crate::fs::write(path.as_str(), buf.as_slice());
+}

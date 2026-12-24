@@ -1,0 +1,1806 @@
+//! Test code coverage profile reader, merger, terminal summary, LCOV/JSON
+//! exporters, and Shoelace-styled HTML report generator (matching `fero doc`).
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::Path,
+};
+
+use tmpl::Template;
+
+use crate::{
+    page::{base_css, highlight_fero_lines},
+    render::up,
+};
+
+const MAGIC: &[u8] = b"FCOV0001";
+
+/// Options for generating coverage reports from raw `.fcov` profile files.
+pub struct ReportConfig {
+    /// Display name for the crate or workspace in report headings.
+    pub project_name: String,
+    /// Directory containing raw `*.fcov` files produced by test binaries.
+    pub raw_dir: String,
+    /// Output directory for HTML report (when `write_html` is true).
+    pub html_dir: String,
+    /// Whether to write the Shoelace HTML report.
+    pub write_html: bool,
+    /// Optional path to write LCOV (`lcov.info`).
+    pub lcov_path: Option<String>,
+    /// Optional path to write JSON coverage summary & line counts.
+    pub json_path: Option<String>,
+    /// Whether to open the HTML report in the default browser after generating.
+    pub open_browser: bool,
+}
+
+#[derive(Clone)]
+struct FnCov {
+    name: String,
+    line: u32,
+    hits: u64,
+}
+
+#[derive(Clone)]
+struct BranchCov {
+    line: u32,
+    col: u32,
+    arm: u32,
+    total_arms: u32,
+    hits: u64,
+}
+
+struct FileCov {
+    crate_name: String,
+    abs_path: String,
+    rel_path: String,
+    /// `line (1-based) -> hit count` (for executable lines only).
+    lines: BTreeMap<u32, u64>,
+    /// `(line, name) -> FnCov`
+    funcs: BTreeMap<(u32, String), FnCov>,
+    /// `(line, col, arm) -> BranchCov`
+    branches: BTreeMap<(u32, u32, u32), BranchCov>,
+}
+
+impl FileCov {
+    fn new(crate_name: String, abs_path: String, rel_path: String) -> FileCov {
+        FileCov {
+            crate_name,
+            abs_path,
+            rel_path,
+            lines: BTreeMap::new(),
+            funcs: BTreeMap::new(),
+            branches: BTreeMap::new(),
+        }
+    }
+
+    fn line_counts(&self) -> (usize, usize) {
+        let total = self.lines.len();
+        let covered = self.lines.values().filter(|v| **v > 0).count();
+        (covered, total)
+    }
+
+    fn func_counts(&self) -> (usize, usize) {
+        let total = self.funcs.len();
+        let covered = self.funcs.values().filter(|f| f.hits > 0).count();
+        (covered, total)
+    }
+
+    fn branch_counts(&self) -> (usize, usize) {
+        let total = self.branches.len();
+        let covered = self.branches.values().filter(|b| b.hits > 0).count();
+        (covered, total)
+    }
+}
+
+struct Report {
+    /// Keyed by `(crate_name, rel_path)` in deterministic sorted order.
+    files: BTreeMap<(String, String), FileCov>,
+    multi_crate: bool,
+}
+
+impl Report {
+    fn new() -> Report {
+        Report {
+            files: BTreeMap::new(),
+            multi_crate: false,
+        }
+    }
+
+    fn total_counts(&self) -> ((usize, usize), (usize, usize), (usize, usize)) {
+        let (mut lc, mut lt) = (0usize, 0usize);
+        let (mut fc, mut ft) = (0usize, 0usize);
+        let (mut bc, mut bt) = (0usize, 0usize);
+        for f in self.files.values() {
+            let (a, b) = f.line_counts();
+            lc += a;
+            lt += b;
+            let (a, b) = f.func_counts();
+            fc += a;
+            ft += b;
+            let (a, b) = f.branch_counts();
+            bc += a;
+            bt += b;
+        }
+        ((lc, lt), (fc, ft), (bc, bt))
+    }
+
+    fn display_path(&self, f: &FileCov) -> String {
+        if self.multi_crate {
+            format!("{}/{}", f.crate_name, f.rel_path)
+        } else {
+            f.rel_path.clone()
+        }
+    }
+
+    fn absorb_unit(&mut self, meta_text: &str, counts: &Vec<u64>) {
+        // File table local to this unit: file_id -> (crate_name, abs_path, rel_path)
+        let mut local_files: HashMap<u32, (String, String, String)> = HashMap::new();
+        // Per-file per-line max across counters WITHIN this unit first,
+        // so that multiple basic blocks on the same line within one unit take max,
+        // while multiple test binaries sum across units.
+        let mut unit_line_hits: HashMap<(String, String, u32), u64> = HashMap::new();
+        let mut unit_fn_hits: HashMap<(String, String, u32, String), u64> = HashMap::new();
+        let mut unit_branch_hits: HashMap<(String, String, u32, u32, u32), (u32, u64)> =
+            HashMap::new();
+
+        for raw_line in meta_text.split('\n') {
+            let line = raw_line.trim_end_matches('\r');
+            if line.len() == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() == 0 {
+                continue;
+            }
+            match parts[0] {
+                "F" if parts.len() >= 5 => {
+                    if let Ok(fid) = parts[1].parse::<u32>() {
+                        let krate = parts[2].to_string();
+                        let abs = parts[3].to_string();
+                        let rel = parts[4].to_string();
+                        let key = (krate.clone(), rel.clone());
+                        if !self.files.contains_key(&key) {
+                            self.files
+                                .insert(key, FileCov::new(krate.clone(), abs.clone(), rel.clone()));
+                        }
+                        local_files.insert(fid, (krate, abs, rel));
+                    }
+                }
+                "N" if parts.len() >= 5 => {
+                    let (Ok(cid), Ok(fid), Ok(ln)) = (
+                        parts[1].parse::<u32>(),
+                        parts[2].parse::<u32>(),
+                        parts[3].parse::<u32>(),
+                    ) else {
+                        continue;
+                    };
+                    let Some((krate, _, rel)) = local_files.get(&fid) else {
+                        continue;
+                    };
+                    let hits = counts.get(cid as usize).copied().unwrap_or(0);
+                    let fkey = (krate.clone(), rel.clone(), ln, parts[4].to_string());
+                    let cur = unit_fn_hits.entry(fkey).or_insert(0);
+                    *cur = (*cur).saturating_add(hits);
+                }
+                "L" if parts.len() >= 4 => {
+                    let (Ok(cid), Ok(fid)) = (parts[1].parse::<u32>(), parts[2].parse::<u32>())
+                    else {
+                        continue;
+                    };
+                    let Some((krate, _, rel)) = local_files.get(&fid) else {
+                        continue;
+                    };
+                    let hits = counts.get(cid as usize).copied().unwrap_or(0);
+                    for ltok in parts[3].split(',') {
+                        if let Ok(ln) = ltok.parse::<u32>() {
+                            let lkey = (krate.clone(), rel.clone(), ln);
+                            let cur = unit_line_hits.entry(lkey).or_insert(0);
+                            if hits > *cur {
+                                *cur = hits;
+                            }
+                        }
+                    }
+                }
+                "B" if parts.len() >= 7 => {
+                    let (Ok(cid), Ok(fid), Ok(ln), Ok(col), Ok(arm), Ok(total)) = (
+                        parts[1].parse::<u32>(),
+                        parts[2].parse::<u32>(),
+                        parts[3].parse::<u32>(),
+                        parts[4].parse::<u32>(),
+                        parts[5].parse::<u32>(),
+                        parts[6].parse::<u32>(),
+                    ) else {
+                        continue;
+                    };
+                    let Some((krate, _, rel)) = local_files.get(&fid) else {
+                        continue;
+                    };
+                    let hits = counts.get(cid as usize).copied().unwrap_or(0);
+                    let bkey = (krate.clone(), rel.clone(), ln, col, arm);
+                    let cur = unit_branch_hits.entry(bkey).or_insert((total, 0));
+                    cur.1 = cur.1.saturating_add(hits);
+                }
+                _ => {}
+            }
+        }
+
+        // Merge this unit's hits into the global report (summing across units/binaries).
+        for ((krate, rel, ln), hits) in unit_line_hits.into_iter() {
+            if let Some(fc) = self.files.get_mut(&(krate, rel)) {
+                let entry = fc.lines.entry(ln).or_insert(0);
+                *entry = (*entry).saturating_add(hits);
+            }
+        }
+        for ((krate, rel, ln, name), hits) in unit_fn_hits.into_iter() {
+            if let Some(fc) = self.files.get_mut(&(krate, rel)) {
+                let entry = fc.funcs.entry((ln, name.clone())).or_insert(FnCov {
+                    name,
+                    line: ln,
+                    hits: 0,
+                });
+                entry.hits = entry.hits.saturating_add(hits);
+            }
+        }
+        for ((krate, rel, ln, col, arm), (total_arms, hits)) in unit_branch_hits.into_iter() {
+            if let Some(fc) = self.files.get_mut(&(krate, rel)) {
+                let entry = fc.branches.entry((ln, col, arm)).or_insert(BranchCov {
+                    line: ln,
+                    col,
+                    arm,
+                    total_arms,
+                    hits: 0,
+                });
+                entry.hits = entry.hits.saturating_add(hits);
+            }
+        }
+    }
+}
+
+fn rd_u32_le(b: &[u8], off: &mut usize) -> Option<u32> {
+    if *off + 4 > b.len() {
+        return None;
+    }
+    let o = *off;
+    *off += 4;
+    Some(
+        (b[o] as u32)
+            | ((b[o + 1] as u32) << 8)
+            | ((b[o + 2] as u32) << 16)
+            | ((b[o + 3] as u32) << 24),
+    )
+}
+
+fn rd_u64_le(b: &[u8], off: &mut usize) -> Option<u64> {
+    let lo = rd_u32_le(b, off)? as u64;
+    let hi = rd_u32_le(b, off)? as u64;
+    Some(lo | (hi << 32))
+}
+
+fn parse_fcov_into(data: &[u8], report: &mut Report) {
+    if data.len() < MAGIC.len() + 4 {
+        return;
+    }
+    if &data[0..MAGIC.len()] != MAGIC {
+        return;
+    }
+    let mut off = MAGIC.len();
+    let Some(num_units) = rd_u32_le(data, &mut off) else {
+        return;
+    };
+    let mut ui = 0u32;
+    while ui < num_units {
+        let Some(_unit_hash) = rd_u64_le(data, &mut off) else {
+            break;
+        };
+        let Some(meta_len) = rd_u32_le(data, &mut off) else {
+            break;
+        };
+        let ml = meta_len as usize;
+        if off + ml > data.len() {
+            break;
+        }
+        let meta_str = String::from_utf8_lossy(&data[off..off + ml]).into_owned();
+        off += ml;
+        let Some(num_counts) = rd_u32_le(data, &mut off) else {
+            break;
+        };
+        let nc = num_counts as usize;
+        let mut counts: Vec<u64> = Vec::with_capacity(nc);
+        let mut ci = 0usize;
+        while ci < nc {
+            let Some(v) = rd_u64_le(data, &mut off) else {
+                break;
+            };
+            counts.push(v);
+            ci += 1;
+        }
+        report.absorb_unit(meta_str.as_str(), &counts);
+        ui += 1;
+    }
+}
+
+fn load_report(raw_dir: &str) -> Result<Report, String> {
+    let mut report = Report::new();
+    let rd = match fs::read_dir(raw_dir) {
+        Ok(r) => r,
+        Err(e) => return Err(format!("coverage: failed to read {}: {}", raw_dir, e)),
+    };
+    let mut files: Vec<String> = Vec::new();
+    for ent in rd {
+        if let Ok(e) = ent {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("fcov") {
+                files.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    files.sort();
+    for f in files.iter() {
+        if let Ok(bytes) = fs::read(f.as_str()) {
+            parse_fcov_into(bytes.as_slice(), &mut report);
+        }
+    }
+    let mut crate_names: Vec<String> = Vec::new();
+    for (krate, _) in report.files.keys() {
+        if !crate_names.contains(krate) {
+            crate_names.push(krate.clone());
+        }
+    }
+    report.multi_crate = crate_names.len() > 1;
+    Ok(report)
+}
+
+fn pct_value(covered: usize, total: usize) -> f64 {
+    if total == 0 {
+        100.0
+    } else {
+        (covered as f64) * 100.0 / (total as f64)
+    }
+}
+
+fn fmt_pct(covered: usize, total: usize) -> String {
+    if total == 0 {
+        "—".to_string()
+    } else {
+        format!("{:.1}%", pct_value(covered, total))
+    }
+}
+
+fn fmt_pct_num(covered: usize, total: usize) -> String {
+    format!("{:.1}", pct_value(covered, total))
+}
+
+fn tier_of(covered: usize, total: usize) -> &'static str {
+    if total == 0 {
+        return "na";
+    }
+    let p = pct_value(covered, total);
+    if p >= 80.0 {
+        "high"
+    } else if p >= 50.0 {
+        "mid"
+    } else {
+        "low"
+    }
+}
+
+fn sl_variant_of(covered: usize, total: usize) -> &'static str {
+    if total == 0 {
+        return "neutral";
+    }
+    let p = pct_value(covered, total);
+    if p >= 80.0 {
+        "success"
+    } else if p >= 50.0 {
+        "warning"
+    } else {
+        "danger"
+    }
+}
+
+fn style_pct(color: bool, covered: usize, total: usize, text: &str) -> String {
+    if !color {
+        return text.to_string();
+    }
+    if total == 0 {
+        return term::Style::new().dim().paint(text);
+    }
+    let p = pct_value(covered, total);
+    if p >= 80.0 {
+        term::Style::new().green().bold().paint(text)
+    } else if p >= 50.0 {
+        term::Style::new().yellow().bold().paint(text)
+    } else {
+        term::Style::new().red().bold().paint(text)
+    }
+}
+
+fn pad_right(s: &str, width: usize) -> String {
+    let n = s.chars().count();
+    if n >= width {
+        s.to_string()
+    } else {
+        format!("{}{}", s, " ".repeat(width - n))
+    }
+}
+
+fn fmt_metric_cell(color: bool, covered: usize, total: usize, width: usize) -> String {
+    let raw = if total == 0 {
+        "— (0/0)".to_string()
+    } else {
+        format!("{:.1}% ({}/{})", pct_value(covered, total), covered, total)
+    };
+    let padded = pad_right(raw.as_str(), width);
+    style_pct(color, covered, total, padded.as_str())
+}
+
+fn print_terminal(report: &Report, html_index: Option<&str>, cfg: &ReportConfig) {
+    let color = term::supports_color(term::Stream::Stdout);
+    let bold = term::Style::new().bold();
+    let dim = term::Style::new().dim();
+
+    println!();
+    if report.files.is_empty() {
+        println!(
+            "{}",
+            dim.paint_if(color, "Coverage: no instrumented source files recorded.")
+        );
+        return;
+    }
+
+    let mut name_w = 16usize;
+    for f in report.files.values() {
+        let d = report.display_path(f);
+        if d.len() + 2 > name_w {
+            name_w = d.len() + 2;
+        }
+    }
+    if name_w > 54 {
+        name_w = 54;
+    }
+    let col_w = 18usize;
+    let total_w = name_w + col_w * 3 + 4;
+
+    println!("{}", bold.paint_if(color, "Coverage Summary"));
+    println!("{}", dim.paint_if(color, "─".repeat(total_w).as_str()));
+    println!(
+        "{}  {}  {}  {}",
+        bold.paint_if(color, pad_right("File", name_w).as_str()),
+        bold.paint_if(color, pad_right("Lines", col_w).as_str()),
+        bold.paint_if(color, pad_right("Functions", col_w).as_str()),
+        bold.paint_if(color, pad_right("Branches", col_w).as_str()),
+    );
+    println!("{}", dim.paint_if(color, "─".repeat(total_w).as_str()));
+
+    for f in report.files.values() {
+        let disp = report.display_path(f);
+        let (lc, lt) = f.line_counts();
+        let (fc, ft) = f.func_counts();
+        let (bc, bt) = f.branch_counts();
+        println!(
+            "{}  {}  {}  {}",
+            pad_right(disp.as_str(), name_w),
+            fmt_metric_cell(color, lc, lt, col_w),
+            fmt_metric_cell(color, fc, ft, col_w),
+            fmt_metric_cell(color, bc, bt, col_w),
+        );
+    }
+
+    let ((lc, lt), (fc, ft), (bc, bt)) = report.total_counts();
+    println!("{}", dim.paint_if(color, "─".repeat(total_w).as_str()));
+    println!(
+        "{}  {}  {}  {}",
+        bold.paint_if(color, pad_right("Total", name_w).as_str()),
+        fmt_metric_cell(color, lc, lt, col_w),
+        fmt_metric_cell(color, fc, ft, col_w),
+        fmt_metric_cell(color, bc, bt, col_w),
+    );
+    println!("{}", dim.paint_if(color, "─".repeat(total_w).as_str()));
+
+    if let Some(idx) = html_index {
+        let abs = fs::canonicalize(idx)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| idx.to_string());
+        println!(
+            "{} {}",
+            term::Style::new().cyan().bold().paint_if(color, "HTML report:"),
+            abs
+        );
+    }
+    if let Some(lp) = &cfg.lcov_path {
+        println!(
+            "{} {}",
+            term::Style::new().cyan().bold().paint_if(color, "LCOV report:"),
+            lp
+        );
+    }
+    if let Some(jp) = &cfg.json_path {
+        println!(
+            "{} {}",
+            term::Style::new().cyan().bold().paint_if(color, "JSON report:"),
+            jp
+        );
+    }
+}
+
+fn write_lcov(report: &Report, path: &str) -> Result<(), String> {
+    let mut out = String::new();
+    for f in report.files.values() {
+        let _ = std::fmt::write(&mut out, format_args!("TN:\nSF:{}\n", f.abs_path));
+        for fn_item in f.funcs.values() {
+            let _ = std::fmt::write(
+                &mut out,
+                format_args!("FN:{},{}\n", fn_item.line, fn_item.name),
+            );
+        }
+        for fn_item in f.funcs.values() {
+            let _ = std::fmt::write(
+                &mut out,
+                format_args!("FNDA:{},{}\n", fn_item.hits, fn_item.name),
+            );
+        }
+        let (fc, ft) = f.func_counts();
+        let _ = std::fmt::write(&mut out, format_args!("FNF:{}\nFNH:{}\n", ft, fc));
+
+        let mut block_ids: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut next_block: u32 = 0;
+        for br in f.branches.values() {
+            let bid = *block_ids.entry((br.line, br.col)).or_insert_with(|| {
+                let v = next_block;
+                next_block += 1;
+                v
+            });
+            let _ = std::fmt::write(
+                &mut out,
+                format_args!("BRDA:{},{},{},{}\n", br.line, bid, br.arm, br.hits),
+            );
+        }
+        let (bc, bt) = f.branch_counts();
+        let _ = std::fmt::write(&mut out, format_args!("BRF:{}\nBRH:{}\n", bt, bc));
+
+        for (ln, hits) in f.lines.iter() {
+            let _ = std::fmt::write(&mut out, format_args!("DA:{},{}\n", ln, hits));
+        }
+        let (lc, lt) = f.line_counts();
+        let _ = std::fmt::write(
+            &mut out,
+            format_args!("LF:{}\nLH:{}\nend_of_record\n", lt, lc),
+        );
+    }
+    if let Some(parent) = Path::new(path).parent() {
+        if parent.as_os_str().len() > 0 {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return Err(format!("{}: {}", path, e));
+            }
+        }
+    }
+    fs::write(path, out.as_bytes()).map_err(|e| format!("{}: {}", path, e))
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = std::fmt::write(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_json(report: &Report, path: &str) -> Result<(), String> {
+    let ((lc, lt), (fc, ft), (bc, bt)) = report.total_counts();
+    let mut out = String::new();
+    let _ = std::fmt::write(
+        &mut out,
+        format_args!(
+            "{{\n  \"summary\": {{\n    \"lines\": {{ \"covered\": {}, \"total\": {}, \"percent\": {:.2} }},\n    \"functions\": {{ \"covered\": {}, \"total\": {}, \"percent\": {:.2} }},\n    \"branches\": {{ \"covered\": {}, \"total\": {}, \"percent\": {:.2} }}\n  }},\n  \"files\": [\n",
+            lc,
+            lt,
+            pct_value(lc, lt),
+            fc,
+            ft,
+            pct_value(fc, ft),
+            bc,
+            bt,
+            pct_value(bc, bt),
+        ),
+    );
+    let nfiles = report.files.len();
+    for (idx, f) in report.files.values().enumerate() {
+        let (flc, flt) = f.line_counts();
+        let (ffc, fft) = f.func_counts();
+        let (fbc, fbt) = f.branch_counts();
+        let _ = std::fmt::write(
+            &mut out,
+            format_args!(
+                "    {{\n      \"crate\": {},\n      \"path\": {},\n      \"abs_path\": {},\n      \"lines\": {{ \"covered\": {}, \"total\": {}, \"percent\": {:.2} }},\n      \"functions\": {{ \"covered\": {}, \"total\": {}, \"percent\": {:.2} }},\n      \"branches\": {{ \"covered\": {}, \"total\": {}, \"percent\": {:.2} }},\n      \"line_hits\": {{",
+                json_escape(f.crate_name.as_str()),
+                json_escape(f.rel_path.as_str()),
+                json_escape(f.abs_path.as_str()),
+                flc,
+                flt,
+                pct_value(flc, flt),
+                ffc,
+                fft,
+                pct_value(ffc, fft),
+                fbc,
+                fbt,
+                pct_value(fbc, fbt),
+            ),
+        );
+        for (li, (ln, hits)) in f.lines.iter().enumerate() {
+            if li > 0 {
+                out.push(',');
+            }
+            let _ = std::fmt::write(&mut out, format_args!("\"{}\":{}", ln, hits));
+        }
+        out.push_str("}\n    }");
+        if idx + 1 < nfiles {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  ]\n}\n");
+    if let Some(parent) = Path::new(path).parent() {
+        if parent.as_os_str().len() > 0 {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return Err(format!("{}: {}", path, e));
+            }
+        }
+    }
+    fs::write(path, out.as_bytes()).map_err(|e| format!("{}: {}", path, e))
+}
+
+// --- Shoelace HTML Report (matching fero doc) --------------------------------
+
+#[derive(Template)]
+#[template(path = "src/templates/cov_shell.html")]
+struct CovShellTmpl<'a> {
+    root: &'a str,
+    title: &'a str,
+    project_name: &'a str,
+    sidebar: &'a str,
+    body: &'a str,
+    main_cls: &'a str,
+}
+
+struct SideFileItem {
+    display_path: String,
+    url: String,
+    line_pct: String,
+    line_pct_num: String,
+    variant: String,
+    lines_missed: usize,
+    current: bool,
+}
+
+#[derive(Template)]
+#[template(path = "src/templates/cov_sidebar.html")]
+struct CovSidebarTmpl<'a> {
+    root: &'a str,
+    is_index: bool,
+    total_pct: &'a str,
+    total_variant: &'a str,
+    files: &'a Vec<SideFileItem>,
+}
+
+struct IndexFileRow {
+    display_path: String,
+    url: String,
+    lines_covered: usize,
+    lines_total: usize,
+    lines_missed: usize,
+    line_pct: String,
+    line_pct_num: String,
+    line_tier: String,
+    funcs_covered: usize,
+    funcs_total: usize,
+    func_pct: String,
+    func_pct_num: String,
+    func_tier: String,
+    branches_covered: usize,
+    branches_total: usize,
+    branch_pct: String,
+    branch_pct_num: String,
+    branch_tier: String,
+}
+
+#[derive(Template)]
+#[template(path = "src/templates/cov_index.html")]
+struct CovIndexTmpl<'a> {
+    project_name: &'a str,
+    total_variant: &'a str,
+    lines_covered: usize,
+    lines_total: usize,
+    lines_pct: &'a str,
+    lines_pct_num: &'a str,
+    lines_variant: &'a str,
+    lines_tier: &'a str,
+    funcs_covered: usize,
+    funcs_total: usize,
+    funcs_pct: &'a str,
+    funcs_pct_num: &'a str,
+    funcs_variant: &'a str,
+    funcs_tier: &'a str,
+    branches_covered: usize,
+    branches_total: usize,
+    branches_pct: &'a str,
+    branches_pct_num: &'a str,
+    branches_variant: &'a str,
+    branches_tier: &'a str,
+    files: &'a Vec<IndexFileRow>,
+}
+
+struct FileFnRow {
+    name: String,
+    line: u32,
+    hits: u64,
+}
+
+struct SourceCovRow {
+    line: usize,
+    state: String,
+    state_cls: String,
+    hit_label: String,
+    branch_label: String,
+    branch_tooltip: String,
+    branch_cls: String,
+    code_html: String,
+}
+
+#[derive(Template)]
+#[template(path = "src/templates/cov_file.html")]
+struct CovFileTmpl<'a> {
+    root: &'a str,
+    crate_name: &'a str,
+    rel_path: &'a str,
+    lines_covered: usize,
+    lines_total: usize,
+    lines_pct: &'a str,
+    lines_variant: &'a str,
+    funcs_covered: usize,
+    funcs_total: usize,
+    funcs_pct: &'a str,
+    funcs_variant: &'a str,
+    branches_covered: usize,
+    branches_total: usize,
+    branches_pct: &'a str,
+    branches_variant: &'a str,
+    funcs: &'a Vec<FileFnRow>,
+    rows: &'a Vec<SourceCovRow>,
+}
+
+fn file_html_url(f: &FileCov) -> String {
+    format!("files/{}/{}.html", f.crate_name, f.rel_path)
+}
+
+fn format_hits(h: u64) -> String {
+    if h == 0 {
+        "0".to_string()
+    } else if h >= 1_000_000 {
+        format!("{:.1}M", (h as f64) / 1_000_000.0)
+    } else if h >= 10_000 {
+        format!("{:.1}k", (h as f64) / 1_000.0)
+    } else {
+        format!("{}x", h)
+    }
+}
+
+fn write_html(report: &Report, cfg: &ReportConfig) -> Result<String, String> {
+    let out = cfg.html_dir.as_str();
+    fs::create_dir_all(format!("{}/static", out).as_str())
+        .map_err(|e| format!("{}/static: {}", out, e))?;
+
+    let mut css = String::with_capacity(base_css().len() + COV_CSS.len() + 2);
+    css.push_str(base_css());
+    css.push('\n');
+    css.push_str(COV_CSS);
+    fs::write(format!("{}/static/style.css", out).as_str(), css.as_bytes())
+        .map_err(|e| format!("{}/static/style.css: {}", out, e))?;
+    fs::write(format!("{}/static/cov.js", out).as_str(), COV_JS.as_bytes())
+        .map_err(|e| format!("{}/static/cov.js: {}", out, e))?;
+
+    let ((tlc, tlt), (tfc, tft), (tbc, tbt)) = report.total_counts();
+    let total_pct = fmt_pct(tlc, tlt);
+    let total_variant = sl_variant_of(tlc, tlt);
+
+    // Prepare overview rows & shared sidebar metadata.
+    let mut index_rows: Vec<IndexFileRow> = Vec::with_capacity(report.files.len());
+    let mut file_refs: Vec<&FileCov> = Vec::with_capacity(report.files.len());
+    for f in report.files.values() {
+        file_refs.push(f);
+        let (lc, lt) = f.line_counts();
+        let (fc, ft) = f.func_counts();
+        let (bc, bt) = f.branch_counts();
+        index_rows.push(IndexFileRow {
+            display_path: report.display_path(f),
+            url: file_html_url(f),
+            lines_covered: lc,
+            lines_total: lt,
+            lines_missed: lt.saturating_sub(lc),
+            line_pct: fmt_pct(lc, lt),
+            line_pct_num: fmt_pct_num(lc, lt),
+            line_tier: tier_of(lc, lt).to_string(),
+            funcs_covered: fc,
+            funcs_total: ft,
+            func_pct: fmt_pct(fc, ft),
+            func_pct_num: fmt_pct_num(fc, ft),
+            func_tier: tier_of(fc, ft).to_string(),
+            branches_covered: bc,
+            branches_total: bt,
+            branch_pct: fmt_pct(bc, bt),
+            branch_pct_num: fmt_pct_num(bc, bt),
+            branch_tier: tier_of(bc, bt).to_string(),
+        });
+    }
+
+    // Helper to build sidebar for current selection.
+    let build_sidebar = |root: &str, current_url: Option<&str>| -> String {
+        let mut items: Vec<SideFileItem> = Vec::with_capacity(index_rows.len());
+        for r in index_rows.iter() {
+            items.push(SideFileItem {
+                display_path: r.display_path.clone(),
+                url: r.url.clone(),
+                line_pct: r.line_pct.clone(),
+                line_pct_num: r.line_pct_num.clone(),
+                variant: sl_variant_of(r.lines_covered, r.lines_total).to_string(),
+                lines_missed: r.lines_missed,
+                current: current_url.is_some_and(|u| u == r.url.as_str()),
+            });
+        }
+        CovSidebarTmpl {
+            root,
+            is_index: current_url.is_none(),
+            total_pct: total_pct.as_str(),
+            total_variant,
+            files: &items,
+        }
+        .render()
+    };
+
+    // 1. Write index.html
+    let lines_pct_num = fmt_pct_num(tlc, tlt);
+    let funcs_pct = fmt_pct(tfc, tft);
+    let funcs_pct_num = fmt_pct_num(tfc, tft);
+    let branches_pct = fmt_pct(tbc, tbt);
+    let branches_pct_num = fmt_pct_num(tbc, tbt);
+
+    let index_body = CovIndexTmpl {
+        project_name: cfg.project_name.as_str(),
+        total_variant,
+        lines_covered: tlc,
+        lines_total: tlt,
+        lines_pct: total_pct.as_str(),
+        lines_pct_num: lines_pct_num.as_str(),
+        lines_variant: sl_variant_of(tlc, tlt),
+        lines_tier: tier_of(tlc, tlt),
+        funcs_covered: tfc,
+        funcs_total: tft,
+        funcs_pct: funcs_pct.as_str(),
+        funcs_pct_num: funcs_pct_num.as_str(),
+        funcs_variant: sl_variant_of(tfc, tft),
+        funcs_tier: tier_of(tfc, tft),
+        branches_covered: tbc,
+        branches_total: tbt,
+        branches_pct: branches_pct.as_str(),
+        branches_pct_num: branches_pct_num.as_str(),
+        branches_variant: sl_variant_of(tbc, tbt),
+        branches_tier: tier_of(tbc, tbt),
+        files: &index_rows,
+    }
+    .render();
+
+    let index_sidebar = build_sidebar(".", None);
+    let index_title = format!("{} — Coverage — Fero", cfg.project_name);
+    let index_html = CovShellTmpl {
+        root: ".",
+        title: index_title.as_str(),
+        project_name: cfg.project_name.as_str(),
+        sidebar: index_sidebar.as_str(),
+        body: index_body.as_str(),
+        main_cls: "cov-main",
+    }
+    .render();
+    let index_path = format!("{}/index.html", out);
+    if let Err(e) = fs::write(index_path.as_str(), index_html.as_bytes()) {
+        return Err(format!("{}: {}", index_path, e));
+    }
+
+    // 2. Write each source file page.
+    for f in file_refs.iter() {
+        let url = file_html_url(f);
+        let dir = url
+            .rfind('/')
+            .map_or_else(|| "src".to_string(), |k| url[..k].to_string());
+        let full_dir = format!("{}/{}", out, dir);
+        fs::create_dir_all(full_dir.as_str()).map_err(|e| format!("{}: {}", full_dir, e))?;
+        let root = up(dir.as_str());
+
+        let src = fs::read_to_string(f.abs_path.as_str()).unwrap_or_default();
+        let hl_lines = highlight_fero_lines(src.as_str());
+
+        // Group branches per line: line -> (taken, total)
+        let mut br_by_line: HashMap<u32, (usize, usize)> = HashMap::new();
+        for br in f.branches.values() {
+            let entry = br_by_line.entry(br.line).or_insert((0, 0));
+            entry.1 += 1;
+            if br.hits > 0 {
+                entry.0 += 1;
+            }
+        }
+
+        let mut rows: Vec<SourceCovRow> = Vec::with_capacity(hl_lines.len());
+        for (k, code_html) in hl_lines.into_iter().enumerate() {
+            let line_no = (k + 1) as u32;
+            let br_info = br_by_line.get(&line_no).copied();
+            let (branch_label, branch_tooltip, branch_cls, partial_branch) = match br_info {
+                Some((taken, total)) if total > 0 => {
+                    if taken == total {
+                        (
+                            format!("{}/{}", taken, total),
+                            format!("All {} branches taken", total),
+                            "cov-br-full".to_string(),
+                            false,
+                        )
+                    } else if taken == 0 {
+                        (
+                            format!("0/{}", total),
+                            format!("0 of {} branches taken", total),
+                            "cov-br-none".to_string(),
+                            false,
+                        )
+                    } else {
+                        (
+                            format!("{}/{}", taken, total),
+                            format!(
+                                "{} of {} branches taken ({} missed)",
+                                taken,
+                                total,
+                                total - taken
+                            ),
+                            "cov-br-part".to_string(),
+                            true,
+                        )
+                    }
+                }
+                _ => (String::new(), String::new(), String::new(), false),
+            };
+
+            let (state, state_cls, hit_label) = match f.lines.get(&line_no) {
+                Some(&hits) if hits > 0 => {
+                    if partial_branch {
+                        (
+                            "part".to_string(),
+                            "cov-part".to_string(),
+                            format_hits(hits),
+                        )
+                    } else {
+                        ("hit".to_string(), "cov-hit".to_string(), format_hits(hits))
+                    }
+                }
+                Some(_) => ("miss".to_string(), "cov-miss".to_string(), "0".to_string()),
+                None => ("none".to_string(), "cov-none".to_string(), String::new()),
+            };
+
+            rows.push(SourceCovRow {
+                line: k + 1,
+                state,
+                state_cls,
+                hit_label,
+                branch_label,
+                branch_tooltip,
+                branch_cls,
+                code_html,
+            });
+        }
+
+        let mut fn_rows: Vec<FileFnRow> = Vec::with_capacity(f.funcs.len());
+        for fn_item in f.funcs.values() {
+            fn_rows.push(FileFnRow {
+                name: fn_item.name.clone(),
+                line: fn_item.line,
+                hits: fn_item.hits,
+            });
+        }
+
+        let (lc, lt) = f.line_counts();
+        let (fc, ft) = f.func_counts();
+        let (bc, bt) = f.branch_counts();
+        let fl_pct = fmt_pct(lc, lt);
+        let ff_pct = fmt_pct(fc, ft);
+        let fb_pct = fmt_pct(bc, bt);
+
+        let body = CovFileTmpl {
+            root: root.as_str(),
+            crate_name: f.crate_name.as_str(),
+            rel_path: f.rel_path.as_str(),
+            lines_covered: lc,
+            lines_total: lt,
+            lines_pct: fl_pct.as_str(),
+            lines_variant: sl_variant_of(lc, lt),
+            funcs_covered: fc,
+            funcs_total: ft,
+            funcs_pct: ff_pct.as_str(),
+            funcs_variant: sl_variant_of(fc, ft),
+            branches_covered: bc,
+            branches_total: bt,
+            branches_pct: fb_pct.as_str(),
+            branches_variant: sl_variant_of(bc, bt),
+            funcs: &fn_rows,
+            rows: &rows,
+        }
+        .render();
+
+        let sidebar = build_sidebar(root.as_str(), Some(url.as_str()));
+        let title = format!("{} — Coverage — Fero", report.display_path(f));
+        let html = CovShellTmpl {
+            root: root.as_str(),
+            title: title.as_str(),
+            project_name: cfg.project_name.as_str(),
+            sidebar: sidebar.as_str(),
+            body: body.as_str(),
+            main_cls: "src-main cov-main",
+        }
+        .render();
+        let full_path = format!("{}/{}", out, url);
+        fs::write(full_path.as_str(), html.as_bytes())
+            .map_err(|e| format!("{}: {}", full_path, e))?;
+    }
+
+    Ok(index_path)
+}
+
+/// Loads all `.fcov` files in `cfg.raw_dir`, prints the terminal summary table,
+/// and generates HTML / LCOV / JSON outputs according to `cfg`.
+pub fn generate(cfg: &ReportConfig) -> Result<(), String> {
+    let report = load_report(cfg.raw_dir.as_str())?;
+    let mut html_index: Option<String> = None;
+
+    if cfg.write_html {
+        let idx = write_html(&report, cfg)?;
+        html_index = Some(idx);
+    }
+    if let Some(lp) = &cfg.lcov_path {
+        write_lcov(&report, lp.as_str())?;
+    }
+    if let Some(jp) = &cfg.json_path {
+        write_json(&report, jp.as_str())?;
+    }
+
+    print_terminal(&report, html_index.as_deref(), cfg);
+
+    if cfg.open_browser {
+        if let Some(idx) = &html_index {
+            if let Err(e) = open::that(idx.as_str()) {
+                eprintln!("fero test --coverage: failed to open {}: {}", idx, e);
+            }
+        }
+    }
+    Ok(())
+}
+
+const COV_CSS: &'static str =
+    r#"/* Coverage report extensions harmonized with fero doc & Shoelace */
+:root {
+  --cov-high: #15803d;
+  --cov-mid: #b45309;
+  --cov-low: #dc2626;
+  --cov-hit-bg: rgba(22, 163, 74, 0.08);
+  --cov-hit-gutter: rgba(22, 163, 74, 0.16);
+  --cov-hit-fg: #15803d;
+  --cov-miss-bg: rgba(220, 38, 38, 0.10);
+  --cov-miss-gutter: rgba(220, 38, 38, 0.20);
+  --cov-miss-fg: #dc2626;
+  --cov-part-bg: rgba(217, 119, 6, 0.11);
+  --cov-part-gutter: rgba(217, 119, 6, 0.22);
+  --cov-part-fg: #b45309;
+}
+
+.sl-theme-dark,
+:root[data-theme="dark"] {
+  --cov-high: #4ade80;
+  --cov-mid: #fbbf24;
+  --cov-low: #f87171;
+  --cov-hit-bg: rgba(34, 197, 94, 0.11);
+  --cov-hit-gutter: rgba(34, 197, 94, 0.20);
+  --cov-hit-fg: #4ade80;
+  --cov-miss-bg: rgba(248, 113, 113, 0.14);
+  --cov-miss-gutter: rgba(248, 113, 113, 0.26);
+  --cov-miss-fg: #fca5a5;
+  --cov-part-bg: rgba(251, 191, 36, 0.13);
+  --cov-part-gutter: rgba(251, 191, 36, 0.24);
+  --cov-part-fg: #fcd34d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --cov-high: #4ade80;
+    --cov-mid: #fbbf24;
+    --cov-low: #f87171;
+    --cov-hit-bg: rgba(34, 197, 94, 0.11);
+    --cov-hit-gutter: rgba(34, 197, 94, 0.20);
+    --cov-hit-fg: #4ade80;
+    --cov-miss-bg: rgba(248, 113, 113, 0.14);
+    --cov-miss-gutter: rgba(248, 113, 113, 0.26);
+    --cov-miss-fg: #fca5a5;
+    --cov-part-bg: rgba(251, 191, 36, 0.13);
+    --cov-part-gutter: rgba(251, 191, 36, 0.24);
+    --cov-part-fg: #fcd34d;
+  }
+}
+
+.cov-main {
+  max-width: 1180px;
+}
+
+.cov-side-filters {
+  margin-bottom: 12px;
+}
+.cov-side-filters sl-button-group {
+  width: 100%;
+  display: flex;
+}
+.cov-side-filters sl-button {
+  flex: 1;
+}
+.cov-side-summary {
+  margin-bottom: 14px;
+}
+.cov-overview-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--fg);
+  font-weight: 600;
+  font-size: 13px;
+  text-decoration: none;
+}
+.cov-overview-link:hover {
+  border-color: var(--fero);
+  text-decoration: none;
+}
+.cov-overview-link.current {
+  border-color: var(--fero);
+  background: var(--fero-soft);
+}
+.cov-overview-link sl-tag {
+  margin-left: auto;
+}
+.cov-side-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cov-side-file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  color: var(--fg);
+  font-size: 12.5px;
+  font-family: var(--mono);
+  text-decoration: none;
+}
+.cov-side-file:hover {
+  background: var(--surface-2);
+  text-decoration: none;
+}
+.cov-side-file.current {
+  background: var(--fero-soft);
+  color: var(--fero);
+  font-weight: 600;
+}
+.cov-side-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cov-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin: 18px 0 22px;
+}
+@media (max-width: 780px) {
+  .cov-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.cov-kpi-card {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.cov-kpi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.cov-kpi-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.cov-kpi-val {
+  font-size: 28px;
+  font-weight: 700;
+  font-family: var(--mono);
+  line-height: 1.1;
+}
+.cov-kpi-of {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+sl-progress-bar {
+  --height: 7px;
+  --track-color: var(--surface-2);
+}
+sl-progress-bar.cov-bar-high { --indicator-color: var(--cov-high); }
+sl-progress-bar.cov-bar-mid  { --indicator-color: var(--cov-mid); }
+sl-progress-bar.cov-bar-low  { --indicator-color: var(--cov-low); }
+sl-progress-bar.cov-bar-na   { --indicator-color: var(--muted); }
+
+.cov-table-card {
+  overflow: hidden;
+}
+.cov-table-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.cov-table-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+.cov-table-wrap {
+  overflow-x: auto;
+}
+.cov-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+.cov-table th {
+  text-align: left;
+  padding: 10px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  white-space: nowrap;
+}
+.cov-table th.sortable {
+  cursor: pointer;
+}
+.cov-table th.sortable:hover {
+  color: var(--fg);
+}
+.cov-table th.sort-asc::after  { content: " ▲"; color: var(--fero); }
+.cov-table th.sort-desc::after { content: " ▼"; color: var(--fero); }
+.cov-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.cov-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.cov-table tbody tr:hover {
+  background: var(--surface-2);
+}
+.cov-table .num {
+  text-align: right;
+  white-space: nowrap;
+}
+.cov-table .bar-col {
+  width: 150px;
+  min-width: 110px;
+}
+.cov-table .file-cell a {
+  font-family: var(--mono);
+  font-weight: 500;
+  color: var(--link);
+}
+.cov-pct {
+  font-family: var(--mono);
+  font-weight: 600;
+}
+.cov-tier-high { color: var(--cov-high); }
+.cov-tier-mid  { color: var(--cov-mid); }
+.cov-tier-low  { color: var(--cov-low); }
+.cov-tier-na   { color: var(--muted); }
+.cov-frac {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+.cov-zero {
+  font-family: var(--mono);
+  color: var(--muted);
+}
+
+.cov-file-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.cov-file-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 10px 0 16px;
+}
+.cov-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 13px;
+}
+.cov-metric-k {
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.cov-fn-details {
+  margin-bottom: 16px;
+}
+.cov-fn-details::part(base) {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.cov-fn-details::part(header) {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+.cov-fn-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 6px;
+}
+.cov-fn-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  color: var(--fg);
+  font-size: 12.5px;
+  text-decoration: none;
+}
+.cov-fn-row:hover {
+  outline: 1px solid var(--fero);
+  text-decoration: none;
+}
+.cov-fn-row.cov-fn-miss {
+  background: var(--cov-miss-bg);
+}
+.cov-fn-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.cov-fn-line {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.cov-src-view {
+  overflow-x: auto;
+  padding: 6px 0;
+}
+.cov-line {
+  display: grid;
+  grid-template-columns: 56px 56px 46px minmax(0, 1fr);
+  align-items: baseline;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.62;
+  padding: 0 12px 0 0;
+}
+.cov-line.cov-hit  { background: var(--cov-hit-bg); }
+.cov-line.cov-miss { background: var(--cov-miss-bg); }
+.cov-line.cov-part { background: var(--cov-part-bg); }
+.cov-line.cov-hidden { display: none; }
+.cov-line:target,
+.cov-line.cov-jump-focus {
+  outline: 2px solid var(--fero);
+  outline-offset: -2px;
+}
+.cov-line .line-no {
+  text-align: right;
+  padding-right: 10px;
+  color: var(--muted);
+  user-select: none;
+  text-decoration: none;
+}
+.cov-line .cov-hits {
+  text-align: right;
+  padding: 0 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  user-select: none;
+}
+.cov-line.cov-hit .cov-hits  { background: var(--cov-hit-gutter); color: var(--cov-hit-fg); }
+.cov-line.cov-miss .cov-hits { background: var(--cov-miss-gutter); color: var(--cov-miss-fg); }
+.cov-line.cov-part .cov-hits { background: var(--cov-part-gutter); color: var(--cov-part-fg); }
+.cov-line .cov-branch {
+  text-align: center;
+  user-select: none;
+}
+.cov-br-badge {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 999px;
+  line-height: 1.5;
+}
+.cov-br-full { color: var(--cov-hit-fg); background: var(--cov-hit-gutter); }
+.cov-br-part { color: var(--cov-part-fg); background: var(--cov-part-gutter); }
+.cov-br-none { color: var(--cov-miss-fg); background: var(--cov-miss-gutter); }
+.cov-line .line-code {
+  white-space: pre;
+  padding-left: 12px;
+}
+"#;
+
+const COV_JS: &'static str = r##"(function () {
+  function setSelectValue(el, val) {
+    if (!el) return;
+    el.setAttribute("value", val);
+    el.value = val;
+    if (typeof queueMicrotask === "function") {
+      queueMicrotask(function () { el.value = val; });
+    }
+  }
+
+  function isDarkActive(mode) {
+    if (mode === "dark") return true;
+    if (mode === "light") return false;
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  }
+
+  function applyTheme(mode) {
+    if (mode === "light" || mode === "dark") {
+      document.documentElement.setAttribute("data-theme", mode);
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+      mode = "auto";
+    }
+    document.documentElement.classList.toggle("sl-theme-dark", isDarkActive(mode));
+    var sel = document.getElementById("theme-select");
+    setSelectValue(sel, mode);
+    var ic = document.getElementById("theme-icon");
+    if (ic) {
+      ic.setAttribute("name", mode === "light" ? "sun" : mode === "dark" ? "moon" : "circle-half");
+    }
+  }
+
+  applyTheme(localStorage.getItem("fero-theme") || "auto");
+  var tsel = document.getElementById("theme-select");
+  if (tsel) {
+    function onThemeChange() {
+      var v = tsel.value || "auto";
+      if (v === "light" || v === "dark") localStorage.setItem("fero-theme", v);
+      else localStorage.removeItem("fero-theme");
+      applyTheme(v);
+    }
+    tsel.addEventListener("sl-change", onThemeChange);
+    tsel.addEventListener("change", onThemeChange);
+  }
+  if (window.matchMedia) {
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", function () {
+      if (!localStorage.getItem("fero-theme")) applyTheme("auto");
+    });
+  }
+
+  // Mobile sidebar drawer
+  var sidebar = document.getElementById("sidebar");
+  var toggleBtn = document.getElementById("sidebar-toggle");
+  var backdrop = document.getElementById("sidebar-backdrop");
+  function setSidebarOpen(open) {
+    if (!sidebar) return;
+    sidebar.classList.toggle("open", open);
+    if (backdrop) backdrop.hidden = !open;
+  }
+  if (toggleBtn) toggleBtn.addEventListener("click", function () { setSidebarOpen(!sidebar.classList.contains("open")); });
+  if (backdrop) backdrop.addEventListener("click", function () { setSidebarOpen(false); });
+
+  // Filter state
+  var searchEl = document.getElementById("cov-search");
+  var sideFilter = "all";
+  var rowFilter = "all";
+
+  function applyFilters() {
+    var q = (searchEl && searchEl.value ? searchEl.value : "").trim().toLowerCase();
+
+    var sideItems = document.querySelectorAll("#cov-side-list > li");
+    for (var i = 0; i < sideItems.length; i++) {
+      var li = sideItems[i];
+      var path = (li.getAttribute("data-path") || "").toLowerCase();
+      var pct = parseFloat(li.getAttribute("data-pct") || "100");
+      var missed = parseInt(li.getAttribute("data-missed") || "0", 10);
+      var ok = (!q || path.indexOf(q) >= 0);
+      if (sideFilter === "low") ok = ok && pct < 80;
+      else if (sideFilter === "miss") ok = ok && missed > 0;
+      li.hidden = !ok;
+    }
+
+    var rows = document.querySelectorAll("#cov-file-table tbody tr");
+    for (var j = 0; j < rows.length; j++) {
+      var tr = rows[j];
+      var name = (tr.getAttribute("data-name") || "").toLowerCase();
+      var lpct = parseFloat(tr.getAttribute("data-lines") || "100");
+      var lmiss = parseInt(tr.getAttribute("data-missed") || "0", 10);
+      var rok = (!q || name.indexOf(q) >= 0);
+      if (rowFilter === "low") rok = rok && lpct < 80;
+      else if (rowFilter === "miss") rok = rok && lmiss > 0;
+      tr.hidden = !rok;
+    }
+
+    var fnRows = document.querySelectorAll(".cov-fn-row");
+    for (var k = 0; k < fnRows.length; k++) {
+      var fr = fnRows[k];
+      var fn = (fr.getAttribute("data-fn-name") || "").toLowerCase();
+      fr.hidden = Boolean(q && fn.indexOf(q) < 0);
+    }
+  }
+
+  if (searchEl) {
+    searchEl.addEventListener("sl-input", applyFilters);
+    searchEl.addEventListener("sl-clear", applyFilters);
+    searchEl.addEventListener("input", applyFilters);
+  }
+
+  function wireGroup(selector, attr, onSelect) {
+    var btns = document.querySelectorAll(selector);
+    for (var i = 0; i < btns.length; i++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          for (var j = 0; j < btns.length; j++) {
+            btns[j].setAttribute("variant", btns[j] === btn ? "primary" : "default");
+          }
+          onSelect(btn.getAttribute(attr) || "all");
+          applyFilters();
+        });
+      })(btns[i]);
+    }
+  }
+  wireGroup("[data-side-filter]", "data-side-filter", function (v) { sideFilter = v; });
+  wireGroup("[data-row-filter]", "data-row-filter", function (v) { rowFilter = v; });
+
+  // Sortable overview table
+  var table = document.getElementById("cov-file-table");
+  if (table) {
+    var headers = table.querySelectorAll("th.sortable");
+    var sortKey = "name";
+    var sortAsc = true;
+    for (var hi = 0; hi < headers.length; hi++) {
+      (function (th) {
+        th.addEventListener("click", function () {
+          var key = th.getAttribute("data-sort") || "name";
+          if (sortKey === key) sortAsc = !sortAsc;
+          else { sortKey = key; sortAsc = key === "name"; }
+          for (var h2 = 0; h2 < headers.length; h2++) {
+            headers[h2].classList.remove("sort-asc", "sort-desc");
+          }
+          th.classList.add(sortAsc ? "sort-asc" : "sort-desc");
+          var tbody = table.querySelector("tbody");
+          var trs = Array.prototype.slice.call(tbody.querySelectorAll("tr"));
+          trs.sort(function (a, b) {
+            var va = a.getAttribute("data-" + key) || "";
+            var vb = b.getAttribute("data-" + key) || "";
+            if (key === "name") {
+              return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+            }
+            var na = parseFloat(va);
+            var nb = parseFloat(vb);
+            return sortAsc ? na - nb : nb - na;
+          });
+          for (var ri = 0; ri < trs.length; ri++) tbody.appendChild(trs[ri]);
+        });
+      })(headers[hi]);
+    }
+  }
+
+  // Source page: jump to next uncovered line & uncovered-only filter
+  var missLines = Array.prototype.slice.call(document.querySelectorAll(".cov-line[data-state='miss'], .cov-line[data-state='part']"));
+  var missIdx = -1;
+  function jumpNextMiss() {
+    if (!missLines.length) return;
+    if (missIdx >= 0 && missLines[missIdx]) missLines[missIdx].classList.remove("cov-jump-focus");
+    missIdx = (missIdx + 1) % missLines.length;
+    var el = missLines[missIdx];
+    el.classList.remove("cov-hidden");
+    el.classList.add("cov-jump-focus");
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (el.id) history.replaceState(null, "", "#" + el.id);
+  }
+  var nextBtn = document.getElementById("cov-next-miss");
+  if (nextBtn) {
+    if (!missLines.length) nextBtn.disabled = true;
+    nextBtn.addEventListener("click", jumpNextMiss);
+  }
+
+  var onlyMiss = document.getElementById("cov-only-miss");
+  if (onlyMiss) {
+    var allLines = Array.prototype.slice.call(document.querySelectorAll(".cov-line"));
+    function applyOnlyMiss() {
+      var on = Boolean(onlyMiss.checked);
+      if (!on) {
+        for (var i = 0; i < allLines.length; i++) allLines[i].classList.remove("cov-hidden");
+        return;
+      }
+      var keep = new Array(allLines.length);
+      for (var j = 0; j < allLines.length; j++) {
+        var st = allLines[j].getAttribute("data-state");
+        if (st === "miss" || st === "part") {
+          for (var d = -2; d <= 2; d++) {
+            var idx = j + d;
+            if (idx >= 0 && idx < allLines.length) keep[idx] = true;
+          }
+        }
+      }
+      for (var k = 0; k < allLines.length; k++) {
+        allLines[k].classList.toggle("cov-hidden", !keep[k]);
+      }
+    }
+    onlyMiss.addEventListener("sl-change", applyOnlyMiss);
+    onlyMiss.addEventListener("change", applyOnlyMiss);
+  }
+
+  // Keyboard shortcuts: / focuses search, n jumps to next uncovered line
+  document.addEventListener("keydown", function (ev) {
+    var tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "sl-input" || tag === "sl-select") return;
+    if (ev.key === "/" && searchEl) {
+      ev.preventDefault();
+      if (typeof searchEl.focus === "function") searchEl.focus();
+    } else if ((ev.key === "n" || ev.key === "N") && missLines.length) {
+      ev.preventDefault();
+      jumpNextMiss();
+    }
+  });
+})();
+"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_u32(out: &mut Vec<u8>, v: u32) {
+        out.push((v & 0xff) as u8);
+        out.push(((v >> 8) & 0xff) as u8);
+        out.push(((v >> 16) & 0xff) as u8);
+        out.push(((v >> 24) & 0xff) as u8);
+    }
+
+    fn push_u64(out: &mut Vec<u8>, v: u64) {
+        push_u32(out, (v & 0xffff_ffff) as u32);
+        push_u32(out, (v >> 32) as u32);
+    }
+
+    fn make_fcov(unit_hash: u64, meta: &str, counts: &[u64]) -> Vec<u8> {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        push_u32(&mut buf, 1);
+        push_u64(&mut buf, unit_hash);
+        push_u32(&mut buf, meta.len() as u32);
+        buf.extend_from_slice(meta.as_bytes());
+        push_u32(&mut buf, counts.len() as u32);
+        for c in counts.iter() {
+            push_u64(&mut buf, *c);
+        }
+        buf
+    }
+
+    #[test]
+    fn merge_fcov_and_emit_reports() {
+        let tmp = format!(
+            "{}/fero-cov-unit-{}",
+            std::env::temp_dir().to_string_lossy(),
+            std::process::id()
+        );
+        let raw_dir = format!("{}/raw", tmp);
+        let html_dir = format!("{}/html", tmp);
+        let src_path = format!("{}/lib.fr", tmp);
+        let lcov_path = format!("{}/lcov.info", tmp);
+        let json_path = format!("{}/cov.json", tmp);
+        fs::create_dir_all(raw_dir.as_str()).unwrap();
+        fs::write(
+            src_path.as_str(),
+            "pub fn abs(x: i32) -> i32 {\n    if x < 0 {\n        -x\n    } else {\n        x\n    }\n}\n",
+        )
+        .unwrap();
+
+        let meta = format!(
+            "F\t0\tdemo\t{}\tsrc/lib.fr\nN\t0\t0\t1\tdemo::abs\nL\t0\t0\t2\nB\t1\t0\t2\t5\t0\t2\nB\t2\t0\t2\t5\t1\t2\nL\t3\t0\t3\nL\t4\t0\t5\n",
+            src_path
+        );
+        // Unit 1 hits only the positive branch (line 5).
+        let u1 = make_fcov(111, meta.as_str(), &[1, 0, 1, 0, 1]);
+        // Unit 2 hits only the negative branch (line 3).
+        let u2 = make_fcov(222, meta.as_str(), &[2, 2, 0, 2, 0]);
+        fs::write(format!("{}/u1.fcov", raw_dir), u1.as_slice()).unwrap();
+        fs::write(format!("{}/u2.fcov", raw_dir), u2.as_slice()).unwrap();
+
+        let cfg = ReportConfig {
+            project_name: "demo".to_string(),
+            raw_dir: raw_dir.clone(),
+            html_dir: html_dir.clone(),
+            write_html: true,
+            lcov_path: Some(lcov_path.clone()),
+            json_path: Some(json_path.clone()),
+            open_browser: false,
+        };
+        generate(&cfg).unwrap();
+
+        let lcov = fs::read_to_string(lcov_path.as_str()).unwrap();
+        assert!(lcov.contains("FNDA:3,demo::abs"));
+        assert!(lcov.contains("DA:3,2"));
+        assert!(lcov.contains("DA:5,1"));
+        assert!(lcov.contains("BRF:2\nBRH:2"));
+        assert!(lcov.contains("LF:3\nLH:3"));
+
+        let json_txt = fs::read_to_string(json_path.as_str()).unwrap();
+        assert!(json_txt.contains("\"percent\": 100.00"));
+
+        let idx_html = fs::read_to_string(format!("{}/index.html", html_dir)).unwrap();
+        assert!(idx_html.contains("shoelace@2.20.1"));
+        assert!(idx_html.contains("files/demo/src/lib.fr.html"));
+
+        let file_html =
+            fs::read_to_string(format!("{}/files/demo/src/lib.fr.html", html_dir)).unwrap();
+        assert!(file_html.contains("All 2 branches taken"));
+        assert!(file_html.contains("3x"));
+
+        let _ = fs::remove_dir_all(tmp.as_str());
+    }
+}

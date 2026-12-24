@@ -1,0 +1,560 @@
+//! MIR-level code coverage instrumentation (lines, functions, and branches).
+//!
+//! Runs after `mir::build::build_simplify` and BEFORE `mir::mono` and
+//! `mir::inline` so that:
+//! - uncalled functions and uninstantiated generic functions are registered with 0 hits (accurate
+//!   denominator),
+//! - multiple monomorphizations of a generic function share the same canonical counter IDs,
+//! - inlined functions carry their counter increments into callers, and
+//! - every backend architecture (arm64, amd64, wasm32) works with zero arch-specific codegen
+//!   changes.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    arena::{Mut, Ref},
+    mir::{build::Program, *},
+    resolve::{self, Def},
+    syntax::{
+        ast::Item,
+        source::{File, Pos},
+        token::IDENT,
+    },
+    types,
+};
+
+/// Configuration for MIR coverage instrumentation.
+pub struct Options {
+    /// Crate names whose functions should be instrumented.
+    pub crates: HashSet<String>,
+    /// Whether `#[test]`, `#[bench]`, and `#[cfg(test)]` functions are included.
+    pub include_tests: bool,
+    /// Label disambiguating this compilation unit (e.g. crate name or harness name).
+    pub unit_label: String,
+}
+
+fn fnv1a_64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in data.iter() {
+        h = (h ^ (*b as u64)).wrapping_mul(0x100000001b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn sanitize_field(s: &str) -> String {
+    s.replace('\t', " ").replace('\n', " ").replace('\r', "")
+}
+
+fn normalize_slashes(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
+fn rel_path_for(fs_root: &str, file_path: &str) -> String {
+    let fp = normalize_slashes(file_path);
+    let root = normalize_slashes(fs_root);
+    let root_trim = root.trim_end_matches('/');
+    if root_trim.len() > 0 {
+        let prefix = format!("{}/", root_trim);
+        if let Some(rest) = fp.strip_prefix(prefix.as_str()) {
+            return rest.to_string();
+        }
+    }
+    fp
+}
+
+fn is_cfg_test_attr(attrs: &Vec<Ref<crate::syntax::ast::Attr>>) -> bool {
+    for a in attrs.iter() {
+        if a.path.segments.len() == 1
+            && a.path.segments[0].name.value == "cfg"
+            && a.args.len() == 1
+            && a.args[0].kind == IDENT
+            && a.args[0].text == "test"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_test_or_bench_def(d: Mut<Def>) -> bool {
+    if let resolve::Node::Item(Item::Fn(fd)) = &d.node {
+        if crate::types::collect::has_attr(&fd.base.attrs, "test")
+            || crate::types::collect::has_attr(&fd.base.attrs, "bench")
+            || is_cfg_test_attr(&fd.base.attrs)
+        {
+            return true;
+        }
+    }
+    let mut cur = d.parent;
+    while let Some(p) = cur {
+        if let resolve::Node::Item(Item::Mod(md)) = &p.node {
+            if is_cfg_test_attr(&md.base.attrs) {
+                return true;
+            }
+        }
+        cur = p.parent;
+    }
+    false
+}
+
+fn fn_start_pos(d: Mut<Def>) -> Pos {
+    if let resolve::Node::Item(Item::Fn(fd)) = &d.node {
+        if fd.name.pos >= 0 {
+            return fd.name.pos;
+        }
+    }
+    d.pos
+}
+
+fn u64_op(ctx: Mut<types::Ctx>, v: u64) -> Operand {
+    let mut c = cnst(C_INT, Some(ctx.int(types::U64)));
+    c.int = v as i64;
+    const_op(c.as_ref())
+}
+
+fn u32_op(ctx: Mut<types::Ctx>, v: u32) -> Operand {
+    let mut c = cnst(C_INT, Some(ctx.int(types::U32)));
+    c.int = v as i64;
+    const_op(c.as_ref())
+}
+
+fn str_op(mut ctx: Mut<types::Ctx>, s: &str) -> Operand {
+    let str_ = ctx.str_;
+    let t = ctx.reference(false, str_);
+    let mut c = cnst(C_STR, Some(t));
+    c.bytes = s.as_bytes().to_vec();
+    const_op(c.as_ref())
+}
+
+struct FileEntry {
+    crate_name: String,
+    abs_path: String,
+    rel_path: String,
+}
+
+struct FileTable {
+    entries: Vec<FileEntry>,
+    by_abs: HashMap<String, u32>,
+}
+
+impl FileTable {
+    fn new() -> FileTable {
+        FileTable {
+            entries: Vec::new(),
+            by_abs: HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, crate_name: &str, fs_root: &str, abs_path: &str) -> u32 {
+        let key = abs_path.to_string();
+        if let Some(id) = self.by_abs.get(&key) {
+            return *id;
+        }
+        let id = self.entries.len() as u32;
+        let rel = rel_path_for(fs_root, abs_path);
+        self.entries.push(FileEntry {
+            crate_name: crate_name.to_string(),
+            abs_path: abs_path.to_string(),
+            rel_path: rel,
+        });
+        self.by_abs.insert(key, id);
+        id
+    }
+}
+
+struct FuncPlan {
+    func: Mut<Func>,
+    /// `(block_idx, counter_id)` for blocks that need a leading `hit` call.
+    block_hits: Vec<(usize, u32)>,
+    /// `(block_idx, uniq_targets, arm_counter_ids)` for `Term::Switch` branch tracking.
+    switch_hits: Vec<(usize, Vec<usize>, Vec<u32>)>,
+}
+
+fn target_crate_of(
+    f: Mut<Func>,
+    opts: &Options,
+) -> Option<(Mut<resolve::Crate>, Option<Mut<Def>>)> {
+    if f.shim || f.promoted || f.blocks.len() == 0 {
+        return None;
+    }
+    if f.name == "fero_main" || f.name.starts_with("cov_init_") {
+        return None;
+    }
+    let owner_def = match f.def {
+        Some(d) => Some(d),
+        None => f.owner,
+    };
+    let d = owner_def?;
+    if !opts.crates.contains(&d.krate.name) {
+        return None;
+    }
+    if let Some(fd) = f.def {
+        // Skip consts and statics (compile-time evaluated / startup data).
+        if fd.kind != resolve::DEF_FN && fd.kind != resolve::DEF_ASSOC_FN {
+            return None;
+        }
+    }
+    if !opts.include_tests {
+        if is_test_or_bench_def(d) {
+            return None;
+        }
+    }
+    Some((d.krate, f.def))
+}
+
+fn file_belongs_to_crate(f: Mut<Func>, file: Ref<File>, krate: Mut<resolve::Crate>) -> bool {
+    if f.file.is_some_and(|ff| ff.is_same(file)) {
+        return true;
+    }
+    for sf in krate.files.iter() {
+        if sf.file.is_same(file) || sf.file.name == file.name {
+            return true;
+        }
+    }
+    false
+}
+
+fn user_file_pos(f: Mut<Func>, pos: Pos, krate: Mut<resolve::Crate>) -> Option<(Ref<File>, Pos)> {
+    if pos <= 0 {
+        return None;
+    }
+    let (opt_file, real_pos) = f.file_pos(pos);
+    let file = opt_file?;
+    if real_pos < 0 || file.origin.is_some() || file.has_directives() {
+        return None;
+    }
+    if !file_belongs_to_crate(f, file, krate) {
+        return None;
+    }
+    Some((file, real_pos))
+}
+
+/// Instruments every matching function in `all` (belonging to `opts.crates`)
+/// and attaches a synthesized `cov_init` startup function to `p.cov_init` and
+/// `all`. Returns the number of counters allocated.
+pub fn instrument(mut p: Mut<Program>, all: &mut Vec<Mut<Func>>, opts: &Options) -> u32 {
+    if opts.crates.is_empty() {
+        return 0;
+    }
+    p.cov_crates = Some(opts.crates.clone());
+    let Some(hit_def) =
+        resolve::std_item(&p.info.res.crates, "rt::coverage::hit", resolve::VALUE_NS)
+    else {
+        return 0;
+    };
+    let Some(reg_def) = resolve::std_item(
+        &p.info.res.crates,
+        "rt::coverage::register",
+        resolve::VALUE_NS,
+    ) else {
+        return 0;
+    };
+    if !p.is_external(hit_def) {
+        if let Some(hf) = p.func(hit_def) {
+            if !all.iter().any(|x| x.is_same(hf)) {
+                all.push(hf);
+            }
+        }
+    }
+    if !p.is_external(reg_def) {
+        if let Some(rf) = p.func(reg_def) {
+            if !all.iter().any(|x| x.is_same(rf)) {
+                all.push(rf);
+            }
+        }
+    }
+
+    let mut files = FileTable::new();
+    let mut records: Vec<String> = Vec::new();
+    let mut plans: Vec<FuncPlan> = Vec::new();
+    let mut next_counter: u32 = 0;
+
+    // Pass 1: collect metadata and per-function instrumentation plans.
+    for fi in 0..all.len() {
+        let f = all[fi];
+        let Some((krate, opt_def)) = target_crate_of(f, opts) else {
+            continue;
+        };
+        let krate_name = krate.name.clone();
+        let fs_root = krate.fs_root.clone();
+        if let Some(file) = f.file {
+            if file.origin.is_some() || file.has_directives() {
+                continue;
+            }
+        }
+
+        let mut block_hits: Vec<(usize, u32)> = Vec::new();
+        let mut switch_hits: Vec<(usize, Vec<usize>, Vec<u32>)> = Vec::new();
+        let nb = f.blocks.len();
+
+        // Determine function entry file & start line for Function coverage (non-closures).
+        let fn_entry_info: Option<(u32, u32, String)> = if !f.closure {
+            let mut info: Option<(u32, u32, String)> = None;
+            if let (Some(d), Some(file)) = (opt_def, f.file) {
+                let sp = fn_start_pos(d);
+                if sp >= 0 {
+                    let fid =
+                        files.intern(krate_name.as_str(), fs_root.as_str(), file.name.as_str());
+                    let line = file.line_of(sp);
+                    info = Some((fid, line, sanitize_field(f.name.as_str())));
+                }
+            }
+            info
+        } else {
+            None
+        };
+
+        for bi in 0..nb {
+            let blk = f.blocks[bi];
+            // Collect unique executable user source lines per file for this block.
+            let mut lines_by_file: HashMap<u32, Vec<u32>> = HashMap::new();
+            for si in 0..blk.stmts.len() {
+                match &blk.stmts[si] {
+                    Stmt::StorageLive(_) | Stmt::StorageDead(_) => continue,
+                    _ => {}
+                }
+                let pos = f.pos_of(bi, si);
+                if let Some((file, rp)) = user_file_pos(f, pos, krate) {
+                    let fid =
+                        files.intern(krate_name.as_str(), fs_root.as_str(), file.name.as_str());
+                    let line = file.line_of(rp);
+                    let entry = lines_by_file.entry(fid).or_insert_with(Vec::new);
+                    if !entry.contains(&line) {
+                        entry.push(line);
+                    }
+                }
+            }
+            let include_term_line = match &blk.term {
+                Term::Call { .. } | Term::Switch { .. } | Term::Assert { .. } | Term::Return => {
+                    true
+                }
+                _ => false,
+            };
+            if include_term_line {
+                let tpos = f.term_pos_of(bi);
+                if let Some((file, rp)) = user_file_pos(f, tpos, krate) {
+                    let fid =
+                        files.intern(krate_name.as_str(), fs_root.as_str(), file.name.as_str());
+                    let line = file.line_of(rp);
+                    let entry = lines_by_file.entry(fid).or_insert_with(Vec::new);
+                    if !entry.contains(&line) {
+                        entry.push(line);
+                    }
+                }
+            }
+
+            let is_fn_entry = bi == 0 && fn_entry_info.is_some();
+            if is_fn_entry || !lines_by_file.is_empty() {
+                let cid = next_counter;
+                next_counter += 1;
+                block_hits.push((bi, cid));
+
+                if is_fn_entry {
+                    if let Some((fid, fn_line, fn_name)) = &fn_entry_info {
+                        records.push(format!("N\t{}\t{}\t{}\t{}", cid, fid, fn_line, fn_name));
+                    }
+                }
+                let mut fids: Vec<u32> = lines_by_file.keys().copied().collect();
+                fids.sort();
+                for fid in fids.iter() {
+                    let mut ls = lines_by_file[fid].clone();
+                    ls.sort();
+                    let line_strs: Vec<String> = ls.iter().map(|l| l.to_string()).collect();
+                    records.push(format!("L\t{}\t{}\t{}", cid, fid, line_strs.join(",")));
+                }
+            }
+
+            // Branch coverage on Term::Switch.
+            if let Term::Switch { targets, els, .. } = &blk.term {
+                let tpos = f.term_pos_of(bi);
+                if let Some((file, rp)) = user_file_pos(f, tpos, krate) {
+                    let mut uniq: Vec<usize> = Vec::new();
+                    for t in targets.iter() {
+                        if !uniq.contains(t) {
+                            uniq.push(*t);
+                        }
+                    }
+                    if !uniq.contains(els) {
+                        uniq.push(*els);
+                    }
+                    if uniq.len() >= 2 {
+                        let fid =
+                            files.intern(krate_name.as_str(), fs_root.as_str(), file.name.as_str());
+                        let (line, col) = file.line_col(rp);
+                        let mut arm_cids: Vec<u32> = Vec::with_capacity(uniq.len());
+                        let total_arms = uniq.len();
+                        for arm_idx in 0..total_arms {
+                            let bcid = next_counter;
+                            next_counter += 1;
+                            arm_cids.push(bcid);
+                            records.push(
+                                format!(
+                                "B\t{}\t{}\t{}\t{}\t{}\t{}",
+                                bcid, fid, line, col, arm_idx, total_arms
+                            ),
+                            );
+                        }
+                        switch_hits.push((bi, uniq, arm_cids));
+                    }
+                }
+            }
+        }
+
+        if !block_hits.is_empty() || !switch_hits.is_empty() {
+            plans.push(FuncPlan {
+                func: f,
+                block_hits,
+                switch_hits,
+            });
+        }
+    }
+
+    if next_counter == 0 {
+        return 0;
+    }
+
+    // Build final metadata text & deterministic unit_hash.
+    let mut meta = String::new();
+    for (i, fe) in files.entries.iter().enumerate() {
+        let _ = std::fmt::write(
+            &mut meta,
+            format_args!(
+                "F\t{}\t{}\t{}\t{}\n",
+                i,
+                sanitize_field(fe.crate_name.as_str()),
+                sanitize_field(fe.abs_path.as_str()),
+                sanitize_field(fe.rel_path.as_str())
+            ),
+        );
+    }
+    for rec in records.iter() {
+        meta.push_str(rec.as_str());
+        meta.push('\n');
+    }
+
+    let hash_input = format!("{}\n{}", opts.unit_label, meta);
+    let unit_hash = fnv1a_64(hash_input.as_bytes());
+    let ctx = p.info.ctx;
+
+    // Pass 2: rewrite MIR blocks with `std::rt::coverage::hit(unit_hash, cid)`.
+    for plan in plans.iter() {
+        let mut f = plan.func;
+        f.fill_pos();
+        let cov_dest = f.add_local(ctx.unit, "", 0);
+
+        // Step A: insert branch trampoline blocks for Term::Switch arms.
+        for (bi, uniq, arm_cids) in plan.switch_hits.iter() {
+            let depth = f.blocks[*bi].depth;
+            let mut tramp_for_target: HashMap<usize, usize> = HashMap::new();
+            for ai in 0..uniq.len() {
+                let orig_target = uniq[ai];
+                let bcid = arm_cids[ai];
+                let call = Term::Call {
+                    fn_op: fn_op(fn_ref(hit_def, Vec::new(), None), None),
+                    args: vec![u64_op(ctx, unit_hash), u32_op(ctx, bcid)],
+                    dest: local_place(cov_dest),
+                    target: orig_target as i64,
+                    pos: 0,
+                };
+                let tidx = f.add_block(Vec::new(), call, depth);
+                tramp_for_target.insert(orig_target, tidx);
+            }
+            let mut blk = f.blocks[*bi];
+            if let Term::Switch {
+                x,
+                ty,
+                vals,
+                targets,
+                els,
+            } = &blk.term
+            {
+                let mut new_targets: Vec<usize> = Vec::with_capacity(targets.len());
+                for t in targets.iter() {
+                    new_targets.push(*tramp_for_target.get(t).unwrap_or(t));
+                }
+                let new_els = *tramp_for_target.get(els).unwrap_or(els);
+                blk.term = Term::Switch {
+                    x: x.clone(),
+                    ty: *ty,
+                    vals: vals.clone(),
+                    targets: new_targets,
+                    els: new_els,
+                };
+            }
+        }
+
+        // Step B: split each instrumented block in place: `bi` runs `hit` and
+        // jumps to a newly appended `cont_idx` holding the original body.
+        let mut split_map: HashMap<usize, usize> = HashMap::new();
+        for (bi, cid) in plan.block_hits.iter() {
+            let mut blk = f.blocks[*bi];
+            let orig_stmts = std::mem::take(&mut blk.stmts);
+            let orig_term = std::mem::replace(&mut blk.term, Term::Unreachable);
+            let depth = blk.depth;
+            let orig_spos = std::mem::take(&mut f.stmt_pos[*bi]);
+            let orig_tpos = f.term_pos[*bi];
+            f.term_pos[*bi] = 0;
+
+            let cont_idx = f.add_block(orig_stmts, orig_term, depth);
+            f.stmt_pos[cont_idx] = orig_spos;
+            f.term_pos[cont_idx] = orig_tpos;
+
+            blk.term = Term::Call {
+                fn_op: fn_op(fn_ref(hit_def, Vec::new(), None), None),
+                args: vec![u64_op(ctx, unit_hash), u32_op(ctx, *cid)],
+                dest: local_place(cov_dest),
+                target: cont_idx as i64,
+                pos: 0,
+            };
+            split_map.insert(*bi, cont_idx);
+        }
+
+        // Keep unwind table block indices pointing at the continuation blocks
+        // where the original statements/terminators now live.
+        if !split_map.is_empty() {
+            for u in f.unwinds.iter() {
+                let mut um = *u;
+                if let Some(new_b) = split_map.get(&um.block) {
+                    um.block = *new_b;
+                }
+            }
+        }
+    }
+
+    // Synthesize `cov_init` startup function calling `std::rt::coverage::register(...)`.
+    let safe_label: String = opts
+        .unit_label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut init_fn = new_func(
+        format!("cov_init_{}_{:016x}", safe_label, unit_hash),
+        None,
+        None,
+        None,
+    );
+    init_fn.add_local(ctx.unit, "", 0);
+    let reg_call = Term::Call {
+        fn_op: fn_op(fn_ref(reg_def, Vec::new(), None), None),
+        args: vec![
+            u64_op(ctx, unit_hash),
+            u32_op(ctx, next_counter),
+            str_op(ctx, meta.as_str()),
+        ],
+        dest: local_place(0),
+        target: 1,
+        pos: 0,
+    };
+    init_fn.add_block(Vec::new(), reg_call, 0);
+    init_fn.add_block(Vec::new(), Term::Return, 0);
+    p.cov_init = Some(init_fn);
+    all.push(init_fn);
+
+    next_counter
+}
