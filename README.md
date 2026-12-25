@@ -4,6 +4,7 @@
 
 > **Why the name *Fero*?** Derived from Latin *ferrum* ("iron" — the clean, unadorned metal beneath Rust) and *ferō* ("to carry, bear"), reflecting a language built to carry fast, memory-safe systems code with minimal weight.
 
+- **Website**: [https://fero-lang.github.io/](https://fero-lang.github.io/) ([fero-lang/fero-lang.github.io](https://github.com/fero-lang/fero-lang.github.io))
 - **Package Registry & Docs**: [https://fero-lang.github.io/registry/](https://fero-lang.github.io/registry/) ([fero-lang/registry](https://github.com/fero-lang/registry))
 - **Performance Benchmarks**: [https://fero-lang.github.io/benchmark/](https://fero-lang.github.io/benchmark/) ([fero-lang/benchmark](https://github.com/fero-lang/benchmark))
 - **Official Crates**: [github.com/fero-crates](https://github.com/fero-crates)
