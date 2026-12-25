@@ -133,11 +133,15 @@ Ensure `fero.toml` and top-level documentation are ready for discovery and publi
 - Keep `README.md` concise, accurate, and aligned with the crate's `//!` documentation and examples.
 - **Separating library and binary docs**: When a crate contains both a library (`src/lib.fr`) and one or more binaries (`src/main.fr`, `src/bin/<name>.fr`, or `src/bin/<name>/main.fr`), keep the package-root `README.md` (and `src/lib.fr`'s `//!` overview) focused exclusively on the **library**. Put each binary's usage and CLI documentation in the top-level `//!` comments of that binary's entry file (`src/main.fr`, `src/bin/<name>.fr`, or `src/bin/<name>/main.fr` — or in its own `src/bin/<name>/README.md` / `src/bin/<name>.md`), which `fero doc` automatically surfaces in the crate's **Binaries** section and each binary's dedicated `<crate>/bin.<name>.html` page.
 
-## 12. Keep Dependencies Lean and Cross-Platform Friendly
+## 12. Keep Dependencies Lean, Cross-Platform Friendly, and Zero-Overhead for Unused Platforms/Features
 
 - Avoid adding dependencies for trivial helpers that can be written cleanly using `std`.
 - When a library package also ships CLI binaries (`src/main.fr` or `src/bin/*`), put CLI-only dependencies (such as argument parsers or terminal UI crates) in `[bin-dependencies]` or `[bin.<name>.dependencies]` instead of `[dependencies]` so downstream library users never pay for them.
 - Avoid unintentionally tying a library to a single operating system or architecture. When platform-specific code is necessary, isolate it cleanly behind `#[cfg(target_os = "...")]` / `#[cfg(target_arch = "...")]` and consider compatibility across Linux, macOS, Windows, and `js-wasm32`.
+- **No memory or type overhead for unused platforms or disabled features**:
+  - Do **not** keep platform-specific struct fields, methods, helper modules, or stub/dummy type definitions compiled on platforms that do not use them. For example, gate Web-only fields and builders (such as `canvas_id` / `with_canvas_id`) behind `#[cfg(target_arch = "wasm32")]` so desktop builds carry zero extra fields or unused types.
+  - Do **not** wrap a single enabled backend inside a multi-variant runtime dispatch `enum` or alias disabled backend features to `noop` stub modules. Instead, dispatch at the module level: re-export the single enabled backend directly when only one feature is active, export `noop` only when all backends are disabled, and compile the multi-backend dispatch `enum` **only** when two or more backends are enabled simultaneously.
+  - Note: this applies to internal/private types, modules, and platform-specific APIs; **public** `enum` variants must still remain unconditional to preserve additive feature unification (see Section 6).
 
 ## 13. Verify Documentation Builds Cleanly
 

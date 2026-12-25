@@ -12,7 +12,7 @@ use crate::{
     result::Result::{Err, Ok},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         futex::RawMutex,
     },
     vec::Vec,
@@ -96,6 +96,9 @@ impl Write for Raw {
 
 static STDOUT: OnceLock<ReentrantLock<RefCell<LineWriter<Raw>>>> = OnceLock::new();
 static STDERR: ReentrantLock<RefCell<Raw>> = ReentrantLock::new(RefCell::new(Raw(2)));
+// Registered lazily by `stdout_lock()` so binaries/Wasm modules that never
+// touch stdout do not pull `BufWriter`/`ReentrantLock`/`thread` into exit().
+static FLUSH_STDOUT_FN: AtomicUsize = AtomicUsize::new(0);
 
 /// A handle to the standard output (line buffered, shared).
 pub struct Stdout {
@@ -107,8 +110,22 @@ pub struct StdoutLock<'a> {
     inner: ReentrantGuard<'a, RefCell<LineWriter<Raw>>>,
 }
 
+fn flush_stdout_impl() {
+    if let crate::option::Option::Some(l) = STDOUT.get() {
+        let g = l.lock();
+        let _ = g.borrow_mut().flush();
+    }
+}
+
 fn stdout_lock() -> &'static ReentrantLock<RefCell<LineWriter<Raw>>> {
-    STDOUT.get_or_init(|| ReentrantLock::new(RefCell::new(LineWriter::new(Raw(1)))))
+    STDOUT.get_or_init(|| {
+        let f: fn() = flush_stdout_impl;
+        FLUSH_STDOUT_FN.store(
+            unsafe { crate::mem::transmute::<fn(), usize>(f) },
+            Ordering::Release,
+        );
+        ReentrantLock::new(RefCell::new(LineWriter::new(Raw(1))))
+    })
 }
 
 /// The standard output.
@@ -219,9 +236,45 @@ impl IsTerminal for Stderr {
 // Whether any thread has captured its output (Rust's
 // OUTPUT_CAPTURE_USED: the thread local is not looked at before).
 static OUTPUT_CAPTURE_USED: AtomicBool = AtomicBool::new(false);
+// Registered lazily by `set_output_capture()` so panic reporting does not pull
+// `OUTPUT_CAPTURE` TLS, `Mutex`, and `futex_wait` when output capture is unused.
+static CAPTURE_REPORT_FN: AtomicUsize = AtomicUsize::new(0);
 
 #[thread_local]
 static OUTPUT_CAPTURE: Cell<Option<Arc<crate::sync::Mutex<Vec<u8>>>>> = Cell::new(None);
+
+struct CaptureWriter<'a>(&'a mut Vec<u8>);
+
+impl<'a> fmt::Write for CaptureWriter<'a> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn capture_report_impl(f: &mut dyn crate::ops::FnMut(&mut dyn fmt::Write)) -> bool {
+    if let Some(c) = output_capture() {
+        let mut v = match c.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut w = CaptureWriter(&mut *v);
+        f(&mut w);
+        return true;
+    }
+    false
+}
+
+/// Runs `f` against this thread's output capture sink if one is installed.
+pub(crate) fn try_capture_report(f: &mut dyn crate::ops::FnMut(&mut dyn fmt::Write)) -> bool {
+    let p = CAPTURE_REPORT_FN.load(Ordering::Acquire);
+    if p == 0 {
+        return false;
+    }
+    let hook: fn(&mut dyn crate::ops::FnMut(&mut dyn fmt::Write)) -> bool =
+        unsafe { crate::mem::transmute(p) };
+    hook(f)
+}
 
 /// Redirects this thread's `print`, `eprint`, and panic output to a capture
 /// buffer (or back to the standard streams when `None`), returning the
@@ -233,6 +286,16 @@ pub fn set_output_capture(
     if sink.is_none() && !OUTPUT_CAPTURE_USED.load(Ordering::Relaxed) {
         return None;
     }
+    let f: fn(&mut dyn crate::ops::FnMut(&mut dyn fmt::Write)) -> bool = capture_report_impl;
+    CAPTURE_REPORT_FN.store(
+        unsafe {
+            crate::mem::transmute::<
+                fn(&mut dyn crate::ops::FnMut(&mut dyn fmt::Write)) -> bool,
+                usize,
+            >(f)
+        },
+        Ordering::Release,
+    );
     OUTPUT_CAPTURE_USED.store(true, Ordering::Relaxed);
     OUTPUT_CAPTURE.replace(sink)
 }
@@ -280,9 +343,10 @@ fn write_display<W: Write, T: Display>(w: &mut W, x: T, nl: bool) -> Result<()> 
 
 /// Flushes the standard output (at the program's end).
 pub(crate) fn flush_stdout() {
-    if let crate::option::Option::Some(l) = STDOUT.get() {
-        let g = l.lock();
-        let _ = g.borrow_mut().flush();
+    let p = FLUSH_STDOUT_FN.load(Ordering::Acquire);
+    if p != 0 {
+        let f: fn() = unsafe { crate::mem::transmute(p) };
+        f();
     }
 }
 
