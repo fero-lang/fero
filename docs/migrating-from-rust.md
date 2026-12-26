@@ -74,7 +74,7 @@ You can also browse all published crates and docs at [fero-lang.github.io/regist
 |---|---|---|
 | Serialization | `serde`, `serde_json`, `json5`, `toml`, `csv`, `rmp-serde`, `prost` | `serde`, `json`, `json5`, `toml`, `csv`, `msgpack`, `protobuf` |
 | CLI & terminal | `clap`, `crossterm`, `ratatui`, `indicatif`, `open`, `which` | `cli`, `term`, `tui`, `pbar`, `open`, `which` |
-| Networking & Web | `reqwest`/`hyper`, `rustls`/`native-tls`, `tungstenite`, `tonic`, `url` | `http`, `tls`, `websocket`, `grpc`, `url` |
+| Networking & Web | `reqwest`/`hyper`, `rustls`/`native-tls`, `tungstenite`, `tonic`, `url`, `redis` | `http`, `tls`, `websocket`, `grpc`, `url`, `redis` |
 | Crypto & encoding | `sha2`, `aes-gcm`, `chacha20poly1305`, `ed25519-dalek`, `x25519-dalek`, `p256`, `rsa`, `x509-parser` | `crypto` (unified pure-Fero crate) |
 | Checksums & codecs | `base64`, `hex`, `pem`, `crc32fast`, `adler32`, `flate2`, `zip` | `base64`, `hex`, `pem`, `crc32`, `adler32`, `compress`, `zip` |
 | Text, regex & docs | `regex`, `unicode-width`/`unicode-segmentation`, `ropey`, `similar`, `pulldown-cmark`, `askama`, `fluent` | `regex`, `unicode`, `rope`, `diff`, `markdown`, `tmpl`, `syntax`, `fuzzy`, `i18n` |
