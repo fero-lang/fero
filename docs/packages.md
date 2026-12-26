@@ -37,7 +37,7 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 - **Cache keys**: For crates whose root lies under `src/`, `libcache::key` hashes only files under `src/` (excluding `tests/` and `target/`). Library cache keys also exclude `src/main.fr` and `src/bin/`, so editing a binary does not invalidate the library cache.
 - **Tooling behavior**:
   - `fero doc`: documents the library when a package has one, lists all package binaries in a **Binaries** section on the crate root page, and renders a dedicated `<crate>/bin.<name>.html` page for each binary (see [doc.md](doc.md)). In a package with both a library and binaries, keep the package-root `README.md` focused solely on the library and place each binary's documentation in its own `main.fr` / `<name>.fr` top-level `//!` comments (or per-binary README).
-  - `fero fmt`: treats root files under `src/bin/` as crate roots, formats member targets alongside `build.fr`, `tests/`, and `benches/`, and supports `-p`, `--workspace` (`--all`), and `--exclude` while keeping standalone file/directory formatting when given explicit non-manifest paths.
+  - `fero fmt`: treats root files under `src/bin/` and `examples/` as crate roots, formats member targets alongside `build.fr`, `examples/<name>/build.fr`, `tests/`, `examples/`, and `benches/`, and supports `-p`, `--workspace` (`--all`), and `--exclude` while keeping standalone file/directory formatting when given explicit non-manifest paths.
   - LSP: analyzes the library if present, otherwise the main binary.
   - `js-wasm32`: builds only the library when present, skipping binaries.
 
@@ -209,7 +209,40 @@ queue = { workspace = true }
   - Declaring `[bin-dependencies]` in a package with no binary targets, or `[bin.<name>.dependencies]` for a binary name that does not exist, is a manifest error.
   - `fero publish` verifies that all `[bin-dependencies]` and `[bin.<name>.dependencies]` use registry version dependencies (no local `path` or `git` URLs) so `fero install` works cleanly, without adding them to the registry index's library `deps` list.
 
-## 9. Overriding Dependencies (`[patch]`)
+## 9. Example-Only Dependencies and Example Build Scripts
+
+Like `[bin-dependencies]` for binaries, Fero supports example-only dependencies and per-example build scripts directly in the package's `fero.toml`—without requiring Cargo-style `required-features` hacks or separate sub-packages:
+
+```toml
+[dependencies]
+# Library dependencies (also available to all examples)
+serde = "0.1"
+
+[example-dependencies]
+# Shared by all examples (examples/*.fr and examples/*/), ignored by normal builds and consumers
+hex = "0.1"
+
+[example.dashboard.dependencies]
+# Available only to the `dashboard` example (examples/dashboard.fr or examples/dashboard/)
+window = "0.2"
+
+[example.helloworld.build-dependencies]
+# Build-script dependencies for `examples/helloworld/build.fr`
+grpc = { path = "." }
+```
+
+- **Directory examples & isolated build scripts**:
+  - Examples are discovered at `examples/<name>.fr`, `examples/<name>/main.fr`, and `examples/<name>/src/main.fr`.
+  - Any directory example (`examples/<name>/`) may include its own `examples/<name>/build.fr` script with optional `[example.<name>.build-dependencies]`.
+  - `examples/<name>/build.fr` runs with `examples/<name>` as its working directory and `FERO_MANIFEST_DIR`, and writes generated code or data to an isolated `FERO_OUT_DIR` (resolved via `$OUT_DIR/` inside that example without colliding with the package's root `build.fr` or other examples).
+- **Target isolation & zero downstream overhead**:
+  - Each example `<name>` sees `[dependencies]`, `[dev-dependencies]`, `[example-dependencies]`, and `[example.<name>.dependencies]` (plus the package's own library). One example cannot import another example's per-example dependencies.
+  - Normal `fero build`, `fero run`, plain `fero test`, `fero doc`, and downstream library consumers completely ignore `[example-dependencies]`, `[example.<name>.dependencies]`, `[example.<name>.build-dependencies]`, and `examples/<name>/build.fr`.
+  - Commands targeting a specific example (`fero run --example helloworld`, `fero build --example helloworld`, `fero check --example helloworld`) load only shared `[example-dependencies]` and that example's dependencies and build script.
+- **Validation**:
+  - Declaring `[example-dependencies]` in a package with no examples, `[example.<name>.dependencies]` for a nonexistent example, or `[example.<name>.build-dependencies]` without `examples/<name>/build.fr` is a manifest error.
+
+## 10. Overriding Dependencies (`[patch]`)
 
 Like Cargo's `[patch]` section, a project's root `fero.toml` (the workspace root, or the package's `fero.toml` for standalone packages) can override the source of registry or Git dependencies across the entire dependency graph—including transitive dependencies:
 

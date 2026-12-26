@@ -72,15 +72,15 @@ You can also browse all published crates and docs at [fero-lang.github.io/regist
 
 | Domain | Rust crate(s) | Fero Registry crate |
 |---|---|---|
-| Serialization | `serde`, `serde_json`, `toml`, `csv` | `serde`, `json`, `toml`, `csv` |
+| Serialization | `serde`, `serde_json`, `json5`, `toml`, `csv`, `rmp-serde`, `prost` | `serde`, `json`, `json5`, `toml`, `csv`, `msgpack`, `protobuf` |
 | CLI & terminal | `clap`, `crossterm`, `ratatui`, `indicatif`, `open`, `which` | `cli`, `term`, `tui`, `pbar`, `open`, `which` |
-| Networking & Web | `reqwest`/`hyper`, `rustls`/`native-tls`, `tungstenite`, `url` | `http`, `tls`, `websocket`, `url` |
+| Networking & Web | `reqwest`/`hyper`, `rustls`/`native-tls`, `tungstenite`, `tonic`, `url` | `http`, `tls`, `websocket`, `grpc`, `url` |
 | Crypto & encoding | `sha2`, `aes-gcm`, `chacha20poly1305`, `ed25519-dalek`, `x25519-dalek`, `p256`, `rsa`, `x509-parser` | `crypto` (unified pure-Fero crate) |
 | Checksums & codecs | `base64`, `hex`, `pem`, `crc32fast`, `adler32`, `flate2`, `zip` | `base64`, `hex`, `pem`, `crc32`, `adler32`, `compress`, `zip` |
-| Text, regex & docs | `regex`, `unicode-width`/`unicode-segmentation`, `ropey`, `similar`, `pulldown-cmark`, `askama` | `regex`, `unicode`, `rope`, `diff`, `markdown`, `tmpl`, `syntax`, `fuzzy` |
+| Text, regex & docs | `regex`, `unicode-width`/`unicode-segmentation`, `ropey`, `similar`, `pulldown-cmark`, `askama`, `fluent` | `regex`, `unicode`, `rope`, `diff`, `markdown`, `tmpl`, `syntax`, `fuzzy`, `i18n` |
 | Filesystem & OS | `tempfile`, `dirs`, `notify`, `globset`, `ignore`/`walkdir`, `sysinfo`, `jobserver` | `tempfile`, `dirs`, `notify`, `glob`, `ignore`, `sysinfo`, `jobserver` |
-| Time, rand & semver | `chrono`, `rand`, `semver`, `lru`, `log` + `env_logger` | `chrono`, `rand`, `semver`, `lru`, `log` |
-| Graphics, GUI & audio | `wgpu`, `winit`, `image`, `ab_glyph`/`fontdue`, `glam`, `rodio` | `gpu`, `window`, `canvas`, `imui`, `image`, `font`, `text`, `math`, `audio` |
+| Time, rand & data | `chrono`, `rand`, `semver`, `lru`, `slotmap`, `log` + `env_logger`, `mlua` | `chrono`, `rand`, `semver`, `lru`, `slotmap`, `log`, `lua` |
+| Graphics, GUI & audio | `wgpu`, `winit`, `image`, `ab_glyph`/`fontdue`, `glam`, `rapier`, `rodio` | `gpu`, `render3d`, `gltf`, `anim3d`, `window`, `canvas`, `imui`, `image`, `font`, `text`, `math`, `physics`, `audio` |
 
 Check [docs/spec/std-diff.md](spec/std-diff.md#6-official-ecosystem-crates-extracted-from-std) for subtle API differences (for example, `regex::Regex::replace_all_with`, `FERO_LOG` instead of `RUST_LOG`, and `crypto` returning `Vec<u8>` instead of `GenericArray`).
 
@@ -117,9 +117,9 @@ Get-ChildItem -Recurse -Filter *.rs | Rename-Item -NewName { $_.Name -replace '\
 
 Update `fero.toml` to match Fero's manifest conventions (see [docs/packages.md](packages.md)):
 
-- **Remove Cargo-only keys**: `edition`, `rust-version`, `resolver`, `autobins`/`autolib`, and custom `[[bin]]` / `[lib]` path overrides (Fero discovers `src/lib.fr`, `src/main.fr`, `src/bin/<name>.fr`, `examples/<name>.fr`, and `tests/<name>.fr` automatically).
+- **Remove Cargo-only keys**: `edition`, `rust-version`, `resolver`, `autobins`/`autolib`, and custom `[[bin]]` / `[[example]]` / `[lib]` path overrides (Fero discovers `src/lib.fr`, `src/main.fr`, `src/bin/<name>.fr`, `src/bin/<name>/main.fr`, `examples/<name>.fr`, `examples/<name>/main.fr`, `examples/<name>/src/main.fr`, and `tests/<name>.fr` automatically).
 - **Replace `[profile.*]`**: Fero has a single build mode. Remove `[profile.dev]` / `[profile.release]`; if you need abort-on-panic, use `[profile]` with `panic = "abort"`.
-- **Replace dependencies**: Swap entries in `[dependencies]` and `[dev-dependencies]` for Fero Registry versions or local `path = "..."` dependencies. If the Rust crate used `optional = true` dependencies + `required-features` on `[[bin]]` solely to isolate CLI dependencies from library consumers, move those directly into `[bin-dependencies]` or `[bin.<name>.dependencies]` instead.
+- **Replace dependencies**: Swap entries in `[dependencies]` and `[dev-dependencies]` for Fero Registry versions or local `path = "..."` dependencies. If the Rust crate used `optional = true` dependencies + `required-features` on `[[bin]]` or `[[example]]` solely to isolate binary/example dependencies from library consumers, move those directly into `[bin-dependencies]` / `[bin.<name>.dependencies]` or `[example-dependencies]` / `[example.<name>.dependencies]` (and optional `examples/<name>/build.fr` with `[example.<name>.build-dependencies]`) instead.
 - **Check `[features]`**: Keep features additive (avoid gating `pub enum` variants behind `#[cfg(feature = "...")]`). Add `[doc] all-features = true` if you have optional features.
 
 ### Step 3: Iterate with `fero check`
