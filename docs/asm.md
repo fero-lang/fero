@@ -16,6 +16,7 @@ fn encrypt_blocks(rk: *const u8, rounds: usize, src: *const u8, dst: *mut u8, n:
 - Every label that does **not** start with `.` begins a function whose name must match a `#[asm] fn` declared in that module.
 - Labels starting with `.` are local to the preceding function (used for branch targets and constant pools).
 - Calling a `#[asm] fn` that has no matching label in the `.s` file—or defining a function label in the `.s` file without a corresponding `#[asm] fn` declaration—is a compile error.
+- Calling a `#[asm] fn` requires an `unsafe` block (and its function value type is `unsafe fn(...)`), matching `extern "C"` functions, because the compiler cannot verify the safety or ABI invariants of hand-written assembly.
 - `#[asm] fn` cannot be generic.
 
 ## Syntax and Directives
