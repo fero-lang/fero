@@ -79,7 +79,7 @@ You can also browse all published crates and docs at [fero-lang.github.io/regist
 | Checksums & codecs | `base64`, `hex`, `pem`, `crc32fast`, `adler32`, `flate2`, `zip` | `base64`, `hex`, `pem`, `crc32`, `adler32`, `compress`, `zip` |
 | Text, regex & docs | `regex`, `unicode-width`/`unicode-segmentation`, `ropey`, `similar`, `pulldown-cmark`, `askama`, `fluent` | `regex`, `unicode`, `rope`, `diff`, `markdown`, `tmpl`, `syntax`, `fuzzy`, `i18n` |
 | Filesystem & OS | `tempfile`, `dirs`, `notify`, `globset`, `ignore`/`walkdir`, `sysinfo`, `jobserver` | `tempfile`, `dirs`, `notify`, `glob`, `ignore`, `sysinfo`, `jobserver` |
-| Time, rand & utilities | `chrono`, `rand`, `semver`, `lru`, `slotmap`, `bitflags`, `thiserror`/`anyhow`, `log` + `env_logger`, `mlua` | `chrono`, `rand`, `semver`, `lru`, `slotmap`, `bitflags`, `errors`, `log`, `lua` |
+| Time, rand & utilities | `chrono`, `rand`, `semver`, `indexmap`, `lru`, `slotmap`, `bitflags`, `thiserror`/`anyhow`, `log` + `env_logger`, `mlua` | `chrono`, `rand`, `semver`, `indexmap`, `lru`, `slotmap`, `bitflags`, `errors`, `log`, `lua` |
 | Graphics, GUI & audio | `wgpu`, `winit`, `image`, `ab_glyph`/`fontdue`, `glam`, `rapier`, `rodio` | `gpu`, `render3d`, `gltf`, `anim3d`, `window`, `canvas`, `imui`, `image`, `font`, `text`, `math`, `physics`, `audio` |
 
 Check [docs/spec/std-diff.md](spec/std-diff.md#6-official-ecosystem-crates-extracted-from-std) for subtle API differences (for example, `regex::Regex::replace_all_with`, `FERO_LOG` instead of `RUST_LOG`, and `crypto` returning `Vec<u8>` instead of `GenericArray`).
