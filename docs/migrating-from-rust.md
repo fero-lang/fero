@@ -57,7 +57,7 @@ Several ubiquitous Rust dependencies are built directly into Fero's language or 
 | `async-trait` | Native `async fn` in traits |
 | `inventory`, `linkme` | Built-in `#[register]` + `std::registry::Registry` |
 | `num_cpus` | `std::thread::cpu_count()` |
-| `thiserror`, `anyhow` | Hand-written `Error` enum implementing `Display` + `Debug` (per [library-guidelines.md](library-guidelines.md#4-use-result-for-recoverable-errors-and-avoid-unnecessary-panics)) |
+| `thiserror`, `anyhow` | Official `errors` crate (`#[derive(Error)]` + `Report` / `Context` / `bail!` / `ensure!`), or hand-written `Error` enum for minimal zero-dep leaf crates |
 | `pin-project` / `futures::pin_mut!` | `std::pin::pin(v)` |
 
 ### C. Use Existing Fero Registry Crates
@@ -79,7 +79,7 @@ You can also browse all published crates and docs at [fero-lang.github.io/regist
 | Checksums & codecs | `base64`, `hex`, `pem`, `crc32fast`, `adler32`, `flate2`, `zip` | `base64`, `hex`, `pem`, `crc32`, `adler32`, `compress`, `zip` |
 | Text, regex & docs | `regex`, `unicode-width`/`unicode-segmentation`, `ropey`, `similar`, `pulldown-cmark`, `askama`, `fluent` | `regex`, `unicode`, `rope`, `diff`, `markdown`, `tmpl`, `syntax`, `fuzzy`, `i18n` |
 | Filesystem & OS | `tempfile`, `dirs`, `notify`, `globset`, `ignore`/`walkdir`, `sysinfo`, `jobserver` | `tempfile`, `dirs`, `notify`, `glob`, `ignore`, `sysinfo`, `jobserver` |
-| Time, rand & data | `chrono`, `rand`, `semver`, `lru`, `slotmap`, `log` + `env_logger`, `mlua` | `chrono`, `rand`, `semver`, `lru`, `slotmap`, `log`, `lua` |
+| Time, rand & utilities | `chrono`, `rand`, `semver`, `lru`, `slotmap`, `bitflags`, `thiserror`/`anyhow`, `log` + `env_logger`, `mlua` | `chrono`, `rand`, `semver`, `lru`, `slotmap`, `bitflags`, `errors`, `log`, `lua` |
 | Graphics, GUI & audio | `wgpu`, `winit`, `image`, `ab_glyph`/`fontdue`, `glam`, `rapier`, `rodio` | `gpu`, `render3d`, `gltf`, `anim3d`, `window`, `canvas`, `imui`, `image`, `font`, `text`, `math`, `physics`, `audio` |
 
 Check [docs/spec/std-diff.md](spec/std-diff.md#6-official-ecosystem-crates-extracted-from-std) for subtle API differences (for example, `regex::Regex::replace_all_with`, `FERO_LOG` instead of `RUST_LOG`, and `crypto` returning `Vec<u8>` instead of `GenericArray`).
