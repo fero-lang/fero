@@ -1334,6 +1334,180 @@ fn single_crate_frontend_inc_inlined_helper() {
     );
 }
 
+fn read_wasm_uleb(b: &[u8], pos: &mut usize) -> u64 {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = b[*pos];
+        *pos += 1;
+        v = v | ((byte & 0x7f) as u64) << shift;
+        if (byte & 0x80) == 0 {
+            return v;
+        }
+        shift += 7;
+    }
+}
+
+fn parse_wasm_imports(wasm: &[u8]) -> Vec<(String, String)> {
+    assert!(wasm.len() >= 8 && &wasm[0..4] == b"\x00asm");
+    let mut pos = 8usize;
+    let mut out: Vec<(String, String)> = Vec::new();
+    while pos < wasm.len() {
+        let sec_id = wasm[pos];
+        pos += 1;
+        let sec_len = read_wasm_uleb(wasm, &mut pos) as usize;
+        let sec_end = pos + sec_len;
+        if sec_id == 2 {
+            let count = read_wasm_uleb(wasm, &mut pos);
+            for _ in 0..count {
+                let mlen = read_wasm_uleb(wasm, &mut pos) as usize;
+                let module = std::str::from_utf8(&wasm[pos..pos + mlen])
+                    .unwrap()
+                    .to_string();
+                pos += mlen;
+                let nlen = read_wasm_uleb(wasm, &mut pos) as usize;
+                let name = std::str::from_utf8(&wasm[pos..pos + nlen])
+                    .unwrap()
+                    .to_string();
+                pos += nlen;
+                let kind = wasm[pos];
+                pos += 1;
+                if kind == 0 {
+                    let _ = read_wasm_uleb(wasm, &mut pos);
+                } else {
+                    break;
+                }
+                out.push((module, name));
+            }
+            break;
+        }
+        pos = sec_end;
+    }
+    out
+}
+
+#[test]
+fn single_crate_incremental_wasm_import_module() {
+    let tmp = TempDir::new("single-crate-inc-wasm");
+    tmp.write(
+        "dep/fero.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    );
+    tmp.write(
+        "app/fero.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    let make_dep = |k: u32| -> String {
+        lines(&[
+            "#[link(wasm_import_module = \"custom_mod\")]",
+            "extern \"C\" {",
+            "    fn host_ping(x: u32) -> u32;",
+            "}",
+            "",
+            "#[inline(never)]",
+            "pub fn cached_caller(x: u32) -> u32 {",
+            "    let g = std::js::global();",
+            "    g.set(\"k\", x);",
+            "    let b = if g.truthy() { 1u32 } else { 0u32 };",
+            "    b + unsafe { host_ping(x) }",
+            "}",
+            "",
+            "#[inline(never)]",
+            "pub fn edited_fn(x: u32) -> u32 {",
+            format!("    x + {}", k).as_str(),
+            "}",
+        ])
+    };
+    tmp.write(
+        "app/src/lib.fr",
+        lines(&[
+            "use std::js::wasm_export;",
+            "",
+            "#[wasm_export]",
+            "pub fn run() -> u32 {",
+            "    dep::cached_caller(dep::edited_fn(7))",
+            "}",
+        ])
+        .as_str(),
+    );
+
+    let cache = tmp.join_str("cache");
+    let cold_cache = tmp.join_str("cold-cache");
+    let app_dir = tmp.join("app");
+    let d1 = tmp.join_str("d1");
+    let d2 = tmp.join_str("d2");
+    std::fs::create_dir_all(d1.as_str()).unwrap();
+    std::fs::create_dir_all(d2.as_str()).unwrap();
+    let wasm1 = tmp.join_str("d1/app.wasm");
+    let wasm2 = tmp.join_str("d2/app.wasm");
+    let env = [("FERO_CACHE", cache.as_str())];
+
+    tmp.write("dep/src/lib.fr", make_dep(10).as_str());
+    let r1 = fero_in(
+        &["build", "--target", "js-wasm32", "-s", "-o", wasm1.as_str()],
+        Some(app_dir.as_path()),
+        &env,
+        None,
+    );
+    check(
+        r1.success(),
+        format!("wasm v1 build failed:\n{}", r1.combined()),
+    );
+
+    // Edit only `dep::edited_fn`: `dep::cached_caller` reuses cached TEXT code
+    // from ferolib5 and must preserve its `#[link(wasm_import_module = "...")]`
+    // modules (`custom_mod` and `fero`) instead of falling back to `env`.
+    tmp.write("dep/src/lib.fr", make_dep(42).as_str());
+    let r2 = fero_in(
+        &["build", "--target", "js-wasm32", "-s", "-o", wasm1.as_str()],
+        Some(app_dir.as_path()),
+        &env,
+        None,
+    );
+    check(
+        r2.success(),
+        format!("wasm v2 inc build failed:\n{}", r2.combined()),
+    );
+
+    let inc_bytes = std::fs::read(wasm1.as_str()).unwrap();
+    let imports = parse_wasm_imports(inc_bytes.as_slice());
+    check(
+        imports.contains(&("custom_mod".to_string(), "host_ping".to_string())),
+        format!("missing custom_mod.host_ping in imports: {:?}", imports),
+    );
+    check(
+        imports.contains(&("fero".to_string(), "js_set".to_string())),
+        format!("missing fero.js_set in imports: {:?}", imports),
+    );
+    check(
+        imports.contains(&("fero".to_string(), "js_truthy".to_string())),
+        format!("missing fero.js_truthy in imports: {:?}", imports),
+    );
+    for (m, n) in imports.iter() {
+        check(
+            m != "env",
+            format!("unexpected env import env.{} (all imports: {:?})", n, imports),
+        );
+    }
+
+    let cold_env = [("FERO_CACHE", cold_cache.as_str())];
+    let rcold = fero_in(
+        &["build", "--target", "js-wasm32", "-s", "-o", wasm2.as_str()],
+        Some(app_dir.as_path()),
+        &cold_env,
+        None,
+    );
+    check(
+        rcold.success(),
+        format!("wasm v2 cold build failed:\n{}", rcold.combined()),
+    );
+    assert_eq!(
+        inc_bytes,
+        std::fs::read(wasm2.as_str()).unwrap(),
+        "incremental wasm binary differs from cold build"
+    );
+}
+
 #[test]
 fn bin_only_dependencies_and_isolation() {
     let tmp = TempDir::new("bin-deps");
