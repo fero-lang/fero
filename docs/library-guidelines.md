@@ -105,7 +105,7 @@ Every library crate should have thorough automated verification and performance 
 
 ## 9. Include `examples/` When Useful
 
-For libraries with non-trivial setup, multi-step workflows, or typical end-to-end use cases, add runnable examples under `examples/<name>.fr` or `examples/<name>/main.fr`:
+For libraries with non-trivial setup, multi-step workflows, or typical end-to-end use cases, add runnable examples under `examples/<name>.fr`, `examples/<name>/main.fr`, or `examples/<name>/src/main.fr`:
 
 ```sh
 fero run --example basic
@@ -113,7 +113,7 @@ fero build --examples
 fero check --examples
 ```
 
-Examples can import the crate by its package name alongside `[dependencies]` and `[dev-dependencies]`, serving as both living documentation and compile-checked usage samples.
+Examples can import the crate by its package name alongside `[dependencies]`, `[dev-dependencies]`, shared `[example-dependencies]`, and per-example `[example.<name>.dependencies]`. Complex directory examples (`examples/<name>/`) can also include their own `examples/<name>/build.fr` with `[example.<name>.build-dependencies]` and an isolated `$OUT_DIR`, serving as both living documentation and compile-checked usage samples without polluting normal builds or library consumers.
 
 ## 10. Follow Fero's Default Lint Configuration
 

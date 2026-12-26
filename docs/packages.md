@@ -8,7 +8,7 @@ A package (defined by `[package]` in `fero.toml`) can contain both a library and
 
 - **Library** (at most one): `src/lib.fr`.
 - **Binaries**: `src/main.fr` (named after the package), `src/bin/<name>.fr`, and `src/bin/<name>/main.fr` (named after the file or directory). Binary names must be valid identifiers and unique within the package.
-- **Examples**: `examples/<name>.fr` and `examples/<name>/main.fr` (named after the file or directory). Example names must be valid identifiers and unique within the package. Examples can depend on the package's library (under the package name), `[dependencies]`, and `[dev-dependencies]`.
+- **Examples**: `examples/<name>.fr`, `examples/<name>/main.fr`, and `examples/<name>/src/main.fr` (named after the file or directory). Example names must be valid identifiers and unique within the package. Examples can depend on the package's library (under the package name), `[dependencies]`, `[dev-dependencies]`, shared `[example-dependencies]`, and per-example `[example.<name>.dependencies]`. Directory examples (`examples/<name>/`) can also have their own `examples/<name>/build.fr` build script with `[example.<name>.build-dependencies]` and an isolated `$OUT_DIR`. Example-only dependencies and build scripts are loaded only when building, running, testing, or checking examples (`--example`, `--examples`, or `check --all-targets`), never by normal builds, plain `fero test`, or downstream library consumers.
 
 Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supported.
 
@@ -82,7 +82,7 @@ Build scripts support compile-time code and data generation. Unlike Cargo's `bui
 
 ### Execution and Dependencies
 
-- A package with `build.fr` at its root runs that script before any of the package's crates are compiled (`compiler/src/buildscript.fr`).
+- A package with `build.fr` at its root runs that script before any of the package's crates are compiled (`compiler/src/buildscript.fr`). Directory examples may similarly place a dedicated `examples/<name>/build.fr` (with optional `[example.<name>.build-dependencies]` in the package's `fero.toml`), which runs with `examples/<name>` as its working directory and `FERO_MANIFEST_DIR` and writes to an isolated `FERO_OUT_DIR` (resolved by `$OUT_DIR/` inside that example).
 - Build scripts may declare their own dependencies under `[build-dependencies]` (defaulting to `std` only). Declaring `[build-dependencies]` without a `build.fr` is an error.
 - Build scripts are executed for both workspace members and dependency packages in dependency order during `deps::load_project` (before `build`, `run`, `test`, or `doc` read any crate). Offline LSP loading reuses the last output (`use_existing`), and `fero update` does not run build scripts.
 - Each script is compiled for the host platform using the `fero macro-build` pipeline and program cache (with crate name `<package>__build`), then executed with the package directory as its working directory.

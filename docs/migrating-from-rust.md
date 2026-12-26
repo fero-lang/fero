@@ -34,7 +34,7 @@ Do **not** port `tokio`, `smol`, `async-std`, or `futures`. Fero's `std` include
 
 | Rust (`tokio` / `futures`) | Fero `std` |
 |---|---|
-| `#[tokio::main]` / `#[tokio::test]` | `std::task::block_on(async { ... })` |
+| `#[tokio::main]` / `#[tokio::test]` | Native `async fn main()` / `#[test] async fn` (or `std::task::block_on(async { ... })` from sync code) |
 | `tokio::spawn`, `spawn_blocking`, `JoinHandle` | `std::task::{spawn, spawn_blocking, JoinHandle, AbortHandle}` |
 | `tokio::select!` | Native `select { pat = fut => ..., ... }` expression |
 | `futures::join!` / `join_all` / `ready` / `poll_fn` | `std::future::{join, join3, join_all, ready, pending, poll_fn, select}` |
@@ -45,7 +45,7 @@ Do **not** port `tokio`, `smol`, `async-std`, or `futures`. Fero's `std` include
 | `tokio::sync::{Mutex, RwLock, Semaphore, Notify, mpsc, oneshot}` | `std::sync::aio::{Mutex, RwLock, Semaphore, Notify, mpsc, oneshot}` |
 | `tokio::fs` | `std::fs` inside `std::task::spawn_blocking` (filesystem I/O is synchronous) |
 
-> **Important**: In Fero, `std::net`, `std::process::Command`, and `std::io::stdin()` are **async-only**, while `std::fs`, `stdout`, and `stderr` are synchronous. If you are migrating blocking Rust networking or subprocess code, wrap the entry point in `std::task::block_on(async { ... })` and `.await` the calls.
+> **Important**: In Fero, `std::net`, `std::process::Command`, and `std::io::stdin()` are **async-only**, while `std::fs`, `stdout`, and `stderr` are synchronous. If you are migrating blocking Rust networking or subprocess code, make the entry point `async fn main` (or wrap sync callers in `std::task::block_on(async { ... })`) and `.await` the calls.
 
 ### B. Drop Unnecessary Rust Shim Crates
 

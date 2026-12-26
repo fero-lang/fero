@@ -94,10 +94,27 @@ pub(crate) enum BinLoad<'a> {
     Only(&'a str),
 }
 
-/// A package's build script (crate::buildscript): the package, and its
-/// [build-dependencies] loaded, as "alias=crate".
+/// Controls which examples' `[example-dependencies]`,
+/// `[example.<name>.dependencies]`, and `examples/<name>/build.fr`
+/// (`[example.<name>.build-dependencies]`) are loaded for active members.
+#[derive(Clone, Copy)]
+pub(crate) enum ExampleLoad<'a> {
+    /// Do not load example-only dependencies or run example build scripts.
+    None,
+    /// Load example dependencies and build scripts for all examples of active members.
+    All,
+    /// Load example dependencies and build script only for the named example.
+    Only(&'a str),
+}
+
+/// A package's or example's build script (crate::buildscript): its owning
+/// package, its directory (package dir or `examples/<name>`), its internal
+/// crate name (`<pkg>__build` or `<ex_krate>__build`), and its loaded
+/// build-dependencies as `"alias=crate"`.
 pub(crate) struct Script {
     pub(crate) member: Ref<Member>,
+    pub(crate) dir: String,
+    pub(crate) krate: String,
     pub(crate) deps: Vec<String>,
 }
 
@@ -266,7 +283,22 @@ pub(crate) fn load_project(
     } else {
         &p.selected
     };
-    load_project_with_features(p, sel, &feat, false, offline, update, dev, BinLoad::All)
+    let example_load = if update || sel.iter().any(|m| !m.has_lib() && m.bins.is_empty()) {
+        ExampleLoad::All
+    } else {
+        ExampleLoad::None
+    };
+    load_project_with_features(
+        p,
+        sel,
+        &feat,
+        false,
+        offline,
+        update,
+        dev,
+        BinLoad::All,
+        example_load,
+    )
 }
 
 /// Loads project `p` with Cargo-style additive feature unification for the
@@ -284,6 +316,7 @@ pub(crate) fn load_project_with_features(
     update: bool,
     dev: bool,
     bin_load: BinLoad,
+    example_load: ExampleLoad,
 ) -> Result<Ref<Loaded>, String> {
     let lock = util::path_join(p.root.as_str(), "fero.lock");
     let lock_text = match std::fs::read_to_string(lock.as_str()) {
@@ -487,6 +520,59 @@ pub(crate) fn load_project_with_features(
             }
         }
     }
+    // Load example-only dependencies (`[example-dependencies]`,
+    // `[example.<name>.dependencies]`, and `[example.<name>.build-dependencies]`)
+    // for active members' selected examples only. Never loaded for library
+    // dependencies of other packages or normal builds/tests.
+    let mut example_shared_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut per_example_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ex_scripts: Vec<Ref<Script>> = Vec::new();
+    if !matches!(example_load, ExampleLoad::None) {
+        for m in active_roots.iter() {
+            let mut active_examples: Vec<&crate::project::Bin> = Vec::new();
+            for ex in m.examples.iter() {
+                match example_load {
+                    ExampleLoad::All => active_examples.push(ex),
+                    ExampleLoad::Only(target) if ex.name == target => active_examples.push(ex),
+                    _ => {}
+                }
+            }
+            if active_examples.len() == 0 {
+                continue;
+            }
+            if m.manifest.example_deps.len() > 0 {
+                let shared = g.load_dep_entries(m.dir.as_str(), &m.manifest.example_deps)?;
+                example_shared_map.insert(m.dir.clone(), shared);
+            }
+            for ex in active_examples.iter() {
+                let ped = m
+                    .manifest
+                    .per_example_deps
+                    .iter()
+                    .find(|x| x.example == ex.name);
+                if let Some(ped) = ped {
+                    if ped.deps.len() > 0 {
+                        let extra = g.load_dep_entries(m.dir.as_str(), &ped.deps)?;
+                        per_example_map.insert(ex.krate.clone(), extra);
+                    }
+                }
+                if ex.build_dir.len() > 0 {
+                    let bdeps = match ped {
+                        Some(ped) if ped.build_deps.len() > 0 => {
+                            g.load_dep_entries(m.dir.as_str(), &ped.build_deps)?
+                        }
+                        _ => Vec::new(),
+                    };
+                    ex_scripts.push(alloc(Script {
+                        member: *m,
+                        dir: util::path_join(m.dir.as_str(), ex.build_dir.as_str()),
+                        krate: format!("{}__build", ex.krate),
+                        deps: bdeps,
+                    }));
+                }
+            }
+        }
+    }
     // The build scripts' [build-dependencies] (which may have scripts
     // too: those come after, and run first, crate::buildscript).
     let mut scripts: Vec<Ref<Script>> = Vec::new();
@@ -495,7 +581,15 @@ pub(crate) fn load_project_with_features(
         let m = g.scripts[si];
         si += 1;
         let d = g.deps_list(m.dir.as_str(), BUILD)?;
-        scripts.push(alloc(Script { member: m, deps: d }));
+        scripts.push(alloc(Script {
+            member: m,
+            dir: m.dir.clone(),
+            krate: format!("{}__build", m.name),
+            deps: d,
+        }));
+    }
+    for s in ex_scripts.iter() {
+        scripts.push(*s);
     }
     // Populate final resolved deps and unified features on every library spec,
     // then sort specs topologically (dependencies before dependents).
@@ -534,6 +628,50 @@ pub(crate) fn load_project_with_features(
                 dir: m.dir.clone(),
                 features: feats.clone(),
             }));
+        }
+        if !matches!(example_load, ExampleLoad::None) {
+            for ex in m.examples.iter() {
+                match example_load {
+                    ExampleLoad::Only(target) if ex.name != target => continue,
+                    _ => {}
+                }
+                let mut ed = deps.clone();
+                if m.has_lib() {
+                    ed.push(format!("{}={}", m.name, m.name));
+                }
+                if let Some(dv) = dev_map.get(&m.dir) {
+                    merge_extra_deps(&mut ed, dv, m.dir.as_str(), "dev-dependency")?;
+                }
+                if let Some(shared) = example_shared_map.get(&m.dir) {
+                    merge_extra_deps(&mut ed, shared, m.dir.as_str(), "example-dependency")?;
+                }
+                if let Some(per) = per_example_map.get(&ex.krate) {
+                    let lbl = format!("[example.{}.dependencies]", ex.name);
+                    merge_extra_deps(&mut ed, per, m.dir.as_str(), lbl.as_str())?;
+                }
+                let (ex_fs_root, ex_root) = if ex.build_dir.len() > 0 {
+                    let ex_dir = util::path_join(m.dir.as_str(), ex.build_dir.as_str());
+                    let prefix = format!("{}/", ex.build_dir);
+                    let rel_root = ex
+                        .root
+                        .strip_prefix(prefix.as_str())
+                        .unwrap_or_else(|| ex.root.as_str())
+                        .to_string();
+                    (ex_dir, rel_root)
+                } else {
+                    (m.dir.clone(), ex.root.clone())
+                };
+                crate::driver::note_package(ex.krate.as_str(), *m);
+                g.specs.push(alloc_mut(CrateSpec {
+                    name: ex.krate.clone(),
+                    display: ex.name.replace("-", "_"),
+                    fs_root: ex_fs_root.clone(),
+                    root: ex_root,
+                    deps: ed,
+                    dir: ex_fs_root,
+                    features: feats.clone(),
+                }));
+            }
         }
     }
     if !offline && active_roots.len() == p.members.len() {
@@ -1022,6 +1160,11 @@ impl Graph {
                         || check_list(&m.manifest.build_deps)
                         || check_list(&m.manifest.bin_deps)
                         || m.manifest.per_bin_deps.iter().any(|b| check_list(&b.deps))
+                        || check_list(&m.manifest.example_deps)
+                        || m.manifest
+                            .per_example_deps
+                            .iter()
+                            .any(|e| check_list(&e.deps) || check_list(&e.build_deps))
                     {
                         declared_somewhere = true;
                         break;

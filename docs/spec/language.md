@@ -473,18 +473,17 @@ async fn handle(mut s: TcpStream) -> std::io::Result<()> {
     s.write_all(&buf[..n]).await
 }
 
-fn main() -> std::io::Result<()> {
-    task::block_on(async {                  // run a Future on std's executor
-        let l = TcpListener::bind("127.0.0.1:8080").await?;
-        loop {
-            let (s, _) = l.accept().await?;
-            task::spawn(handle(s));         // run concurrently without awaiting
-        }
-    })
+async fn main() -> std::io::Result<()> {
+    let l = TcpListener::bind("127.0.0.1:8080").await?;
+    loop {
+        let (s, _) = l.accept().await?;
+        task::spawn(handle(s));             // run concurrently without awaiting
+    }
 }
 ```
 
 - `async fn f() -> T` has signature `fn f() -> impl Future<Output = T>`; `async { .. }` and `async move { .. }` produce futures. `.await` is valid only inside `async` functions and blocks and awaits any `IntoFuture`.
+- `async fn main()` (returning any `std::process::Termination`, such as `()`, `ExitCode`, or `Result<T, E>`) and `#[test] async fn` are natively supported, driven on `std`'s built-in async executor without needing a proc macro or manual `task::block_on` wrapper.
 - Futures are lazy: they do nothing until polled. The compiler lowers `async` bodies into state machines storing locals live across `.await` points; once polled, a state machine cannot move in memory (`Pin`).
 - `std::future`: `Future`, `IntoFuture`, `ready`, `pending`, `poll_fn`; `std::task`: `Context`, `Poll`, `Waker`, `RawWaker`, `Wake`; `std::pin`: `Pin` and the function form `pin::pin`.
 - **`std` includes a minimal async executor** (unlike Rust, which relies on external runtimes such as tokio):
