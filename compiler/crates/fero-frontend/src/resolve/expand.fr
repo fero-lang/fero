@@ -254,33 +254,39 @@ fn attr_ref(a: Ref<Attr>) -> DeriveRef {
     DeriveRef { segs }
 }
 
+// Sequence counter for unique per-call temporary files (.specs, .req, stage exe).
+static MACRO_SEQ: AtomicUsize = AtomicUsize::new(0);
+
 // A request to a macro program: a derive's, or an attribute macro's
-// (attr: the attribute).
+// (attr: the attribute). `name` is the user-visible macro name (for
+// diagnostics and synthetic filenames); `path` is the canonical function
+// path used to dispatch inside the macro program.
 struct Req {
     p: Mut<Pending>,
     name: String,
+    path: String,
     at: Pos,
     def: Option<Mut<Def>>,
     attr: Option<Ref<Attr>>,
 }
 
-// A macro crate's macros (name, function path, whether an attribute
+// A macro crate's macros (canonical function path, whether an attribute
 // macro) and requests.
 struct Group {
     krate: String,
     target_dir: String,
-    macros: Vec<(String, String, bool)>,
+    macros: Vec<(String, bool)>,
     reqs: Vec<Mut<Req>>,
 }
 
 impl Group {
-    fn add(&mut self, name: &str, path: String, attr: bool) {
-        for (mn, _, ma) in self.macros.iter() {
-            if *mn == name && *ma == attr {
+    fn add(&mut self, path: String, attr: bool) {
+        for (mp, ma) in self.macros.iter() {
+            if *mp == path && *ma == attr {
                 return;
             }
         }
-        self.macros.push((name.to_string(), path, attr));
+        self.macros.push((path, attr));
     }
 }
 
@@ -1014,10 +1020,11 @@ impl Resolver {
                 };
                 let tdir = self.crate_dir(p.krate.as_str());
                 let mut grp = group_for(&mut groups, d.krate.name.as_str(), tdir.as_str());
-                grp.add(md.name.value.as_str(), path, false);
+                grp.add(path.clone(), false);
                 grp.reqs.push(alloc_mut(Req {
                     p: *p,
                     name: md.name.value.clone(),
+                    path,
                     at,
                     def: Some(d),
                     attr: None,
@@ -1107,10 +1114,11 @@ impl Resolver {
                 };
                 let tdir = self.crate_dir(ai.krate.as_str());
                 let mut grp = group_for(groups, d.krate.name.as_str(), tdir.as_str());
-                grp.add(md.name.value.as_str(), path, true);
+                grp.add(path.clone(), true);
                 grp.reqs.push(alloc_mut(Req {
                     p,
                     name: md.name.value.clone(),
+                    path,
                     at,
                     def: Some(d),
                     attr: Some(*a),
@@ -1156,18 +1164,19 @@ impl Resolver {
         Some(format!("{}::{}", m.path(), d.name))
     }
 
-    // Builds g's macro program, sends it the requests and collects what
-    // they generate. Each request's answer is cached under the macro
-    // crate's sources (and its dependencies'), the program's main and the
-    // request: when all are, the program is neither built nor run.
+    // Builds g's macro program, sends it only cache-missed requests, and
+    // collects what they generate. Each request's answer is cached under the
+    // macro crate's sources (and its dependencies'), the target dir, and the
+    // request (which includes the macro's canonical path): when all hit, the
+    // macro program is neither built nor run.
     fn run_group(&mut self, g: Mut<Group>) {
-        let (lines, src) = self.program_source(g);
-        let gkey = self.group_key(g, lines.as_str(), src.as_str());
-        let mut reqs: Vec<String> = Vec::new();
+        let lines = self.program_lines(g);
+        let ckey = self.crates_key(g, lines.as_str());
+        let mut miss_idx: Vec<usize> = Vec::new();
+        let mut miss_reqs: Vec<String> = Vec::new();
         let mut keys: Vec<String> = Vec::new();
         let mut answers: Vec<String> = Vec::new();
-        let mut missing = false;
-        for r in g.reqs.iter() {
+        for (idx, r) in g.reqs.iter().enumerate() {
             let mut e = info::Enc::new();
             e.open();
             let mp = r.p.m.path();
@@ -1177,20 +1186,20 @@ impl Resolver {
             match r.attr {
                 Some(a) => {
                     e.str("a");
-                    e.str(r.name.as_str());
+                    e.str(r.path.as_str());
                     info::encode_attr(&mut e, a);
                     info::encode_item(&mut e, &r.p.it, module.as_str(), r.p.file.src.as_str());
                 }
                 None => {
                     e.str("d");
-                    e.str(r.name.as_str());
+                    e.str(r.path.as_str());
                     info::encode(&mut e, &r.p.it, module.as_str(), r.p.file.src.as_str());
                 }
             }
             e.close();
-            let k = match &gkey {
-                Some(gk) => crate::cache::hex(&crate::sha256::sum(
-                    format!("{}\n{}\n{}", gk, g.target_dir, e.s).as_bytes(),
+            let k = match &ckey {
+                Some(ck) => crate::cache::hex(&crate::sha256::sum(
+                    format!("{}\n{}\n{}", ck, g.target_dir, e.s).as_bytes(),
                 )),
                 None => String::new(),
             };
@@ -1203,26 +1212,34 @@ impl Resolver {
                 Some(a) => answers.push(a),
                 None => {
                     answers.push(String::new());
-                    missing = true;
+                    miss_idx.push(idx);
+                    miss_reqs.push(e.s);
                 }
             }
-            reqs.push(e.s);
             keys.push(k);
         }
-        if missing {
-            match self.run_program(g, lines, src, &reqs) {
+        if miss_reqs.len() > 0 {
+            let src = self.program_main(g);
+            let ekey = ckey.as_ref().map(|ck| {
+                crate::cache::hex(&crate::sha256::sum(
+                    format!("macro-exe-v1\n{}\n{}", ck, src.as_str()).as_bytes(),
+                ))
+            });
+            match self.run_program(g, lines, src, ekey.as_deref(), &miss_reqs) {
                 Ok(list) => {
-                    let mut i = 0;
-                    while i < list.len() && i < answers.len() {
-                        answers[i] = list[i].clone();
+                    let mut j = 0;
+                    while j < list.len() && j < miss_idx.len() {
+                        let i = miss_idx[j];
+                        answers[i] = list[j].clone();
                         if keys[i].len() > 0 {
-                            answer_cache(keys[i].as_str(), Some(list[i].as_str()));
+                            answer_cache(keys[i].as_str(), Some(list[j].as_str()));
                         }
-                        i += 1;
+                        j += 1;
                     }
                 }
                 Err(msg) => {
-                    for r in g.reqs.iter() {
+                    for idx in miss_idx.iter() {
+                        let r = g.reqs[*idx];
                         self.errorf(Some(r.p.file), r.at, msg.clone());
                     }
                     return;
@@ -1282,24 +1299,39 @@ impl Resolver {
         }
     }
 
-    // Builds and runs g's program on the requests: each one's answer (its
-    // part of the output: o<code>[spans] or e<pos><message>).
+    // Builds (or reuses cached) g's program and runs it on the requests: each
+    // one's answer (its part of the output: o<code>[spans] or e<pos><message>).
     fn run_program(
         &self,
         g: Mut<Group>,
         lines: String,
         src: String,
+        exe_key: Option<&str>,
         reqs: &Vec<String>,
     ) -> Result<Vec<String>, String> {
-        let exe = self.macro_program(g, lines, src)?;
+        let (exe, temp_exe) = self.macro_program(g, lines, src, exe_key)?;
         let mut all = String::new();
         all.push('[');
         for r in reqs.iter() {
             all.push_str(r.as_str());
         }
         all.push(']');
-        let req_file = format!("{}.req", exe);
+        let seq = MACRO_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = util::path_join(
+            std::env::temp_dir().to_str().unwrap_or("."),
+            format!("fero-macros-{}", std::process::id()).as_str(),
+        );
+        if let Err(err) = std::fs::create_dir_all(tmp.as_str()) {
+            if temp_exe {
+                crate::util::remove_temp_file(exe.as_str());
+            }
+            return Err(format!("macro program: {}: {}", tmp, err));
+        }
+        let req_file = util::path_join(tmp.as_str(), format!("{}-{}.req", g.krate, seq).as_str());
         if let Err(err) = std::fs::write(req_file.as_str(), all.as_bytes()) {
+            if temp_exe {
+                crate::util::remove_temp_file(exe.as_str());
+            }
             return Err(format!("macro program: {}: {}", req_file, err));
         }
         let out = std::task::block_on(async {
@@ -1311,6 +1343,9 @@ impl Resolver {
             cmd.output().await
         });
         crate::util::remove_temp_file(req_file.as_str());
+        if temp_exe {
+            crate::util::remove_temp_file(exe.as_str());
+        }
         let out = match out {
             Ok(o) => o,
             Err(err) => return Err(format!("macro program: running {}: {}", exe, err)),
@@ -1364,14 +1399,18 @@ impl Resolver {
         Ok(list)
     }
 
-    // The key of g's macros: each crate's (as built for the host) and the
-    // program's.
-    fn group_key(&self, g: Mut<Group>, lines: &str, src: &str) -> Option<String> {
+    // The key of g's macro crate and its transitive dependencies (as built
+    // for the host), independent of the generated main.fr.
+    fn crates_key(&self, g: Mut<Group>, lines: &str) -> Option<String> {
         crate::cache::dir()?;
         let key_fn = CRATE_KEY_HOOK?;
+        let host = crate::env::host_target();
         let need = self.program_crates(g);
         let mut keys: HashMap<String, String> = HashMap::new();
         let mut text = String::new();
+        text.push_str("host ");
+        text.push_str(host.as_str());
+        text.push('\n');
         for s in self.specs.iter() {
             if !need.contains(&s.name) {
                 continue;
@@ -1394,7 +1433,7 @@ impl Resolver {
                 s.name.as_str(),
                 util::path_clean(s.fs_root.as_str()).as_str(),
                 s.root.as_str(),
-                "host",
+                host.as_str(),
                 &dep_keys,
                 &s.features,
             )?;
@@ -1402,7 +1441,6 @@ impl Resolver {
             keys.insert(s.name.clone(), k);
         }
         text.push_str(lines);
-        text.push_str(src);
         Some(crate::cache::hex(&crate::sha256::sum(text.as_bytes())))
     }
 
@@ -1517,9 +1555,8 @@ impl Resolver {
         need
     }
 
-    // The specs (lines for fero macro-build, but the program's own) and
-    // main of g's program.
-    fn program_source(&self, g: Mut<Group>) -> (String, String) {
+    // The specs lines (for fero macro-build, excluding the program's own).
+    fn program_lines(&self, g: Mut<Group>) -> String {
         let esc = |s: &str| -> String {
             s.replace("\\", "\\\\")
                 .replace("\t", "\\t")
@@ -1566,44 +1603,97 @@ impl Resolver {
                 ),
             );
         }
+        lines
+    }
+
+    // All public derive and attribute macros defined in g.krate (sorted
+    // deterministically as (canonical_path, is_attr)) so one canonical
+    // host executable serves every macro of that crate.
+    fn crate_macros(&self, g: Mut<Group>) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = Vec::new();
+        let mut seen: HashMap<u32, bool> = HashMap::new();
+        if let Some(c) = self.crates.get(&g.krate) {
+            if let Some(root) = c.root {
+                collect_mod_macros(self.info, root, g.krate.as_str(), &mut seen, &mut out);
+            }
+        }
+        for (path, attr) in g.macros.iter() {
+            if !out.iter().any(|(p, a)| *p == *path && *a == *attr) {
+                out.push((path.clone(), *attr));
+            }
+        }
+        out.sort_by(|a, b| match a.1.cmp(&b.1) {
+            std::cmp::Ordering::Equal => a.0.cmp(&b.0),
+            o => o,
+        });
+        out.dedup();
+        out
+    }
+
+    // Canonical main.fr of g's macro crate: dispatches all public derive and
+    // attribute macros of g.krate by canonical function path.
+    fn program_main(&self, g: Mut<Group>) -> String {
+        let macros = self.crate_macros(g);
         let mut src = String::new();
         src.push_str("// Generated by fero: the program of a crate's macros.\n");
         src.push_str("fn main() {\n    std::macros::serve_all(\n        |name: &str, t: &std::macros::TypeInfo| -> Result<std::macros::Code, std::macros::Error> {\n            match name {\n");
-        for (n, path, attr) in g.macros.iter() {
+        for (path, attr) in macros.iter() {
             if !*attr {
                 let _ = std::fmt::write(
                     &mut src,
-                    format_args!("                {} => {}(t),\n", util::quote(n.as_str()), path),
+                    format_args!("                {} => {}(t),\n", util::quote(path.as_str()), path),
                 );
             }
         }
         src.push_str("                _ => Err(std::macros::Error::new(\"no such derive macro\")),\n            }\n        },\n");
         src.push_str("        |name: &str, a: &std::macros::Attr, it: &std::macros::Item| -> Result<std::macros::Code, std::macros::Error> {\n            match name {\n");
-        for (n, path, attr) in g.macros.iter() {
+        for (path, attr) in macros.iter() {
             if *attr {
                 let _ = std::fmt::write(
                     &mut src,
                     format_args!(
                         "                {} => {}(a, it),\n",
-                        util::quote(n.as_str()),
+                        util::quote(path.as_str()),
                         path
                     ),
                 );
             }
         }
         src.push_str("                _ => Err(std::macros::Error::new(\"no such attribute macro\")),\n            }\n        },\n    );\n}\n");
-        (lines, src)
+        src
     }
 
-    // The macro program of g (built by a fero macro-build of its own,
-    // which uses the build cache).
+    // Returns (exe_path, is_temp) for g's macro program. When cached under
+    // `<cache>/<exe_key>.mexe[.exe]`, returns the cached binary directly
+    // without spawning `fero macro-build` or copying the executable.
     fn macro_program(
         &self,
         g: Mut<Group>,
         lines_in: String,
         src: String,
-    ) -> Result<String, String> {
+        exe_key: Option<&str>,
+    ) -> Result<(String, bool), String> {
+        let cache_dir = if !crate::cache::has_overlay() {
+            crate::cache::dir()
+        } else {
+            None
+        };
+        let cached_exe = match (&cache_dir, exe_key) {
+            (Some(d), Some(ek)) => Some(util::path_join(
+                d.as_str(),
+                format!("{}.mexe{}", ek, crate::env::host_exe_suffix()).as_str(),
+            )),
+            _ => None,
+        };
+        if let Some(ce) = &cached_exe {
+            if std::path::Path::new(ce.as_str()).is_file() {
+                crate::cache::mark_used(ce.as_str());
+                return Ok((ce.clone(), false));
+            }
+        }
         let mut lines = lines_in;
+        let pid = std::process::id();
+        let seq = MACRO_SEQ.fetch_add(1, Ordering::Relaxed);
         // main.fr lives where its path is the same each build (the cache
         // key names it).
         let tag = crate::cache::hex(&crate::sha256::sum(format!("{}{}", lines, src).as_bytes()));
@@ -1611,7 +1701,7 @@ impl Resolver {
             Some(d) => util::path_join(d.as_str(), "macros"),
             None => util::path_join(
                 std::env::temp_dir().to_str().unwrap_or("."),
-                format!("fero-macros-{}", std::process::id()).as_str(),
+                format!("fero-macros-{}", pid).as_str(),
             ),
         };
         let dir = util::path_join(base.as_str(), tag.as_str());
@@ -1621,8 +1711,16 @@ impl Resolver {
         let main = util::path_join(dir.as_str(), "main.fr");
         let same = std::fs::read_to_string(main.as_str()).is_ok_and(|s| s == src);
         if !same {
-            if let Err(e) = std::fs::write(main.as_str(), src.as_bytes()) {
-                return Err(format!("macro program: {}: {}", main, e));
+            let main_tmp =
+                util::path_join(dir.as_str(), format!("main.{}.{}.tmp", pid, seq).as_str());
+            if let Err(e) = std::fs::write(main_tmp.as_str(), src.as_bytes()) {
+                return Err(format!("macro program: {}: {}", main_tmp, e));
+            }
+            if let Err(e) = std::fs::rename(main_tmp.as_str(), main.as_str()) {
+                crate::util::remove_temp_file(main_tmp.as_str());
+                if !std::fs::read_to_string(main.as_str()).is_ok_and(|s| s == src) {
+                    return Err(format!("macro program: {}: {}", main, e));
+                }
             }
         }
         let _ = std::fmt::write(
@@ -1631,20 +1729,36 @@ impl Resolver {
         );
         let tmp = util::path_join(
             std::env::temp_dir().to_str().unwrap_or("."),
-            format!("fero-macros-{}", std::process::id()).as_str(),
+            format!("fero-macros-{}", pid).as_str(),
         );
         if let Err(e) = std::fs::create_dir_all(tmp.as_str()) {
             return Err(format!("macro program: {}: {}", tmp, e));
         }
-        let specs = util::path_join(tmp.as_str(), format!("{}.specs", g.krate).as_str());
+        let specs = util::path_join(tmp.as_str(), format!("{}-{}.specs", g.krate, seq).as_str());
         if let Err(e) = std::fs::write(specs.as_str(), lines.as_bytes()) {
             return Err(format!("macro program: {}: {}", specs, e));
         }
-        let exe = util::path_join(
-            tmp.as_str(),
-            format!("{}{}", g.krate, crate::env::host_exe_suffix()).as_str(),
-        );
+        // Stage inside cache_dir when caching so atomic rename stays on the
+        // same filesystem (avoiding EXDEV across /tmp and $HOME).
+        let stage_exe = match (&cache_dir, exe_key) {
+            (Some(d), Some(ek)) => util::path_join(
+                d.as_str(),
+                format!(
+                    "{}.mexe.{}.{}.tmp{}",
+                    ek,
+                    pid,
+                    seq,
+                    crate::env::host_exe_suffix()
+                )
+                    .as_str(),
+            ),
+            _ => util::path_join(
+                tmp.as_str(),
+                format!("{}-{}{}", g.krate, seq, crate::env::host_exe_suffix()).as_str(),
+            ),
+        };
         let Some(fero) = crate::env::exe_path() else {
+            crate::util::remove_temp_file(specs.as_str());
             return Err("macro program: cannot find the fero executable".to_string());
         };
         let out = std::task::block_on(async {
@@ -1652,7 +1766,7 @@ impl Resolver {
             jobserver::configure_command(&mut cmd);
             cmd.arg("macro-build")
                 .arg(specs.as_str())
-                .arg(exe.as_str())
+                .arg(stage_exe.as_str())
                 .output()
                 .await
         });
@@ -1660,6 +1774,7 @@ impl Resolver {
         match out {
             Ok(o) => {
                 if !o.status.success() {
+                    crate::util::remove_temp_file(stage_exe.as_str());
                     let msg = String::from_utf8_lossy(o.stderr.as_slice())
                         .as_ref()
                         .trim()
@@ -1673,9 +1788,78 @@ impl Resolver {
                     return Err(format!("the macros of crate {} failed to build", g.krate));
                 }
             }
-            Err(e) => return Err(format!("macro program: running {}: {}", fero, e)),
+            Err(e) => {
+                crate::util::remove_temp_file(stage_exe.as_str());
+                return Err(format!("macro program: running {}: {}", fero, e));
+            }
         }
-        Ok(exe)
+        if let Some(ce) = cached_exe {
+            if !std::path::Path::new(ce.as_str()).is_file()
+                && std::fs::rename(stage_exe.as_str(), ce.as_str()).is_ok()
+            {
+                return Ok((ce, false));
+            }
+            if std::path::Path::new(ce.as_str()).is_file() {
+                crate::util::remove_temp_file(stage_exe.as_str());
+                return Ok((ce, false));
+            }
+        }
+        Ok((stage_exe, true))
+    }
+}
+
+// Collects all public #[derive_macro] and #[attr_macro] functions defined
+// directly in `m` and its public submodules.
+fn collect_mod_macros(
+    info: Mut<Info>,
+    m: Mut<Module>,
+    krate_name: &str,
+    seen: &mut HashMap<u32, bool>,
+    out: &mut Vec<(String, bool)>,
+) {
+    if m.anonymous {
+        return;
+    }
+    if let Some(md) = m.def {
+        if md.vis.restricted.is_some() && m.parent.is_some() {
+            return;
+        }
+    }
+    for (_, b) in m.bindings[MACRO_NS].iter() {
+        if b.import.is_some() || b.res.kind != RES_DEF {
+            continue;
+        }
+        let Some(d) = b.res.def else {
+            continue;
+        };
+        if d.kind != DEF_FN
+            || d.krate.name != krate_name
+            || d.vis.restricted.is_some()
+            || seen.contains_key(&d.id)
+        {
+            continue;
+        }
+        seen.insert(d.id, true);
+        let Some(dm) = module_of(d) else {
+            continue;
+        };
+        if dm.id != m.id {
+            continue;
+        }
+        ensure_loaded(info, d);
+        let path = format!("{}::{}", dm.path(), d.name);
+        if let Node::Item(Item::Fn(f)) = &d.node {
+            if macro_decl(&f.base.attrs).is_some() {
+                out.push((path.clone(), false));
+            }
+            if crate::macros::attr_macro_decl(&f.base.attrs).is_some() {
+                out.push((path, true));
+            }
+        }
+    }
+    let children = m.children.clone();
+    for ch in children.iter() {
+        collect_mod_macros(info, *ch, krate_name, seen, out);
     }
 }
 

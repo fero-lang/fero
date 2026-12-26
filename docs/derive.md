@@ -139,8 +139,8 @@ Expansion happens at the syntactic level before function bodies are resolved (`c
 
 ## Caching and `.feroh` Exports
 
-- **Macro executables**: Cached by the build cache (keyed by compiler binary, crate paths, and content-addressed `main.fr`).
-- **Per-request response cache**: Each expansion response is cached under `<cache>/<key>.dx`, keyed by the macro crate and its dependencies' `libcache::key` hashes, the generated runner, and the serialized request (including spans). When all requests for a macro crate hit the cache, the macro executable is neither built nor launched.
+- **Macro executables**: Each macro crate has one canonical host executable exporting all of its public derive and attribute macros (dispatched by canonical function path), cached directly under `<cache>/<key>.mexe[.exe]` and executed in place without re-running `fero macro-build` on hit.
+- **Per-request response cache**: Each expansion response is cached under `<cache>/<key>.dx`, keyed by the macro crate and its dependencies' `libcache::key` hashes, the target directory, and the serialized request (including canonical macro path and spans). When all requests for a macro crate hit the cache, the macro executable is neither built nor launched; on a partial miss, only the uncached requests are sent to the macro executable.
 - **Separate compilation (`.feroh`)**: When a crate is compiled separately, synthetic files produced by derive expansion are stored alongside source ASTs inside `.feroh`. Crates loaded from `.feroh` read those expanded items directly without re-running derives or macro executables.
 
 ## LSP Integration
