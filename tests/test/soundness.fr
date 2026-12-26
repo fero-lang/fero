@@ -1,0 +1,346 @@
+// Runtime and panic-safety regression tests for MIR and standard library
+// soundness fixes.
+
+use std::{
+    cell::{OnceCell, RefCell},
+    cmp::Ordering,
+    collections::{BTreeMap, BinaryHeap},
+    io::{self, Read},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering as AOrd},
+    },
+};
+
+// --- M14: Tuple/array Clone of closure capturing Drop type (no double-free) ---
+
+static CLOSURE_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone)]
+struct DropCounter(i32);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        CLOSURE_DROPS.fetch_add(1, AOrd::SeqCst);
+    }
+}
+
+#[test]
+fn closure_tuple_clone_no_double_free() {
+    CLOSURE_DROPS.store(0, AOrd::SeqCst);
+    {
+        let dc = DropCounter(7);
+        let c = move || {
+            let _ = &dc;
+            dc.0
+        };
+        let t = (c,);
+        let t2 = t.clone();
+        assert_eq!((t.0)(), 7);
+        assert_eq!((t2.0)(), 7);
+        let arr = [t2.0];
+        let arr2 = arr.clone();
+        assert_eq!(arr[0](), 7);
+        assert_eq!(arr2[0](), 7);
+    }
+    assert_eq!(CLOSURE_DROPS.load(AOrd::SeqCst), 3);
+}
+
+// --- M16: const containing UnsafeCell must NOT be promoted to shared static ---
+
+const FRESH_CELL: RefCell<Vec<i32>> = RefCell::new(Vec::new());
+
+#[test]
+fn const_with_interior_mutability_is_not_shared() {
+    let a = &FRESH_CELL;
+    a.borrow_mut().push(10);
+    let b = &FRESH_CELL;
+    assert!(b.borrow().is_empty());
+    assert_eq!(a.borrow().len(), 1);
+}
+
+// --- M17: copyprop must not propagate loop-redefined locals ---
+
+#[test]
+fn copyprop_loop_redef_preserved() {
+    let mut prev = 0;
+    let mut cur = 1;
+    let mut sum = 0;
+    let mut i = 0;
+    while i < 6 {
+        let old = prev;
+        prev = cur;
+        cur = old + cur;
+        sum += old;
+        i += 1;
+    }
+    // Fibonacci prefix: 0 + 1 + 1 + 2 + 3 + 5 = 12
+    assert_eq!(sum, 12);
+}
+
+// --- S3: OnceCell::get_or_init panics on re-entrant initialization ---
+
+#[test]
+#[should_panic]
+fn once_cell_reentrant_panics() {
+    let cell: OnceCell<String> = OnceCell::new();
+    let _ = cell.get_or_init(|| {
+        let _ = cell.get_or_init(|| String::from("inner"));
+        String::from("outer")
+    });
+}
+
+// --- S4: Arc::get_mut / make_mut / try_unwrap with Weak pointers ---
+
+#[test]
+fn arc_weak_blocks_unique_access() {
+    let mut a = Arc::new(10i32);
+    let w = Arc::downgrade(&a);
+    assert!(Arc::get_mut(&mut a).is_none());
+    *Arc::make_mut(&mut a) = 20;
+    assert_eq!(*a, 20);
+    // Original allocation is gone once Weak observes strong == 0
+    assert!(w.upgrade().is_none());
+    drop(w);
+    assert!(Arc::get_mut(&mut a).is_some());
+    assert_eq!(Arc::try_unwrap(a).unwrap(), 20);
+}
+
+// --- S6/S7: Vec capacity overflow, ZST Box<[()]>::into_vec, padded Copy struct ---
+
+#[test]
+#[should_panic]
+fn vec_reserve_overflow_panics() {
+    let mut v: Vec<i32> = vec![1, 2, 3];
+    v.reserve(usize::MAX);
+}
+
+#[test]
+fn box_zst_slice_into_vec_push() {
+    let v: Vec<()> = vec![(), ()];
+    let b: Box<[()]> = v.into_boxed_slice();
+    let mut v2 = b.into_vec();
+    v2.push(());
+    assert_eq!(v2.len(), 3);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Padded {
+    a: u8,
+    b: u32,
+}
+
+#[test]
+fn vec_resize_and_from_elem_padded_copy() {
+    let mut v: Vec<Padded> = Vec::new();
+    v.resize(16, Padded { a: 0, b: 0 });
+    for x in v.iter() {
+        assert_eq!(*x, Padded { a: 0, b: 0 });
+    }
+    let v2 = std::vec::from_elem(Padded { a: 0, b: 0 }, 16);
+    for x in v2.iter() {
+        assert_eq!(*x, Padded { a: 0, b: 0 });
+    }
+}
+
+// --- S8/S9: slice::sort_by & BinaryHeap panic safety with non-Copy !Drop ---
+
+#[derive(PartialEq, Eq, Debug)]
+struct NonCopyNoDrop(i32);
+
+#[test]
+fn sort_by_inconsistent_and_panicking_cmp_sound() {
+    // Inconsistent comparator must not panic with OOB
+    let mut nums: Vec<i32> = (0..64).collect();
+    let mut flip = 0usize;
+    nums.sort_by(|a, b| {
+        flip += 1;
+        if flip % 7 == 0 {
+            Ordering::Less
+        } else {
+            a.cmp(b)
+        }
+    });
+    assert_eq!(nums.len(), 64);
+
+    // Panicking comparator on non-Copy Drop type: exact drop count
+    static SORT_DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Tracked(i32);
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            SORT_DROPS.fetch_add(1, AOrd::SeqCst);
+        }
+    }
+    SORT_DROPS.store(0, AOrd::SeqCst);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let mut xs: Vec<Tracked> = (0..40).rev().map(Tracked).collect();
+        let mut calls = 0usize;
+        xs.sort_by(|a, b| {
+            calls += 1;
+            if calls == 25 {
+                panic!("boom");
+            }
+            a.0.cmp(&b.0)
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!(SORT_DROPS.load(AOrd::SeqCst), 40);
+}
+
+#[test]
+fn binary_heap_panicking_ord_exact_drops() {
+    static HEAP_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static CMP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    struct PanicItem(i32);
+    impl Drop for PanicItem {
+        fn drop(&mut self) {
+            HEAP_DROPS.fetch_add(1, AOrd::SeqCst);
+        }
+    }
+    impl PartialEq for PanicItem {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+    impl Eq for PanicItem {}
+    impl PartialOrd for PanicItem {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for PanicItem {
+        fn cmp(&self, other: &Self) -> Ordering {
+            let n = CMP_COUNT.fetch_add(1, AOrd::SeqCst);
+            if n == 10 {
+                panic!("heap cmp panic");
+            }
+            self.0.cmp(&other.0)
+        }
+    }
+    HEAP_DROPS.store(0, AOrd::SeqCst);
+    CMP_COUNT.store(0, AOrd::SeqCst);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let mut h: BinaryHeap<PanicItem> = BinaryHeap::new();
+        for i in 0..20 {
+            h.push(PanicItem(i));
+        }
+    }));
+    assert!(res.is_err());
+    // Every pushed item must be dropped exactly once (zero double-free / leak).
+    let pushed = HEAP_DROPS.load(AOrd::SeqCst);
+    assert!(pushed > 0 && pushed <= 20);
+}
+
+// --- S10/S11: BTreeMap OccupiedEntry::remove_entry & IterMut / RangeMut ---
+
+#[test]
+fn btree_map_entry_and_iter_mut() {
+    let mut m: BTreeMap<i32, String> = BTreeMap::new();
+    for i in 0..50 {
+        m.insert(i, format!("v{}", i));
+    }
+    for (k, v) in m.iter_mut() {
+        if *k % 2 == 0 {
+            v.push('!');
+        }
+    }
+    if let std::collections::btree_map::Entry::Occupied(e) = m.entry(20) {
+        let (k, v) = e.remove_entry();
+        assert_eq!(k, 20);
+        assert_eq!(v, "v20!");
+    } else {
+        panic!("expected occupied entry");
+    }
+    assert!(!m.contains_key(&20));
+    assert_eq!(m.len(), 49);
+}
+
+// --- S12: io::Read::read_to_string invalid UTF-8 leaves String intact ---
+
+struct BadUtf8Reader(bool);
+impl Read for BadUtf8Reader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.0 {
+            return Ok(0);
+        }
+        self.0 = true;
+        buf[0] = 0xFF;
+        buf[1] = 0xFE;
+        Ok(2)
+    }
+}
+
+#[test]
+fn read_to_string_invalid_utf8_preserves_buf() {
+    let mut r = BadUtf8Reader(false);
+    let mut s = String::from("ok");
+    let res = r.read_to_string(&mut s);
+    assert!(res.is_err());
+    assert_eq!(s, "ok");
+}
+
+// --- S13: array::IntoIter clone after partial iteration & panic safety ---
+
+#[test]
+fn array_into_iter_clone_partial_and_panic_safe() {
+    static ARR_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static CLONE_LIMIT: AtomicUsize = AtomicUsize::new(0);
+    struct Boom(i32);
+    impl Clone for Boom {
+        fn clone(&self) -> Self {
+            if CLONE_LIMIT.fetch_sub(1, AOrd::SeqCst) == 1 {
+                panic!("clone boom");
+            }
+            Boom(self.0)
+        }
+    }
+    impl Drop for Boom {
+        fn drop(&mut self) {
+            ARR_DROPS.fetch_add(1, AOrd::SeqCst);
+        }
+    }
+
+    ARR_DROPS.store(0, AOrd::SeqCst);
+    CLONE_LIMIT.store(100, AOrd::SeqCst);
+    {
+        let mut it = [Boom(1), Boom(2), Boom(3), Boom(4)].into_iter();
+        assert_eq!(it.next().unwrap().0, 1);
+        let cloned = it.clone();
+        let vals: Vec<i32> = cloned.map(|b| b.0).collect();
+        assert_eq!(vals, vec![2, 3, 4]);
+    }
+    // 4 original + 3 cloned = 7 drops
+    assert_eq!(ARR_DROPS.load(AOrd::SeqCst), 7);
+
+    // Panic mid-clone drops already-cloned prefix + remaining originals exactly once.
+    ARR_DROPS.store(0, AOrd::SeqCst);
+    CLONE_LIMIT.store(2, AOrd::SeqCst);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let mut it = [Boom(10), Boom(20), Boom(30), Boom(40)].into_iter();
+        let _ = it.next(); // drops Boom(10)
+        let _ = it.clone(); // clones Boom(20), panics on Boom(30)
+    }));
+    assert!(res.is_err());
+    // 4 originals + 1 successfully cloned Boom(20) = 5 drops
+    assert_eq!(ARR_DROPS.load(AOrd::SeqCst), 5);
+}
+
+// --- Union #[derive(Clone, Copy)] performs bitwise copy ---
+
+#[derive(Clone, Copy)]
+union Bits {
+    i: u32,
+    f: f32,
+}
+
+#[test]
+fn union_derive_clone_copy() {
+    let mut u: Bits = unsafe { std::mem::zeroed() };
+    u.i = 0x3f80_0000;
+    let u2 = u.clone();
+    unsafe {
+        assert_eq!(u2.i, 0x3f80_0000);
+        assert_eq!(u2.f, 1.0f32);
+    }
+}

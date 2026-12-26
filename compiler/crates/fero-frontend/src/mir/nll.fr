@@ -116,13 +116,26 @@ pub(crate) fn mentions_static(t: Ref<Type>) -> bool {
         return t.int == types::R_STATIC;
     }
     match t.kind {
-        types::K_REF | types::K_DYN => {
+        types::K_REF | types::K_DYN | types::K_OPAQUE => {
             if let Some(r) = t.ret {
                 if mentions_static(r) {
                     return true;
                 }
             }
-            t.kind == types::K_REF && mentions_static(t.el())
+            if t.kind == types::K_REF {
+                return mentions_static(t.el());
+            }
+            for b in t.bounds.iter() {
+                if b.args.iter().any(|a| mentions_static(*a)) {
+                    return true;
+                }
+                for bd in b.bindings.iter() {
+                    if bd.args.iter().any(|a| mentions_static(*a)) || mentions_static(bd.ty) {
+                        return true;
+                    }
+                }
+            }
+            t.args.iter().any(|a| mentions_static(*a))
         }
         types::K_PTR | types::K_SLICE | types::K_ARRAY => mentions_static(t.el()),
         types::K_TUPLE => t.elems.iter().any(|e| mentions_static(*e)),
@@ -145,6 +158,9 @@ pub(crate) fn mentions_static(t: Ref<Type>) -> bool {
 /// for Vec<T>: the iterator's items and the vector's elements are one
 /// type, regions and all).
 pub(crate) fn impl_relates(ii: Mut<types::ImplInfo>) -> bool {
+    if ii.generics.outlives.len() > 0 {
+        return true;
+    }
     let mut seen: HashMap<u32, u32> = HashMap::new();
     let mut tys: Vec<Ref<Type>> = Vec::new();
     if let Some(s) = ii.rself_ty {
@@ -174,12 +190,27 @@ fn count_params(t: Ref<Type>, seen: &mut HashMap<u32, u32>) {
         return;
     }
     match t.kind {
-        types::K_REF | types::K_DYN => {
+        types::K_REF | types::K_DYN | types::K_OPAQUE => {
             if let Some(r) = t.ret {
                 count_params(r, seen);
             }
             if t.kind == types::K_REF {
                 count_params(t.el(), seen);
+            } else {
+                for b in t.bounds.iter() {
+                    for a in b.args.iter() {
+                        count_params(*a, seen);
+                    }
+                    for bd in b.bindings.iter() {
+                        for a in bd.args.iter() {
+                            count_params(*a, seen);
+                        }
+                        count_params(bd.ty, seen);
+                    }
+                }
+                for a in t.args.iter() {
+                    count_params(*a, seen);
+                }
             }
         }
         types::K_PTR | types::K_SLICE | types::K_ARRAY => count_params(t.el(), seen),
@@ -291,6 +322,10 @@ struct Nll<'a> {
     reqs: &'a HashMap<u32, Ref<ClosureReq>>,
     // How deep closure_out is in itself (closure_out_step).
     out_depth: i32,
+    // Skolem region variable groups created for higher-ranked fn pointer
+    // subtyping: no skolem may outlive a universal region or another skolem
+    // from the same binder.
+    skolems: Vec<(Vec<usize>, Pos)>,
 }
 
 /// Infers f's regions; errors (universal regions' relations) go to errs.
@@ -328,15 +363,17 @@ pub fn infer(
         param_reqs: Vec::new(),
         reqs,
         out_depth: 0,
+        skolems: Vec::new(),
     };
     n.univ_names.push("'static".to_string());
     n.universals();
+    let param_overrides = n.trait_param_universals();
     let nuniv = n.nvars;
-    n.local_types();
+    n.local_types(&param_overrides);
     n.typecheck();
     let r = n.solve(nuniv);
     n.check_universals(&r);
-    let req = if f.closure && f.coroutine.is_none() && f.locals.len() > f.nargs {
+    let req = if f.closure && f.locals.len() > 1 {
         Some(n.closure_req())
     } else {
         None
@@ -359,9 +396,10 @@ impl<'a> Nll<'a> {
     // ------------------------------
 
     // The function's lifetime parameters (its own, its impl's or trait's):
-    // a variable each, after 'static (0).
+    // a variable each, after 'static (0). Closures and coroutines inherit
+    // their enclosing owner's universal lifetimes.
     fn universals(&mut self) {
-        let Some(d) = self.f.def else {
+        let Some(d) = self.owner else {
             return;
         };
         let Some(fs) = self.info.get_fn_sig(d) else {
@@ -393,7 +431,11 @@ impl<'a> Nll<'a> {
         match t.kind {
             types::K_REF => {
                 let e = self.renumber(t.el());
-                let r = self.fresh();
+                let r = if t.ret.is_some_and(|x| x.int == types::R_BOUND) {
+                    t.ret.unwrap()
+                } else {
+                    self.fresh()
+                };
                 self.ctx().reference_r(Some(r), t.is_mut, e)
             }
             types::K_PTR => {
@@ -469,7 +511,8 @@ impl<'a> Nll<'a> {
             }
             types::K_DYN => {
                 let r = self.fresh();
-                self.ctx().dyn_r(t.bounds.clone(), Some(r))
+                let bs = self.renumber_bounds(&t.bounds);
+                self.ctx().dyn_r(bs, Some(r))
             }
             // An impl Trait: one region for what it captures (call: the
             // callee's arguments' regions outlive it).
@@ -478,8 +521,16 @@ impl<'a> Nll<'a> {
                     return t;
                 };
                 let r = self.fresh();
-                self.ctx()
-                    .opaque_full(d, t.index, t.bounds.clone(), t.args.clone(), Some(r))
+                let bs = self.renumber_bounds(&t.bounds);
+                let mut args: Vec<Ref<Type>> = Vec::with_capacity(t.args.len());
+                for a in t.args.iter() {
+                    if a.kind == types::K_REGION {
+                        args.push(self.fresh());
+                    } else {
+                        args.push(self.renumber(*a));
+                    }
+                }
+                self.ctx().opaque_full(d, t.index, bs, args, Some(r))
             }
             types::K_PROJ => {
                 let tr = t.tr();
@@ -538,12 +589,111 @@ impl<'a> Nll<'a> {
                     None => self.info.closure_env(t).map_or(t, |env| self.renumber(env)),
                 }
             }
-            // (fn pointers' regions are bound by them: not related here.)
+            types::K_FN => {
+                let mut ps: Vec<Ref<Type>> = Vec::with_capacity(t.elems.len());
+                for e in t.elems.iter() {
+                    ps.push(self.renumber(*e));
+                }
+                let r = self.renumber(t.ret.unwrap());
+                self.ctx().func_unsafe(ps, r, t.abi.as_str(), t.is_unsafe)
+            }
             _ => t,
         }
     }
 
-    fn local_types(&mut self) {
+    fn renumber_bounds(&mut self, bs: &Vec<Ref<types::TraitRef>>) -> Vec<Ref<types::TraitRef>> {
+        let mut out: Vec<Ref<types::TraitRef>> = Vec::with_capacity(bs.len());
+        for b in bs.iter() {
+            let mut tr_args: Vec<Ref<Type>> = Vec::new();
+            let tnl = self
+                .info
+                .traits
+                .get(&b.trait_def().id)
+                .map_or(0, |ti| ti.generics.lifetimes.len());
+            for _ in 0..tnl {
+                tr_args.push(self.fresh());
+            }
+            for a in b.args.iter() {
+                if a.kind != types::K_REGION {
+                    tr_args.push(self.renumber(*a));
+                }
+            }
+            let mut bindings: Vec<types::AssocBinding> = Vec::with_capacity(b.bindings.len());
+            for bd in b.bindings.iter() {
+                let mut bargs: Vec<Ref<Type>> = Vec::with_capacity(bd.args.len());
+                for a in bd.args.iter() {
+                    if a.kind == types::K_REGION {
+                        bargs.push(self.fresh());
+                    } else {
+                        bargs.push(self.renumber(*a));
+                    }
+                }
+                bindings.push(types::AssocBinding {
+                    name: bd.name.clone(),
+                    args: bargs,
+                    ty: self.renumber(bd.ty),
+                });
+            }
+            out.push(alloc(types::TraitRef {
+                tdef: b.tdef,
+                self_ty: b.self_ty.map(|s| self.renumber(s)),
+                args: tr_args,
+                bindings,
+            }));
+        }
+        out
+    }
+
+    fn trait_param_universals(&mut self) -> HashMap<usize, Ref<Type>> {
+        let mut param_overrides: HashMap<usize, Ref<Type>> = HashMap::new();
+        let f = self.f;
+        let Some(d) = f.def else {
+            return param_overrides;
+        };
+        let Some(sig) = self.info.get_fn_sig(d).and_then(|fs| fs.rsig) else {
+            return param_overrides;
+        };
+        if d.kind != crate::resolve::DEF_ASSOC_FN {
+            return param_overrides;
+        }
+        let Some(parent) = d.parent else {
+            return param_overrides;
+        };
+        if parent.kind != crate::resolve::DEF_IMPL {
+            return param_overrides;
+        }
+        let Some(ii) = self.info.impls.get(&parent.id) else {
+            return param_overrides;
+        };
+        let Some(itr) = ii.trait_ref else {
+            return param_overrides;
+        };
+        let Some(ti) = self.info.traits.get(&itr.trait_def().id) else {
+            return param_overrides;
+        };
+        let Some(decl) = ti.items.get(&d.name) else {
+            return param_overrides;
+        };
+        let Some(ds) = self.info.get_fn_sig(*decl).and_then(|dfs| dfs.rsig) else {
+            return param_overrides;
+        };
+        let mut p_idx = 0;
+        let mut l = 1;
+        if sig.self_ty.is_some() {
+            l += 1;
+        }
+        while p_idx < sig.params.len() && p_idx < ds.params.len() && l <= f.nargs {
+            if mentions_static(sig.params[p_idx]) && !mentions_static(ds.params[p_idx]) {
+                let weakened = self.weaken_param_static(sig.params[p_idx], ds.params[p_idx]);
+                param_overrides.insert(l, weakened);
+            }
+            p_idx += 1;
+            l += 1;
+        }
+        param_overrides
+    }
+
+    fn local_types(&mut self, param_overrides: &HashMap<usize, Ref<Type>>) {
         let f = self.f;
         let mut sig: Option<Ref<types::RegionSig>> = None;
         if let Some(d) = f.def {
@@ -553,27 +703,33 @@ impl<'a> Nll<'a> {
         }
         for l in 0..f.locals.len() {
             let t = f.locals[l].ty;
-            let mut rt: Option<Ref<Type>> = None;
-            if let Some(s) = sig {
-                // The result and arguments: the signature's regions.
-                if l == 0 && !types::lower::mentions(s.ret, types::K_OPAQUE, false) {
-                    rt = Some(s.ret);
-                } else if l >= 1 && l <= f.nargs {
-                    let mut i = l - 1;
-                    match s.self_ty {
-                        Some(st) => {
-                            if i == 0 {
-                                rt = Some(st);
-                            } else {
-                                i -= 1;
+            let mut rt: Option<Ref<Type>> = param_overrides.get(&l).copied();
+            if rt.is_none() {
+                if let Some(s) = sig {
+                    // The result and arguments: the signature's regions.
+                    if l == 0 {
+                        if !types::lower::mentions(s.ret, types::K_OPAQUE, false) {
+                            rt = Some(s.ret);
+                        } else {
+                            rt = Some(self.preserve_non_opaque(s.ret, t));
+                        }
+                    } else if l >= 1 && l <= f.nargs {
+                        let mut i = l - 1;
+                        match s.self_ty {
+                            Some(st) => {
+                                if i == 0 {
+                                    rt = Some(st);
+                                } else {
+                                    i -= 1;
+                                    if i < s.params.len() {
+                                        rt = Some(s.params[i]);
+                                    }
+                                }
+                            }
+                            None => {
                                 if i < s.params.len() {
                                     rt = Some(s.params[i]);
                                 }
-                            }
-                        }
-                        None => {
-                            if i < s.params.len() {
-                                rt = Some(s.params[i]);
                             }
                         }
                     }
@@ -584,6 +740,99 @@ impl<'a> Nll<'a> {
                 None => self.renumber(t),
             };
             self.ltypes.push(ty);
+        }
+    }
+
+    // Preserves non-opaque region annotations in `ret_rty` (e.g., `&'static str`
+    // in `(&'static str, impl Sized)`) while renumbering any `K_OPAQUE` leaves
+    // using the concrete/erased MIR local type `mir_ty`.
+    fn preserve_non_opaque(&mut self, ret_rty: Ref<Type>, mir_ty: Ref<Type>) -> Ref<Type> {
+        if ret_rty.kind == types::K_OPAQUE {
+            return self.renumber(mir_ty);
+        }
+        if !types::lower::mentions(ret_rty, types::K_OPAQUE, false) {
+            return ret_rty;
+        }
+        if ret_rty.kind != mir_ty.kind {
+            return self.renumber(mir_ty);
+        }
+        match ret_rty.kind {
+            types::K_TUPLE if ret_rty.elems.len() == mir_ty.elems.len() => {
+                let mut es = Vec::with_capacity(ret_rty.elems.len());
+                for i in 0..ret_rty.elems.len() {
+                    es.push(self.preserve_non_opaque(ret_rty.elems[i], mir_ty.elems[i]));
+                }
+                self.ctx().tuple(es)
+            }
+            types::K_ADT if ret_rty.d().id == mir_ty.d().id => {
+                let mut args = Vec::with_capacity(ret_rty.args.len());
+                let mut mi = 0;
+                for a in ret_rty.args.iter() {
+                    if a.kind == types::K_REGION {
+                        args.push(*a);
+                    } else if mi < mir_ty.args.len() {
+                        args.push(self.preserve_non_opaque(*a, mir_ty.args[mi]));
+                        mi += 1;
+                    } else {
+                        args.push(*a);
+                    }
+                }
+                self.ctx().adt(ret_rty.d(), args)
+            }
+            types::K_REF => {
+                let e = self.preserve_non_opaque(ret_rty.el(), mir_ty.el());
+                self.ctx().reference_r(ret_rty.ret, ret_rty.is_mut, e)
+            }
+            types::K_ARRAY => {
+                let e = self.preserve_non_opaque(ret_rty.el(), mir_ty.el());
+                match ret_rty.ret {
+                    Some(l) => self.ctx().array_n(e, l),
+                    None => self.ctx().array(e, ret_rty.len),
+                }
+            }
+            _ => self.renumber(mir_ty),
+        }
+    }
+
+    fn weaken_param_static(&mut self, imp_ty: Ref<Type>, trait_ty: Ref<Type>) -> Ref<Type> {
+        if imp_ty.kind == types::K_REGION && imp_ty.int == types::R_STATIC {
+            if trait_ty.kind == types::K_REGION && trait_ty.int != types::R_STATIC {
+                let v = self.nvars;
+                self.nvars += 1;
+                self.univ_names.push("'_".to_string());
+                return self.ctx().region_var(v as i32);
+            }
+            return imp_ty;
+        }
+        if imp_ty.kind != trait_ty.kind {
+            return imp_ty;
+        }
+        match imp_ty.kind {
+            types::K_REF => {
+                let r = match (imp_ty.ret, trait_ty.ret) {
+                    (Some(a), Some(b)) => Some(self.weaken_param_static(a, b)),
+                    _ => imp_ty.ret,
+                };
+                let e = self.weaken_param_static(imp_ty.el(), trait_ty.el());
+                self.ctx().reference_r(r, imp_ty.is_mut, e)
+            }
+            types::K_TUPLE if imp_ty.elems.len() == trait_ty.elems.len() => {
+                let mut es = Vec::with_capacity(imp_ty.elems.len());
+                for i in 0..imp_ty.elems.len() {
+                    es.push(self.weaken_param_static(imp_ty.elems[i], trait_ty.elems[i]));
+                }
+                self.ctx().tuple(es)
+            }
+            types::K_ADT
+                if imp_ty.d().id == trait_ty.d().id && imp_ty.args.len() == trait_ty.args.len() =>
+            {
+                let mut args = Vec::with_capacity(imp_ty.args.len());
+                for i in 0..imp_ty.args.len() {
+                    args.push(self.weaken_param_static(imp_ty.args[i], trait_ty.args[i]));
+                }
+                self.ctx().adt(imp_ty.d(), args)
+            }
+            _ => imp_ty,
         }
     }
 
@@ -646,6 +895,60 @@ impl<'a> Nll<'a> {
         if (c.kind == C_STR || c.kind == C_BYTES) && t.kind == types::K_REF {
             let s = self.ctx().region_static();
             return Some(self.ctx().reference_r(Some(s), false, t.el()));
+        }
+        // A static or free constant: preserve its declared region type (e.g.
+        // `'static` in `Mutex<Option<&'static str>>` or `for<'a>` in fn pointers).
+        if c.kind == C_STATIC && t.kind == types::K_REF && c.fn_ref.is_none() {
+            if let Some(sd) = c.static_def {
+                if let Some(ci) = self.info.consts.get(&sd.id) {
+                    if let Some(rty) = ci.rty {
+                        let s = self.ctx().region_static();
+                        return Some(self.ctx().reference_r(Some(s), t.is_mut, rty));
+                    }
+                }
+            }
+        }
+        // A function item used as a fn pointer value: instantiate its region
+        // signature so free/'static regions (e.g. `fn(&mut &'static str, &'static str)`)
+        // are preserved when assigned to a fn pointer local.
+        if c.kind == C_FN && t.kind == types::K_FN {
+            if let Some(r) = c.fn_ref {
+                if let Some(d) = r.def {
+                    if let Some(fs) = self.info.get_fn_sig(d) {
+                        if let Some(sig) = fs.rsig {
+                            let mut m: ParamMap = HashMap::new();
+                            let mut g: Option<Mut<Generics>> = Some(fs.generics);
+                            while let Some(gg) = g {
+                                for l in gg.lifetimes.iter() {
+                                    m.insert(l.id, self.fresh());
+                                }
+                                g = gg.parent;
+                            }
+                            let all = fs.generics.all();
+                            let mut i = 0;
+                            while i < all.len() && i < r.args.len() {
+                                m.insert(all[i].def.id, self.renumber(r.args[i]));
+                                i += 1;
+                            }
+                            let st = r.self_ty.map(|s| self.renumber(s));
+                            let mut ps: Vec<Ref<Type>> = Vec::new();
+                            if let Some(s) = sig.self_ty {
+                                ps.push(subst(self.ctx(), s, &m, st));
+                            }
+                            for p in sig.params.iter() {
+                                ps.push(subst(self.ctx(), *p, &m, st));
+                            }
+                            let ret = subst(self.ctx(), sig.ret, &m, st);
+                            return Some(self.ctx().func_unsafe(
+                                ps,
+                                ret,
+                                fs.abi.as_str(),
+                                fs.is_unsafe,
+                            ));
+                        }
+                    }
+                }
+            }
         }
         Some(self.renumber(t))
     }
@@ -849,6 +1152,8 @@ impl<'a> Nll<'a> {
                     if let (Some(a), Some(b)) = (se.ret, pe.ret) {
                         self.relate(a, b, v, pos);
                     }
+                    let iv = xform(v, INVARIANT);
+                    self.relate_bounds(&se.bounds, &pe.bounds, iv, pos);
                     return;
                 }
                 self.relate(se, pe, ev, pos);
@@ -879,6 +1184,40 @@ impl<'a> Nll<'a> {
             }
             types::K_DYN | types::K_OPAQUE => {
                 if let (Some(a), Some(b)) = (sub.ret, sup.ret) {
+                    let rv = if sub.kind == types::K_OPAQUE {
+                        xform(v, INVARIANT)
+                    } else {
+                        v
+                    };
+                    self.relate(a, b, rv, pos);
+                }
+                let iv = xform(v, INVARIANT);
+                self.relate_bounds(&sub.bounds, &sup.bounds, iv, pos);
+                let mut i = 0;
+                while i < sub.args.len() && i < sup.args.len() {
+                    self.relate(sub.args[i], sup.args[i], iv, pos);
+                    i += 1;
+                }
+            }
+            types::K_FN => {
+                let mut sub_fn = sub;
+                let mut sup_fn = sup;
+                if v == COVARIANT || v == INVARIANT {
+                    let (a, b) = self.inst_fn_pair(sub_fn, sup_fn, pos);
+                    sub_fn = a;
+                    sup_fn = b;
+                } else if v == CONTRAVARIANT {
+                    let (b, a) = self.inst_fn_pair(sup_fn, sub_fn, pos);
+                    sub_fn = a;
+                    sup_fn = b;
+                }
+                let pv = xform(v, CONTRAVARIANT);
+                let mut i = 0;
+                while i < sub_fn.elems.len() && i < sup_fn.elems.len() {
+                    self.relate(sub_fn.elems[i], sup_fn.elems[i], pv, pos);
+                    i += 1;
+                }
+                if let (Some(a), Some(b)) = (sub_fn.ret, sup_fn.ret) {
                     self.relate(a, b, v, pos);
                 }
             }
@@ -902,6 +1241,40 @@ impl<'a> Nll<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn relate_bounds(
+        &mut self,
+        sbs: &Vec<Ref<types::TraitRef>>,
+        pbs: &Vec<Ref<types::TraitRef>>,
+        iv: Variance,
+        pos: Pos,
+    ) {
+        for sb in sbs.iter() {
+            for pb in pbs.iter() {
+                if sb.trait_def().id != pb.trait_def().id {
+                    continue;
+                }
+                let mut i = 0;
+                while i < sb.args.len() && i < pb.args.len() {
+                    self.relate(sb.args[i], pb.args[i], iv, pos);
+                    i += 1;
+                }
+                for sbd in sb.bindings.iter() {
+                    for pbd in pb.bindings.iter() {
+                        if sbd.name != pbd.name {
+                            continue;
+                        }
+                        let mut k = 0;
+                        while k < sbd.args.len() && k < pbd.args.len() {
+                            self.relate(sbd.args[k], pbd.args[k], iv, pos);
+                            k += 1;
+                        }
+                        self.relate(sbd.ty, pbd.ty, iv, pos);
+                    }
+                }
+            }
         }
     }
 
@@ -931,13 +1304,33 @@ impl<'a> Nll<'a> {
                 if let Some(x) = t.ret {
                     self.outlives(x, r, pos);
                 }
+                for b in t.bounds.iter() {
+                    for a in b.args.iter() {
+                        self.all_outlive(*a, r, pos);
+                    }
+                    for bd in b.bindings.iter() {
+                        for a in bd.args.iter() {
+                            self.all_outlive(*a, r, pos);
+                        }
+                        self.all_outlive(bd.ty, r, pos);
+                    }
+                }
+                for a in t.args.iter() {
+                    self.all_outlive(*a, r, pos);
+                }
+            }
+            types::K_FN => {
+                for e in t.elems.iter() {
+                    self.all_outlive(*e, r, pos);
+                }
+                if let Some(ret) = t.ret {
+                    self.all_outlive(ret, r, pos);
+                }
             }
             types::K_PARAM => {
                 // (Checked once r is known: check_params.)
-                if !t.is_self {
-                    if let Some(v) = self.var_of(r) {
-                        self.param_reqs.push((t, v, pos));
-                    }
+                if let Some(v) = self.var_of(r) {
+                    self.param_reqs.push((t, v, pos));
                 }
             }
             types::K_PROJ => {
@@ -962,8 +1355,92 @@ impl<'a> Nll<'a> {
 
     // --- The MIR, type checked with regions ----------------------------------
 
+    // Instantiates R_BOUND regions in a `sub <: sup` K_FN pair: `sub`'s bound
+    // regions become fresh existential vars, while `sup`'s bound regions become
+    // skolem vars verified in `check_universals` not to outlive any universal
+    // or distinct sibling skolem.
+    fn inst_fn_pair(&mut self, sub: Ref<Type>, sup: Ref<Type>, pos: Pos) -> (Ref<Type>, Ref<Type>) {
+        let mut sub_map: HashMap<i32, Ref<Type>> = HashMap::new();
+        let a = self.replace_bound_regions(sub, &mut sub_map);
+        let mut sup_map: HashMap<i32, Ref<Type>> = HashMap::new();
+        let b = self.replace_bound_regions(sup, &mut sup_map);
+        if sup_map.len() > 0 {
+            let mut sks: Vec<usize> = Vec::with_capacity(sup_map.len());
+            for (_, v) in sup_map.iter() {
+                if let Some(vi) = self.var_of(*v) {
+                    sks.push(vi);
+                }
+            }
+            if sks.len() > 0 {
+                self.skolems.push((sks, pos));
+            }
+        }
+        (a, b)
+    }
+
+    fn replace_bound_regions(
+        &mut self,
+        t: Ref<Type>,
+        map: &mut HashMap<i32, Ref<Type>>,
+    ) -> Ref<Type> {
+        match t.kind {
+            types::K_REGION if t.int == types::R_BOUND => match map.get(&t.index) {
+                Some(v) => *v,
+                None => {
+                    let v = self.fresh();
+                    map.insert(t.index, v);
+                    v
+                }
+            },
+            types::K_REF => {
+                let r = t.ret.map(|x| self.replace_bound_regions(x, map));
+                let e = self.replace_bound_regions(t.el(), map);
+                self.ctx().reference_r(r, t.is_mut, e)
+            }
+            types::K_PTR => {
+                let e = self.replace_bound_regions(t.el(), map);
+                self.ctx().ptr(t.is_mut, e)
+            }
+            types::K_SLICE => {
+                let e = self.replace_bound_regions(t.el(), map);
+                self.ctx().slice(e)
+            }
+            types::K_ARRAY => {
+                let e = self.replace_bound_regions(t.el(), map);
+                match t.ret {
+                    Some(l) => self.ctx().array_n(e, l),
+                    None => self.ctx().array(e, t.len),
+                }
+            }
+            types::K_TUPLE => {
+                let mut es = Vec::with_capacity(t.elems.len());
+                for e in t.elems.iter() {
+                    es.push(self.replace_bound_regions(*e, map));
+                }
+                self.ctx().tuple(es)
+            }
+            types::K_ADT => {
+                let mut args = Vec::with_capacity(t.args.len());
+                for a in t.args.iter() {
+                    args.push(self.replace_bound_regions(*a, map));
+                }
+                self.ctx().adt(t.d(), args)
+            }
+            types::K_FN => {
+                let mut ps = Vec::with_capacity(t.elems.len());
+                for e in t.elems.iter() {
+                    ps.push(self.replace_bound_regions(*e, map));
+                }
+                let r = self.replace_bound_regions(t.ret.unwrap(), map);
+                self.ctx().func_unsafe(ps, r, t.abi.as_str(), t.is_unsafe)
+            }
+            _ => t,
+        }
+    }
+
     fn typecheck(&mut self) {
         let f = self.f;
+        let ret_future_out = self.ret_future_output();
         for b in 0..f.blocks.len() {
             let blk = f.blocks[b];
             for i in 0..blk.stmts.len() {
@@ -974,6 +1451,16 @@ impl<'a> Nll<'a> {
                         if let Some(dt) = dest {
                             self.relate(rt, dt, COVARIANT, pos);
                         }
+                        // For `async fn` / `-> impl Future<Output = Out>`:
+                        // enforce the returned coroutine's env -> Output
+                        // lifetime requirements against `Out`.
+                        if place.local == 0 && place.proj.len() == 0 {
+                            if let Some(out_rty) = ret_future_out {
+                                if let Some(cty) = self.rvalue_coroutine_ty(rv) {
+                                    self.check_coroutine_output(cty, rt, out_rty, pos);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -983,6 +1470,71 @@ impl<'a> Nll<'a> {
             {
                 let pos = f.term_pos_of(b);
                 self.call(fn_op, args, dest, pos);
+            }
+        }
+    }
+
+    // If the function's return type is `impl Future<Output = Out>`, returns `Out`
+    // with its declared regions.
+    fn ret_future_output(&self) -> Option<Ref<Type>> {
+        let d = self.f.def?;
+        let fs = self.info.get_fn_sig(d)?;
+        let s = fs.rsig?;
+        if s.ret.kind != types::K_OPAQUE {
+            return None;
+        }
+        for b in s.ret.bounds.iter() {
+            for bd in b.bindings.iter() {
+                if bd.name == "Output" {
+                    return Some(bd.ty);
+                }
+            }
+        }
+        None
+    }
+
+    fn rvalue_coroutine_ty(&self, rv: &Rvalue) -> Option<Ref<Type>> {
+        match rv {
+            Rvalue::Aggregate { kind, ty, .. }
+                if *kind == AGG_CLOSURE && types::is_coroutine(*ty) =>
+            {
+                Some(*ty)
+            }
+            Rvalue::Use(x) if x.is_place() => {
+                let t = crate::mir::own::place_type(self.info, self.f, x.place())?;
+                if types::is_coroutine(t) {
+                    Some(t)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn check_coroutine_output(
+        &mut self,
+        coro_ty: Ref<Type>,
+        env_rty: Ref<Type>,
+        out_rty: Ref<Type>,
+        pos: Pos,
+    ) {
+        let Some(req) = self.reqs.get(&types::closure_env_key(coro_ty)).map(|r| *r) else {
+            return;
+        };
+        let mut env_vars: Vec<usize> = Vec::new();
+        self.regions_in(env_rty, &mut env_vars);
+        let mut out_vars: Vec<usize> = Vec::new();
+        self.regions_in(out_rty, &mut out_vars);
+        if env_vars.len() != req.nenv || out_vars.len() != req.nout {
+            return;
+        }
+        for (a, b) in req.pairs.iter() {
+            if *a < req.nenv && *b != REQ_STATIC && *b >= req.nenv + req.nargs {
+                let oi = *b - req.nenv - req.nargs;
+                if oi < out_vars.len() {
+                    self.constraints.push((env_vars[*a], out_vars[oi], pos));
+                }
             }
         }
     }
@@ -1076,6 +1628,25 @@ impl<'a> Nll<'a> {
                         }
                         k += 1;
                     }
+                    // Apply env-level ClosureReq constraints (e.g., `env[a]: 'static`
+                    // required inside an async block or closure body).
+                    if *kind == AGG_CLOSURE && ty.kind == types::K_CLOSURE && !ty.is_self {
+                        if let Some(req) = self.reqs.get(&types::closure_env_key(*ty)).map(|r| *r) {
+                            let mut evs: Vec<usize> = Vec::new();
+                            self.regions_in(t, &mut evs);
+                            if evs.len() == req.nenv {
+                                for (a, b) in req.pairs.iter() {
+                                    if *a < req.nenv {
+                                        if *b == REQ_STATIC {
+                                            self.constraints.push((evs[*a], 0, pos));
+                                        } else if *b < req.nenv {
+                                            self.constraints.push((evs[*a], evs[*b], pos));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else if (*kind == AGG_ARRAY || *kind == AGG_REPEAT) && t.kind == types::K_ARRAY {
                     for o in ops.iter() {
                         if let Some(ot) = self.operand_type(o) {
@@ -1091,7 +1662,9 @@ impl<'a> Nll<'a> {
                     let s = self.ctx().slice(xt.el().el());
                     return Some(self.ctx().reference_r(xt.ret, xt.is_mut, s));
                 }
-                Some(self.renumber(*to))
+                let t = self.renumber(*to);
+                self.unsize_relate(xt, t, COVARIANT, pos);
+                Some(t)
             }
             Rvalue::MakeDyn { x, to, .. } => {
                 let xt = self.operand_type(x)?;
@@ -1099,8 +1672,61 @@ impl<'a> Nll<'a> {
                 self.dyn_outlives(xt, t, pos);
                 Some(t)
             }
-            Rvalue::Cast { to, .. } => Some(self.renumber(*to)),
+            Rvalue::Cast { x, to, .. } => {
+                let t = self.renumber(*to);
+                if let Some(xt) = self.operand_type(x) {
+                    if xt.kind == types::K_REF && t.kind == types::K_PTR {
+                        let ev = if t.is_mut { INVARIANT } else { COVARIANT };
+                        self.relate(xt.el(), t.el(), ev, pos);
+                    } else if xt.kind == t.kind && t.kind != types::K_PTR {
+                        self.relate(xt, t, COVARIANT, pos);
+                    }
+                }
+                Some(t)
+            }
             _ => None,
+        }
+    }
+
+    // Relates regions across an Unsize coercion (e.g., Box<[&'a str; 1]> ->
+    // Box<[&'b str]>), preserving ADT variance and element regions.
+    fn unsize_relate(&mut self, src: Ref<Type>, dst: Ref<Type>, v: Variance, pos: Pos) {
+        if src.kind == types::K_ARRAY && dst.kind == types::K_SLICE {
+            self.relate(src.el(), dst.el(), v, pos);
+            return;
+        }
+        if src.kind != dst.kind {
+            return;
+        }
+        match src.kind {
+            types::K_REF => {
+                if let (Some(a), Some(b)) = (src.ret, dst.ret) {
+                    self.relate(a, b, v, pos);
+                }
+                let ev = if dst.is_mut { xform(v, INVARIANT) } else { v };
+                self.unsize_relate(src.el(), dst.el(), ev, pos);
+            }
+            types::K_PTR => {
+                let ev = if dst.is_mut { xform(v, INVARIANT) } else { v };
+                self.unsize_relate(src.el(), dst.el(), ev, pos);
+            }
+            types::K_ADT if src.d().id == dst.d().id => {
+                let vs = self.variances.get(&src.d().id).cloned().unwrap_or_default();
+                let mut i = 0;
+                while i < src.args.len() && i < dst.args.len() {
+                    let av = if i < vs.len() { vs[i] } else { INVARIANT };
+                    let cv = xform(v, av);
+                    if src.args[i].kind == types::K_REGION
+                        || types::erased(src.args[i]).id == types::erased(dst.args[i]).id
+                    {
+                        self.relate(src.args[i], dst.args[i], cv, pos);
+                    } else {
+                        self.unsize_relate(src.args[i], dst.args[i], cv, pos);
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1112,6 +1738,31 @@ impl<'a> Nll<'a> {
         if dst.kind == types::K_DYN {
             if let Some(o) = dst.ret {
                 self.all_outlive(src, o, pos);
+            }
+            if src.kind == types::K_DYN {
+                self.relate_bounds(&src.bounds, &dst.bounds, INVARIANT, pos);
+                return;
+            }
+            // Relate concrete `src`'s matching trait impl header (and its
+            // lifetime constraints, e.g. `impl Sink<&'static str> for Hold`)
+            // against `dst`'s trait bounds.
+            let mut rs: Vec<usize> = Vec::new();
+            self.regions_in(src, &mut rs);
+            for b in dst.bounds.iter() {
+                let mut brs = rs.clone();
+                for a in b.args.iter() {
+                    self.regions_in(*a, &mut brs);
+                }
+                if brs.len() == 0 {
+                    continue;
+                }
+                let et = types::erase_trait_ref(alloc(types::TraitRef {
+                    tdef: b.tdef,
+                    self_ty: Some(src),
+                    args: b.args.clone(),
+                    bindings: b.bindings.clone(),
+                }));
+                self.enforce_impl_regions(et, Some(src), &b.args, pos);
             }
             return;
         }
@@ -1130,10 +1781,14 @@ impl<'a> Nll<'a> {
                 if src.d().id != dst.d().id {
                     return;
                 }
+                let vs = self.variances.get(&src.d().id).cloned().unwrap_or_default();
                 let mut i = 0;
                 while i < src.args.len() && i < dst.args.len() {
-                    if src.args[i].id == dst.args[i].id {
-                        self.relate(src.args[i], dst.args[i], COVARIANT, pos);
+                    let av = if i < vs.len() { vs[i] } else { INVARIANT };
+                    if src.args[i].kind == types::K_REGION
+                        || types::erased(src.args[i]).id == types::erased(dst.args[i]).id
+                    {
+                        self.relate(src.args[i], dst.args[i], av, pos);
                     } else {
                         self.dyn_outlives(src.args[i], dst.args[i], pos);
                     }
@@ -1218,6 +1873,19 @@ impl<'a> Nll<'a> {
         let et = crate::mir::own::place_type(self.info, self.f, fp);
         let rt = self.place_type(fp);
         if let (Some(et), Some(rt)) = (et, rt) {
+            if et.kind == types::K_FN && rt.kind == types::K_FN {
+                let mut bmap: HashMap<i32, Ref<Type>> = HashMap::new();
+                let inst_fn = self.replace_bound_regions(rt, &mut bmap);
+                let mut k = 0;
+                while k < ats.len() && k < inst_fn.elems.len() {
+                    self.relate(ats[k], inst_fn.elems[k], COVARIANT, pos);
+                    k += 1;
+                }
+                if let Some(rf) = inst_fn.ret {
+                    self.relate(rf, dt, COVARIANT, pos);
+                }
+                return;
+            }
             if et.kind == types::K_CLOSURE && !et.is_self && ats.len() == args.len() {
                 if let Some(req) = self.reqs.get(&types::closure_env_key(et)).map(|r| *r) {
                     let mut vars: Vec<usize> = Vec::new();
@@ -1297,6 +1965,82 @@ impl<'a> Nll<'a> {
             i += 1;
         }
         let st = r.self_ty.map(|s| self.renumber(s));
+        // When calling a trait method directly (`<T as Trait<Args>>::f(...)`
+        // or `dyn_obj.f(...)`), connect `dyn` trait arguments into `m` and
+        // enforce the selected impl's header and `where` outlives constraints.
+        if d.kind == crate::resolve::DEF_ASSOC_FN {
+            if let Some(parent) = d.parent {
+                if parent.kind == crate::resolve::DEF_TRAIT {
+                    if let Some(ti) = self.info.traits.get(&parent.id) {
+                        let nl = ti.generics.lifetimes.len();
+                        let mut rargs: Vec<Ref<Type>> =
+                            Vec::with_capacity(nl + ti.generics.params.len());
+                        let mut eargs: Vec<Ref<Type>> =
+                            Vec::with_capacity(ti.generics.params.len());
+                        for l in ti.generics.lifetimes.iter() {
+                            if let Some(v) = m.get(&l.id) {
+                                rargs.push(*v);
+                            }
+                        }
+                        for p in ti.generics.params.iter() {
+                            if let Some(v) = m.get(&p.def.id) {
+                                rargs.push(*v);
+                            }
+                            if let Some(ev) = em.get(&p.def.id) {
+                                eargs.push(*ev);
+                            }
+                        }
+                        if let Some(s) = st {
+                            if s.kind == types::K_DYN {
+                                let pn = parent.name.as_str();
+                                let is_fn_trait = pn == "Fn"
+                                    || pn == "FnMut"
+                                    || pn == "FnOnce"
+                                    || pn == "AsyncFn"
+                                    || pn == "AsyncFnMut"
+                                    || pn == "AsyncFnOnce";
+                                if !is_fn_trait {
+                                    for b in s.bounds.iter() {
+                                        if b.tdef.is_some_and(|td| td.id == parent.id) {
+                                            if b.args.len() == rargs.len() {
+                                                for j in 0..b.args.len() {
+                                                    self.relate(
+                                                        b.args[j], rargs[j], INVARIANT, pos,
+                                                    );
+                                                }
+                                            } else if b.args.len() + nl == rargs.len() {
+                                                for j in 0..b.args.len() {
+                                                    self.relate(
+                                                        b.args[j],
+                                                        rargs[nl + j],
+                                                        INVARIANT,
+                                                        pos,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if r.self_ty.is_some_and(|es| {
+                                es.kind != types::K_PARAM && es.kind != types::K_DYN
+                            }) {
+                                if self.trait_static(parent, 0) {
+                                    let st_reg = self.ctx().region_static();
+                                    self.all_outlive(s, st_reg, pos);
+                                }
+                                let et = types::erase_trait_ref(alloc(types::TraitRef {
+                                    tdef: Some(parent),
+                                    self_ty: r.self_ty,
+                                    args: eargs,
+                                    bindings: Vec::new(),
+                                }));
+                                self.enforce_impl_regions(et, Some(s), &rargs, pos);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.callee_bounds(fs.generics, &m, &em, st, r.self_ty, pos);
         let mut params: Vec<Ref<Type>> = Vec::new();
         if let Some(s) = sig.self_ty {
@@ -1322,10 +2066,13 @@ impl<'a> Nll<'a> {
         // An impl Trait result (an async fn's future too) captures every
         // generic parameter of the callee, lifetimes elided in its
         // parameters included (Rust 2024): each region of its arguments'
-        // types outlives the result's.
+        // types outlives the result's. Still relate any non-opaque sibling
+        // parts of the return type (e.g. `(&'static str, impl Sized)`).
         let Some(dt) = self.place_type(dest) else {
             return;
         };
+        let ret = self.sig_type(sig.ret, &m, &em, st, r.self_ty, pos);
+        self.relate_non_opaque(ret, dt, COVARIANT, pos);
         let mut ors: Vec<usize> = Vec::new();
         self.opaque_regions(dt, &mut ors);
         if ors.len() == 0 {
@@ -1347,6 +2094,53 @@ impl<'a> Nll<'a> {
                     self.constraints.push((*c, *o, pos));
                 }
             }
+        }
+    }
+
+    // Relates non-opaque parts of a return type containing `K_OPAQUE` leaves
+    // (skipping the `K_OPAQUE` leaves themselves, whose capture lifetimes are
+    // handled separately).
+    fn relate_non_opaque(&mut self, sub: Ref<Type>, sup: Ref<Type>, v: Variance, pos: Pos) {
+        if sub.kind == types::K_OPAQUE || sup.kind == types::K_OPAQUE {
+            return;
+        }
+        if !types::lower::mentions(sub, types::K_OPAQUE, false)
+            && !types::lower::mentions(sup, types::K_OPAQUE, false)
+        {
+            self.relate(sub, sup, v, pos);
+            return;
+        }
+        if sub.kind != sup.kind {
+            return;
+        }
+        match sub.kind {
+            types::K_TUPLE => {
+                let mut i = 0;
+                while i < sub.elems.len() && i < sup.elems.len() {
+                    self.relate_non_opaque(sub.elems[i], sup.elems[i], v, pos);
+                    i += 1;
+                }
+            }
+            types::K_ADT if sub.d().id == sup.d().id => {
+                let vs = self.variances.get(&sub.d().id).cloned().unwrap_or_default();
+                let mut i = 0;
+                while i < sub.args.len() && i < sup.args.len() {
+                    let av = if i < vs.len() { vs[i] } else { INVARIANT };
+                    self.relate_non_opaque(sub.args[i], sup.args[i], xform(v, av), pos);
+                    i += 1;
+                }
+            }
+            types::K_REF => {
+                if let (Some(a), Some(b)) = (sub.ret, sup.ret) {
+                    self.relate(a, b, v, pos);
+                }
+                let ev = if sub.is_mut { xform(v, INVARIANT) } else { v };
+                self.relate_non_opaque(sub.el(), sup.el(), ev, pos);
+            }
+            types::K_ARRAY | types::K_SLICE => {
+                self.relate_non_opaque(sub.el(), sup.el(), v, pos);
+            }
+            _ => {}
         }
     }
 
@@ -1392,9 +2186,11 @@ impl<'a> Nll<'a> {
         };
         self.regions_in(env, &mut pos_vars);
         let nenv = pos_vars.len();
-        for l in 2..f.nargs + 1 {
-            let t = self.ltypes[l];
-            self.regions_in(t, &mut pos_vars);
+        if f.coroutine.is_none() {
+            for l in 2..f.nargs + 1 {
+                let t = self.ltypes[l];
+                self.regions_in(t, &mut pos_vars);
+            }
         }
         let nargs = pos_vars.len() - nenv;
         let t0 = self.ltypes[0];
@@ -1417,6 +2213,7 @@ impl<'a> Nll<'a> {
         if let Some(sv) = self_r {
             starts.push((usize::MAX, sv));
         }
+        let mut reported_escape = false;
         for (i, v) in starts.iter() {
             let reach = reachable(&succ, *v);
             let mut targets: Vec<usize> = Vec::new();
@@ -1430,6 +2227,29 @@ impl<'a> Nll<'a> {
             }
             for j in targets.iter() {
                 if *i == usize::MAX {
+                    // A Fn/FnMut closure cannot return a reference borrowing
+                    // from `&self` / `&mut self` (or require `&self: 'static`),
+                    // because `Fn::Output` cannot name the borrow of `self`.
+                    // Lending async closures (`AsyncFn` / `AsyncFnMut`, which
+                    // have `async_once`) intentionally return a future
+                    // borrowing `&self` / `&mut self`, though `&self: 'static`
+                    // is still forbidden.
+                    let lending_async = self.f.async_once.is_some();
+                    if !reported_escape
+                        && (*j == REQ_STATIC || (!lending_async && *j >= nenv + nargs))
+                    {
+                        reported_escape = true;
+                        let pos = self
+                            .constraints
+                            .iter()
+                            .find(|(a, _, _)| *a == *v)
+                            .map_or(0, |(_, _, p)| *p);
+                        self.errs.errorf(
+                            self.f.file,
+                            pos,
+                            "captured variable cannot escape Fn/FnMut closure body: reference to captured variable cannot be returned from Fn or FnMut closure".to_string(),
+                        );
+                    }
                     for e in 0..nenv {
                         if e != *j {
                             pairs.push((e, *j));
@@ -1555,6 +2375,21 @@ impl<'a> Nll<'a> {
             types::K_DYN | types::K_OPAQUE => {
                 if let Some(r) = t.ret {
                     self.variant_regions(r, v, out);
+                }
+                let iv = xform(v, INVARIANT);
+                for b in t.bounds.iter() {
+                    for a in b.args.iter() {
+                        self.variant_regions(*a, iv, out);
+                    }
+                    for bd in b.bindings.iter() {
+                        for a in bd.args.iter() {
+                            self.variant_regions(*a, iv, out);
+                        }
+                        self.variant_regions(bd.ty, iv, out);
+                    }
+                }
+                for a in t.args.iter() {
+                    self.variant_regions(*a, iv, out);
                 }
             }
             _ => {
@@ -2019,14 +2854,21 @@ impl<'a> Nll<'a> {
             }
             for p in gg.preds.iter() {
                 self.closure_bound(p, m, em, st, est, pos);
+                let td = p.trait_ref.trait_def();
+                // Enforce `'static` supertrait bounds on the trait itself
+                // (e.g., `trait Any: 'static` requires `T: 'static` at call sites).
+                if self.trait_static(td, 0) {
+                    let s0 = p.rtrait_ref.and_then(|r| r.self_ty).or(p.trait_ref.self_ty);
+                    if let Some(s0) = s0 {
+                        let rs = subst(self.ctx(), s0, m, st);
+                        let st_reg = self.ctx().region_static();
+                        self.all_outlive(rs, st_reg, pos);
+                    }
+                }
                 let Some(rtr) = p.rtrait_ref else {
                     continue;
                 };
-                if !self
-                    .tables
-                    .static_traits
-                    .contains_key(&p.trait_ref.trait_def().id)
-                {
+                if !self.tables.static_traits.contains_key(&td.id) {
                     continue;
                 }
                 let rt = subst_trait_ref(self.ctx(), rtr, m, st);
@@ -2089,43 +2931,57 @@ impl<'a> Nll<'a> {
                         bindings: rt.bindings.clone(),
                     }));
                 }
-                let Some(ii) = self.info.impl_holding(et) else {
-                    continue;
-                };
-                // The impl's header instantiated by matching it against the
-                // bound (its parameters standing for the bound's types, with
-                // their regions; new variables for the lifetimes it leaves
-                // open), then related to the bound.
-                let mut im: ParamMap = HashMap::new();
-                if let (Some(s), Some(is)) = (rself, ii.rself_ty) {
-                    match_rparams(is, s, &mut im);
-                }
-                if let Some(itr) = ii.rtrait_ref {
-                    let mut k = 0;
-                    while k < rargs.len() && k < itr.args.len() {
-                        match_rparams(itr.args[k], rargs[k], &mut im);
-                        k += 1;
-                    }
-                }
-                for l in ii.generics.lifetimes.iter() {
-                    if !im.contains_key(&l.id) {
-                        im.insert(l.id, self.fresh());
-                    }
-                }
-                if let (Some(s), Some(is)) = (rself, ii.rself_ty) {
-                    let it = subst(self.ctx(), is, &im, rself);
-                    self.relate(s, it, INVARIANT, pos);
-                }
-                if let Some(itr) = ii.rtrait_ref {
-                    let mut k = 0;
-                    while k < rargs.len() && k < itr.args.len() {
-                        let it = subst(self.ctx(), itr.args[k], &im, rself);
-                        self.relate(rargs[k], it, INVARIANT, pos);
-                        k += 1;
-                    }
-                }
+                self.enforce_impl_regions(et, rself, &rargs, pos);
             }
             g = gg.parent;
+        }
+    }
+
+    fn enforce_impl_regions(
+        &mut self,
+        et: Ref<types::TraitRef>,
+        rself: Option<Ref<Type>>,
+        rargs: &Vec<Ref<Type>>,
+        pos: Pos,
+    ) {
+        let Some(ii) = self.info.impl_holding(et) else {
+            return;
+        };
+        let mut im: ParamMap = HashMap::new();
+        if let (Some(s), Some(is)) = (rself, ii.rself_ty) {
+            match_rparams(is, s, &mut im);
+        }
+        if let Some(itr) = ii.rtrait_ref {
+            let mut k = 0;
+            while k < rargs.len() && k < itr.args.len() {
+                match_rparams(itr.args[k], rargs[k], &mut im);
+                k += 1;
+            }
+        }
+        for l in ii.generics.lifetimes.iter() {
+            if !im.contains_key(&l.id) {
+                im.insert(l.id, self.fresh());
+            }
+        }
+        if let (Some(s), Some(is)) = (rself, ii.rself_ty) {
+            let it = subst(self.ctx(), is, &im, rself);
+            self.relate(s, it, INVARIANT, pos);
+        }
+        if let Some(itr) = ii.rtrait_ref {
+            let mut k = 0;
+            while k < rargs.len() && k < itr.args.len() {
+                let it = subst(self.ctx(), itr.args[k], &im, rself);
+                self.relate(rargs[k], it, INVARIANT, pos);
+                k += 1;
+            }
+        }
+        // Enforce outlives where-clauses on the selected trait impl
+        // (e.g., `impl<'a, 'b> Cast<'a, 'b> for () where 'a: 'b` and
+        // `impl<T: 'static> Any for T`).
+        for o in ii.generics.outlives.iter() {
+            let ot = subst(self.ctx(), o.ty, &im, rself);
+            let ob = subst(self.ctx(), o.bound, &im, rself);
+            self.all_outlive(ot, ob, pos);
         }
     }
 
@@ -2199,6 +3055,21 @@ impl<'a> Nll<'a> {
                 }
                 if t.kind == types::K_REF {
                     self.regions_in(t.el(), out);
+                } else {
+                    for b in t.bounds.iter() {
+                        for a in b.args.iter() {
+                            self.regions_in(*a, out);
+                        }
+                        for bd in b.bindings.iter() {
+                            for a in bd.args.iter() {
+                                self.regions_in(*a, out);
+                            }
+                            self.regions_in(bd.ty, out);
+                        }
+                    }
+                    for a in t.args.iter() {
+                        self.regions_in(*a, out);
+                    }
                 }
             }
             types::K_PTR | types::K_SLICE | types::K_ARRAY => self.regions_in(t.el(), out),
@@ -2212,6 +3083,14 @@ impl<'a> Nll<'a> {
                     self.regions_in(*a, out);
                 }
             }
+            types::K_FN => {
+                for e in t.elems.iter() {
+                    self.regions_in(*e, out);
+                }
+                if let Some(ret) = t.ret {
+                    self.regions_in(ret, out);
+                }
+            }
             types::K_PROJ => {
                 if let Some(s) = t.tr().self_ty {
                     self.regions_in(s, out);
@@ -2221,6 +3100,66 @@ impl<'a> Nll<'a> {
                 }
                 for a in t.args.iter() {
                     self.regions_in(*a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Regions that must stay live while a value of type `t` is live.
+    // Same as `regions_in`, except `K_FN` (function pointers hold no borrowed
+    // data; their free/universal/'static regions are enforced via `relate`,
+    // `value_call`, and `all_outlive`).
+    fn live_regions_in(&self, t: Ref<Type>, out: &mut Vec<usize>) {
+        match t.kind {
+            types::K_REGION => {
+                if let Some(v) = self.var_of(t) {
+                    out.push(v);
+                }
+            }
+            types::K_REF | types::K_DYN | types::K_OPAQUE => {
+                if let Some(r) = t.ret {
+                    self.live_regions_in(r, out);
+                }
+                if t.kind == types::K_REF {
+                    self.live_regions_in(t.el(), out);
+                } else {
+                    for b in t.bounds.iter() {
+                        for a in b.args.iter() {
+                            self.live_regions_in(*a, out);
+                        }
+                        for bd in b.bindings.iter() {
+                            for a in bd.args.iter() {
+                                self.live_regions_in(*a, out);
+                            }
+                            self.live_regions_in(bd.ty, out);
+                        }
+                    }
+                    for a in t.args.iter() {
+                        self.live_regions_in(*a, out);
+                    }
+                }
+            }
+            types::K_PTR | types::K_SLICE | types::K_ARRAY => self.live_regions_in(t.el(), out),
+            types::K_TUPLE => {
+                for e in t.elems.iter() {
+                    self.live_regions_in(*e, out);
+                }
+            }
+            types::K_ADT => {
+                for a in t.args.iter() {
+                    self.live_regions_in(*a, out);
+                }
+            }
+            types::K_PROJ => {
+                if let Some(s) = t.tr().self_ty {
+                    self.live_regions_in(s, out);
+                }
+                for a in t.tr().args.iter() {
+                    self.live_regions_in(*a, out);
+                }
+                for a in t.args.iter() {
+                    self.live_regions_in(*a, out);
                 }
             }
             _ => {}
@@ -2275,7 +3214,7 @@ impl<'a> Nll<'a> {
         let mut li = 0;
         for t in self.ltypes.clone().iter() {
             let mut rs: Vec<usize> = Vec::new();
-            self.regions_in(*t, &mut rs);
+            self.live_regions_in(*t, &mut rs);
             let mut ds: Vec<usize> = Vec::new();
             if rs.len() > 0 {
                 has_reg_local = true;
@@ -2489,7 +3428,7 @@ impl<'a> Nll<'a> {
     // arguments' types imply (&'a &'b T: 'b: 'a), transitively.
     fn check_universals(&mut self, r: &Regions) {
         let nu = r.nuniv;
-        if nu <= 1 && self.param_reqs.len() == 0 {
+        if nu <= 1 && self.param_reqs.len() == 0 && self.skolems.len() == 0 {
             return;
         }
         let mut known: Vec<Vec<bool>> = Vec::new();
@@ -2502,7 +3441,7 @@ impl<'a> Nll<'a> {
             known.push(row);
             i += 1;
         }
-        if let Some(d) = self.f.def {
+        if let Some(d) = self.owner {
             if let Some(fs) = self.info.get_fn_sig(d) {
                 let mut g: Option<Mut<Generics>> = Some(fs.generics);
                 while let Some(gg) = g {
@@ -2516,11 +3455,13 @@ impl<'a> Nll<'a> {
                     g = gg.parent;
                 }
                 if let Some(s) = fs.rsig {
+                    // Implied bounds come ONLY from parameters, never from the
+                    // return type (trusting s.ret would allow unsound lifetime
+                    // transmutes via unreachable return-type WF bounds).
                     let mut tys: Vec<Ref<Type>> = s.params.clone();
                     if let Some(st) = s.self_ty {
                         tys.push(st);
                     }
-                    tys.push(s.ret);
                     for t in tys.iter() {
                         self.implied(*t, &mut known);
                     }
@@ -2556,6 +3497,47 @@ impl<'a> Nll<'a> {
                 }
             }
         }
+        // Higher-ranked fn-pointer skolem check: no skolem may outlive a
+        // universal region ('static or any 'a) or a distinct sibling skolem.
+        if self.skolems.len() > 0 {
+            let mut succ: Vec<Vec<usize>> = Vec::new();
+            for _ in 0..self.nvars {
+                succ.push(Vec::new());
+            }
+            for (a, b, _) in self.constraints.iter() {
+                if *a < succ.len() {
+                    succ[*a].push(*b);
+                }
+            }
+            for (sks, pos) in self.skolems.iter() {
+                for sk in sks.iter() {
+                    let mut bad = false;
+                    for u in 0..nu {
+                        if has(&r.values[*sk], r.npoints + u) {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if !bad && sks.len() > 1 {
+                        let reach = reachable(&succ, *sk);
+                        for other in sks.iter() {
+                            if *other != *sk && *other < reach.len() && reach[*other] {
+                                bad = true;
+                                break;
+                            }
+                        }
+                    }
+                    if bad {
+                        self.errs.errorf(
+                            self.f.file,
+                            *pos,
+                            "higher-ranked lifetime error: function pointer lifetime is not general enough".to_string(),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
         self.check_params(r, &known);
     }
 
@@ -2568,7 +3550,7 @@ impl<'a> Nll<'a> {
         if self.param_reqs.len() == 0 {
             return;
         }
-        let Some(d) = self.f.def else {
+        let Some(d) = self.owner else {
             return;
         };
         let Some(fs) = self.info.get_fn_sig(d) else {
@@ -2576,6 +3558,15 @@ impl<'a> Nll<'a> {
         };
         // (Type parameter def id, the universal region it outlives.)
         let mut bounds: Vec<(u32, usize)> = Vec::new();
+        // If this is a default method of a `'static` trait (`trait Any: 'static`),
+        // `Self: 'static` holds.
+        if d.kind == crate::resolve::DEF_ASSOC_FN {
+            if let Some(parent) = d.parent {
+                if parent.kind == crate::resolve::DEF_TRAIT && self.trait_static(parent, 0) {
+                    bounds.push((parent.id, 0));
+                }
+            }
+        }
         let mut g: Option<Mut<Generics>> = Some(fs.generics);
         while let Some(gg) = g {
             for o in gg.outlives.iter() {
@@ -2588,10 +3579,7 @@ impl<'a> Nll<'a> {
             // (T: Any is T: 'static: trait Any: 'static.)
             for p in gg.preds.iter() {
                 if let Some(st) = p.trait_ref.self_ty {
-                    if st.kind == types::K_PARAM
-                        && !st.is_self
-                        && self.trait_static(p.trait_ref.trait_def(), 0)
-                    {
+                    if st.kind == types::K_PARAM && self.trait_static(p.trait_ref.trait_def(), 0) {
                         bounds.push((st.d().id, 0));
                     }
                 }
@@ -2603,7 +3591,6 @@ impl<'a> Nll<'a> {
             if let Some(st) = s.self_ty {
                 tys.push(st);
             }
-            tys.push(s.ret);
             for t in tys.iter() {
                 self.implied_params(*t, &mut bounds);
             }
@@ -3157,9 +4144,39 @@ fn match_rparams(pat: Ref<Type>, actual: Ref<Type>, m: &mut ParamMap) {
                 i += 1;
             }
         }
-        types::K_DYN => {
+        types::K_DYN | types::K_OPAQUE => {
             if let (Some(a), Some(b)) = (pat.ret, actual.ret) {
                 match_rparams(a, b, m);
+            }
+            for sb in pat.bounds.iter() {
+                for pb in actual.bounds.iter() {
+                    if sb.trait_def().id != pb.trait_def().id {
+                        continue;
+                    }
+                    let mut i = 0;
+                    while i < sb.args.len() && i < pb.args.len() {
+                        match_rparams(sb.args[i], pb.args[i], m);
+                        i += 1;
+                    }
+                    for sbd in sb.bindings.iter() {
+                        for pbd in pb.bindings.iter() {
+                            if sbd.name != pbd.name {
+                                continue;
+                            }
+                            let mut k = 0;
+                            while k < sbd.args.len() && k < pbd.args.len() {
+                                match_rparams(sbd.args[k], pbd.args[k], m);
+                                k += 1;
+                            }
+                            match_rparams(sbd.ty, pbd.ty, m);
+                        }
+                    }
+                }
+            }
+            let mut i = 0;
+            while i < pat.args.len() && i < actual.args.len() {
+                match_rparams(pat.args[i], actual.args[i], m);
+                i += 1;
             }
         }
         types::K_PROJ => {

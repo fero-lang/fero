@@ -718,11 +718,28 @@ impl Mono {
                             },
                         ..
                     } => {
-                        if !has_closure(*st_raw) {
-                            continue;
-                        }
                         let dyn_ty = pointee(*to);
                         if dyn_ty.kind != crate::types::K_DYN {
+                            continue;
+                        }
+                        // Reject unsized concrete values coerced to dyn Trait
+                        // (e.g., generic `T: ?Sized` instantiated with `str`,
+                        // `[T]`, `dyn Trait`, or a custom DST struct).
+                        let rev_st0 = info.reveal_all(*st_raw);
+                        let norm_st = info.normalize(None, rev_st0);
+                        let conc_st = info.reveal_all(norm_st);
+                        if concrete(conc_st) && crate::layout::is_fat(conc_st) {
+                            let (file, at) = f.file_pos(spos);
+                            if let Some(mut col) = info.c {
+                                col.errorf(
+                                    file,
+                                    at,
+                                    format!("cannot coerce unsized type {} to {}", conc_st, dyn_ty),
+                                );
+                            }
+                            continue;
+                        }
+                        if !has_closure(*st_raw) {
                             continue;
                         }
                         let from_body = if f.mono {
@@ -735,12 +752,7 @@ impl Mono {
                             continue;
                         }
                         for bd in dyn_ty.bounds.iter() {
-                            let td = bd.trait_def();
-                            let n = info.lang_name(td);
-                            if !is_deferred_bound(n.as_str()) {
-                                continue;
-                            }
-                            self.check_auto_bound(f, *st_raw, td, n, spos, None);
+                            self.check_trait_deferred(f, *st_raw, *bd, spos, None);
                         }
                     }
                     Stmt::Assign {
@@ -775,11 +787,6 @@ impl Mono {
                         let mut gg: Option<Mut<Generics>> = Some(g);
                         while let Some(gen) = gg {
                             for pr in gen.preds.iter() {
-                                let td = pr.trait_ref.trait_def();
-                                let n = info.lang_name(td);
-                                if !is_deferred_bound(n.as_str()) {
-                                    continue;
-                                }
                                 let Some(pred_ty) = pr.trait_ref.self_ty else {
                                     continue;
                                 };
@@ -795,7 +802,13 @@ impl Mono {
                                 if !from_body {
                                     continue;
                                 }
-                                self.check_auto_bound(f, st_raw, td, n, spos, None);
+                                let sub_tr = crate::types::lower::subst_trait_ref(
+                                    ctx,
+                                    pr.trait_ref,
+                                    &m,
+                                    None,
+                                );
+                                self.check_trait_deferred(f, st_raw, sub_tr, spos, None);
                             }
                             gg = gen.parent;
                         }
@@ -853,11 +866,6 @@ impl Mono {
             let mut gg: Option<Mut<Generics>> = Some(g);
             while let Some(gen) = gg {
                 for pr in gen.preds.iter() {
-                    let td = pr.trait_ref.trait_def();
-                    let n = info.lang_name(td);
-                    if !is_deferred_bound(n.as_str()) {
-                        continue;
-                    }
                     let Some(pred_ty) = pr.trait_ref.self_ty else {
                         continue;
                     };
@@ -873,7 +881,9 @@ impl Mono {
                     if !from_body {
                         continue;
                     }
-                    self.check_auto_bound(f, st_raw, td, n, pos, Some(cargs));
+                    let sub_tr =
+                        crate::types::lower::subst_trait_ref(ctx, pr.trait_ref, &m, r.self_ty);
+                    self.check_trait_deferred(f, st_raw, sub_tr, pos, Some(cargs));
                 }
                 gg = gen.parent;
             }
@@ -961,6 +971,55 @@ impl Mono {
         }
         for e in t.elems.iter() {
             self.ensure_closure_envs_rec(*e, seen);
+        }
+    }
+
+    // Checks a trait predicate (direct Send/Sync/Unpin/Clone, supertrait
+    // wrapper like `trait MySend: Send {}`, or blanket impl wrapper like
+    // `impl<T: Send> Marker for T {}`) on a concrete type containing a
+    // closure or opaque future.
+    fn check_trait_deferred(
+        &mut self,
+        f: Mut<Func>,
+        st_raw: Ref<Type>,
+        tr: Ref<crate::types::TraitRef>,
+        pos: Pos,
+        cargs: Option<&Vec<Operand>>,
+    ) {
+        let mut info = self.p.info;
+        let td = tr.trait_def();
+        let n = info.lang_name(td);
+        if is_deferred_bound(n.as_str()) {
+            self.check_auto_bound(f, st_raw, td, n, pos, cargs);
+            return;
+        }
+        // Skip std's core callable/future/sized/copy traits that never hide
+        // extra Send/Sync/Unpin/Clone impl bounds beyond their supertraits.
+        if n == "Sized" || n == "Copy" || n == "Drop" {
+            return;
+        }
+        let revealed = info.reveal_all(st_raw);
+        let norm = info.normalize(None, revealed);
+        let st = info.reveal_all(norm);
+        self.ensure_closure_envs(st);
+        if !concrete(st) {
+            return;
+        }
+        let mut targs: Vec<Ref<Type>> = Vec::with_capacity(tr.args.len());
+        for a in tr.args.iter() {
+            let ra0 = info.reveal_all(*a);
+            let na = info.normalize(None, ra0);
+            let ra = info.reveal_all(na);
+            if !concrete(ra) {
+                return;
+            }
+            self.ensure_closure_envs(ra);
+            targs.push(ra);
+        }
+        let preds = info.match_trait_impl_auto_preds(td, st, &targs);
+        for (ptd, pst) in preds.iter() {
+            let pn = info.lang_name(*ptd);
+            self.check_auto_bound(f, *pst, *ptd, pn, pos, cargs);
         }
     }
 
@@ -1245,7 +1304,7 @@ impl Mono {
         let Some(d) = fn_op.constant().fn_ref.and_then(|r| r.def) else {
             return false;
         };
-        if !fn_has_attr(d, "intrinsic") {
+        if !d.krate.is_std || !fn_has_attr(d, "intrinsic") {
             return false;
         }
         let name = d.name.as_str();

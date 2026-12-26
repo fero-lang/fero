@@ -19,6 +19,12 @@ struct Info {
     // The value of its single whole assignment `l = v`, if v is a copy of a
     // whole local or a constant.
     value: Vec<Option<Operand>>,
+    // Block containing the local's definition (-1 if none or multiple).
+    def_block: Vec<i64>,
+    // Whether the local is defined inside a CFG cycle (loop).
+    in_cycle: Vec<bool>,
+    // Whether the local has any StorageDead statement.
+    has_dead: Vec<bool>,
     // Whether any statement contains a CAST_FN_ENV cast.
     has_fn_env_cast: bool,
 }
@@ -72,25 +78,194 @@ impl visit::Visitor for Info {
 }
 
 impl Info {
-    // A stable local keeps one value: assigned at most once, never
-    // borrowed or boxed.
+    // A stable local keeps one value across its lifetime: assigned at most
+    // once outside any loop, never borrowed or boxed.
     fn stable(&self, l: usize) -> bool {
-        self.defs[l] <= 1 && !self.pinned[l]
+        self.defs[l] <= 1 && !self.pinned[l] && !self.in_cycle[l]
+    }
+}
+
+fn term_succs(t: &Term) -> Vec<usize> {
+    let mut out = Vec::new();
+    match t {
+        Term::Goto(s) => out.push(*s),
+        Term::Switch { targets, els, .. } => {
+            for tg in targets.iter() {
+                out.push(*tg);
+            }
+            out.push(*els);
+        }
+        Term::Call { target, .. } => {
+            if *target >= 0 {
+                out.push(*target as usize);
+            }
+        }
+        Term::Drop { target, .. } | Term::Assert { target, .. } => {
+            out.push(*target);
+        }
+        _ => {}
+    }
+    out
+}
+
+// Marks blocks that may be executed more than once (any block in or between
+// CFG cycles) via Kahn's topological peel in O(V + E).
+fn cyclic_blocks(f: Mut<Func>) -> Vec<bool> {
+    let nb = f.blocks.len();
+    let mut in_deg: Vec<u32> = Vec::new();
+    in_deg.resize(nb, 0);
+    let mut out_deg: Vec<u32> = Vec::new();
+    out_deg.resize(nb, 0);
+    let mut preds: Vec<Vec<usize>> = Vec::with_capacity(nb);
+    let mut succs: Vec<Vec<usize>> = Vec::with_capacity(nb);
+    for _ in 0..nb {
+        preds.push(Vec::new());
+        succs.push(Vec::new());
+    }
+    for bi in 0..nb {
+        for s in term_succs(&f.blocks[bi].term).iter() {
+            if *s < nb {
+                succs[bi].push(*s);
+                preds[*s].push(bi);
+                out_deg[bi] += 1;
+                in_deg[*s] += 1;
+            }
+        }
+    }
+    let mut alive: Vec<bool> = Vec::new();
+    alive.resize(nb, true);
+    let mut q: Vec<usize> = Vec::new();
+    for bi in 0..nb {
+        if in_deg[bi] == 0 || out_deg[bi] == 0 {
+            alive[bi] = false;
+            q.push(bi);
+        }
+    }
+    let mut head = 0;
+    while head < q.len() {
+        let u = q[head];
+        head += 1;
+        for v in succs[u].iter() {
+            if alive[*v] {
+                in_deg[*v] -= 1;
+                if in_deg[*v] == 0 {
+                    alive[*v] = false;
+                    q.push(*v);
+                }
+            }
+        }
+        for p in preds[u].iter() {
+            if alive[*p] {
+                out_deg[*p] -= 1;
+                if out_deg[*p] == 0 {
+                    alive[*p] = false;
+                    q.push(*p);
+                }
+            }
+        }
+    }
+    alive
+}
+
+// Whether every use of `l` occurs in `b` strictly before any StorageDead(src).
+fn uses_before_dead(f: Mut<Func>, b: usize, src: usize, l: usize) -> bool {
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi];
+        if bi != b {
+            for s in blk.stmts.iter() {
+                if stmt_uses_local(s, l) {
+                    return false;
+                }
+            }
+            if term_uses_local(&blk.term, l) {
+                return false;
+            }
+        } else {
+            let mut dead = false;
+            for s in blk.stmts.iter() {
+                if let Stmt::StorageDead(dl) = s {
+                    if *dl == src {
+                        dead = true;
+                        continue;
+                    }
+                }
+                if dead && stmt_uses_local(s, l) {
+                    return false;
+                }
+            }
+            if dead && term_uses_local(&blk.term, l) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn stmt_uses_local(s: &Stmt, l: usize) -> bool {
+    match s {
+        Stmt::Assign { place, rv } => {
+            if mentions(rv, l) {
+                return true;
+            }
+            if !own_storage(place) && place.local == l {
+                return true;
+            }
+            for pr in place.proj.iter() {
+                if pr.kind == P_INDEX && pr.index == l {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn term_uses_local(t: &Term, l: usize) -> bool {
+    match t {
+        Term::Return => l == 0,
+        Term::Switch { x, .. } => op_mentions(x, l),
+        Term::Assert { cond, .. } => op_mentions(cond, l),
+        Term::Drop { place, .. } => place_mentions(place, l),
+        Term::Call {
+            fn_op, args, dest, ..
+        } => {
+            if op_mentions(fn_op, l) || args.iter().any(|a| op_mentions(a, l)) {
+                return true;
+            }
+            if !own_storage(dest) && dest.local == l {
+                return true;
+            }
+            for pr in dest.proj.iter() {
+                if pr.kind == P_INDEX && pr.index == l {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
 fn scan(f: Mut<Func>) -> Info {
     let n = f.locals.len();
+    let cyc = cyclic_blocks(f);
     let mut info = Info {
         defs: Vec::new(),
         uses: Vec::new(),
         pinned: Vec::new(),
         value: Vec::new(),
+        def_block: Vec::new(),
+        in_cycle: Vec::new(),
+        has_dead: Vec::new(),
         has_fn_env_cast: false,
     };
     info.defs.resize(n, 0);
     info.uses.resize(n, 0);
     info.pinned.resize(n, false);
+    info.def_block.resize(n, -1);
+    info.in_cycle.resize(n, false);
+    info.has_dead.resize(n, false);
     let mut i = 0;
     while i < n {
         info.value.push(None);
@@ -114,24 +289,51 @@ fn scan(f: Mut<Func>) -> Info {
             }
         }
     }
-    for b in f.blocks.iter() {
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi];
+        let in_c = cyc[bi];
         for s in b.stmts.iter() {
             visit::walk_stmt(&mut info, s);
-            if let Stmt::Assign { place, rv } = s {
-                match rv {
-                    Rvalue::Use(x) => {
-                        if place.proj.len() == 0 && (!x.is_place() || x.place().proj.len() == 0) {
-                            info.value[place.local] = Some(x.clone());
+            match s {
+                Stmt::Assign { place, rv } => {
+                    if own_storage(place) {
+                        if in_c {
+                            info.in_cycle[place.local] = true;
+                        }
+                        if info.def_block[place.local] == -1 {
+                            info.def_block[place.local] = bi as i64;
                         }
                     }
-                    Rvalue::Cast { kind, .. } if *kind == CAST_FN_ENV => {
-                        info.has_fn_env_cast = true;
+                    match rv {
+                        Rvalue::Use(x) => {
+                            if place.proj.len() == 0 && (!x.is_place() || x.place().proj.len() == 0)
+                            {
+                                info.value[place.local] = Some(x.clone());
+                            }
+                        }
+                        Rvalue::Cast { kind, .. } if *kind == CAST_FN_ENV => {
+                            info.has_fn_env_cast = true;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                Stmt::StorageDead(l) => {
+                    info.has_dead[*l] = true;
+                }
+                _ => {}
             }
         }
         visit::walk_term(&mut info, &b.term);
+        if let Term::Call { dest, .. } = &b.term {
+            if own_storage(dest) {
+                if in_c {
+                    info.in_cycle[dest.local] = true;
+                }
+                if info.def_block[dest.local] == -1 {
+                    info.def_block[dest.local] = bi as i64;
+                }
+            }
+        }
         if let Term::Return = &b.term {
             info.uses[0] += 1;
         }
@@ -371,14 +573,20 @@ fn propagate_some(f: Mut<Func>, forward: bool) -> bool {
     let mut any = false;
     i = f.nargs + 1;
     while i < n {
-        if info.defs[i] == 1 && !info.pinned[i] {
+        if info.defs[i] == 1 && !info.pinned[i] && !info.in_cycle[i] {
             if let Some(v) = &info.value[i] {
                 if !v.is_place() {
                     to_const[i] = Some(v.clone());
                     any = true;
-                } else if v.place().local != i && info.stable(v.place().local) {
-                    to_local[i] = v.place().local as i64;
-                    any = true;
+                } else {
+                    let src = v.place().local;
+                    let dead_ok = !info.has_dead[src]
+                        || (info.def_block[i] >= 0
+                            && uses_before_dead(f, info.def_block[i] as usize, src, i));
+                    if src != i && info.stable(src) && dead_ok {
+                        to_local[i] = src as i64;
+                        any = true;
+                    }
                 }
             }
         }

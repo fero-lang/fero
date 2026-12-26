@@ -143,6 +143,7 @@ impl FnCtx {
                 if *is_mut {
                     self.check_mut_place(*inner, 0, "borrow as mutable", *amp);
                 }
+                self.check_packed_ref(*inner, *amp);
                 self.ctx().reference(*is_mut, t)
             }
             ExprKind::Binary {
@@ -168,7 +169,12 @@ impl FnCtx {
                 }
                 // (A closure as fn(..): the coercion to a fn pointer.)
                 let (sf, st) = (self.inf.shallow(from), self.inf.shallow(to));
-                if sf.kind == K_CLOSURE && !sf.is_self && st.kind == K_FN {
+                if sf.kind == K_CLOSURE
+                    && !sf.is_self
+                    && !is_coroutine(sf)
+                    && !is_async_closure(sf)
+                    && st.kind == K_FN
+                {
                     self.coerce_to(*inner, from, to, inner.pos());
                     return to;
                 }
@@ -284,7 +290,9 @@ impl FnCtx {
             ExprKind::Block(b) => {
                 if b.is_unsafe {
                     self.unsafe_depth += 1;
+                    self.unsafe_block_depth += 1;
                     let t = self.check_block(x, hint);
+                    self.unsafe_block_depth -= 1;
                     self.unsafe_depth -= 1;
                     return t;
                 }
@@ -757,7 +765,16 @@ impl FnCtx {
     }
 
     fn assign(&mut self, op: token::Kind, op_pos: Pos, xl: Ref<Expr>, xr: Ref<Expr>) -> Ref<Type> {
+        let prev_lhs = self.assign_lhs_id;
+        if op == token::EQ {
+            let mut inner = xl;
+            while let ExprKind::Paren { x, .. } = &inner.kind {
+                inner = *x;
+            }
+            self.assign_lhs_id = inner.id;
+        }
         let l = self.infer(xl, None);
+        self.assign_lhs_id = prev_lhs;
         self.check_assignable(xl, op_pos);
         let unit = self.ctx().unit;
         if op == token::EQ {
@@ -952,14 +969,13 @@ impl FnCtx {
         while let ExprKind::Paren { x: inner, .. } = &callee.kind {
             callee = *inner;
         }
+        let mut reported_unsafe = false;
         let mut k = 0;
         while k < self.unsafe_paths.len() {
             if self.unsafe_paths[k].0 == callee.id {
                 let (_, pos, what) = self.unsafe_paths.remove(k);
-                self.errorf(
-                    pos,
-                    format!("{} requires an unsafe block or function", what),
-                );
+                self.require_unsafe(pos, what);
+                reported_unsafe = true;
             } else {
                 k += 1;
             }
@@ -968,6 +984,9 @@ impl FnCtx {
         if ft.kind == K_INFER {
             self.solve_pending(false);
             ft = self.inf.shallow(ft);
+        }
+        if !reported_unsafe && ft.kind == K_FN && ft.is_unsafe {
+            self.require_unsafe(fun.pos(), "call to unsafe function".to_string());
         }
         if ft.kind == K_ERROR {
             for a in args.iter() {
@@ -1348,6 +1367,12 @@ impl FnCtx {
                                 self.errorf(
                                     name.pos,
                                     format!("field {} of {} is private", f.name, s.d().name),
+                                );
+                            }
+                            if ai.is_union && x.id != self.assign_lhs_id {
+                                self.require_unsafe(
+                                    name.pos,
+                                    format!("access to union field {}", f.name),
                                 );
                             }
                             let st = subst(self.ctx(), f.ty, &m, None);
@@ -2752,7 +2777,7 @@ impl FnCtx {
     // call it directly (docs/mono.md); else t.
     fn fn_item_for(&mut self, x: Ref<Expr>, t: Ref<Type>, hint: Option<Ref<Type>>) -> Ref<Type> {
         let ft = self.inf.shallow(t);
-        if ft.kind != K_FN || ft.abi.len() > 0 {
+        if ft.kind != K_FN || ft.abi.len() > 0 || ft.is_unsafe {
             return t;
         }
         let h = match hint {
@@ -2943,32 +2968,137 @@ impl FnCtx {
 
     // --- Places and mutability -----------------------------------------------
 
+    /// Reports whether every value of type t0 is guaranteed to have alignment
+    /// at most `align`.
+    pub fn known_align_at_most(&self, t0: Ref<Type>, align: i64) -> bool {
+        let t = self.inf.shallow(t0);
+        match t.kind {
+            K_BOOL | K_STR | K_NEVER | K_ERROR => true,
+            K_INT => match t.int {
+                I8 | U8 => true,
+                I16 | U16 => align >= 2,
+                I32 | U32 => align >= 4,
+                I64 | U64 | ISIZE | USIZE => align >= 8,
+                _ => false,
+            },
+            K_FLOAT => {
+                if t.f64 {
+                    align >= 8
+                } else {
+                    align >= 4
+                }
+            }
+            K_CHAR => align >= 4,
+            K_REF | K_PTR | K_FN => align >= 8,
+            K_TUPLE => t.elems.iter().all(|e| self.known_align_at_most(*e, align)),
+            K_ARRAY | K_SLICE => self.known_align_at_most(t.el(), align),
+            _ => false,
+        }
+    }
+
+    /// Reports an error if x borrows a field of a `#[repr(packed)]` struct
+    /// whose alignment may exceed the struct's packed alignment.
+    pub fn check_packed_ref(&mut self, x: Ref<Expr>, pos: Pos) {
+        let Some(target_ty) = self.type_of(x) else {
+            return;
+        };
+        let mut cur = x;
+        loop {
+            match &cur.kind {
+                ExprKind::Paren { x: inner, .. } => cur = *inner,
+                ExprKind::Index { x: base, .. } => {
+                    if self.body.adjust.get(&base.id).is_some_and(|a| a.derefs > 0) {
+                        return;
+                    }
+                    cur = *base;
+                }
+                ExprKind::Field { x: base, .. } => {
+                    let derefs = self.body.adjust.get(&base.id).map_or(0, |a| a.derefs);
+                    if let Some(bt) = self.type_of(*base) {
+                        let steps = self.autoderef(bt, false);
+                        let idx = derefs as usize;
+                        if idx < steps.len() {
+                            let s = self.inf.shallow(steps[idx]);
+                            if s.kind == K_ADT {
+                                let ai = self.c.adt(s.d());
+                                if ai.repr.packed > 0
+                                    && !self.known_align_at_most(target_ty, ai.repr.packed)
+                                {
+                                    self.errorf(
+                                        pos,
+                                        "reference to packed field is unaligned".to_string(),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if derefs > 0 {
+                        return;
+                    }
+                    cur = *base;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// Checks that `derefs` autoderef steps from `base` are all mutable
+    /// (`&mut`, `*mut`, or `DerefMut`). Returns `(ok, via_mut_indirection, why)`.
+    fn check_derefs_mut(&mut self, base: Ref<Expr>, derefs: i32) -> (bool, bool, String) {
+        let Some(mut cur) = self.type_of(base) else {
+            return (true, true, String::new());
+        };
+        let mut via_mut_ind = false;
+        let mut i = 0;
+        while i < derefs {
+            let c = self.inf.shallow(cur);
+            match c.kind {
+                K_REF => {
+                    if !c.is_mut {
+                        return (false, false, "data behind a & reference".to_string());
+                    }
+                    via_mut_ind = true;
+                    cur = c.el();
+                }
+                K_PTR => {
+                    if !c.is_mut {
+                        return (false, false, "data behind a *const pointer".to_string());
+                    }
+                    via_mut_ind = true;
+                    cur = c.el();
+                }
+                K_INFER | K_ERROR | K_NEVER => {
+                    return (true, via_mut_ind, String::new());
+                }
+                _ => match self.overloaded_deref_mut(c) {
+                    Some(next) => cur = next,
+                    None => {
+                        return (
+                            false,
+                            false,
+                            "data behind a Deref reference (no DerefMut)".to_string(),
+                        );
+                    }
+                },
+            }
+            i += 1;
+        }
+        (true, via_mut_ind, String::new())
+    }
+
     /// Reports an error unless x (after derefs dereferences) is a place that
     /// may be mutated or mutably borrowed.
     pub fn check_mut_place(&mut self, x: Ref<Expr>, derefs: i32, what: &str, pos: Pos) {
         self.note_write(x);
         if derefs > 0 {
-            if let Some(t0) = self.body.types.get(&x.id).map(|t| *t) {
-                let t = self.inf.shallow(t0);
-                match t.kind {
-                    K_REF if !t.is_mut => {
-                        self.errorf(pos, format!("cannot {} data behind a & reference", what));
-                        return;
-                    }
-                    K_REF => {
-                        return;
-                    }
-                    K_PTR => {
-                        if !t.is_mut {
-                            self.errorf(
-                                pos,
-                                format!("cannot {} data behind a *const pointer", what),
-                            );
-                        }
-                        return;
-                    }
-                    _ => {}
-                }
+            let (ok, via_mut_ind, why) = self.check_derefs_mut(x, derefs);
+            if !ok {
+                self.errorf(pos, format!("cannot {} {}", what, why));
+                return;
+            }
+            if via_mut_ind {
+                return;
             }
         }
         // A unit struct or variant, or a constant, is a value: borrowing it
@@ -3071,7 +3201,18 @@ impl FnCtx {
                 return (false, "this expression".to_string());
             }
             ExprKind::Field { x: base, .. } | ExprKind::Index { x: base, .. } => {
-                // Through a reference, mutability is the reference's.
+                // Through references / DerefMut, every deref step must be mutable.
+                let derefs = self.body.adjust.get(&base.id).map_or(0, |a| a.derefs);
+                if derefs > 0 {
+                    let (ok, via_mut_ind, why) = self.check_derefs_mut(*base, derefs);
+                    if !ok {
+                        return (false, why);
+                    }
+                    if via_mut_ind {
+                        return (true, String::new());
+                    }
+                    return self.is_mut_place(*base);
+                }
                 if let Some(t) = self.type_of(*base) {
                     if t.kind == K_REF {
                         if !t.is_mut {
@@ -3097,7 +3238,15 @@ impl FnCtx {
                         K_PTR if !t.is_mut => {
                             return (false, "data behind a *const pointer".to_string());
                         }
-                        K_ADT => return self.is_mut_place(*inner),
+                        K_ADT | K_PARAM | K_DYN | K_OPAQUE => {
+                            if self.overloaded_deref_mut(t).is_none() {
+                                return (
+                                    false,
+                                    "data behind a Deref reference (no DerefMut)".to_string(),
+                                );
+                            }
+                            return self.is_mut_place(*inner);
+                        }
                         _ => {}
                     }
                     return (true, String::new());

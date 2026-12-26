@@ -58,10 +58,12 @@ impl<T> Arc<T> {
     ///
     /// p must be from Arc::into_raw, and given back once.
     pub unsafe fn from_raw(p: *const T) -> Arc<T> {
-        // (data is the last field, at its alignment after the counts.)
-        let off = value_offset(mem::align_of::<T>());
-        Arc {
-            ptr: (p as *const u8).sub(off) as *mut ArcInner<T>,
+        unsafe {
+            // (data is the last field, at its alignment after the counts.)
+            let off = value_offset(mem::align_of::<T>());
+            Arc {
+                ptr: (p as *const u8).sub(off) as *mut ArcInner<T>,
+            }
         }
     }
 
@@ -71,9 +73,11 @@ impl<T> Arc<T> {
     ///
     /// p must be from Arc::into_raw, its Arc still owning the value.
     pub unsafe fn increment_strong_count(p: *const T) {
-        let a = mem::ManuallyDrop::new(Arc::from_raw(p));
-        let b: mem::ManuallyDrop<Arc<T>> = mem::ManuallyDrop::new(Arc::clone(&a));
-        let _ = b;
+        unsafe {
+            let a = mem::ManuallyDrop::new(Arc::from_raw(p));
+            let b: mem::ManuallyDrop<Arc<T>> = mem::ManuallyDrop::new(Arc::clone(&a));
+            let _ = b;
+        }
     }
 
     /// One owner fewer of the value p points to (dropped with the last).
@@ -82,7 +86,9 @@ impl<T> Arc<T> {
     ///
     /// p must be from Arc::into_raw, its count at least one.
     pub unsafe fn decrement_strong_count(p: *const T) {
-        drop(Arc::from_raw(p));
+        unsafe {
+            drop(Arc::from_raw(p));
+        }
     }
 
     /// The value, if this is the only owner; else the Arc back.
@@ -95,6 +101,7 @@ impl<T> Arc<T> {
         {
             return Err(this);
         }
+        atomic::fence(Ordering::Acquire);
         let p = this.ptr;
         mem::forget(this);
         let v = unsafe { ptr::read(&(*p).data) };
@@ -131,13 +138,32 @@ impl<T: ?Sized> Arc<T> {
 
     /// How many Weaks point to it.
     pub fn weak_count(this: &Arc<T>) -> usize {
-        this.inner().weak.load(Ordering::Acquire) - 1
+        let w = this.inner().weak.load(Ordering::Acquire);
+        if w == usize::MAX { 0 } else { w - 1 }
     }
 
     /// A Weak pointing to the value.
     pub fn downgrade(this: &Arc<T>) -> Weak<T> {
-        this.inner().weak.fetch_add(1, Ordering::Relaxed);
-        Weak { ptr: this.ptr }
+        let mut cur = this.inner().weak.load(Ordering::Relaxed);
+        loop {
+            if cur == usize::MAX {
+                crate::hint::spin_loop();
+                cur = this.inner().weak.load(Ordering::Relaxed);
+                continue;
+            }
+            if cur > (isize::MAX as usize) {
+                crate::process::abort();
+            }
+            match this.inner().weak.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Weak { ptr: this.ptr },
+                Err(next) => cur = next,
+            }
+        }
     }
 
     /// Whether two Arcs own the same value (their addresses: not a dyn
@@ -159,12 +185,27 @@ impl<T: ?Sized> Arc<T> {
         p
     }
 
+    fn is_unique(this: &mut Arc<T>) -> bool {
+        // Lock the weak count (1 -> usize::MAX) so no concurrent `downgrade`
+        // or `Weak::upgrade` can race with our strong-count check.
+        if this
+            .inner()
+            .weak
+            .compare_exchange(1, usize::MAX, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            let unique = this.inner().strong.load(Ordering::Acquire) == 1;
+            this.inner().weak.store(1, Ordering::Release);
+            unique
+        } else {
+            false
+        }
+    }
+
     /// The value, mutably, if this is the only owner (and no Weak).
     pub fn get_mut(this: &mut Arc<T>) -> Option<&mut T> {
-        let i = unsafe { &mut *this.ptr };
-        if i.strong.load(Ordering::Acquire) == 1 && i.weak.load(Ordering::Acquire) == 1 {
-            let d: &mut T = &mut i.data;
-            Some(d)
+        if Arc::is_unique(this) {
+            Some(unsafe { &mut (*this.ptr).data })
         } else {
             None
         }
@@ -174,11 +215,11 @@ impl<T: ?Sized> Arc<T> {
 impl<T: crate::clone::Clone> Arc<T> {
     /// The value, mutably: cloned first if it has other owners (or Weaks).
     pub fn make_mut(this: &mut Arc<T>) -> &mut T {
-        if Arc::get_mut(this).is_none() {
+        if !Arc::is_unique(this) {
             let v: &T = this;
             *this = Arc::new(v.clone());
         }
-        Arc::get_mut(this).unwrap()
+        unsafe { &mut (*this.ptr).data }
     }
 
     /// The value: moved out if this is the only owner, else cloned.
@@ -195,7 +236,10 @@ impl<T: crate::clone::Clone> Arc<T> {
 
 impl<T: ?Sized> crate::clone::Clone for Arc<T> {
     fn clone(&self) -> Arc<T> {
-        self.inner().strong.fetch_add(1, Ordering::Relaxed);
+        let old = self.inner().strong.fetch_add(1, Ordering::Relaxed);
+        if old > (isize::MAX as usize) {
+            crate::process::abort();
+        }
         Arc { ptr: self.ptr }
     }
 }
@@ -301,10 +345,12 @@ impl<T> crate::convert::From<T> for Arc<T> {
 
 // An Arc<[T]> of the n values at src, moved (src's copies not dropped).
 unsafe fn arc_slice_moved<T>(src: *const T, n: usize) -> Arc<[T]> {
-    let (base, v) = alloc_counted(mem::size_of::<T>() * n, mem::align_of::<T>());
-    ptr::copy_nonoverlapping(src, v as *mut T, n);
-    Arc {
-        ptr: ptr::slice_from_raw_parts_mut(base as *mut T, n) as *mut ArcInner<[T]>,
+    unsafe {
+        let (base, v) = alloc_counted(mem::size_of::<T>() * n, mem::align_of::<T>());
+        ptr::copy_nonoverlapping(src, v as *mut T, n);
+        Arc {
+            ptr: ptr::slice_from_raw_parts_mut(base as *mut T, n) as *mut ArcInner<[T]>,
+        }
     }
 }
 
@@ -421,6 +467,9 @@ impl<T: ?Sized> Weak<T> {
             if n == 0 {
                 return None;
             }
+            if n > (isize::MAX as usize) {
+                crate::process::abort();
+            }
             match i
                 .strong
                 .compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed)
@@ -462,7 +511,10 @@ impl<T: ?Sized> Weak<T> {
 impl<T: ?Sized> crate::clone::Clone for Weak<T> {
     fn clone(&self) -> Weak<T> {
         if !self.dangling() {
-            unsafe { (*self.ptr).weak.fetch_add(1, Ordering::Relaxed) };
+            let old = unsafe { (*self.ptr).weak.fetch_add(1, Ordering::Relaxed) };
+            if old > (isize::MAX as usize) {
+                crate::process::abort();
+            }
         }
         Weak { ptr: self.ptr }
     }

@@ -3,7 +3,7 @@
 use crate::{
     arena::{Mut, Ref, alloc},
     syntax::{ast::Expr, source::Pos},
-    types::{body::*, infer::*, solve::*, *},
+    types::{body::*, infer::*, lower::*, solve::*, *},
 };
 
 impl FnCtx {
@@ -30,32 +30,44 @@ impl FnCtx {
 
     // Whether dyn g coerces to dyn w by leaving out auto traits (dyn Error
     // + Send + Sync to dyn Error: the same vtable), as Rust's: each of w's
-    // traits is one of g's, and g's others are auto traits.
+    // non-auto traits matches g's in order (including associated type bindings),
+    // and g's extra traits are auto traits.
     fn drops_auto_traits(&mut self, g: Ref<Type>, w: Ref<Type>) -> bool {
         let snap = self.inf.snapshot();
-        let mut used: Vec<bool> = Vec::new();
-        for _ in g.bounds.iter() {
-            used.push(false);
+        let mut g_non: Vec<Ref<TraitRef>> = Vec::new();
+        let mut g_auto: Vec<Ref<TraitRef>> = Vec::new();
+        for gb in g.bounds.iter() {
+            if self.is_auto_trait(gb.trait_def()) {
+                g_auto.push(*gb);
+            } else {
+                g_non.push(*gb);
+            }
         }
+        let mut w_non: Vec<Ref<TraitRef>> = Vec::new();
+        let mut w_auto: Vec<Ref<TraitRef>> = Vec::new();
         for wb in w.bounds.iter() {
+            if self.is_auto_trait(wb.trait_def()) {
+                w_auto.push(*wb);
+            } else {
+                w_non.push(*wb);
+            }
+        }
+        if g_non.len() != w_non.len() {
+            self.inf.rollback(snap);
+            return false;
+        }
+        for i in 0..g_non.len() {
+            if !self.match_dyn_bound(g_non[i], w_non[i]) {
+                self.inf.rollback(snap);
+                return false;
+            }
+        }
+        for wb in w_auto.iter() {
             let mut found = false;
-            for i in 0..g.bounds.len() {
-                let gb = g.bounds[i];
-                if !used[i]
-                    && gb.trait_def().id == wb.trait_def().id
-                    && gb.args.len() == wb.args.len()
-                {
-                    let mut ok = true;
-                    for k in 0..gb.args.len() {
-                        if !self.inf.try_unify(gb.args[k], wb.args[k]) {
-                            ok = false;
-                        }
-                    }
-                    if ok {
-                        used[i] = true;
-                        found = true;
-                        break;
-                    }
+            for gb in g_auto.iter() {
+                if gb.trait_def().id == wb.trait_def().id {
+                    found = true;
+                    break;
                 }
             }
             if !found {
@@ -63,13 +75,55 @@ impl FnCtx {
                 return false;
             }
         }
-        for i in 0..g.bounds.len() {
-            if !used[i] && !self.is_auto_trait(g.bounds[i].trait_def()) {
-                self.inf.rollback(snap);
+        true
+    }
+
+    fn match_dyn_bound(&mut self, gb: Ref<TraitRef>, wb: Ref<TraitRef>) -> bool {
+        if gb.trait_def().id != wb.trait_def().id
+            || gb.args.len() != wb.args.len()
+            || gb.bindings.len() != wb.bindings.len()
+        {
+            return false;
+        }
+        for k in 0..gb.args.len() {
+            if !self.inf.try_unify(gb.args[k], wb.args[k]) {
+                return false;
+            }
+        }
+        for wb_bd in wb.bindings.iter() {
+            let mut matched = false;
+            for gb_bd in gb.bindings.iter() {
+                if gb_bd.name == wb_bd.name && gb_bd.args.len() == wb_bd.args.len() {
+                    let mut ok = true;
+                    for k in 0..gb_bd.args.len() {
+                        if !self.inf.try_unify(gb_bd.args[k], wb_bd.args[k]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && self.inf.try_unify(gb_bd.ty, wb_bd.ty) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
                 return false;
             }
         }
         true
+    }
+
+    fn require_sized(&mut self, t: Ref<Type>, pos: Pos) {
+        if let Some(sized) = self.lang("Sized") {
+            let tr = alloc(TraitRef {
+                tdef: Some(sized),
+                self_ty: Some(t),
+                args: Vec::new(),
+                bindings: Vec::new(),
+            });
+            self.require(tr, pos);
+        }
     }
 
     fn is_auto_trait(&mut self, d: Mut<crate::resolve::Def>) -> bool {
@@ -93,9 +147,26 @@ impl FnCtx {
         if g.kind == K_INFER || w.kind == K_INFER {
             return self.inf.try_unify(g, w);
         }
+        // Safe fn pointer coerces to unsafe fn pointer with the same ABI/signature.
+        if g.kind == K_FN && w.kind == K_FN && !g.is_unsafe && w.is_unsafe && g.abi == w.abi {
+            let snap = self.inf.snapshot();
+            if self.inf.unify_all(&g.elems, &w.elems)
+                && self.inf.unify(g.ret.unwrap(), w.ret.unwrap())
+            {
+                return true;
+            }
+            self.inf.rollback(snap);
+            return false;
+        }
         // A closure's or function's own type as a fn value (as Rust's
-        // coercion to a fn pointer): one that captures nothing.
-        if g.kind == K_CLOSURE && w.kind == K_FN && w.abi.len() == 0 {
+        // coercion to a fn pointer): one that captures nothing (and is not an
+        // async block or async closure).
+        if g.kind == K_CLOSURE
+            && !is_coroutine(g)
+            && !is_async_closure(g)
+            && w.kind == K_FN
+            && w.abi.len() == 0
+        {
             if !g.is_self {
                 let caps = self
                     .closure_caps
@@ -108,7 +179,11 @@ impl FnCtx {
                 // (A closure value of any origin, not only a literal built
                 // in place: the conversion is made explicit, as Rust's
                 // ClosureFnPointer coercion.)
-                if !self.inf.try_unify(g.el(), w) {
+                let snap = self.inf.snapshot();
+                if !self.inf.unify_all(&g.el().elems, &w.elems)
+                    || !self.inf.unify(g.el().ret.unwrap(), w.ret.unwrap())
+                {
+                    self.inf.rollback(snap);
                     return false;
                 }
                 if x.is_some() {
@@ -116,7 +191,18 @@ impl FnCtx {
                 }
                 return true;
             }
-            return self.inf.try_unify(g.el(), w);
+            let ge = g.el();
+            if ge.is_unsafe && !w.is_unsafe {
+                return false;
+            }
+            let snap = self.inf.snapshot();
+            if self.inf.unify_all(&ge.elems, &w.elems)
+                && self.inf.unify(ge.ret.unwrap(), w.ret.unwrap())
+            {
+                return true;
+            }
+            self.inf.rollback(snap);
+            return false;
         }
         // Box<T> as Box<dyn Trait> (Rust's CoerceUnsized of Box; ownership
         // semantics' std has Box).
@@ -145,9 +231,13 @@ impl FnCtx {
                 && ge.kind != K_DYN
                 && ge.kind != K_STR
                 && ge.kind != K_SLICE
+                && !crate::layout::is_fat(ge)
                 && (ge.kind != K_INFER || literal)
             {
                 let pos = x.map_or(0, |e| e.pos());
+                if ge.kind != K_PARAM {
+                    self.require_sized(ge, pos);
+                }
                 for b in we.bounds.iter() {
                     let tr = alloc(TraitRef {
                         tdef: Some(b.trait_def()),
@@ -190,8 +280,16 @@ impl FnCtx {
                 }
                 // (As in Rust, only a sized value goes behind a dyn: &str
                 // or &[T] has no room for its length there.)
-                if we.kind == K_DYN && ge.kind != K_DYN && ge.kind != K_STR && ge.kind != K_SLICE {
+                if we.kind == K_DYN
+                    && ge.kind != K_DYN
+                    && ge.kind != K_STR
+                    && ge.kind != K_SLICE
+                    && !crate::layout::is_fat(ge)
+                {
                     let pos = x.map_or(0, |e| e.pos());
+                    if ge.kind != K_PARAM {
+                        self.require_sized(ge, pos);
+                    }
                     for b in we.bounds.iter() {
                         let tr = alloc(TraitRef {
                             tdef: Some(b.trait_def()),
@@ -320,6 +418,13 @@ impl FnCtx {
     // dyn as one with fewer auto traits, a struct whose last field unsizes
     // so (its other arguments the same, the parameter only in that field).
     fn unsizes(&mut self, g: Ref<Type>, w: Ref<Type>, pos: Pos) -> bool {
+        self.unsizes_depth(g, w, pos, 0)
+    }
+
+    fn unsizes_depth(&mut self, g: Ref<Type>, w: Ref<Type>, pos: Pos, depth: i32) -> bool {
+        if depth > 16 {
+            return false;
+        }
         let g = self.inf.shallow(g);
         let w = self.inf.shallow(w);
         if w.kind == K_SLICE {
@@ -332,6 +437,9 @@ impl FnCtx {
             let general = g.kind == K_INFER && self.inf.var_kind_of(g) == Some(VAR_GENERAL);
             if general || g.kind == K_STR || g.kind == K_SLICE || crate::layout::is_fat(g) {
                 return false;
+            }
+            if g.kind != K_PARAM {
+                self.require_sized(g, pos);
             }
             for b in w.bounds.iter() {
                 let tr = alloc(TraitRef {
@@ -378,9 +486,20 @@ impl FnCtx {
         };
         let pd = ai.generics.params[j - r].def.id;
         let n = ai.fields.len();
-        let in_last = mentions_param(ai.fields[n - 1].ty, pd);
+        let last_ty = ai.fields[n - 1].ty;
+        let in_last = mentions_param(last_ty, pd);
         let elsewhere = ai.fields[..n - 1].iter().any(|f| mentions_param(f.ty, pd));
-        if !in_last || elsewhere || !self.unsizes(g.args[j], w.args[j], pos) {
+        if !in_last || elsewhere {
+            self.inf.rollback(snap);
+            return false;
+        }
+        let mg = param_map(Some(ai.generics), &g.args);
+        let mw = param_map(Some(ai.generics), &w.args);
+        let lg = subst(self.ctx(), last_ty, &mg, None);
+        let lw = subst(self.ctx(), last_ty, &mw, None);
+        let lg = self.normalize(lg);
+        let lw = self.normalize(lw);
+        if !self.unsizes_depth(lg, lw, pos, depth + 1) {
             self.inf.rollback(snap);
             return false;
         }
@@ -405,17 +524,24 @@ impl FnCtx {
     }
 
     /// t followed by the types reached by dereferencing it: through
-    /// references (raw pointers are not followed) and Deref impls.
-    pub fn autoderef(&mut self, t: Ref<Type>, _is_mut: bool) -> Vec<Ref<Type>> {
+    /// references (raw pointers are not followed) and Deref (or DerefMut when
+    /// is_mut is true) impls.
+    pub fn autoderef(&mut self, t: Ref<Type>, is_mut: bool) -> Vec<Ref<Type>> {
         let mut steps = Vec::new();
         steps.push(t);
         let mut cur = t;
         for _ in 0..16 {
             let c = self.inf.shallow(cur);
             let next: Option<Ref<Type>> = if c.kind == K_REF {
-                Some(c.el())
+                if !is_mut || c.is_mut {
+                    Some(c.el())
+                } else {
+                    None
+                }
             } else if c.kind == K_INFER || c.kind == K_ERROR || c.kind == K_NEVER {
                 None
+            } else if is_mut {
+                self.overloaded_deref_mut(c)
             } else {
                 self.overloaded_deref(c)
             };
@@ -428,6 +554,21 @@ impl FnCtx {
             }
         }
         steps
+    }
+
+    /// <t as Deref>::Target if t implements DerefMut.
+    pub fn overloaded_deref_mut(&mut self, t: Ref<Type>) -> Option<Ref<Type>> {
+        let dm = self.lang("DerefMut")?;
+        let tr = alloc(TraitRef {
+            tdef: Some(dm),
+            self_ty: Some(t),
+            args: Vec::new(),
+            bindings: Vec::new(),
+        });
+        if self.holds(tr) != SEL_YES {
+            return None;
+        }
+        self.overloaded_deref(t)
     }
 
     /// <t as Deref>::Target if t implements Deref.

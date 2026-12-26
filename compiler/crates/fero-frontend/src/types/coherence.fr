@@ -7,7 +7,7 @@ use crate::{
     arena::{Mut, Ref, alloc},
     resolve::{self, Def},
     syntax::source::{File, Pos},
-    types::{body::*, collect::*, infer::*, lower::*, solve::*, *},
+    types::{body::*, collect::*, infer::*, lower::*, solve::*, variance::*, *},
 };
 
 impl Collector {
@@ -90,7 +90,9 @@ impl Collector {
             } else {
                 fc.conv_sig(ds.ret, &m, Some(ii.self_ty))
             };
-            let want = self.ctx().func(wp, wr, "");
+            let want = self
+                .ctx()
+                .func_unsafe(wp, wr, ds.abi.as_str(), ds.is_unsafe);
             let mut gp = Vec::new();
             if let Some(s) = is.self_ty {
                 gp.push(fc.norm_sig(s));
@@ -99,10 +101,374 @@ impl Collector {
                 gp.push(fc.norm_sig(*p));
             }
             let gr = fc.norm_sig(is.ret);
-            let got = self.ctx().func(gp, gr, "");
+            let got = self
+                .ctx()
+                .func_unsafe(gp, gr, is.abi.as_str(), is.is_unsafe);
             if !same(want, got) && !has_infer(want) && !has_infer(got) {
                 self.errorf(item.file, item.pos, format!("method {} has an incompatible signature for trait {}: expected {}, found {}", name, ti.def.name, want, got));
+            } else if trait_opaque && !has_infer(gr) && gr.kind != K_ERROR {
+                // Verify the impl's concrete return type satisfies the trait's
+                // RPITIT bounds (e.g., `-> impl Send`, `-> impl Future<Output = T>`).
+                let is_own_opaque =
+                    gr.kind == K_OPAQUE && gr.def.is_some_and(|od| od.id == item.id);
+                for b in ds.ret.bounds.iter() {
+                    let nb = subst_trait_ref(self.ctx(), *b, &m, Some(ii.self_ty));
+                    let bd = nb.trait_def();
+                    let is_auto = bd.krate.is_std
+                        && bd.kind == resolve::DEF_TRAIT
+                        && (bd.name == "Send" || bd.name == "Sync" || bd.name == "Unpin");
+                    if is_own_opaque && is_auto {
+                        continue;
+                    }
+                    let tr = alloc(TraitRef {
+                        tdef: Some(bd),
+                        self_ty: Some(gr),
+                        args: nb.args.clone(),
+                        bindings: nb.bindings.clone(),
+                    });
+                    fc.require(tr, item.pos);
+                }
+                fc.solve_pending(true);
             }
+            // Reject impl methods with stricter trait bounds than the trait method.
+            if is.generics.preds.len() > 0 {
+                let mut base_fc = bare_ctx(Mut::from_mut(self), *item, item.file);
+                base_fc.module = resolve::module_of(*item);
+                base_fc.env = Some(self.env_for(*item));
+                if let Some(md) = base_fc.module {
+                    base_fc.traits = md.traits_in_scope();
+                }
+                let mut raw_preds: Vec<Ref<TraitRef>> = Vec::new();
+                for p in ii.generics.all_preds().iter() {
+                    raw_preds.push(fc.norm_trait_ref(p.trait_ref));
+                }
+                for p in ds.generics.preds.iter() {
+                    let sub = subst_trait_ref(self.ctx(), p.trait_ref, &m, Some(ii.self_ty));
+                    raw_preds.push(fc.norm_trait_ref(sub));
+                }
+                base_fc.preds = self.elaborate(&raw_preds);
+                for p in is.generics.preds.iter() {
+                    let nt = fc.norm_trait_ref(p.trait_ref);
+                    if base_fc.holds(nt) == SEL_NO {
+                        self.errorf(
+                            item.file,
+                            item.pos,
+                            format!(
+                                "impl method {} has stricter trait bound `{}` than trait {}",
+                                name,
+                                trait_ref_string(nt),
+                                ti.def.name
+                            ),
+                        );
+                    }
+                }
+            }
+            // Check lifetime subtyping and outlives bounds between trait and impl methods.
+            self.check_impl_method_lifetimes(*item, is, ds, ii, &m, trait_opaque, &ti.def.name);
+        }
+    }
+
+    // Checks that an impl method's lifetime signature and outlives bounds are
+    // at least as general as the trait method's (impl_sig <: trait_sig).
+    fn check_impl_method_lifetimes(
+        &mut self,
+        item: Mut<Def>,
+        is: Mut<FnSig>,
+        ds: Mut<FnSig>,
+        ii: Mut<ImplInfo>,
+        tm: &ParamMap,
+        trait_opaque: bool,
+        trait_name: &String,
+    ) {
+        let (Some(irs), Some(drs)) = (is.rsig, ds.rsig) else {
+            return;
+        };
+        let mut reg_map: ParamMap = HashMap::new();
+        for (k, v) in tm.iter() {
+            reg_map.insert(*k, *v);
+        }
+        // Map trait-level lifetime parameters to the impl's trait_ref lifetime args.
+        if let (Some(ti), Some(rtr)) = (
+            ii.trait_ref.and_then(|tr| self.trait_info(tr.trait_def())),
+            ii.rtrait_ref,
+        ) {
+            let mut r = 0;
+            while r < rtr.args.len() && rtr.args[r].kind == K_REGION {
+                if r < ti.generics.lifetimes.len() {
+                    reg_map.insert(ti.generics.lifetimes[r].id, rtr.args[r]);
+                }
+                r += 1;
+            }
+        }
+        let rself = ii.rself_ty.unwrap_or(ii.self_ty);
+        // Assign each impl-method lifetime parameter a negative variable ID
+        // (-1, -2, ...); all other regions (trait method lifetimes, impl
+        // lifetimes, 'static) are rigid universal nodes.
+        let mut impl_lt_var: HashMap<u32, i64> = HashMap::new();
+        for i in 0..is.generics.lifetimes.len() {
+            impl_lt_var.insert(is.generics.lifetimes[i].id, -((i as i64) + 1));
+        }
+        // Directed edges `a -> b` meaning `a: b` (`a` must outlive `b`).
+        // Node encoding:
+        //   0 = 'static
+        //   > 0 = rigid DEF_LIFETIME_PARAM def.id as i64
+        //   < 0 = existential impl-method lifetime variable
+        let mut edges: Vec<(i64, i64)> = Vec::new();
+        // Relate parameters contravariantly (trait param <: impl param).
+        let mut param_static_edges: Vec<i64> = Vec::new();
+        if let (Some(ds_self), Some(is_self)) = (drs.self_ty, irs.self_ty) {
+            let ws = subst(self.ctx(), ds_self, &reg_map, Some(rself));
+            self.sig_relate_regions(ws, is_self, COVARIANT, &impl_lt_var, &mut edges, 0);
+        }
+        let nparams = if drs.params.len() < irs.params.len() {
+            drs.params.len()
+        } else {
+            irs.params.len()
+        };
+        for i in 0..nparams {
+            let wp = subst(self.ctx(), drs.params[i], &reg_map, Some(rself));
+            let before = edges.len();
+            self.sig_relate_regions(wp, irs.params[i], COVARIANT, &impl_lt_var, &mut edges, 0);
+            // Track direct rigid-param -> 'static parameter annotations (which
+            // NLL also verifies against the trait signature on the impl body).
+            for k in before..edges.len() {
+                if edges[k].0 > 0 && edges[k].1 == 0 {
+                    param_static_edges.push(edges[k].0);
+                }
+            }
+        }
+        // Relate return type covariantly (impl ret <: trait ret).
+        let ret_start = edges.len();
+        if !trait_opaque {
+            let wr = subst(self.ctx(), drs.ret, &reg_map, Some(rself));
+            self.sig_relate_regions(irs.ret, wr, COVARIANT, &impl_lt_var, &mut edges, 0);
+        }
+        // Add the impl method's own outlives bounds as required constraints.
+        for o in is.generics.outlives.iter() {
+            if o.ty.kind == K_REGION && o.bound.kind == K_REGION {
+                if let (Some(a), Some(b)) = (
+                    sig_region_node(o.ty, &impl_lt_var),
+                    sig_region_node(o.bound, &impl_lt_var),
+                ) {
+                    edges.push((a, b));
+                }
+            }
+        }
+        if edges.len() == 0 {
+            return;
+        }
+        // Known rigid outlives facts from the trait method & impl header.
+        let mut known: Vec<(i64, i64)> = Vec::new();
+        for o in ds.generics.outlives.iter() {
+            let ty = subst(self.ctx(), o.ty, &reg_map, Some(rself));
+            let bd = subst(self.ctx(), o.bound, &reg_map, Some(rself));
+            if ty.kind == K_REGION && bd.kind == K_REGION {
+                if let (Some(a), Some(b)) = (
+                    sig_region_node(ty, &impl_lt_var),
+                    sig_region_node(bd, &impl_lt_var),
+                ) {
+                    known.push((a, b));
+                }
+            }
+        }
+        for o in ii.generics.outlives.iter() {
+            if o.ty.kind == K_REGION && o.bound.kind == K_REGION {
+                if let (Some(a), Some(b)) = (
+                    sig_region_node(o.ty, &impl_lt_var),
+                    sig_region_node(o.bound, &impl_lt_var),
+                ) {
+                    known.push((a, b));
+                }
+            }
+        }
+        // Collect all rigid nodes appearing as sources of constraints.
+        let mut rigids: Vec<i64> = Vec::new();
+        for (a, b) in edges.iter() {
+            if *a > 0 && !rigids.contains(a) {
+                rigids.push(*a);
+            }
+            if *b > 0 && !rigids.contains(b) {
+                rigids.push(*b);
+            }
+        }
+        // For each rigid non-'static node r, find all nodes reachable via edges.
+        // If r reaches another rigid node q != r (or 'static = 0) that is not
+        // reachable from r via `known`, the impl signature is stricter than the trait's.
+        let ret_or_outlives_static = edges[ret_start..].iter().any(|(_, b)| *b == 0);
+        for r in rigids.iter() {
+            let reach = sig_reach(*r, &edges);
+            let kreach = sig_reach(*r, &known);
+            for target in reach.iter() {
+                if *target >= 0 && *target != *r && !kreach.contains(target) {
+                    if *target == 0 && !ret_or_outlives_static && param_static_edges.contains(r) {
+                        continue;
+                    }
+                    self.errorf(
+                        item.file,
+                        item.pos,
+                        format!(
+                            "method {} has incompatible lifetime requirements for trait {}",
+                            item.name, trait_name
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    fn sig_relate_regions(
+        &mut self,
+        a: Ref<Type>,
+        b: Ref<Type>,
+        v: Variance,
+        impl_lt_var: &HashMap<u32, i64>,
+        edges: &mut Vec<(i64, i64)>,
+        depth: i32,
+    ) {
+        if depth > 32 || v == BIVARIANT {
+            return;
+        }
+        if a.kind == K_REGION && b.kind == K_REGION {
+            if let (Some(na), Some(nb)) = (
+                sig_region_node(a, impl_lt_var),
+                sig_region_node(b, impl_lt_var),
+            ) {
+                if na != nb {
+                    if v == COVARIANT || v == INVARIANT {
+                        edges.push((na, nb));
+                    }
+                    if v == CONTRAVARIANT || v == INVARIANT {
+                        edges.push((nb, na));
+                    }
+                }
+            }
+            return;
+        }
+        if a.kind != b.kind {
+            return;
+        }
+        match a.kind {
+            K_REF => {
+                if let (Some(ra), Some(rb)) = (a.ret, b.ret) {
+                    self.sig_relate_regions(ra, rb, v, impl_lt_var, edges, depth + 1);
+                }
+                let ev = if a.is_mut { INVARIANT } else { v };
+                self.sig_relate_regions(a.el(), b.el(), ev, impl_lt_var, edges, depth + 1);
+            }
+            K_PTR => {
+                let ev = if a.is_mut { INVARIANT } else { v };
+                self.sig_relate_regions(a.el(), b.el(), ev, impl_lt_var, edges, depth + 1);
+            }
+            K_SLICE | K_ARRAY => {
+                self.sig_relate_regions(a.el(), b.el(), v, impl_lt_var, edges, depth + 1);
+            }
+            K_TUPLE => {
+                let n = if a.elems.len() < b.elems.len() {
+                    a.elems.len()
+                } else {
+                    b.elems.len()
+                };
+                for i in 0..n {
+                    self.sig_relate_regions(
+                        a.elems[i],
+                        b.elems[i],
+                        v,
+                        impl_lt_var,
+                        edges,
+                        depth + 1,
+                    );
+                }
+            }
+            K_FN => {
+                let n = if a.elems.len() < b.elems.len() {
+                    a.elems.len()
+                } else {
+                    b.elems.len()
+                };
+                for i in 0..n {
+                    self.sig_relate_regions(
+                        a.elems[i],
+                        b.elems[i],
+                        xform(v, CONTRAVARIANT),
+                        impl_lt_var,
+                        edges,
+                        depth + 1,
+                    );
+                }
+                if let (Some(ra), Some(rb)) = (a.ret, b.ret) {
+                    self.sig_relate_regions(ra, rb, v, impl_lt_var, edges, depth + 1);
+                }
+            }
+            K_ADT if a.d().id == b.d().id => {
+                let vars = crate::types::variance::compute(self.info);
+                let vs = vars.get(&a.d().id);
+                let n = if a.args.len() < b.args.len() {
+                    a.args.len()
+                } else {
+                    b.args.len()
+                };
+                for i in 0..n {
+                    let pv = match vs {
+                        Some(v) if i < v.len() => v[i],
+                        _ => INVARIANT,
+                    };
+                    let cv = xform(v, pv);
+                    self.sig_relate_regions(
+                        a.args[i],
+                        b.args[i],
+                        cv,
+                        impl_lt_var,
+                        edges,
+                        depth + 1,
+                    );
+                }
+            }
+            K_DYN => {
+                if let (Some(ra), Some(rb)) = (a.ret, b.ret) {
+                    self.sig_relate_regions(ra, rb, v, impl_lt_var, edges, depth + 1);
+                }
+                let n = if a.bounds.len() < b.bounds.len() {
+                    a.bounds.len()
+                } else {
+                    b.bounds.len()
+                };
+                for i in 0..n {
+                    let ba = a.bounds[i];
+                    let bb = b.bounds[i];
+                    let m = if ba.args.len() < bb.args.len() {
+                        ba.args.len()
+                    } else {
+                        bb.args.len()
+                    };
+                    for j in 0..m {
+                        self.sig_relate_regions(
+                            ba.args[j],
+                            bb.args[j],
+                            INVARIANT,
+                            impl_lt_var,
+                            edges,
+                            depth + 1,
+                        );
+                    }
+                    let mb = if ba.bindings.len() < bb.bindings.len() {
+                        ba.bindings.len()
+                    } else {
+                        bb.bindings.len()
+                    };
+                    for j in 0..mb {
+                        self.sig_relate_regions(
+                            ba.bindings[j].ty,
+                            bb.bindings[j].ty,
+                            INVARIANT,
+                            impl_lt_var,
+                            edges,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -382,14 +748,35 @@ impl Collector {
         if fs.opaques.len() > 0 {
             return false;
         }
+        let supers = m
+            .parent
+            .map_or_else(Vec::new, |td| self.trait_super_ids(td));
         // Self's associated types are fine (a dyn type gives them all:
         // Fn::call's Self::Output).
         for p in fs.params.iter() {
-            if mentions_self(*p) && !only_self_assoc(*p) {
+            if mentions_self(*p) && !only_self_assoc(*p, &supers) {
                 return false;
             }
         }
-        !mentions_self(fs.ret) || only_self_assoc(fs.ret)
+        !mentions_self(fs.ret) || only_self_assoc(fs.ret, &supers)
+    }
+
+    fn trait_super_ids(&mut self, t: Mut<Def>) -> Vec<u32> {
+        let mut ids: Vec<u32> = Vec::new();
+        let s = self.ctx().self_param(t);
+        let tr = alloc(TraitRef {
+            tdef: Some(t),
+            self_ty: Some(s),
+            args: Vec::new(),
+            bindings: Vec::new(),
+        });
+        for sup in self.supertraits(tr).iter() {
+            let id = sup.trait_def().id;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
     }
 
     // Whether a method with receiver type st may be called through dyn:
@@ -422,12 +809,16 @@ impl Collector {
             tr.self_ty
                 .is_some_and(|st| st.kind == K_PARAM && st.is_self)
         };
+        let supers = self.trait_super_ids(t);
         for sp in ti.supers.iter() {
             if is_sized(*sp) {
                 return Some("it requires `Self: Sized`".to_string());
             }
-            let uses_self = sp.args.iter().any(|a| !only_self_assoc(*a))
-                || sp.bindings.iter().any(|bd| !only_self_assoc(bd.ty));
+            let uses_self = sp.args.iter().any(|a| !only_self_assoc(*a, &supers))
+                || sp
+                    .bindings
+                    .iter()
+                    .any(|bd| !only_self_assoc(bd.ty, &supers));
             if uses_self {
                 return Some(
                     format!("it uses `Self` as a type parameter of supertrait {}", sp.trait_def().name),
@@ -465,10 +856,10 @@ impl Collector {
                     } else if fs
                         .params
                         .iter()
-                        .any(|p| mentions_self(*p) && !only_self_assoc(*p))
+                        .any(|p| mentions_self(*p) && !only_self_assoc(*p, &supers))
                     {
                         Some("references the `Self` type in its parameters")
-                    } else if mentions_self(fs.ret) && !only_self_assoc(fs.ret) {
+                    } else if mentions_self(fs.ret) && !only_self_assoc(fs.ret, &supers) {
                         Some("references the `Self` type in its return type")
                     } else {
                         None
@@ -595,27 +986,104 @@ impl FnCtx {
         let s = subst(self.ctx(), t, m, self_ty);
         self.norm_sig(s)
     }
+
+    fn norm_trait_ref(&mut self, tr0: Ref<TraitRef>) -> Ref<TraitRef> {
+        let s = tr0.self_ty.map(|t| self.norm_sig(t));
+        let mut args = Vec::new();
+        for a in tr0.args.iter() {
+            args.push(self.norm_sig(*a));
+        }
+        let mut bindings = Vec::new();
+        for b in tr0.bindings.iter() {
+            let mut bargs = Vec::new();
+            for ba in b.args.iter() {
+                bargs.push(self.norm_sig(*ba));
+            }
+            bindings.push(AssocBinding {
+                name: b.name.clone(),
+                args: bargs,
+                ty: self.norm_sig(b.ty),
+            });
+        }
+        alloc(TraitRef {
+            tdef: Some(tr0.trait_def()),
+            self_ty: s,
+            args,
+            bindings,
+        })
+    }
 }
 
 // Whether Self appears in t only as the self type of associated type
-// projections (<Self as Trait>::Assoc), which a dyn type gives.
-fn only_self_assoc(t: Ref<Type>) -> bool {
+// projections (<Self as Trait>::Assoc) on the trait or its supertraits,
+// which a dyn type gives.
+fn only_self_assoc(t: Ref<Type>, supers: &Vec<u32>) -> bool {
     match t.kind {
         K_PARAM => !t.is_self,
-        K_PROJ => true,
-        K_REF | K_PTR | K_SLICE | K_ARRAY => only_self_assoc(t.el()),
-        K_TUPLE => t.elems.iter().all(|e| only_self_assoc(*e)),
-        K_ADT => t.args.iter().all(|e| only_self_assoc(*e)),
+        K_PROJ => {
+            let tr = t.tr();
+            let is_self_proj = tr.self_ty.is_some_and(|s| s.kind == K_PARAM && s.is_self);
+            if is_self_proj {
+                supers.contains(&tr.trait_def().id)
+                    && tr.args.iter().all(|e| !mentions_self(*e))
+                    && t.args.iter().all(|e| !mentions_self(*e))
+            } else {
+                tr.self_ty.is_none_or(|s| only_self_assoc(s, supers))
+                    && tr.args.iter().all(|e| only_self_assoc(*e, supers))
+                    && t.args.iter().all(|e| only_self_assoc(*e, supers))
+            }
+        }
+        K_REF | K_PTR | K_SLICE | K_ARRAY => only_self_assoc(t.el(), supers),
+        K_TUPLE => t.elems.iter().all(|e| only_self_assoc(*e, supers)),
+        K_ADT => t.args.iter().all(|e| only_self_assoc(*e, supers)),
         // (&mut dyn FnMut(Self::Item) -> bool, fn(Self::Item): rustc's too.)
-        K_FN => t.elems.iter().all(|e| only_self_assoc(*e)) && t.ret.is_none_or(only_self_assoc),
+        K_FN => {
+            t.elems.iter().all(|e| only_self_assoc(*e, supers))
+                && t.ret.is_none_or(|r| only_self_assoc(r, supers))
+        }
         K_DYN => {
             t.bounds.iter().all(|b| {
-                b.args.iter().all(|e| only_self_assoc(*e))
+                b.args.iter().all(|e| only_self_assoc(*e, supers))
                     && b.bindings.iter().all(|bd| {
-                        bd.args.iter().all(|e| only_self_assoc(*e)) && only_self_assoc(bd.ty)
+                        bd.args.iter().all(|e| only_self_assoc(*e, supers))
+                            && only_self_assoc(bd.ty, supers)
                     })
-            }) && t.args.iter().all(|e| only_self_assoc(*e))
+            }) && t.args.iter().all(|e| only_self_assoc(*e, supers))
         }
         _ => !mentions_self(t),
     }
+}
+
+fn sig_region_node(r: Ref<Type>, impl_lt_var: &HashMap<u32, i64>) -> Option<i64> {
+    if r.kind != K_REGION {
+        return None;
+    }
+    if r.int == R_STATIC {
+        return Some(0);
+    }
+    if r.int == R_PARAM {
+        if let Some(d) = r.def {
+            if let Some(v) = impl_lt_var.get(&d.id) {
+                return Some(*v);
+            }
+            return Some(d.id as i64);
+        }
+    }
+    None
+}
+
+fn sig_reach(start: i64, edges: &Vec<(i64, i64)>) -> Vec<i64> {
+    let mut visited: Vec<i64> = Vec::new();
+    let mut stack: Vec<i64> = Vec::new();
+    visited.push(start);
+    stack.push(start);
+    while let Some(cur) = stack.pop() {
+        for (a, b) in edges.iter() {
+            if *a == cur && !visited.contains(b) {
+                visited.push(*b);
+                stack.push(*b);
+            }
+        }
+    }
+    visited
 }
