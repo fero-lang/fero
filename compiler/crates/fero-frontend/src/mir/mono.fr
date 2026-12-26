@@ -673,10 +673,10 @@ impl Mono {
         }
     }
 
-    // The Send and Sync bounds of what f calls on closures and async
-    // blocks, checked now that what each holds is known (the type checker
-    // took them to have them: types::builtin's auto_parts); an error at the
-    // call for one that does not.
+    // The Send, Sync, and Unpin bounds of what f calls or coerces to `dyn`
+    // on closures, async blocks, and opaque `impl Trait` values, checked now
+    // that concrete hidden types and captured/saved states are known (the
+    // type checker optimistically assumed them in `types::builtin::auto_parts`).
     fn closure_auto_bounds(&mut self, f: Mut<Func>) {
         let mut info = self.p.info;
         let host = match f.def {
@@ -691,6 +691,51 @@ impl Mono {
         while bi < f.blocks.len() {
             let b = f.blocks[bi];
             bi += 1;
+            // 1. Check auto-trait bounds on `dyn` coercions (e.g.,
+            // `Box::new(fut) as Box<dyn Future + Send>`).
+            let term_pos = match &b.term {
+                Term::Call { pos, .. } | Term::Assert { pos, .. } => *pos,
+                _ => host.pos,
+            };
+            for si in 0..b.stmts.len() {
+                if let Stmt::Assign {
+                    rv:
+                        Rvalue::MakeDyn {
+                            concrete: st_raw,
+                            to,
+                            ..
+                        },
+                    ..
+                } = &b.stmts[si]
+                {
+                    if !has_closure(*st_raw) {
+                        continue;
+                    }
+                    let dyn_ty = pointee(*to);
+                    if dyn_ty.kind != crate::types::K_DYN {
+                        continue;
+                    }
+                    let from_body = if f.mono {
+                        f.tmpl_dyns.iter().any(|x| x.id == st_raw.id)
+                            || has_closure_of(*st_raw, host)
+                    } else {
+                        true
+                    };
+                    if !from_body {
+                        continue;
+                    }
+                    for bd in dyn_ty.bounds.iter() {
+                        let td = bd.trait_def();
+                        let n = info.lang_name(td);
+                        if n != "Send" && n != "Sync" && n != "Unpin" {
+                            continue;
+                        }
+                        self.check_auto_bound(f, *st_raw, td, n, term_pos, None);
+                    }
+                }
+            }
+            // 2. Check auto-trait bounds on function calls (including
+            // associated projections such as `Pin::new`'s `P::Target: Unpin`).
             let (fn_op, pos, cargs) = match &b.term {
                 Term::Call {
                     fn_op, pos, args, ..
@@ -710,6 +755,15 @@ impl Mono {
             if !on_self && !r.args.iter().any(|a| has_closure(*a)) {
                 continue;
             }
+            let mut r_tmpl: Option<Ref<FnRef>> = None;
+            if f.mono {
+                for (tp, tr) in f.tmpl_calls.iter() {
+                    if *tp == pos {
+                        r_tmpl = Some(*tr);
+                        break;
+                    }
+                }
+            }
             let g = info.generics_of(d);
             let all = g.all();
             let mut m: ParamMap = HashMap::new();
@@ -718,73 +772,157 @@ impl Mono {
                 m.insert(all[i].def.id, r.args[i]);
                 i += 1;
             }
+            let mut m_tmpl: ParamMap = HashMap::new();
+            if let Some(rt) = r_tmpl {
+                let mut ti = 0;
+                while ti < all.len() && ti < rt.args.len() {
+                    m_tmpl.insert(all[ti].def.id, rt.args[ti]);
+                    ti += 1;
+                }
+            }
             let mut gg: Option<Mut<Generics>> = Some(g);
             while let Some(gen) = gg {
                 for pr in gen.preds.iter() {
                     let td = pr.trait_ref.trait_def();
                     let n = info.lang_name(td);
-                    if n != "Send" && n != "Sync" {
+                    if n != "Send" && n != "Sync" && n != "Unpin" {
                         continue;
                     }
-                    let st = match pr.trait_ref.self_ty {
-                        Some(t) => info.reveal_all(subst(ctx, t, &m, r.self_ty)),
-                        None => continue,
+                    let Some(pred_ty) = pr.trait_ref.self_ty else {
+                        continue;
                     };
-                    // (In an instance only closures made in it: others' types
-                    // are its parameters', whose bounds the type checker
-                    // checked where it was called.)
-                    let mine = if f.mono {
-                        has_closure_of(st, host)
+                    let st_raw = subst(ctx, pred_ty, &m, r.self_ty);
+                    let from_body = if f.mono {
+                        r_tmpl.map_or_else(
+                            || has_closure_of(st_raw, host),
+                            |rt| has_closure(subst(ctx, pred_ty, &m_tmpl, rt.self_ty)),
+                        )
                     } else {
-                        has_closure(st)
+                        has_closure(st_raw)
                     };
-                    if !mine || info.implements(st, td) {
+                    if !from_body {
                         continue;
                     }
-                    let (file, at) = f.file_pos(pos);
-                    let fname = file.map_or_else(String::new, |x| x.name.clone());
-                    let key = format!("{}:{}:{}", fname, at, n);
-                    if self.p.auto_errs.contains_key(&key) {
-                        continue;
-                    }
-                    self.p.auto_errs.insert(key, true);
-                    let (subject, verb) = if st.kind == crate::types::K_CLOSURE {
-                        if crate::types::is_coroutine(st) {
-                            ("future".to_string(), "holds")
-                        } else {
-                            ("closure".to_string(), "captures")
-                        }
-                    } else {
-                        (format!("{}", st), "holds")
-                    };
-                    let why = auto_culprit(info, st, td).map_or_else(
-                        String::new,
-                        |c| format!(": it {} a {}, which is not {}", verb, c, n.as_str()),
-                    );
-                    let what = if n == "Send" {
-                        "cannot be sent between threads safely"
-                    } else {
-                        "cannot be shared between threads safely"
-                    };
-                    // (At the argument holding it, as Rust's.)
-                    let mut arg_at = at;
-                    for (k, a) in cargs.iter().enumerate() {
-                        let has = self
-                            .op_type(f, a)
-                            .is_some_and(|t| holds_type(info.reveal_all(t), st));
-                        if has {
-                            if let Some(p) = crate::mir::expr::call_arg_pos(file, at, k) {
-                                arg_at = p;
-                            }
-                            break;
-                        }
-                    }
-                    if let Some(mut col) = info.c {
-                        col.errorf(file, arg_at, format!("{} {}{}", subject, what, why));
-                    }
+                    self.check_auto_bound(f, st_raw, td, n, pos, Some(cargs));
                 }
                 gg = gen.parent;
             }
+        }
+    }
+
+    // Hydrates MIR (and therefore `closure_envs`) for any concrete closure or
+    // coroutine type reachable inside `t` (e.g., an `async fn` from a cached
+    // `.feroh` crate whose MIR hasn't been built yet).
+    fn ensure_closure_envs(&mut self, t: Ref<Type>) {
+        let mut seen: HashMap<u32, bool> = HashMap::new();
+        self.ensure_closure_envs_rec(t, &mut seen);
+    }
+
+    fn ensure_closure_envs_rec(&mut self, t: Ref<Type>, seen: &mut HashMap<u32, bool>) {
+        if seen.contains_key(&t.id) {
+            return;
+        }
+        seen.insert(t.id, true);
+        if t.kind == crate::types::K_CLOSURE && !t.is_self {
+            if self.p.info.closure_env(t).is_none() {
+                let _ = self.p.func(t.d());
+            }
+            if let Some(env) = self.p.info.closure_env(t) {
+                for e in env.elems.iter() {
+                    self.ensure_closure_envs_rec(*e, seen);
+                }
+            }
+        } else if t.kind == crate::types::K_OPAQUE {
+            if let Some(h) = self.p.info.m().hidden_of(t) {
+                self.ensure_closure_envs_rec(h, seen);
+            }
+        }
+        if let Some(e) = t.elem {
+            self.ensure_closure_envs_rec(e, seen);
+        }
+        for a in t.args.iter() {
+            self.ensure_closure_envs_rec(*a, seen);
+        }
+        for e in t.elems.iter() {
+            self.ensure_closure_envs_rec(*e, seen);
+        }
+    }
+
+    fn check_auto_bound(
+        &mut self,
+        f: Mut<Func>,
+        st_raw: Ref<Type>,
+        td: Mut<Def>,
+        n: String,
+        pos: Pos,
+        cargs: Option<&Vec<Operand>>,
+    ) {
+        let mut info = self.p.info;
+        let revealed = info.reveal_all(st_raw);
+        let norm = info.normalize(None, revealed);
+        let st = info.reveal_all(norm);
+        self.ensure_closure_envs(st);
+        if !has_closure(st) || info.implements(st, td) {
+            return;
+        }
+        let (file, at) = f.file_pos(pos);
+        let fname = file.map_or_else(String::new, |x| x.name.clone());
+        let key = format!("{}:{}:{}", fname, at, n);
+        if self.p.auto_errs.contains_key(&key) {
+            return;
+        }
+        self.p.auto_errs.insert(key, true);
+        let (subject, verb) = if st.kind == crate::types::K_CLOSURE {
+            if crate::types::is_coroutine(st) {
+                ("future".to_string(), "holds")
+            } else {
+                ("closure".to_string(), "captures")
+            }
+        } else {
+            (format!("{}", st), "holds")
+        };
+        let why =
+            if n == "Unpin" && st.kind == crate::types::K_CLOSURE && crate::types::is_coroutine(st)
+            {
+                String::new()
+            } else {
+                match auto_culprit(info, st, td) {
+                    Some(c) if c.id != st.id => {
+                        let cname =
+                            if c.kind == crate::types::K_CLOSURE && crate::types::is_coroutine(c) {
+                                "future".to_string()
+                            } else {
+                                format!("{}", c)
+                            };
+                        format!(": it {} a {}, which is not {}", verb, cname, n.as_str())
+                    }
+                    _ => String::new(),
+                }
+            };
+        let what = if n == "Send" {
+            "cannot be sent between threads safely"
+        } else if n == "Sync" {
+            "cannot be shared between threads safely"
+        } else {
+            "cannot be unpinned"
+        };
+        // (At the argument holding it, as Rust's.)
+        let mut arg_at = at;
+        if let Some(args) = cargs {
+            for (k, a) in args.iter().enumerate() {
+                let has = self
+                    .op_type(f, a)
+                    .is_some_and(|t| holds_type(info.reveal_all(t), st));
+                if has {
+                    if let Some(p) = crate::mir::expr::call_arg_pos(file, at, k) {
+                        arg_at = p;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(mut col) = info.c {
+            col.errorf(file, arg_at, format!("{} {}{}", subject, what, why));
         }
     }
 
@@ -1942,10 +2080,16 @@ fn closure_in(reified: &HashMap<u32, Vec<Mut<Func>>>, f: Mut<Func>, id: u32) -> 
 }
 
 // Whether t has a closure's or async block's own type in it (or may have:
-// impl Trait).
-fn has_closure(t: Ref<Type>) -> bool {
+// Whether t mentions a closure, async block, or opaque `impl Trait` type.
+pub(crate) fn has_closure(t: Ref<Type>) -> bool {
     if t.kind == crate::types::K_CLOSURE && !t.is_self || t.kind == crate::types::K_OPAQUE {
         return true;
+    }
+    if t.kind == crate::types::K_PROJ {
+        let tr = t.tr();
+        if tr.self_ty.is_some_and(has_closure) || tr.args.iter().any(|a| has_closure(*a)) {
+            return true;
+        }
     }
     if let Some(e) = t.elem {
         if has_closure(e) {
