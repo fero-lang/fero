@@ -261,3 +261,72 @@ foo = { path = "../foo" }
 - **Source-only override**: Patches override only the dependency's source (`path`, `git`/`tag`/`rev`, or `version`). Features and `default-features` requested by each dependent remain intact and are unified normally; `features` and `default-features` are rejected inside `[patch]`.
 - **Multiple versions**: When a single patch targets a registry package name, it replaces all matching requests (even if the local checkout's version is a newer `-dev` version). When multiple patches target the same registry package (via `package = "..."` under distinct keys), Fero matches each patch by its SemVer version against the requested requirement.
 - **Publishing guard**: `fero publish` rejects publishing while `[patch]` is present in the package or workspace root manifest so verification always runs against real published dependencies.
+
+## 11. Application Packaging (`fero package`)
+
+`fero package` compiles a binary or example target and packages it into native platform installers using the pure-Fero `packager` ecosystem (`.msi`, `.dmg`, `.deb`, `.rpm`, and `.AppImage`) with zero external packaging tools required:
+
+```toml
+[package]
+name = "my-app"
+version = "0.1.0"
+description = "Cross-platform desktop application"
+authors = ["Your Name <you@example.com>"]
+license = "MIT"
+
+[package-dependencies]
+# Loaded ONLY during `fero package` when compiling `package.fr`
+compress = "0.2.2"
+
+[bin.my-app.package]
+gui = true
+name = "My App"
+identifier = "com.example.my-app"
+icon = "assets/icon.png"
+resources = ["assets/data", "LICENSE"]
+# Optional custom hook script path (default: package.fr at manifest root)
+# script = "scripts/package.fr"
+# Optional hook stages (default: ["before"])
+stages = ["before", "after"]
+
+[bin.my-app.package.formats]
+windows = ["msi"]
+macos = ["dmg"]
+linux = ["deb", "rpm"]
+
+[bin.my-app.package.dmg]
+volume-name = "My App Installer"
+min-system-version = "13.0"
+adhoc-sign = true
+applications-symlink = true
+category = "public.app-category.utilities"
+
+[bin.my-app.package.msi]
+manufacturer = "Example Corp"
+desktop-shortcut = true
+per-machine = true
+
+[bin.my-app.package.deb]
+section = "utils"
+depends = ["libc6 (>= 2.31)"]
+
+[bin.my-app.package.rpm]
+release = "1"
+group = "Applications/System"
+
+[example.demo.package]
+gui = false
+resources = ["examples/demo/assets"]
+```
+
+- **Target independence**: Packaging configurations live under `[bin.<name>.package]` and `[example.<name>.package]` with no implicit inheritance between targets. By default `fero package` packages the package's main binary (`src/main.fr`) or sole binary; use `--bin <name>`, `--all-bins`, or `--example <name>` to select targets explicitly.
+- **GUI mode vs Windows subsystem**: `gui = true` controls macOS `.app` bundle layout, Linux `.desktop` `Terminal=false`, and Windows MSI shortcuts. On Windows, the PE executable subsystem (`console` vs `windows`) remains solely controlled by `#![windows_subsystem = "windows"]` in source code.
+- **Format selection**: Formats default per target OS (`msi` on Windows, `dmg` on macOS, `deb` on Linux), overridable via `[...package.formats]` or `--format <fmt1,fmt2>` (paired with `--target <os-arch>` for cross-packaging).
+- **Hook scripts (`package.fr`) & isolated directories**:
+  - When a package contains `package.fr` (or specifies `script = "..."`), Fero compiles it once using `[package-dependencies]` (never loaded during normal `build`/`run`/`test`) and executes it for each configured stage (`before` after binary compilation and static `resources` copy; optional `after` after installers are written, receiving `FERO_PKG_ARTIFACTS`).
+  - Every target and build triple receives four isolated directories passed via environment variables:
+    - `FERO_PKG_TEMP_DIR`: `target/package/tmp/<os>-<arch>/<kind>-<name>` (cleared before each run)
+    - `FERO_PKG_CACHE_DIR`: `target/package/cache/<os>-<arch>/<kind>-<name>` (preserved across runs; reset with `--clean`)
+    - `FERO_PKG_RESOURCES_DIR`: staging directory containing copied `resources` where `before` hooks write processed assets
+    - `FERO_PKG_OUT_DIR`: `target/package/<os>-<arch>` (or `.../examples` for examples, overridable via `-o/--out-dir`)
+  - Additional metadata variables (`FERO_PKG_NAME`, `FERO_PKG_VERSION`, `FERO_PKG_DISPLAY_NAME`, `FERO_PKG_IDENTIFIER`, `FERO_PKG_OS`, `FERO_PKG_ARCH`, `FERO_PKG_TARGET`, `FERO_PKG_TARGET_KIND`, `FERO_PKG_TARGET_NAME`, `FERO_PKG_GUI`, `FERO_PKG_STAGE`, `FERO_PKG_MANIFEST_DIR`, `FERO_PKG_BIN_PATH`) are exposed to `package.fr`. Pass `--skip-script` to bypass hooks.

@@ -1,0 +1,1143 @@
+//! `fero package`: builds a binary or example target and packages it into
+//! native platform installers (`.msi`, `.dmg`, `.deb`, `.rpm`, `.AppImage`)
+//! using the pure-Fero `packager` crate and optional `package.fr` hook scripts.
+
+use std::{fs, path::Path, process::Command};
+
+use packager::{
+    AppImageOptions, DebOptions, DmgOptions, MsiOptions, PackageFormat, PackageSpec, Packager,
+    ResourceFile, RpmOptions, TargetArch, TargetOs,
+};
+
+use crate::{
+    arena::Ref,
+    cli::PackageArgs,
+    deps, driver,
+    manifest::{TargetPackageConfig, empty_target_package},
+    project::{self, Member, Project},
+    util,
+};
+
+struct PkgTarget {
+    name: String,
+    is_example: bool,
+    build_dir: String,
+}
+
+impl PkgTarget {
+    fn kind(&self) -> &'static str {
+        if self.is_example { "example" } else { "bin" }
+    }
+}
+
+struct TargetPlatform {
+    triple: String,
+    os_str: &'static str,
+    arch_str: &'static str,
+    os: TargetOs,
+    arch: TargetArch,
+}
+
+/// Entry point for `fero package`.
+pub(crate) fn package_command(a: &PackageArgs) -> i32 {
+    match run_package(a) {
+        Ok(()) => 0,
+        Err(e) => {
+            let color = term::detect::supports_color(term::Stream::Stderr);
+            let prefix = term::Style::new()
+                .red()
+                .bold()
+                .paint_if(color, "fero package:");
+            eprintln!("{} {}", prefix, e);
+            1
+        }
+    }
+}
+
+fn status_note(quiet: bool, verb: &str, msg: &str) {
+    if quiet {
+        return;
+    }
+    let color = term::detect::supports_color(term::Stream::Stderr);
+    let styled = term::Style::new().green().bold().paint_if(color, verb);
+    eprintln!("{:>12} {}", styled, msg);
+}
+
+fn run_package(a: &PackageArgs) -> Result<(), String> {
+    let path0 = a.path.as_deref().unwrap_or(".");
+    let path_clean = util::arg_path(path0);
+
+    // Handle missing value for -p / --bin / --example / --target nicely.
+    let pkg_filter = match &a.common.p {
+        Some(None) => return Err(project::missing_package_error(path_clean.as_str())),
+        Some(Some(name)) => name.as_str(),
+        None => "",
+    };
+    let bin_filter = match &a.common.bin {
+        Some(None) => {
+            return Err(project::missing_bin_error(
+                path_clean.as_str(),
+                pkg_filter,
+                false,
+                &Vec::new(),
+            ));
+        }
+        Some(Some(name)) => Some(name.as_str()),
+        None => None,
+    };
+    let example_filter = match &a.common.example {
+        Some(None) => {
+            return Err(project::missing_example_error(
+                path_clean.as_str(),
+                pkg_filter,
+                false,
+                &Vec::new(),
+            ));
+        }
+        Some(Some(name)) => Some(name.as_str()),
+        None => None,
+    };
+
+    if bin_filter.is_some() && example_filter.is_some() {
+        return Err("cannot specify both `--bin` and `--example`".to_string());
+    }
+    if a.all_bins && (bin_filter.is_some() || example_filter.is_some()) {
+        return Err("`--all-bins` cannot be combined with `--bin` or `--example`".to_string());
+    }
+
+    let platform = resolve_platform(&a.common.target)?;
+    let proj = project::find(path_clean.as_str())?;
+    let member = select_member(proj, pkg_filter)?;
+    let targets = select_targets(member, bin_filter, example_filter, a.all_bins)?;
+
+    for t in targets.iter() {
+        package_one(a, proj, member, t, &platform)?;
+    }
+    Ok(())
+}
+
+fn resolve_platform(opt: &Option<Option<String>>) -> Result<TargetPlatform, String> {
+    let raw = match opt {
+        Some(None) => {
+            return Err(
+                "`--target` takes a target name (macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64)"
+                    .to_string(),
+            );
+        }
+        Some(Some(t)) => t.clone(),
+        None => driver::host_target(),
+    };
+    match raw.as_str() {
+        "macos-arm64" => Ok(TargetPlatform {
+            triple: raw,
+            os_str: "macos",
+            arch_str: "arm64",
+            os: TargetOs::MacOs,
+            arch: TargetArch::Aarch64,
+        }),
+        "macos-x64" => Ok(TargetPlatform {
+            triple: raw,
+            os_str: "macos",
+            arch_str: "x64",
+            os: TargetOs::MacOs,
+            arch: TargetArch::X86_64,
+        }),
+        "linux-x64" => Ok(TargetPlatform {
+            triple: raw,
+            os_str: "linux",
+            arch_str: "x64",
+            os: TargetOs::Linux,
+            arch: TargetArch::X86_64,
+        }),
+        "linux-arm64" => Ok(TargetPlatform {
+            triple: raw,
+            os_str: "linux",
+            arch_str: "arm64",
+            os: TargetOs::Linux,
+            arch: TargetArch::Aarch64,
+        }),
+        "windows-x64" => Ok(TargetPlatform {
+            triple: raw,
+            os_str: "windows",
+            arch_str: "x64",
+            os: TargetOs::Windows,
+            arch: TargetArch::X86_64,
+        }),
+        other => Err(format!(
+            "unsupported packaging target `{}` (supported: macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64)",
+            other
+        )),
+    }
+}
+
+fn select_member(proj: Ref<Project>, pkg_filter: &str) -> Result<Ref<Member>, String> {
+    let sel = proj.select(pkg_filter, false, &Vec::new())?;
+    if sel.len() == 1 {
+        return Ok(sel[0]);
+    }
+    Err(format!(
+        "workspace has multiple packages; specify one with `-p <NAME>` (available: {})",
+        proj.member_names()
+    ))
+}
+
+fn select_targets(
+    member: Ref<Member>,
+    bin_filter: Option<&str>,
+    example_filter: Option<&str>,
+    all_bins: bool,
+) -> Result<Vec<PkgTarget>, String> {
+    if let Some(en) = example_filter {
+        let Some(ex) = member.example(en) else {
+            if member.examples.is_empty() {
+                return Err(format!(
+                    "package `{}` has no examples",
+                    member.manifest.name
+                ));
+            }
+            return Err(format!(
+                "no example `{}` in package `{}` (available: {})",
+                en,
+                member.manifest.name,
+                member.example_names()
+            ));
+        };
+        return Ok(vec![PkgTarget {
+            name: ex.name.clone(),
+            is_example: true,
+            build_dir: ex.build_dir.clone(),
+        }]);
+    }
+    if let Some(bn) = bin_filter {
+        let Some(b) = member.bin(bn) else {
+            if member.bins.is_empty() {
+                return Err(format!(
+                    "package `{}` has no binary targets",
+                    member.manifest.name
+                ));
+            }
+            return Err(format!(
+                "no binary `{}` in package `{}` (available: {})",
+                bn,
+                member.manifest.name,
+                member.bin_names()
+            ));
+        };
+        return Ok(vec![PkgTarget {
+            name: b.name.clone(),
+            is_example: false,
+            build_dir: String::new(),
+        }]);
+    }
+    if all_bins {
+        if member.bins.is_empty() {
+            return Err(format!(
+                "package `{}` has no binary targets to package",
+                member.manifest.name
+            ));
+        }
+        return Ok(member
+            .bins
+            .iter()
+            .map(|b| PkgTarget {
+                name: b.name.clone(),
+                is_example: false,
+                build_dir: String::new(),
+            })
+            .collect());
+    }
+    if member.bins.is_empty() {
+        if !member.examples.is_empty() {
+            return Err(format!(
+                "package `{}` has no binary targets (use `--example <NAME>` to package an example; available: {})",
+                member.manifest.name,
+                member.example_names()
+            ));
+        }
+        return Err(format!(
+            "package `{}` has no binary targets to package",
+            member.manifest.name
+        ));
+    }
+    if member.bins.len() == 1 {
+        let b = &member.bins[0];
+        return Ok(vec![PkgTarget {
+            name: b.name.clone(),
+            is_example: false,
+            build_dir: String::new(),
+        }]);
+    }
+    // Prefer the main binary (`src/main.fr`, named after the package).
+    if let Some(main_bin) = member
+        .bins
+        .iter()
+        .find(|b| b.name == member.manifest.name && b.root == "src/main.fr")
+    {
+        return Ok(vec![PkgTarget {
+            name: main_bin.name.clone(),
+            is_example: false,
+            build_dir: String::new(),
+        }]);
+    }
+    // Otherwise, if exactly one binary has `[bin.<name>.package]`, select it.
+    if member.manifest.per_bin_packages.len() == 1 {
+        let bn = member.manifest.per_bin_packages[0].target.as_str();
+        if let Some(b) = member.bin(bn) {
+            return Ok(vec![PkgTarget {
+                name: b.name.clone(),
+                is_example: false,
+                build_dir: String::new(),
+            }]);
+        }
+    }
+    Err(format!(
+        "package `{}` has multiple binaries ({}); pass `--bin <NAME>` or `--all-bins`",
+        member.manifest.name,
+        member.bin_names()
+    ))
+}
+
+fn target_config(member: Ref<Member>, t: &PkgTarget) -> TargetPackageConfig {
+    let list = if t.is_example {
+        &member.manifest.per_example_packages
+    } else {
+        &member.manifest.per_bin_packages
+    };
+    for c in list.iter() {
+        if c.target == t.name {
+            return c.clone();
+        }
+    }
+    empty_target_package(t.name.as_str())
+}
+
+fn resolve_formats(
+    a: &PackageArgs,
+    cfg: &TargetPackageConfig,
+    platform: &TargetPlatform,
+) -> Result<Vec<PackageFormat>, String> {
+    let names: Vec<String> = if let Some(raw) = &a.format {
+        let mut out: Vec<String> = Vec::new();
+        for part in raw.split(',') {
+            let s = part.trim();
+            if s.len() > 0 {
+                out.push(s.to_string());
+            }
+        }
+        if out.is_empty() {
+            return Err(
+                "`--format` must specify at least one format (msi, dmg, deb, rpm, appimage)"
+                    .to_string(),
+            );
+        }
+        out
+    } else {
+        let configured = match platform.os {
+            TargetOs::Windows => &cfg.formats.windows,
+            TargetOs::MacOs => &cfg.formats.macos,
+            TargetOs::Linux => &cfg.formats.linux,
+        };
+        if !configured.is_empty() {
+            configured.clone()
+        } else {
+            match platform.os {
+                TargetOs::Windows => vec!["msi".to_string()],
+                TargetOs::MacOs => vec!["dmg".to_string()],
+                TargetOs::Linux => vec!["deb".to_string()],
+            }
+        }
+    };
+
+    let mut formats: Vec<PackageFormat> = Vec::with_capacity(names.len());
+    for n in names.iter() {
+        let fmt = PackageFormat::parse(n.as_str()).map_err(|e| format!("{}", e))?;
+        if fmt.target_os() != platform.os {
+            return Err(format!(
+                "format `{}` targets {}, but build target is `{}` (pass `--target` for {})",
+                fmt.as_str(),
+                fmt.target_os().as_str(),
+                platform.triple,
+                fmt.target_os().as_str()
+            ));
+        }
+        if !formats.contains(&fmt) {
+            formats.push(fmt);
+        }
+    }
+    Ok(formats)
+}
+
+fn abs_path(p: &str) -> String {
+    if Path::new(p).is_absolute() {
+        return p.to_string();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => util::path_join(cwd.to_string_lossy().as_ref(), p),
+        Err(_) => p.to_string(),
+    }
+}
+
+fn package_one(
+    a: &PackageArgs,
+    proj: Ref<Project>,
+    member: Ref<Member>,
+    t: &PkgTarget,
+    platform: &TargetPlatform,
+) -> Result<(), String> {
+    let cfg = target_config(member, t);
+    let gui = a.gui || cfg.gui;
+    let formats = resolve_formats(a, &cfg, platform)?;
+
+    let pkg_root = util::path_join(proj.root.as_str(), "target/package");
+    let slot = format!("{}-{}", t.kind(), t.name);
+    let temp_dir = util::path_join(
+        util::path_join(
+            util::path_join(pkg_root.as_str(), "tmp").as_str(),
+            platform.triple.as_str(),
+        )
+        .as_str(),
+        slot.as_str(),
+    );
+    let cache_dir = util::path_join(
+        util::path_join(
+            util::path_join(pkg_root.as_str(), "cache").as_str(),
+            platform.triple.as_str(),
+        )
+        .as_str(),
+        slot.as_str(),
+    );
+    let resources_dir = util::path_join(temp_dir.as_str(), "resources");
+    let bin_dir = util::path_join(temp_dir.as_str(), "bin");
+    let out_dir = match &a.out_dir {
+        Some(d) => abs_path(util::arg_path(d.as_str()).as_str()),
+        None => {
+            let base = util::path_join(pkg_root.as_str(), platform.triple.as_str());
+            if t.is_example {
+                util::path_join(base.as_str(), "examples")
+            } else {
+                base
+            }
+        }
+    };
+
+    if a.clean && Path::new(cache_dir.as_str()).exists() {
+        if let Err(e) = fs::remove_dir_all(cache_dir.as_str()) {
+            return Err(format!("failed to clean {}: {}", cache_dir, e));
+        }
+    }
+    if Path::new(temp_dir.as_str()).exists() {
+        if let Err(e) = fs::remove_dir_all(temp_dir.as_str()) {
+            return Err(format!("failed to clean {}: {}", temp_dir, e));
+        }
+    }
+    for d in [
+        temp_dir.as_str(),
+        cache_dir.as_str(),
+        resources_dir.as_str(),
+        bin_dir.as_str(),
+        out_dir.as_str(),
+    ]
+    .iter()
+    {
+        fs::create_dir_all(*d).map_err(|e| format!("{}: {}", d, e))?;
+    }
+
+    // 1. Build target binary via `fero build`.
+    let bin_filename = if platform.os == TargetOs::Windows {
+        format!("{}.exe", t.name)
+    } else {
+        t.name.clone()
+    };
+    let bin_path = util::path_join(bin_dir.as_str(), bin_filename.as_str());
+    build_target_binary(a, member, t, platform, bin_path.as_str())?;
+
+    // 2. Copy declared static resources into FERO_PKG_RESOURCES_DIR.
+    copy_declared_resources(member.dir.as_str(), &cfg.resources, resources_dir.as_str())?;
+
+    // 3. Locate and optionally compile `package.fr` hook script.
+    let version = if member.info.version.len() > 0 {
+        member.info.version.clone()
+    } else {
+        "0.1.0".to_string()
+    };
+    let display_name = if cfg.name.len() > 0 {
+        cfg.name.clone()
+    } else {
+        t.name.clone()
+    };
+    let identifier = if cfg.identifier.len() > 0 {
+        cfg.identifier.clone()
+    } else {
+        PackageSpec::new(t.name.as_str(), version.as_str(), Vec::new()).identifier
+    };
+
+    let stages: Vec<String> = if cfg.stages.is_empty() {
+        vec!["before".to_string()]
+    } else {
+        cfg.stages.clone()
+    };
+    let run_before = stages.iter().any(|s| s == "before");
+    let run_after = stages.iter().any(|s| s == "after");
+
+    let script_path = if a.skip_script {
+        None
+    } else {
+        locate_package_script(member, t, &cfg)?
+    };
+    let script_exe = match &script_path {
+        Some(sp) if run_before || run_after => {
+            let exe = compile_package_script(proj, member, sp.as_str(), cache_dir.as_str())?;
+            Some(exe)
+        }
+        _ => None,
+    };
+
+    let env_ctx = ScriptEnv {
+        pkg_name: member.manifest.name.as_str(),
+        version: version.as_str(),
+        display_name: display_name.as_str(),
+        identifier: identifier.as_str(),
+        platform,
+        target: t,
+        gui,
+        manifest_dir: member.dir.as_str(),
+        bin_path: bin_path.as_str(),
+        temp_dir: temp_dir.as_str(),
+        cache_dir: cache_dir.as_str(),
+        resources_dir: resources_dir.as_str(),
+        out_dir: out_dir.as_str(),
+    };
+
+    if let Some(exe) = &script_exe {
+        if run_before {
+            status_note(
+                a.common.quiet,
+                "Running",
+                format!("package script (before) for {}", t.name).as_str(),
+            );
+            run_package_script(exe.as_str(), &env_ctx, "before", None)?;
+        }
+    }
+
+    // 4. Assemble PackageSpec from binary, icon, staged resources, and format options.
+    let binary_data = match fs::read(bin_path.as_str()) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("failed to read compiled binary {}: {}", bin_path, e)),
+    };
+    let mut spec = PackageSpec::new(t.name.as_str(), version.as_str(), binary_data)
+        .with_display_name(display_name.as_str())
+        .with_identifier(identifier.as_str())
+        .with_gui(gui)
+        .with_arch(platform.arch)
+        .with_binary_name(t.name.as_str());
+
+    if member.info.description.len() > 0 {
+        spec = spec.with_description(member.info.description.as_str());
+    }
+    if member.info.license.len() > 0 {
+        spec = spec.with_license(member.info.license.as_str());
+    }
+    if !member.info.authors.is_empty() {
+        let vendor = member.info.authors.join(", ");
+        spec = spec.with_vendor(vendor.as_str());
+    }
+    if member.info.homepage.len() > 0 {
+        spec = spec.with_homepage(member.info.homepage.as_str());
+    } else if member.info.repository.len() > 0 {
+        spec = spec.with_homepage(member.info.repository.as_str());
+    }
+
+    if cfg.icon.len() > 0 {
+        let icon_bytes = load_icon_bytes(
+            member.dir.as_str(),
+            resources_dir.as_str(),
+            cfg.icon.as_str(),
+        )?;
+        spec = spec.with_icon_png(icon_bytes);
+    }
+
+    let staged = collect_staged_resources(resources_dir.as_str())?;
+    for rf in staged.into_iter() {
+        spec.resources.push(rf);
+    }
+
+    spec = spec
+        .with_dmg(build_dmg_options(&cfg))
+        .with_msi(build_msi_options(&cfg))
+        .with_deb(build_deb_options(member.dir.as_str(), &cfg)?)
+        .with_rpm(build_rpm_options(member.dir.as_str(), &cfg)?)
+        .with_appimage(build_appimage_options(member.dir.as_str(), &cfg)?);
+
+    // 5. Build and write each requested installer format.
+    let mut artifact_paths: Vec<String> = Vec::with_capacity(formats.len());
+    for fmt in formats.iter() {
+        status_note(
+            a.common.quiet,
+            "Packaging",
+            format!("{} v{} ({}, {})", display_name, version, fmt.as_str(), platform.triple)
+                .as_str(),
+        );
+        let artifact = Packager::build(&spec, *fmt).map_err(|e| {
+            format!(
+                "failed to build {} package for `{}`: {}",
+                fmt.as_str(),
+                t.name,
+                e
+            )
+        })?;
+        let dest = util::path_join(out_dir.as_str(), artifact.filename.as_str());
+        if let Err(e) = fs::write(dest.as_str(), artifact.bytes.as_slice()) {
+            return Err(format!("failed to write {}: {}", dest, e));
+        }
+        if *fmt == PackageFormat::AppImage {
+            set_executable_bit(dest.as_str());
+        }
+        status_note(
+            a.common.quiet,
+            "Packaged",
+            format!("{} ({})", dest, format_size(artifact.bytes.len())).as_str(),
+        );
+        artifact_paths.push(dest);
+    }
+
+    // 6. Run `after` hook stage if configured.
+    if let Some(exe) = &script_exe {
+        if run_after {
+            status_note(
+                a.common.quiet,
+                "Running",
+                format!("package script (after) for {}", t.name).as_str(),
+            );
+            let joined = artifact_paths.join("\n");
+            run_package_script(exe.as_str(), &env_ctx, "after", Some(joined.as_str()))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn build_target_binary(
+    a: &PackageArgs,
+    member: Ref<Member>,
+    t: &PkgTarget,
+    platform: &TargetPlatform,
+    out_path: &str,
+) -> Result<(), String> {
+    let me = driver::exe_path().unwrap_or_else(|| "fero".to_string());
+    let mut cmd = Command::new(me.as_str());
+    cmd.arg("build");
+    cmd.arg("--target");
+    cmd.arg(platform.triple.as_str());
+    if a.s {
+        cmd.arg("-s");
+    }
+    if a.common.quiet {
+        cmd.arg("-q");
+    }
+    if a.common.timings {
+        cmd.arg("--timings");
+    }
+    if let Some(j) = a.jobs {
+        cmd.arg("-j");
+        cmd.arg(j.to_string());
+    }
+    if a.common.feat.all_features {
+        cmd.arg("--all-features");
+    }
+    if a.common.feat.no_default_features {
+        cmd.arg("--no-default-features");
+    }
+    for f in a.common.feat.features.iter() {
+        cmd.arg("-F");
+        cmd.arg(f.as_str());
+    }
+    for v in a.common.var.iter() {
+        cmd.arg("--var");
+        cmd.arg(v.as_str());
+    }
+    if t.is_example {
+        cmd.arg("--example");
+    } else {
+        cmd.arg("--bin");
+    }
+    cmd.arg(t.name.as_str());
+    cmd.arg("-o");
+    cmd.arg(out_path);
+    cmd.arg(member.dir.as_str());
+
+    let status = std::task::block_on(async { cmd.status().await })
+        .map_err(|e| format!("failed to run {}: {}", me, e))?;
+    if !status.success() {
+        return Err(format!(
+            "failed to compile {} `{}` for {}",
+            t.kind(),
+            t.name,
+            platform.triple
+        ));
+    }
+    Ok(())
+}
+
+fn copy_declared_resources(
+    manifest_dir: &str,
+    entries: &Vec<String>,
+    resources_dir: &str,
+) -> Result<(), String> {
+    for raw in entries.iter() {
+        let rel = raw.trim().trim_start_matches("./").trim_start_matches('/');
+        if rel.is_empty() {
+            continue;
+        }
+        let src = util::path_join(manifest_dir, rel);
+        let src_path = Path::new(src.as_str());
+        if !src_path.exists() {
+            return Err(format!("declared resource `{}` not found at {}", raw, src));
+        }
+        let dest = util::path_join(resources_dir, rel);
+        copy_recursive(src.as_str(), dest.as_str())?;
+    }
+    Ok(())
+}
+
+fn copy_recursive(src: &str, dst: &str) -> Result<(), String> {
+    let sp = Path::new(src);
+    if sp.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| format!("{}: {}", dst, e))?;
+        let rd = fs::read_dir(src).map_err(|e| format!("{}: {}", src, e))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("{}: {}", src, e))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let next_src = util::path_join(src, name.as_str());
+            let next_dst = util::path_join(dst, name.as_str());
+            copy_recursive(next_src.as_str(), next_dst.as_str())?;
+        }
+        return Ok(());
+    }
+    let parent = util::path_dir(dst);
+    if parent.len() > 0 {
+        fs::create_dir_all(parent.as_str()).map_err(|e| format!("{}: {}", parent, e))?;
+    }
+    fs::copy(src, dst).map_err(|e| format!("copy {} -> {}: {}", src, dst, e))?;
+    Ok(())
+}
+
+fn locate_package_script(
+    member: Ref<Member>,
+    t: &PkgTarget,
+    cfg: &TargetPackageConfig,
+) -> Result<Option<String>, String> {
+    if cfg.script.len() > 0 {
+        let p = if Path::new(cfg.script.as_str()).is_absolute() {
+            cfg.script.clone()
+        } else {
+            util::path_join(member.dir.as_str(), cfg.script.as_str())
+        };
+        if !Path::new(p.as_str()).exists() {
+            return Err(format!("configured package script `{}` not found at {}", cfg.script, p));
+        }
+        return Ok(Some(p));
+    }
+    if t.is_example && t.build_dir.len() > 0 {
+        let ex_script = util::path_join(
+            util::path_join(member.dir.as_str(), t.build_dir.as_str()).as_str(),
+            "package.fr",
+        );
+        if Path::new(ex_script.as_str()).exists() {
+            return Ok(Some(ex_script));
+        }
+    }
+    let default_script = util::path_join(member.dir.as_str(), "package.fr");
+    if Path::new(default_script.as_str()).exists() {
+        return Ok(Some(default_script));
+    }
+    Ok(None)
+}
+
+fn compile_package_script(
+    proj: Ref<Project>,
+    member: Ref<Member>,
+    script_path: &str,
+    cache_dir: &str,
+) -> Result<String, String> {
+    let (crates, pkg_deps) = deps::load_package_script_deps(proj, member)?;
+    let work = util::path_join(cache_dir, "script");
+    if let Err(e) = fs::create_dir_all(work.as_str()) {
+        return Err(format!("{}: {}", work, e));
+    }
+
+    let script_dir = util::path_dir(script_path);
+    let script_file = util::path_base(script_path);
+    let krate_name = format!("{}__package", member.name);
+
+    let mut text = String::new();
+    for c in crates.iter() {
+        let _ = std::fmt::write(
+            &mut text,
+            format_args!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                c.name,
+                c.fs_root,
+                c.root,
+                c.dir,
+                c.deps.join(","),
+                c.features.join(",")
+            ),
+        );
+    }
+    let _ = std::fmt::write(
+        &mut text,
+        format_args!(
+            "{}\t{}\t{}\t{}\t{}\t\n",
+            krate_name,
+            script_dir,
+            script_file,
+            script_dir,
+            pkg_deps.join(",")
+        ),
+    );
+
+    let specs = util::path_join(work.as_str(), "specs");
+    if let Err(e) = fs::write(specs.as_str(), text.as_bytes()) {
+        return Err(format!("{}: {}", specs, e));
+    }
+
+    let exe = util::path_join(
+        work.as_str(),
+        format!("package-script{}", driver::host_exe_suffix()).as_str(),
+    );
+    let Some(fero) = driver::exe_path() else {
+        return Err("package script: the running fero executable could not be found".to_string());
+    };
+    let st = std::task::block_on(async {
+        let mut cmd = Command::new(fero.as_str());
+        jobserver::configure_command(&mut cmd);
+        cmd.arg("macro-build")
+            .arg(specs.as_str())
+            .arg(exe.as_str())
+            .status()
+            .await
+    });
+    match st {
+        Ok(s) if s.success() => Ok(exe),
+        Ok(_) => Err(format!(
+            "{}: package script failed to compile (see errors above)",
+            script_path
+        )),
+        Err(e) => Err(format!("{}: {}", fero, e)),
+    }
+}
+
+struct ScriptEnv<'a> {
+    pkg_name: &'a str,
+    version: &'a str,
+    display_name: &'a str,
+    identifier: &'a str,
+    platform: &'a TargetPlatform,
+    target: &'a PkgTarget,
+    gui: bool,
+    manifest_dir: &'a str,
+    bin_path: &'a str,
+    temp_dir: &'a str,
+    cache_dir: &'a str,
+    resources_dir: &'a str,
+    out_dir: &'a str,
+}
+
+fn run_package_script(
+    exe: &str,
+    ctx: &ScriptEnv,
+    stage: &str,
+    artifacts: Option<&str>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(ctx.manifest_dir)
+        .env("FERO_PKG_NAME", ctx.pkg_name)
+        .env("FERO_PKG_VERSION", ctx.version)
+        .env("FERO_PKG_DISPLAY_NAME", ctx.display_name)
+        .env("FERO_PKG_IDENTIFIER", ctx.identifier)
+        .env("FERO_PKG_OS", ctx.platform.os_str)
+        .env("FERO_PKG_ARCH", ctx.platform.arch_str)
+        .env("FERO_PKG_TARGET", ctx.platform.triple.as_str())
+        .env("FERO_PKG_TARGET_KIND", ctx.target.kind())
+        .env("FERO_PKG_TARGET_NAME", ctx.target.name.as_str())
+        .env("FERO_PKG_GUI", if ctx.gui { "1" } else { "0" })
+        .env("FERO_PKG_STAGE", stage)
+        .env("FERO_PKG_MANIFEST_DIR", ctx.manifest_dir)
+        .env("FERO_PKG_BIN_PATH", ctx.bin_path)
+        .env("FERO_PKG_TEMP_DIR", ctx.temp_dir)
+        .env("FERO_PKG_CACHE_DIR", ctx.cache_dir)
+        .env("FERO_PKG_RESOURCES_DIR", ctx.resources_dir)
+        .env("FERO_PKG_OUT_DIR", ctx.out_dir);
+    if let Some(a) = artifacts {
+        cmd.env("FERO_PKG_ARTIFACTS", a);
+    }
+    let status = std::task::block_on(async { cmd.status().await })
+        .map_err(|e| format!("failed to run package script {}: {}", exe, e))?;
+    if !status.success() {
+        return Err(format!("package script failed during `{}` stage ({})", stage, status));
+    }
+    Ok(())
+}
+
+fn load_icon_bytes(manifest_dir: &str, resources_dir: &str, icon: &str) -> Result<Vec<u8>, String> {
+    let p1 = if Path::new(icon).is_absolute() {
+        icon.to_string()
+    } else {
+        util::path_join(manifest_dir, icon)
+    };
+    if Path::new(p1.as_str()).exists() {
+        return fs::read(p1.as_str()).map_err(|e| format!("failed to read icon {}: {}", p1, e));
+    }
+    let p2 = util::path_join(resources_dir, icon);
+    if Path::new(p2.as_str()).exists() {
+        return fs::read(p2.as_str()).map_err(|e| format!("failed to read icon {}: {}", p2, e));
+    }
+    Err(format!("icon `{}` not found (checked {} and {})", icon, p1, p2))
+}
+
+fn collect_staged_resources(resources_dir: &str) -> Result<Vec<ResourceFile>, String> {
+    let mut files: Vec<ResourceFile> = Vec::new();
+    walk_resources(resources_dir, "", &mut files)?;
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(files)
+}
+
+fn walk_resources(root: &str, prefix: &str, out: &mut Vec<ResourceFile>) -> Result<(), String> {
+    let dir = if prefix.is_empty() {
+        root.to_string()
+    } else {
+        util::path_join(root, prefix)
+    };
+    let rd = match fs::read_dir(dir.as_str()) {
+        Ok(r) => r,
+        Err(e) => return Err(format!("{}: {}", dir, e)),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in rd {
+        let entry = match entry {
+            Ok(x) => x,
+            Err(e) => return Err(format!("{}: {}", dir, e)),
+        };
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    for name in names.iter() {
+        let full = util::path_join(dir.as_str(), name.as_str());
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", prefix, name)
+        };
+        if Path::new(full.as_str()).is_dir() {
+            walk_resources(root, rel.as_str(), out)?;
+        } else {
+            let data = match fs::read(full.as_str()) {
+                Ok(b) => b,
+                Err(e) => return Err(format!("{}: {}", full, e)),
+            };
+            let rf = if is_executable_file(full.as_str()) {
+                ResourceFile::executable(rel.as_str(), data)
+            } else {
+                ResourceFile::new(rel.as_str(), data)
+            };
+            out.push(rf);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_executable_file(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| (m.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn is_executable_file(_path: &str) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn set_executable_bit(path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(m) = fs::metadata(path) {
+        let mut p = m.permissions();
+        p.set_mode(p.mode() | 0o755);
+        let _ = fs::set_permissions(path, p);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn set_executable_bit(_path: &str) {}
+
+fn load_script_or_inline(manifest_dir: &str, value: &str) -> Result<Option<String>, String> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !value.contains('\n') {
+        let p = if Path::new(value).is_absolute() {
+            value.to_string()
+        } else {
+            util::path_join(manifest_dir, value)
+        };
+        if Path::new(p.as_str()).is_file() {
+            let text = fs::read_to_string(p.as_str())
+                .map_err(|e| format!("failed to read {}: {}", p, e))?;
+            return Ok(Some(text));
+        }
+    }
+    Ok(Some(value.to_string()))
+}
+
+fn build_dmg_options(cfg: &TargetPackageConfig) -> DmgOptions {
+    let mut opts = DmgOptions::standard()
+        .with_adhoc_sign(cfg.dmg.adhoc_sign)
+        .with_applications_symlink(cfg.dmg.applications_symlink);
+    if cfg.dmg.volume_name.len() > 0 {
+        opts = opts.with_volume_name(cfg.dmg.volume_name.as_str());
+    }
+    if cfg.dmg.min_system_version.len() > 0 {
+        opts = opts.with_min_system_version(cfg.dmg.min_system_version.as_str());
+    }
+    if cfg.dmg.category.len() > 0 {
+        opts = opts.with_category(cfg.dmg.category.as_str());
+    }
+    if cfg.dmg.copyright.len() > 0 {
+        opts = opts.with_copyright(cfg.dmg.copyright.as_str());
+    }
+    for (k, v) in cfg.dmg.extra_plist.iter() {
+        opts = opts.with_plist_entry(k.as_str(), v.as_str());
+    }
+    opts
+}
+
+fn build_msi_options(cfg: &TargetPackageConfig) -> MsiOptions {
+    let mut opts = MsiOptions::default()
+        .with_language_id(cfg.msi.language_id)
+        .with_start_menu_shortcut(cfg.msi.start_menu_shortcut)
+        .with_desktop_shortcut(cfg.msi.desktop_shortcut)
+        .with_per_machine(cfg.msi.per_machine)
+        .with_compress(cfg.msi.compress);
+    if cfg.msi.upgrade_code.len() > 0 {
+        opts = opts.with_upgrade_code(cfg.msi.upgrade_code.as_str());
+    }
+    if cfg.msi.product_code.len() > 0 {
+        opts = opts.with_product_code(cfg.msi.product_code.as_str());
+    }
+    if cfg.msi.manufacturer.len() > 0 {
+        opts = opts.with_manufacturer(cfg.msi.manufacturer.as_str());
+    }
+    if cfg.msi.install_dir_name.len() > 0 {
+        opts = opts.with_install_dir_name(cfg.msi.install_dir_name.as_str());
+    }
+    for (k, v) in cfg.msi.extra_properties.iter() {
+        opts = opts.with_property(k.as_str(), v.as_str());
+    }
+    opts
+}
+
+fn build_deb_options(manifest_dir: &str, cfg: &TargetPackageConfig) -> Result<DebOptions, String> {
+    let mut opts = DebOptions::default()
+        .with_depends(cfg.deb.depends.clone())
+        .with_recommends(cfg.deb.recommends.clone())
+        .with_conflicts(cfg.deb.conflicts.clone())
+        .with_replaces(cfg.deb.replaces.clone())
+        .with_provides(cfg.deb.provides.clone())
+        .with_categories(cfg.deb.categories.clone());
+    if cfg.deb.section.len() > 0 {
+        opts = opts.with_section(cfg.deb.section.as_str());
+    }
+    if cfg.deb.priority.len() > 0 {
+        opts = opts.with_priority(cfg.deb.priority.as_str());
+    }
+    if cfg.deb.maintainer.len() > 0 {
+        opts = opts.with_maintainer(cfg.deb.maintainer.as_str());
+    }
+    if let Some(s) = load_script_or_inline(manifest_dir, cfg.deb.pre_install.as_str())? {
+        opts = opts.with_pre_install(s.as_str());
+    }
+    if let Some(s) = load_script_or_inline(manifest_dir, cfg.deb.post_install.as_str())? {
+        opts = opts.with_post_install(s.as_str());
+    }
+    if let Some(s) = load_script_or_inline(manifest_dir, cfg.deb.pre_remove.as_str())? {
+        opts = opts.with_pre_remove(s.as_str());
+    }
+    if let Some(s) = load_script_or_inline(manifest_dir, cfg.deb.post_remove.as_str())? {
+        opts = opts.with_post_remove(s.as_str());
+    }
+    Ok(opts)
+}
+
+fn build_rpm_options(manifest_dir: &str, cfg: &TargetPackageConfig) -> Result<RpmOptions, String> {
+    let mut opts = RpmOptions::default()
+        .with_requires(cfg.rpm.requires.clone())
+        .with_provides(cfg.rpm.provides.clone())
+        .with_conflicts(cfg.rpm.conflicts.clone())
+        .with_obsoletes(cfg.rpm.obsoletes.clone())
+        .with_categories(cfg.rpm.categories.clone());
+    if cfg.rpm.release.len() > 0 {
+        opts = opts.with_release(cfg.rpm.release.as_str());
+    }
+    if let Some(ep) = cfg.rpm.epoch {
+        opts = opts.with_epoch(ep);
+    }
+    if cfg.rpm.group.len() > 0 {
+        opts = opts.with_group(cfg.rpm.group.as_str());
+    }
+    if cfg.rpm.packager.len() > 0 {
+        opts = opts.with_packager(cfg.rpm.packager.as_str());
+    }
+    if let Some(s) = load_script_or_inline(manifest_dir, cfg.rpm.pre_install.as_str())? {
+        opts = opts.with_pre_install(s.as_str());
+    }
+    if let Some(s) = load_script_or_inline(manifest_dir, cfg.rpm.post_install.as_str())? {
+        opts = opts.with_post_install(s.as_str());
+    }
+    if let Some(s) = load_script_or_inline(manifest_dir, cfg.rpm.pre_uninstall.as_str())? {
+        opts = opts.with_pre_uninstall(s.as_str());
+    }
+    if let Some(s) = load_script_or_inline(manifest_dir, cfg.rpm.post_uninstall.as_str())? {
+        opts = opts.with_post_uninstall(s.as_str());
+    }
+    Ok(opts)
+}
+
+fn build_appimage_options(
+    manifest_dir: &str,
+    cfg: &TargetPackageConfig,
+) -> Result<AppImageOptions, String> {
+    let mut opts = AppImageOptions::default().with_categories(cfg.appimage.categories.clone());
+    if cfg.appimage.runtime.len() > 0 {
+        let p = if Path::new(cfg.appimage.runtime.as_str()).is_absolute() {
+            cfg.appimage.runtime.clone()
+        } else {
+            util::path_join(manifest_dir, cfg.appimage.runtime.as_str())
+        };
+        let bytes = fs::read(p.as_str())
+            .map_err(|e| format!("failed to read AppImage runtime {}: {}", p, e))?;
+        opts = opts.with_runtime(bytes);
+    }
+    if cfg.appimage.custom_apprun.len() > 0 {
+        if let Some(s) = load_script_or_inline(manifest_dir, cfg.appimage.custom_apprun.as_str())? {
+            opts = opts.with_custom_apprun(s.into_bytes());
+        }
+    }
+    for (k, v) in cfg.appimage.extra_desktop_entries.iter() {
+        opts = opts.with_desktop_entry(k.as_str(), v.as_str());
+    }
+    Ok(opts)
+}
+
+fn format_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        let whole = bytes / (1024 * 1024);
+        let tenths = (bytes % (1024 * 1024)) * 10 / (1024 * 1024);
+        format!("{}.{} MiB", whole, tenths)
+    } else if bytes >= 1024 {
+        let whole = bytes / 1024;
+        let tenths = (bytes % 1024) * 10 / 1024;
+        format!("{}.{} KiB", whole, tenths)
+    } else {
+        format!("{} B", bytes)
+    }
+}
