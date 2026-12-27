@@ -321,12 +321,12 @@ resources = ["examples/demo/assets"]
 
 - **Target independence**: Packaging configurations live under `[bin.<name>.package]` and `[example.<name>.package]` with no implicit inheritance between targets. By default `fero package` packages the package's main binary (`src/main.fr`) or sole binary; use `--bin <name>`, `--all-bins`, or `--example <name>` to select targets explicitly.
 - **GUI mode vs Windows subsystem**: `gui = true` controls macOS `.app` bundle layout, Linux `.desktop` `Terminal=false`, and Windows MSI shortcuts. On Windows, the PE executable subsystem (`console` vs `windows`) remains solely controlled by `#![windows_subsystem = "windows"]` in source code.
-- **Format selection**: Formats default per target OS (`msi` on Windows, `dmg` on macOS, `deb` on Linux), overridable via `[...package.formats]` or `--format <fmt1,fmt2>` (paired with `--target <os-arch>` for cross-packaging).
+- **Format selection**: Formats default per target OS (`msi` on Windows, `dmg` on macOS, `deb` on Linux) and are configured per OS under `[...package.formats]` (paired with `--target <os-arch>` for cross-packaging).
 - **Hook scripts (`package.fr`) & isolated directories**:
   - When a package contains `package.fr` (or specifies `script = "..."`), Fero compiles it once using `[package-dependencies]` (never loaded during normal `build`/`run`/`test`) and executes it for each configured stage (`before` after binary compilation and static `resources` copy; optional `after` after installers are written, receiving `FERO_PKG_ARTIFACTS`).
   - Every target and build triple receives four isolated directories passed via environment variables:
     - `FERO_PKG_TEMP_DIR`: `target/package/tmp/<os>-<arch>/<kind>-<name>` (cleared before each run)
-    - `FERO_PKG_CACHE_DIR`: `target/package/cache/<os>-<arch>/<kind>-<name>` (preserved across runs; reset with `--clean`)
+    - `FERO_PKG_CACHE_DIR`: `target/package/cache/<os>-<arch>/<kind>-<name>` (preserved across runs)
     - `FERO_PKG_RESOURCES_DIR`: staging directory containing copied `resources` where `before` hooks write processed assets
     - `FERO_PKG_OUT_DIR`: `target/package/<os>-<arch>` (or `.../examples` for examples, overridable via `-o/--out-dir`)
-  - Additional metadata variables (`FERO_PKG_NAME`, `FERO_PKG_VERSION`, `FERO_PKG_DISPLAY_NAME`, `FERO_PKG_IDENTIFIER`, `FERO_PKG_OS`, `FERO_PKG_ARCH`, `FERO_PKG_TARGET`, `FERO_PKG_TARGET_KIND`, `FERO_PKG_TARGET_NAME`, `FERO_PKG_GUI`, `FERO_PKG_STAGE`, `FERO_PKG_MANIFEST_DIR`, `FERO_PKG_BIN_PATH`) are exposed to `package.fr`. Pass `--skip-script` to bypass hooks.
+  - Additional metadata variables (`FERO_PKG_NAME`, `FERO_PKG_VERSION`, `FERO_PKG_DISPLAY_NAME`, `FERO_PKG_IDENTIFIER`, `FERO_PKG_OS`, `FERO_PKG_ARCH`, `FERO_PKG_TARGET`, `FERO_PKG_TARGET_KIND`, `FERO_PKG_TARGET_NAME`, `FERO_PKG_GUI`, `FERO_PKG_STAGE`, `FERO_PKG_MANIFEST_DIR`, `FERO_PKG_BIN_PATH`) are exposed to `package.fr`.

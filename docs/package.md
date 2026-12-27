@@ -12,7 +12,7 @@
 | `rpm` | `.rpm` | Linux | `linux-x64`, `linux-arm64` | No |
 | `appimage` | `.AppImage` | Linux | `linux-x64`, `linux-arm64` | No |
 
-Because Fero cross-compiles natively and every installer backend is implemented in pure Fero, you can package `.msi`, `.dmg`, `.deb`, `.rpm`, and `.AppImage` from **any** host OS using `--target` and `--format`.
+Because Fero cross-compiles natively and every installer backend is implemented in pure Fero, you can package `.msi`, `.dmg`, `.deb`, `.rpm`, and `.AppImage` from **any** host OS using `--target` and `[...package.formats]` in `fero.toml`.
 
 > **Note on AppImage**: AppImage Type 2 prepends a small Linux ELF runtime stub before the SquashFS image. Supply the path to a prebuilt AppImage Type 2 runtime binary via `[...package.appimage] runtime = "..."`.
 
@@ -34,10 +34,7 @@ fero package [OPTIONS] [PATH]
 | `--all-bins` | Package every binary target in the selected package |
 | `--example <NAME>` | Package a specific example target (`examples/<NAME>.fr` or `examples/<NAME>/main.fr`) |
 | `--target <OS-ARCH>` | Compilation and packaging target (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`; default: host) |
-| `--format <FORMATS>` | Comma-separated output formats overriding `fero.toml` (e.g. `--format deb,rpm`) |
 | `-o, --out-dir <DIR>` | Override output directory (default: `target/package/<os>-<arch>` or `.../examples` for examples) |
-| `--skip-script` | Skip compiling and executing `package.fr` hook scripts |
-| `--clean` | Clear the target's `FERO_PKG_CACHE_DIR` (in addition to `FERO_PKG_TEMP_DIR`) before packaging |
 | `-s` | Strip debug information (DWARF) and symbol tables from the compiled binary |
 | `-j, --jobs <N>` | Number of parallel build jobs |
 | `-F, --features <FEATURES>` | Activate features (comma- or space-separated, repeatable) |
@@ -256,7 +253,7 @@ Similar to `build.fr` for compilation, a package can include a `package.fr` scri
   3. `<package-root>/package.fr` if present.
 - **`[package-dependencies]`**: Dependencies declared under `[package-dependencies]` are resolved and compiled **only** when `fero package` compiles the hook script—never during `fero build`, `fero run`, `fero test`, `fero doc`, or by downstream library consumers.
 - **Formatting**: `fero fmt` automatically discovers and formats `package.fr`, `examples/<name>/package.fr`, and configured `script` files.
-- The script is compiled **once** per target run and invoked for each active stage in `stages` (default `["before"]`). Pass `--skip-script` to bypass script execution.
+- The script is compiled **once** per target run and invoked for each active stage in `stages` (default `["before"]`).
 
 ### Four Isolated Directories
 
@@ -265,7 +262,7 @@ Every `(target-triple, kind-name)` combination receives four isolated directorie
 | Environment Variable | Path | Lifecycle |
 |---|---|---|
 | `FERO_PKG_TEMP_DIR` | `target/package/tmp/<os>-<arch>/<kind>-<name>` | **Cleared before every run**; scratch space for intermediate files |
-| `FERO_PKG_CACHE_DIR` | `target/package/cache/<os>-<arch>/<kind>-<name>` | **Preserved across runs** (cleared with `--clean`); for expensive asset caches (compressed audio, packed textures) |
+| `FERO_PKG_CACHE_DIR` | `target/package/cache/<os>-<arch>/<kind>-<name>` | **Preserved across runs**; for expensive asset caches (compressed audio, packed textures) |
 | `FERO_PKG_RESOURCES_DIR` | `<FERO_PKG_TEMP_DIR>/resources` | Staging root pre-populated with static `resources`; everything present here after `before` is bundled into the installer |
 | `FERO_PKG_OUT_DIR` | `target/package/<os>-<arch>` (or `.../examples` for examples, or `-o <DIR>`) | Final output directory where installer artifacts are written |
 
@@ -323,21 +320,23 @@ fn main() {
 
 ## Cross-Platform Packaging Examples
 
+Configure output formats per OS under `[bin.<name>.package.formats]` in `fero.toml` (if omitted, defaults to `msi` on Windows, `dmg` on macOS, `deb` on Linux), then invoke `fero package`:
+
 ```sh
 # Package the default binary for the host platform
 fero package -s
 
-# Package a macOS Apple Silicon .dmg from any host OS
-fero package -s --target macos-arm64 --format dmg
+# Package for macOS Apple Silicon from any host OS
+fero package -s --target macos-arm64
 
-# Package Linux .deb and .rpm from macOS or Windows
-fero package -s --target linux-x64 --format deb,rpm
+# Package for Linux x64 from macOS or Windows (builds all formats listed under formats.linux)
+fero package -s --target linux-x64
 
-# Package a Windows .msi installer from macOS or Linux
-fero package -s --target windows-x64 --format msi
+# Package for Windows x64 from macOS or Linux
+fero package -s --target windows-x64
 
 # Package a specific binary or example in a workspace
-fero package -p my-app --bin server --target linux-arm64 --format deb
+fero package -p my-app --bin server --target linux-arm64
 fero package --example demo
 ```
 
