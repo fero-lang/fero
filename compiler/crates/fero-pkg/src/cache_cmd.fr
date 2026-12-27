@@ -1,7 +1,15 @@
 //! `fero cache` subcommands (`show`, `clean`, `dir`), unified cache scanning,
 //! stale compiler artifact detection, and automatic 5-day trimming.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+};
 
 use fero_base::{
     cli::{CacheArgs, CacheCleanArgs, CacheCmd, CacheDirArgs, CacheShowArgs},
@@ -14,7 +22,6 @@ use crate::cache;
 const SECS_PER_DAY: u64 = 86400;
 const SHOW_DAYS: u64 = 5;
 const BAR_WIDTH: usize = 28;
-const MAX_TOP_PKGS: usize = 15;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -75,7 +82,7 @@ struct Entry {
     scope: Scope,
     category: Category,
     label: String,
-    pkg_kind: String,
+    pkg_version: String,
     paths: Vec<String>,
     bytes: u64,
     files: u64,
@@ -96,7 +103,7 @@ pub(crate) fn cache_command(a: &CacheArgs) -> i32 {
 /// Automatic 5-day eviction used by `cache::trim()`.
 pub(crate) fn trim_dir(dir: &str, now: u64) {
     let pkg = cache::resolve_pkg_dir();
-    let entries = scan_build_dir(dir, pkg.as_deref(), None);
+    let entries = scan_all(Some(dir), pkg.as_deref(), true, false, None, false);
     let cutoff = now.saturating_sub(5 * SECS_PER_DAY);
     for entry in entries.iter() {
         if !entry.auto_trimmable {
@@ -146,8 +153,55 @@ fn dir_command(a: &CacheDirArgs) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Scanning & stale detection
+// Scanning & stale detection (parallel, single-stat per file)
 // ---------------------------------------------------------------------------
+
+enum ScanTask {
+    BuildFile(String, String),
+    Tree {
+        scope: Scope,
+        category: Category,
+        label: String,
+        pkg_version: String,
+        path: String,
+        known_dir: bool,
+        auto_trimmable: bool,
+        resolve_git_name: bool,
+        git_repo_hash: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotKind {
+    Lib,
+    Feroh,
+    Mdeps,
+    Manifest,
+    Out,
+    Warn,
+}
+
+struct SlotFile {
+    stem: String,
+    kind: SlotKind,
+    path: String,
+    bytes: u64,
+    mtime: u64,
+    stale: bool,
+}
+
+struct DxFile {
+    stem: String,
+    path: String,
+    bytes: u64,
+    mtime: u64,
+}
+
+struct WorkerOut {
+    slot_files: Vec<SlotFile>,
+    dx_files: Vec<DxFile>,
+    entries: Vec<Entry>,
+}
 
 fn scan_all(
     build_dir: Option<&str>,
@@ -155,19 +209,81 @@ fn scan_all(
     include_build: bool,
     include_pkg: bool,
     current_cid: Option<&str>,
+    need_pkg_labels: bool,
 ) -> Vec<Entry> {
-    let mut out: Vec<Entry> = Vec::new();
+    let mut tasks: Vec<ScanTask> = Vec::new();
     if include_build {
         if let Some(d) = build_dir {
-            out.extend(scan_build_dir(d, pkg_dir, current_cid));
+            collect_build_tasks(d, pkg_dir, &mut tasks);
         }
     }
     if include_pkg {
         if let Some(k) = pkg_dir {
-            out.extend(scan_pkg_dir(k));
+            collect_pkg_tasks(k, need_pkg_labels, &mut tasks);
         }
     }
-    out
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+
+    let n_threads = if tasks.len() < 64 {
+        1
+    } else {
+        thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 8)
+    };
+
+    let worker_outs = if n_threads <= 1 {
+        let mut out = WorkerOut {
+            slot_files: Vec::new(),
+            dx_files: Vec::new(),
+            entries: Vec::new(),
+        };
+        for task in tasks.iter() {
+            run_scan_task(task, current_cid, &mut out);
+        }
+        vec![out]
+    } else {
+        let tasks_arc = Arc::new(tasks);
+        let next = Arc::new(AtomicUsize::new(0));
+        let cid_arc: Arc<Option<String>> = Arc::new(current_cid.map(|s| s.to_string()));
+        let mut handles: Vec<thread::JoinHandle<WorkerOut>> = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let t_ref = Arc::clone(&tasks_arc);
+            let n_ref = Arc::clone(&next);
+            let c_ref = Arc::clone(&cid_arc);
+            handles.push(thread::spawn(move || {
+                let mut out = WorkerOut {
+                    slot_files: Vec::new(),
+                    dx_files: Vec::new(),
+                    entries: Vec::new(),
+                };
+                let cid = c_ref.as_deref();
+                let len = t_ref.len();
+                loop {
+                    let start = n_ref.fetch_add(32, Ordering::Relaxed);
+                    if start >= len {
+                        break;
+                    }
+                    let end = std::cmp::min(start + 32, len);
+                    for i in start..end {
+                        run_scan_task(&t_ref[i], cid, &mut out);
+                    }
+                }
+                out
+            }));
+        }
+        let mut outs: Vec<WorkerOut> = Vec::with_capacity(n_threads);
+        for h in handles.into_iter() {
+            if let Ok(o) = h.join() {
+                outs.push(o);
+            }
+        }
+        outs
+    };
+
+    merge_worker_outputs(worker_outs, current_cid.is_some())
 }
 
 fn canonical_key(path: &str) -> String {
@@ -179,15 +295,11 @@ fn canonical_key(path: &str) -> String {
     util::arg_path(path)
 }
 
-fn scan_build_dir(dir: &str, pkg_dir: Option<&str>, current_cid: Option<&str>) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = Vec::new();
+fn collect_build_tasks(dir: &str, pkg_dir: Option<&str>, tasks: &mut Vec<ScanTask>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return entries;
+        return;
     };
     let pkg_key = pkg_dir.map(canonical_key);
-
-    let mut slot_groups: HashMap<String, Vec<String>> = HashMap::new();
-    let mut dx_groups: HashMap<String, Vec<String>> = HashMap::new();
 
     for e in rd {
         let Ok(e) = e else {
@@ -198,203 +310,46 @@ fn scan_build_dir(dir: &str, pkg_dir: Option<&str>, current_cid: Option<&str>) -
             continue;
         }
         let p = util::path_join(dir, name.as_str());
-        let Ok(meta) = std::fs::symlink_metadata(p.as_str()) else {
+        let Ok(ft) = e.file_type() else {
             continue;
         };
-        if meta.is_dir() || meta.file_type().is_symlink() {
+        if ft.is_dir() || ft.is_symlink() {
             if let Some(pk) = &pkg_key {
                 if canonical_key(p.as_str()) == *pk {
                     continue;
                 }
             }
         }
-        if meta.is_dir() {
+        if ft.is_dir() {
             if name == "macros" {
-                scan_child_entries(p.as_str(), Category::Macros, true, &mut entries);
+                collect_child_tree_tasks(p.as_str(), Category::Macros, true, tasks);
             } else if name == "build" {
-                scan_child_entries(p.as_str(), Category::BuildScripts, true, &mut entries);
+                collect_child_tree_tasks(p.as_str(), Category::BuildScripts, true, tasks);
             } else {
-                let (files, bytes, mt) = stat_tree(p.as_str());
-                entries.push(Entry {
+                tasks.push(ScanTask::Tree {
                     scope: Scope::Build,
                     category: Category::Other,
                     label: name,
-                    pkg_kind: String::new(),
-                    paths: vec![p],
-                    bytes,
-                    files,
-                    mtime: mt,
-                    stale: false,
+                    pkg_version: String::new(),
+                    path: p,
+                    known_dir: true,
                     auto_trimmable: false,
+                    resolve_git_name: false,
+                    git_repo_hash: String::new(),
                 });
             }
-            continue;
-        }
-
-        if let Some(stem) = strip_any_suffix(
-            name.as_str(),
-            &[".lib", ".feroh", ".mdeps", ".m", ".out", ".w"],
-        ) {
-            slot_groups.entry(stem.to_string()).or_default().push(p);
-            continue;
-        }
-        if let Some(stem) = strip_any_suffix(name.as_str(), &[".dx.deps", ".dx"]) {
-            dx_groups.entry(stem.to_string()).or_default().push(p);
-            continue;
-        }
-
-        let mt = cache::mtime(p.as_str());
-        let bytes = meta.len();
-        if name.ends_with(".mexe.exe") || name.ends_with(".mexe") {
-            entries.push(Entry {
-                scope: Scope::Build,
-                category: Category::Macros,
-                label: name,
-                pkg_kind: String::new(),
-                paths: vec![p],
-                bytes,
-                files: 1,
-                mtime: mt,
-                stale: false,
-                auto_trimmable: true,
-            });
-        } else if name.starts_with("kstat-") && name.ends_with(".idx") {
-            entries.push(Entry {
-                scope: Scope::Build,
-                category: Category::Metadata,
-                label: name,
-                pkg_kind: String::new(),
-                paths: vec![p],
-                bytes,
-                files: 1,
-                mtime: mt,
-                stale: false,
-                auto_trimmable: true,
-            });
-        } else if name.starts_with("cid-") {
-            let stale = current_cid.is_some_and(|cid| is_cid_file_stale(p.as_str(), cid));
-            entries.push(Entry {
-                scope: Scope::Build,
-                category: Category::Metadata,
-                label: name,
-                pkg_kind: String::new(),
-                paths: vec![p],
-                bytes,
-                files: 1,
-                mtime: mt,
-                stale,
-                auto_trimmable: true,
-            });
         } else {
-            entries.push(Entry {
-                scope: Scope::Build,
-                category: Category::Other,
-                label: name,
-                pkg_kind: String::new(),
-                paths: vec![p],
-                bytes,
-                files: 1,
-                mtime: mt,
-                stale: false,
-                auto_trimmable: false,
-            });
+            tasks.push(ScanTask::BuildFile(name, p));
         }
     }
-
-    for (stem, paths) in slot_groups.into_iter() {
-        let mut has_crate = false;
-        let mut m_path: Option<String> = None;
-        let mut feroh_path: Option<String> = None;
-        let mut lib_path: Option<String> = None;
-        let mut bytes: u64 = 0;
-        let mut files: u64 = 0;
-        let mut mt: u64 = 0;
-        for p in paths.iter() {
-            if p.ends_with(".lib") {
-                has_crate = true;
-                lib_path = Some(p.clone());
-            } else if p.ends_with(".feroh") {
-                has_crate = true;
-                feroh_path = Some(p.clone());
-            } else if p.ends_with(".mdeps") {
-                has_crate = true;
-            } else if p.ends_with(".m") {
-                m_path = Some(p.clone());
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(p.as_str()) {
-                bytes += meta.len();
-                files += 1;
-            }
-            let t = cache::mtime(p.as_str());
-            if t > mt {
-                mt = t;
-            }
-        }
-        let category = if has_crate {
-            Category::CompiledCrates
-        } else {
-            Category::BuildOutputs
-        };
-        let stale = match current_cid {
-            Some(cid) => {
-                if let Some(mp) = &m_path {
-                    is_manifest_stale(mp.as_str(), cid)
-                } else if let Some(fp) = &feroh_path {
-                    is_feroh_stale(fp.as_str(), cid)
-                } else if let Some(lp) = &lib_path {
-                    is_lib_format_stale(lp.as_str())
-                } else {
-                    false
-                }
-            }
-            None => false,
-        };
-        entries.push(Entry {
-            scope: Scope::Build,
-            category,
-            label: stem,
-            pkg_kind: String::new(),
-            paths,
-            bytes,
-            files,
-            mtime: mt,
-            stale,
-            auto_trimmable: true,
-        });
-    }
-
-    for (stem, paths) in dx_groups.into_iter() {
-        let mut bytes: u64 = 0;
-        let mut files: u64 = 0;
-        let mut mt: u64 = 0;
-        for p in paths.iter() {
-            if let Ok(meta) = std::fs::symlink_metadata(p.as_str()) {
-                bytes += meta.len();
-                files += 1;
-            }
-            let t = cache::mtime(p.as_str());
-            if t > mt {
-                mt = t;
-            }
-        }
-        entries.push(Entry {
-            scope: Scope::Build,
-            category: Category::Macros,
-            label: stem,
-            pkg_kind: String::new(),
-            paths,
-            bytes,
-            files,
-            mtime: mt,
-            stale: false,
-            auto_trimmable: true,
-        });
-    }
-
-    entries
 }
 
-fn scan_child_entries(dir: &str, category: Category, auto_trimmable: bool, out: &mut Vec<Entry>) {
+fn collect_child_tree_tasks(
+    dir: &str,
+    category: Category,
+    auto_trimmable: bool,
+    tasks: &mut Vec<ScanTask>,
+) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -404,26 +359,24 @@ fn scan_child_entries(dir: &str, category: Category, auto_trimmable: bool, out: 
         };
         let name = e.file_name().to_string_lossy().into_owned();
         let p = util::path_join(dir, name.as_str());
-        let (files, bytes, mt) = stat_tree(p.as_str());
-        out.push(Entry {
+        let known_dir = e.file_type().is_ok_and(|ft| ft.is_dir());
+        tasks.push(ScanTask::Tree {
             scope: Scope::Build,
             category,
             label: name,
-            pkg_kind: String::new(),
-            paths: vec![p],
-            bytes,
-            files,
-            mtime: mt,
-            stale: false,
+            pkg_version: String::new(),
+            path: p,
+            known_dir,
             auto_trimmable,
+            resolve_git_name: false,
+            git_repo_hash: String::new(),
         });
     }
 }
 
-fn scan_pkg_dir(dir: &str) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = Vec::new();
+fn collect_pkg_tasks(dir: &str, need_pkg_labels: bool, tasks: &mut Vec<ScanTask>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return entries;
+        return;
     };
     for e in rd {
         let Ok(e) = e else {
@@ -431,10 +384,10 @@ fn scan_pkg_dir(dir: &str) -> Vec<Entry> {
         };
         let name = e.file_name().to_string_lossy().into_owned();
         let p = util::path_join(dir, name.as_str());
-        let Ok(meta) = std::fs::symlink_metadata(p.as_str()) else {
+        let Ok(ft) = e.file_type() else {
             continue;
         };
-        if meta.is_dir() && name == "registry" {
+        if ft.is_dir() && name == "registry" {
             if let Ok(sub) = std::fs::read_dir(p.as_str()) {
                 for se in sub {
                     let Ok(se) = se else {
@@ -442,22 +395,22 @@ fn scan_pkg_dir(dir: &str) -> Vec<Entry> {
                     };
                     let sname = se.file_name().to_string_lossy().into_owned();
                     let sp = util::path_join(p.as_str(), sname.as_str());
-                    let (files, bytes, mt) = stat_tree(sp.as_str());
-                    entries.push(Entry {
+                    let known_dir = se.file_type().is_ok_and(|ft| ft.is_dir());
+                    let (pkg_name, pkg_ver) = parse_registry_pkg_dir(sname.as_str());
+                    tasks.push(ScanTask::Tree {
                         scope: Scope::Pkg,
                         category: Category::Packages,
-                        label: format_registry_pkg_label(sname.as_str()),
-                        pkg_kind: "registry".to_string(),
-                        paths: vec![sp],
-                        bytes,
-                        files,
-                        mtime: mt,
-                        stale: false,
+                        label: pkg_name,
+                        pkg_version: pkg_ver,
+                        path: sp,
+                        known_dir,
                         auto_trimmable: false,
+                        resolve_git_name: false,
+                        git_repo_hash: String::new(),
                     });
                 }
             }
-        } else if meta.is_dir() && name == "git" {
+        } else if ft.is_dir() && name == "git" {
             if let Ok(repos) = std::fs::read_dir(p.as_str()) {
                 for re in repos {
                     let Ok(re) = re else {
@@ -465,10 +418,10 @@ fn scan_pkg_dir(dir: &str) -> Vec<Entry> {
                     };
                     let rname = re.file_name().to_string_lossy().into_owned();
                     let rp = util::path_join(p.as_str(), rname.as_str());
-                    let Ok(rmeta) = std::fs::symlink_metadata(rp.as_str()) else {
+                    let Ok(rft) = re.file_type() else {
                         continue;
                     };
-                    if rmeta.is_dir() {
+                    if rft.is_dir() {
                         if let Ok(commits) = std::fs::read_dir(rp.as_str()) {
                             for ce in commits {
                                 let Ok(ce) = ce else {
@@ -476,79 +429,410 @@ fn scan_pkg_dir(dir: &str) -> Vec<Entry> {
                                 };
                                 let cname = ce.file_name().to_string_lossy().into_owned();
                                 let cp = util::path_join(rp.as_str(), cname.as_str());
-                                let (files, bytes, mt) = stat_tree(cp.as_str());
+                                let known_dir = ce.file_type().is_ok_and(|ft| ft.is_dir());
                                 let short_c = if cname.len() > 8 {
-                                    &cname[..8]
+                                    cname[..8].to_string()
                                 } else {
-                                    cname.as_str()
+                                    cname
                                 };
-                                let label =
-                                    format_git_pkg_label(cp.as_str(), rname.as_str(), short_c);
-                                entries.push(Entry {
+                                tasks.push(ScanTask::Tree {
                                     scope: Scope::Pkg,
                                     category: Category::Packages,
-                                    label,
-                                    pkg_kind: "git".to_string(),
-                                    paths: vec![cp],
-                                    bytes,
-                                    files,
-                                    mtime: mt,
-                                    stale: false,
+                                    label: format!("git/{}", rname),
+                                    pkg_version: format!("git:{}", short_c),
+                                    path: cp,
+                                    known_dir,
                                     auto_trimmable: false,
+                                    resolve_git_name: need_pkg_labels,
+                                    git_repo_hash: rname.clone(),
                                 });
                             }
                         }
                     } else {
-                        let (files, bytes, mt) = stat_tree(rp.as_str());
-                        entries.push(Entry {
+                        tasks.push(ScanTask::Tree {
                             scope: Scope::Pkg,
                             category: Category::Packages,
                             label: format!("git/{}", rname),
-                            pkg_kind: "git".to_string(),
-                            paths: vec![rp],
-                            bytes,
-                            files,
-                            mtime: mt,
-                            stale: false,
+                            pkg_version: String::new(),
+                            path: rp,
+                            known_dir: false,
                             auto_trimmable: false,
+                            resolve_git_name: false,
+                            git_repo_hash: String::new(),
                         });
                     }
                 }
             }
         } else {
-            let (files, bytes, mt) = stat_tree(p.as_str());
-            entries.push(Entry {
+            tasks.push(ScanTask::Tree {
                 scope: Scope::Pkg,
                 category: Category::Packages,
                 label: name,
-                pkg_kind: "other".to_string(),
-                paths: vec![p],
+                pkg_version: String::new(),
+                path: p,
+                known_dir: ft.is_dir(),
+                auto_trimmable: false,
+                resolve_git_name: false,
+                git_repo_hash: String::new(),
+            });
+        }
+    }
+}
+
+fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut) {
+    match task {
+        ScanTask::BuildFile(name, path) => {
+            let Ok(meta) = std::fs::symlink_metadata(path.as_str()) else {
+                return;
+            };
+            let bytes = meta.len();
+            let mt = meta_mtime(&meta);
+
+            if let Some((stem, kind)) = classify_slot_file(name.as_str()) {
+                let stale = match (current_cid, kind) {
+                    (Some(cid), SlotKind::Manifest) => is_manifest_stale(path.as_str(), cid),
+                    (Some(cid), SlotKind::Feroh) => is_feroh_stale(path.as_str(), cid),
+                    _ => false,
+                };
+                out.slot_files.push(SlotFile {
+                    stem: stem.to_string(),
+                    kind,
+                    path: path.clone(),
+                    bytes,
+                    mtime: mt,
+                    stale,
+                });
+                return;
+            }
+            if let Some(stem) = strip_any_suffix(name.as_str(), &[".dx.deps", ".dx"]) {
+                out.dx_files.push(DxFile {
+                    stem: stem.to_string(),
+                    path: path.clone(),
+                    bytes,
+                    mtime: mt,
+                });
+                return;
+            }
+            if name.ends_with(".mexe.exe") || name.ends_with(".mexe") {
+                out.entries.push(Entry {
+                    scope: Scope::Build,
+                    category: Category::Macros,
+                    label: name.clone(),
+                    pkg_version: String::new(),
+                    paths: vec![path.clone()],
+                    bytes,
+                    files: 1,
+                    mtime: mt,
+                    stale: false,
+                    auto_trimmable: true,
+                });
+            } else if name.starts_with("kstat-") && name.ends_with(".idx") {
+                out.entries.push(Entry {
+                    scope: Scope::Build,
+                    category: Category::Metadata,
+                    label: name.clone(),
+                    pkg_version: String::new(),
+                    paths: vec![path.clone()],
+                    bytes,
+                    files: 1,
+                    mtime: mt,
+                    stale: false,
+                    auto_trimmable: true,
+                });
+            } else if name.starts_with("cid-") {
+                let stale = current_cid.is_some_and(|cid| is_cid_file_stale(path.as_str(), cid));
+                out.entries.push(Entry {
+                    scope: Scope::Build,
+                    category: Category::Metadata,
+                    label: name.clone(),
+                    pkg_version: String::new(),
+                    paths: vec![path.clone()],
+                    bytes,
+                    files: 1,
+                    mtime: mt,
+                    stale,
+                    auto_trimmable: true,
+                });
+            } else {
+                out.entries.push(Entry {
+                    scope: Scope::Build,
+                    category: Category::Other,
+                    label: name.clone(),
+                    pkg_version: String::new(),
+                    paths: vec![path.clone()],
+                    bytes,
+                    files: 1,
+                    mtime: mt,
+                    stale: false,
+                    auto_trimmable: false,
+                });
+            }
+        }
+        ScanTask::Tree {
+            scope,
+            category,
+            label,
+            pkg_version,
+            path,
+            known_dir,
+            auto_trimmable,
+            resolve_git_name,
+            git_repo_hash,
+        } => {
+            let (files, bytes, mt) = if *known_dir {
+                let (f, b, m) = stat_tree_dir(path.as_str());
+                if m == 0 {
+                    let fallback = std::fs::symlink_metadata(path.as_str())
+                        .map_or(0, |meta| meta_mtime(&meta));
+                    (f, b, fallback)
+                } else {
+                    (f, b, m)
+                }
+            } else {
+                stat_tree(path.as_str())
+            };
+            let final_label = if *resolve_git_name {
+                resolve_git_pkg_name(path.as_str(), git_repo_hash.as_str())
+            } else {
+                label.clone()
+            };
+            out.entries.push(Entry {
+                scope: *scope,
+                category: *category,
+                label: final_label,
+                pkg_version: pkg_version.clone(),
+                paths: vec![path.clone()],
                 bytes,
                 files,
                 mtime: mt,
                 stale: false,
-                auto_trimmable: false,
+                auto_trimmable: *auto_trimmable,
             });
         }
     }
+}
+
+struct SlotAcc {
+    paths: Vec<String>,
+    bytes: u64,
+    files: u64,
+    mtime: u64,
+    has_crate: bool,
+    has_manifest: bool,
+    manifest_stale: bool,
+    has_feroh: bool,
+    feroh_stale: bool,
+    lib_path: Option<String>,
+}
+
+struct DxAcc {
+    paths: Vec<String>,
+    bytes: u64,
+    files: u64,
+    mtime: u64,
+}
+
+fn merge_worker_outputs(outs: Vec<WorkerOut>, check_stale: bool) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut slots: HashMap<String, SlotAcc> = HashMap::new();
+    let mut dxs: HashMap<String, DxAcc> = HashMap::new();
+
+    for o in outs.into_iter() {
+        entries.extend(o.entries);
+        for sf in o.slot_files.into_iter() {
+            let acc = slots.entry(sf.stem).or_insert_with(|| SlotAcc {
+                paths: Vec::new(),
+                bytes: 0,
+                files: 0,
+                mtime: 0,
+                has_crate: false,
+                has_manifest: false,
+                manifest_stale: false,
+                has_feroh: false,
+                feroh_stale: false,
+                lib_path: None,
+            });
+            match sf.kind {
+                SlotKind::Lib => {
+                    acc.has_crate = true;
+                    acc.lib_path = Some(sf.path.clone());
+                }
+                SlotKind::Feroh => {
+                    acc.has_crate = true;
+                    acc.has_feroh = true;
+                    acc.feroh_stale = sf.stale;
+                }
+                SlotKind::Mdeps => {
+                    acc.has_crate = true;
+                }
+                SlotKind::Manifest => {
+                    acc.has_manifest = true;
+                    acc.manifest_stale = sf.stale;
+                }
+                SlotKind::Out | SlotKind::Warn => {}
+            }
+            acc.paths.push(sf.path);
+            acc.bytes += sf.bytes;
+            acc.files += 1;
+            if sf.mtime > acc.mtime {
+                acc.mtime = sf.mtime;
+            }
+        }
+        for df in o.dx_files.into_iter() {
+            let acc = dxs.entry(df.stem).or_insert_with(|| DxAcc {
+                paths: Vec::new(),
+                bytes: 0,
+                files: 0,
+                mtime: 0,
+            });
+            acc.paths.push(df.path);
+            acc.bytes += df.bytes;
+            acc.files += 1;
+            if df.mtime > acc.mtime {
+                acc.mtime = df.mtime;
+            }
+        }
+    }
+
+    let mut lib_check_jobs: Vec<(usize, String)> = Vec::new();
+    for (stem, acc) in slots.into_iter() {
+        let category = if acc.has_crate {
+            Category::CompiledCrates
+        } else {
+            Category::BuildOutputs
+        };
+        let stale = if !check_stale {
+            false
+        } else if acc.has_manifest {
+            acc.manifest_stale
+        } else if acc.has_feroh {
+            acc.feroh_stale
+        } else {
+            if let Some(lp) = &acc.lib_path {
+                lib_check_jobs.push((entries.len(), lp.clone()));
+            }
+            false
+        };
+        entries.push(Entry {
+            scope: Scope::Build,
+            category,
+            label: stem,
+            pkg_version: String::new(),
+            paths: acc.paths,
+            bytes: acc.bytes,
+            files: acc.files,
+            mtime: acc.mtime,
+            stale,
+            auto_trimmable: true,
+        });
+    }
+
+    if lib_check_jobs.len() < 32 {
+        for (idx, lp) in lib_check_jobs.into_iter() {
+            if is_lib_format_stale(lp.as_str()) {
+                entries[idx].stale = true;
+            }
+        }
+    } else {
+        let jobs_arc = Arc::new(lib_check_jobs);
+        let next = Arc::new(AtomicUsize::new(0));
+        let nt = thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 8);
+        let mut handles: Vec<thread::JoinHandle<Vec<usize>>> = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            let j_ref = Arc::clone(&jobs_arc);
+            let n_ref = Arc::clone(&next);
+            handles.push(thread::spawn(move || {
+                let mut stale_idxs: Vec<usize> = Vec::new();
+                let len = j_ref.len();
+                loop {
+                    let start = n_ref.fetch_add(32, Ordering::Relaxed);
+                    if start >= len {
+                        break;
+                    }
+                    let end = std::cmp::min(start + 32, len);
+                    for i in start..end {
+                        if is_lib_format_stale(j_ref[i].1.as_str()) {
+                            stale_idxs.push(j_ref[i].0);
+                        }
+                    }
+                }
+                stale_idxs
+            }));
+        }
+        for h in handles.into_iter() {
+            if let Ok(idxs) = h.join() {
+                for idx in idxs.into_iter() {
+                    entries[idx].stale = true;
+                }
+            }
+        }
+    }
+
+    for (stem, acc) in dxs.into_iter() {
+        entries.push(Entry {
+            scope: Scope::Build,
+            category: Category::Macros,
+            label: stem,
+            pkg_version: String::new(),
+            paths: acc.paths,
+            bytes: acc.bytes,
+            files: acc.files,
+            mtime: acc.mtime,
+            stale: false,
+            auto_trimmable: true,
+        });
+    }
+
     entries
 }
 
-fn format_registry_pkg_label(dir_name: &str) -> String {
+fn classify_slot_file(name: &str) -> Option<(&str, SlotKind)> {
+    if let Some(s) = name.strip_suffix(".lib") {
+        return Some((s, SlotKind::Lib));
+    }
+    if let Some(s) = name.strip_suffix(".feroh") {
+        return Some((s, SlotKind::Feroh));
+    }
+    if let Some(s) = name.strip_suffix(".mdeps") {
+        return Some((s, SlotKind::Mdeps));
+    }
+    if let Some(s) = name.strip_suffix(".m") {
+        return Some((s, SlotKind::Manifest));
+    }
+    if let Some(s) = name.strip_suffix(".out") {
+        return Some((s, SlotKind::Out));
+    }
+    if let Some(s) = name.strip_suffix(".w") {
+        return Some((s, SlotKind::Warn));
+    }
+    None
+}
+
+fn meta_mtime(meta: &std::fs::Metadata) -> u64 {
+    let Ok(t) = meta.modified() else {
+        return 0;
+    };
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn parse_registry_pkg_dir(dir_name: &str) -> (String, String) {
     // Expected format: `<name>-<version>-<16-char-sha>`
     if let Some((prefix, sha)) = dir_name.rsplit_once('-') {
         if sha.len() == 16 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             if let Some((name, ver)) = prefix.rsplit_once('-') {
                 if !name.is_empty() && ver.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-                    return format!("{} v{}", name, ver);
+                    return (name.to_string(), ver.to_string());
                 }
             }
         }
     }
-    dir_name.to_string()
+    (dir_name.to_string(), String::new())
 }
 
-fn format_git_pkg_label(dir: &str, repo_hash: &str, short_commit: &str) -> String {
+fn resolve_git_pkg_name(dir: &str, repo_hash: &str) -> String {
     let manifest = util::path_join(dir, "fero.toml");
     if let Ok(text) = std::fs::read_to_string(manifest.as_str()) {
         let mut in_pkg = false;
@@ -564,14 +848,14 @@ fn format_git_pkg_label(dir: &str, repo_hash: &str, short_commit: &str) -> Strin
                     if let Some(rest) = rest.strip_prefix('=') {
                         let v = rest.trim().trim_matches('"');
                         if !v.is_empty() {
-                            return format!("{} (git:{})", v, short_commit);
+                            return v.to_string();
                         }
                     }
                 }
             }
         }
     }
-    format!("git/{}/{}", repo_hash, short_commit)
+    format!("git/{}", repo_hash)
 }
 
 fn strip_any_suffix<'a>(name: &'a str, suffixes: &[&str]) -> Option<&'a str> {
@@ -583,43 +867,77 @@ fn strip_any_suffix<'a>(name: &'a str, suffixes: &[&str]) -> Option<&'a str> {
     None
 }
 
-// Recursively sums (files, bytes, latest_mtime) for a file or directory.
+// Recursively sums (files, bytes, latest_mtime) using a single lstat per regular file
+// and d_type (zero-stat) for directory traversal.
 fn stat_tree(path: &str) -> (u64, u64, u64) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return (0, 0, 0);
     };
-    let self_mt = cache::mtime(path);
     if !meta.is_dir() {
-        return (1, meta.len(), self_mt);
+        return (1, meta.len(), meta_mtime(&meta));
     }
+    let (files, bytes, max_mt) = stat_tree_dir(path);
+    if max_mt == 0 {
+        (files, bytes, meta_mtime(&meta))
+    } else {
+        (files, bytes, max_mt)
+    }
+}
+
+fn stat_tree_dir(dir: &str) -> (u64, u64, u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0, 0);
+    };
     let mut files: u64 = 0;
     let mut bytes: u64 = 0;
     let mut max_mt: u64 = 0;
-    if let Ok(rd) = std::fs::read_dir(path) {
-        for e in rd {
-            let Ok(e) = e else {
-                continue;
-            };
-            let name = e.file_name().to_string_lossy().into_owned();
-            let (f, b, mt) = stat_tree(util::path_join(path, name.as_str()).as_str());
+    for e in rd {
+        let Ok(e) = e else {
+            continue;
+        };
+        let name = e.file_name().to_string_lossy().into_owned();
+        let p = util::path_join(dir, name.as_str());
+        let is_dir = e.file_type().is_ok_and(|ft| ft.is_dir());
+        if is_dir {
+            let (f, b, mt) = stat_tree_dir(p.as_str());
             files += f;
             bytes += b;
             if mt > max_mt {
                 max_mt = mt;
             }
+        } else if let Ok(meta) = std::fs::symlink_metadata(p.as_str()) {
+            if meta.is_dir() {
+                let (f, b, mt) = stat_tree_dir(p.as_str());
+                files += f;
+                bytes += b;
+                if mt > max_mt {
+                    max_mt = mt;
+                }
+            } else {
+                files += 1;
+                bytes += meta.len();
+                let mt = meta_mtime(&meta);
+                if mt > max_mt {
+                    max_mt = mt;
+                }
+            }
         }
-    }
-    if max_mt == 0 {
-        max_mt = self_mt;
     }
     (files, bytes, max_mt)
 }
 
+fn read_prefix_stack(path: &str, buf: &mut [u8]) -> Option<usize> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    f.read(buf).ok()
+}
+
 fn is_manifest_stale(path: &str, current_cid: &str) -> bool {
-    let Some(head) = cache::read_prefix(path, 256) else {
+    let mut buf: [u8; 256] = [0; 256];
+    let Some(n) = read_prefix_stack(path, &mut buf) else {
         return false;
     };
-    let Ok(s) = std::str::from_utf8(head.as_slice()) else {
+    let Ok(s) = std::str::from_utf8(&buf[0..n]) else {
         return false;
     };
     let first = s.lines().next().unwrap_or("");
@@ -629,55 +947,62 @@ fn is_manifest_stale(path: &str, current_cid: &str) -> bool {
 }
 
 fn is_feroh_stale(path: &str, current_cid: &str) -> bool {
-    let Some(buf) = cache::read_prefix(path, 512) else {
+    let mut buf: [u8; 512] = [0; 512];
+    let Some(n) = read_prefix_stack(path, &mut buf) else {
         return false;
     };
+    let head = &buf[0..n];
     let disk_magic = b"ferohs2";
-    if buf.len() < disk_magic.len() + 1 {
+    if head.len() < disk_magic.len() + 1 {
         return false;
     }
-    if &buf[0..disk_magic.len()] != disk_magic {
+    if &head[0..disk_magic.len()] != disk_magic {
         return true;
     }
     let mut at = disk_magic.len();
-    let slen = buf[at] as usize;
+    let slen = head[at] as usize;
     at += 1 + slen;
-    if at >= buf.len() {
+    if at >= head.len() {
         return false;
     }
-    let alen = buf[at] as usize;
+    let alen = head[at] as usize;
     at += 1 + alen;
     let inner_magic = b"feroh2\n";
-    if at + inner_magic.len() + 1 > buf.len() {
+    if at + inner_magic.len() + 1 > head.len() {
         return false;
     }
-    if &buf[at..at + inner_magic.len()] != inner_magic {
+    if &head[at..at + inner_magic.len()] != inner_magic {
         return true;
     }
     at += inner_magic.len();
-    let clen = buf[at] as usize;
+    let clen = head[at] as usize;
     at += 1;
-    if at + clen > buf.len() {
+    if at + clen > head.len() {
         return false;
     }
-    &buf[at..at + clen] != current_cid.as_bytes()
+    &head[at..at + clen] != current_cid.as_bytes()
 }
 
 fn is_lib_format_stale(path: &str) -> bool {
-    let Some(buf) = cache::read_prefix(path, 32) else {
+    let mut buf: [u8; 32] = [0; 32];
+    let Some(n) = read_prefix_stack(path, &mut buf) else {
         return false;
     };
     let want: [u8; 16] = [
         8, 0, 0, 0, 0, 0, 0, 0, b'f', b'e', b'r', b'o', b'l', b'i', b'b', b'5',
     ];
-    if buf.len() < want.len() {
+    if n < want.len() {
         return true;
     }
     buf[0..want.len()] != want
 }
 
 fn is_cid_file_stale(path: &str, current_cid: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let mut buf: [u8; 256] = [0; 256];
+    let Some(n) = read_prefix_stack(path, &mut buf) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&buf[0..n]) else {
         return false;
     };
     let parts: Vec<&str> = text.split_whitespace().collect();
@@ -729,10 +1054,78 @@ struct CategoryJson {
 #[derive(Serialize)]
 struct PackageJson {
     name: String,
-    kind: String,
     bytes: u64,
-    files: u64,
-    age_secs: u64,
+    versions: Vec<String>,
+}
+
+struct GroupedPkg {
+    name: String,
+    bytes: u64,
+    versions: Vec<String>,
+}
+
+fn group_packages(entries: &[Entry]) -> Vec<GroupedPkg> {
+    let mut map: HashMap<String, (u64, Vec<String>)> = HashMap::new();
+    for e in entries.iter() {
+        if e.scope != Scope::Pkg {
+            continue;
+        }
+        let acc = map
+            .entry(e.label.clone())
+            .or_insert_with(|| (0, Vec::new()));
+        acc.0 += e.bytes;
+        if !e.pkg_version.is_empty() && !acc.1.contains(&e.pkg_version) {
+            acc.1.push(e.pkg_version.clone());
+        }
+    }
+    let mut out: Vec<GroupedPkg> = map
+        .into_iter()
+        .map(|(name, (bytes, mut versions))| {
+            versions.sort_by(|a, b| cmp_version_desc(a.as_str(), b.as_str()));
+            GroupedPkg {
+                name,
+                bytes,
+                versions,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+fn cmp_version_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    let pa = parse_semver_core(a);
+    let pb = parse_semver_core(b);
+    match (pa, pb) {
+        (Some((na, pre_a)), Some((nb, pre_b))) => nb
+            .cmp(&na)
+            .then_with(|| pre_a.is_some().cmp(&pre_b.is_some()))
+            .then_with(|| b.cmp(a)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.cmp(a),
+    }
+}
+
+fn parse_semver_core(v: &str) -> Option<(Vec<u64>, Option<&str>)> {
+    let s = v.strip_prefix('v').unwrap_or(v);
+    let no_build = match s.split_once('+') {
+        Some((c, _)) => c,
+        None => s,
+    };
+    let (core, pre) = match no_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (no_build, None),
+    };
+    let mut nums: Vec<u64> = Vec::new();
+    for part in core.split('.') {
+        let n = part.parse::<u64>().ok()?;
+        nums.push(n);
+    }
+    if nums.is_empty() {
+        return None;
+    }
+    Some((nums, pre))
 }
 
 struct Bucket {
@@ -796,6 +1189,7 @@ fn show_command(a: &CacheShowArgs) -> i32 {
         true,
         true,
         cid.as_deref(),
+        a.pkg || a.json,
     );
 
     let mut total_bytes: u64 = 0;
@@ -804,7 +1198,7 @@ fn show_command(a: &CacheShowArgs) -> i32 {
     let mut build_files: u64 = 0;
     let mut pkg_bytes: u64 = 0;
     let mut pkg_files: u64 = 0;
-    let mut pkg_count: u64 = 0;
+    let mut pkg_version_count: u64 = 0;
     let mut stale_bytes: u64 = 0;
     let mut stale_files: u64 = 0;
 
@@ -822,7 +1216,7 @@ fn show_command(a: &CacheShowArgs) -> i32 {
             Scope::Pkg => {
                 pkg_bytes += e.bytes;
                 pkg_files += e.files;
-                pkg_count += 1;
+                pkg_version_count += 1;
             }
         }
         if e.stale {
@@ -835,9 +1229,8 @@ fn show_command(a: &CacheShowArgs) -> i32 {
     }
 
     let buckets = build_buckets(entries.as_slice(), now);
-
-    let mut pkgs: Vec<&Entry> = entries.iter().filter(|e| e.scope == Scope::Pkg).collect();
-    pkgs.sort_by(|x, y| y.bytes.cmp(&x.bytes).then_with(|| x.label.cmp(&y.label)));
+    let grouped_pkgs = group_packages(entries.as_slice());
+    let pkg_crate_count = grouped_pkgs.len() as u64;
 
     if a.json {
         let payload = ShowJson {
@@ -872,18 +1265,12 @@ fn show_command(a: &CacheShowArgs) -> i32 {
                     files: cat_files[i],
                 })
                 .collect(),
-            packages: pkgs
+            packages: grouped_pkgs
                 .iter()
                 .map(|p| PackageJson {
-                    name: p.label.clone(),
-                    kind: p.pkg_kind.clone(),
+                    name: p.name.clone(),
                     bytes: p.bytes,
-                    files: p.files,
-                    age_secs: if p.mtime == 0 {
-                        0
-                    } else {
-                        now.saturating_sub(p.mtime)
-                    },
+                    versions: p.versions.clone(),
                 })
                 .collect(),
         };
@@ -980,18 +1367,28 @@ fn show_command(a: &CacheShowArgs) -> i32 {
 
     println!();
     println!("{}", bold.paint_if(color, "By Category:"));
+    let pkg_cat_label = if pkg_version_count == 0 {
+        "Packages (0 pkgs)".to_string()
+    } else {
+        format!(
+            "Packages ({}, {})",
+            format_pkgs(pkg_crate_count),
+            format_versions(pkg_version_count)
+        )
+    };
+    let cat_label_w = std::cmp::max(32, pkg_cat_label.chars().count());
     for (i, c) in Category::all().iter().enumerate() {
         if *c == Category::Other && cat_bytes[i] == 0 {
             continue;
         }
         let label = if *c == Category::Packages {
-            format!("Packages ({})", format_pkgs(pkg_count))
+            pkg_cat_label.clone()
         } else {
             c.display_name().to_string()
         };
         println!(
             "  {}  {}  {}",
-            pad_right(label.as_str(), 32),
+            pad_right(label.as_str(), cat_label_w),
             pad_left(format_bytes(cat_bytes[i]).as_str(), 10),
             dim.paint_if(color, format!("({})", format_files(cat_files[i])).as_str()),
         );
@@ -999,41 +1396,54 @@ fn show_command(a: &CacheShowArgs) -> i32 {
 
     if a.pkg {
         println!();
-        println!("{}", bold.paint_if(color, "Downloaded Packages:"));
-        if pkgs.is_empty() {
+        let pkg_header = if pkg_version_count == 0 {
+            "Downloaded Packages:".to_string()
+        } else {
+            format!(
+                "Downloaded Packages ({}, {}):",
+                format_pkgs(pkg_crate_count),
+                format_versions(pkg_version_count)
+            )
+        };
+        println!("{}", bold.paint_if(color, pkg_header.as_str()));
+        if grouped_pkgs.is_empty() {
             println!("  {}", dim.paint_if(color, "(none)"));
         } else {
-            let shown = std::cmp::min(pkgs.len(), MAX_TOP_PKGS);
-            let name_w = pkgs[0..shown]
+            let name_w = grouped_pkgs
                 .iter()
-                .map(|p| p.label.chars().count())
+                .map(|p| p.name.chars().count())
                 .max()
-                .unwrap_or(12)
-                .clamp(12, 40);
-            for p in pkgs[0..shown].iter() {
-                let age = if p.mtime == 0 {
-                    0
-                } else {
-                    now.saturating_sub(p.mtime)
-                };
-                println!(
-                    "  {}  {}  {}",
-                    pad_right(p.label.as_str(), name_w),
-                    pad_left(format_bytes(p.bytes).as_str(), 10),
-                    dim.paint_if(
-                        color,
-                        format!("({}, {})", format_files(p.files), format_age(age)).as_str()
-                    ),
-                );
+                .unwrap_or(10)
+                .clamp(10, 32);
+            let indent_w = 2 + name_w + 2 + 10 + 3;
+            let avail_w = term::detect::size_for(term::Stream::Stdout).map(|(cols, _)| {
+                let c = cols as usize;
+                if c > indent_w + 16 { c - indent_w } else { 16 }
+            });
+            let mut indent_str = String::with_capacity(indent_w);
+            for _ in 0..indent_w {
+                indent_str.push(' ');
             }
-            if pkgs.len() > shown {
-                println!(
-                    "  {}",
-                    dim.paint_if(
-                        color,
-                        format!("... and {} more", pkgs.len() - shown).as_str()
-                    )
-                );
+            for p in grouped_pkgs.iter() {
+                let padded_name = pad_right(p.name.as_str(), name_w);
+                let size_str = pad_left(format_bytes(p.bytes).as_str(), 10);
+                let lines = wrap_versions(p.versions.as_slice(), avail_w);
+                if lines.is_empty() {
+                    println!("  {}  {}", bold.paint_if(color, padded_name.as_str()), size_str);
+                } else {
+                    let first = p.versions[0].as_str();
+                    let rest = &lines[0][first.len()..];
+                    println!(
+                        "  {}  {}   {}{}",
+                        bold.paint_if(color, padded_name.as_str()),
+                        size_str,
+                        bold.paint_if(color, first),
+                        dim.paint_if(color, rest),
+                    );
+                    for line in lines[1..].iter() {
+                        println!("{}{}", indent_str, dim.paint_if(color, line.as_str()));
+                    }
+                }
             }
         }
     }
@@ -1068,6 +1478,36 @@ fn show_command(a: &CacheShowArgs) -> i32 {
     }
 
     0
+}
+
+fn wrap_versions(versions: &[String], avail_width: Option<usize>) -> Vec<String> {
+    if versions.is_empty() {
+        return Vec::new();
+    }
+    let Some(max_w) = avail_width else {
+        return vec![versions.join(", ")];
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for (i, v) in versions.iter().enumerate() {
+        let has_more = i + 1 < versions.len();
+        let v_len = v.chars().count();
+        let tail_comma = if has_more { 1 } else { 0 };
+        if cur.is_empty() {
+            cur.push_str(v.as_str());
+        } else if cur.chars().count() + 2 + v_len + tail_comma <= max_w {
+            cur.push_str(", ");
+            cur.push_str(v.as_str());
+        } else {
+            cur.push(',');
+            lines.push(cur);
+            cur = v.clone();
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
 }
 
 fn category_index(c: Category) -> usize {
@@ -1167,6 +1607,7 @@ fn clean_command(a: &CacheCleanArgs) -> i32 {
         include_build,
         include_pkg,
         cid.as_deref(),
+        false,
     );
 
     let (to_remove, kept) = select_entries_to_clean(entries, a.stale, a.days, max_size_bytes, now);
@@ -1485,6 +1926,14 @@ fn format_pkgs(n: u64) -> String {
     }
 }
 
+fn format_versions(n: u64) -> String {
+    if n == 1 {
+        "1 version".to_string()
+    } else {
+        format!("{} versions", format_u64_commas(n))
+    }
+}
+
 fn format_u64_commas(n: u64) -> String {
     let s = n.to_string();
     let b = s.as_bytes();
@@ -1500,17 +1949,6 @@ fn format_u64_commas(n: u64) -> String {
         out.push(*ch as char);
     }
     out
-}
-
-fn format_age(age_secs: u64) -> String {
-    let days = age_secs / SECS_PER_DAY;
-    if days == 0 {
-        "today".to_string()
-    } else if days == 1 {
-        "1d ago".to_string()
-    } else {
-        format!("{}d ago", days)
-    }
 }
 
 fn pad_right(s: &str, width: usize) -> String {
@@ -1564,12 +2002,69 @@ mod tests {
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
         assert_eq!(format_u64_commas(1234567), "1,234,567");
         assert_eq!(
-            format_registry_pkg_label("serde-0.1.0-0123456789abcdef"),
-            "serde v0.1.0"
+            parse_registry_pkg_dir("serde-0.1.0-0123456789abcdef"),
+            ("serde".to_string(), "0.1.0".to_string())
         );
         assert_eq!(
-            format_registry_pkg_label("my-crate-1.2.3-fedcba9876543210"),
-            "my-crate v1.2.3"
+            parse_registry_pkg_dir("my-crate-1.2.3-fedcba9876543210"),
+            ("my-crate".to_string(), "1.2.3".to_string())
+        );
+    }
+
+    #[test]
+    fn group_packages_and_version_sort() {
+        let make_pkg = |name: &str, ver: &str, bytes: u64| -> Entry {
+            Entry {
+                scope: Scope::Pkg,
+                category: Category::Packages,
+                label: name.to_string(),
+                pkg_version: ver.to_string(),
+                paths: Vec::new(),
+                bytes,
+                files: 1,
+                mtime: 0,
+                stale: false,
+                auto_trimmable: false,
+            }
+        };
+        let entries = vec![
+            make_pkg("gpu", "0.3.9", 1000),
+            make_pkg("gpu", "0.3.14", 1500),
+            make_pkg("gpu", "0.3.4", 800),
+            make_pkg("serde", "0.1.0", 500),
+        ];
+        let grouped = group_packages(entries.as_slice());
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].name, "gpu");
+        assert_eq!(grouped[0].bytes, 3300);
+        assert_eq!(
+            grouped[0].versions,
+            vec!["0.3.14".to_string(), "0.3.9".to_string(), "0.3.4".to_string()]
+        );
+        assert_eq!(grouped[1].name, "serde");
+        assert_eq!(grouped[1].bytes, 500);
+        assert_eq!(grouped[1].versions, vec!["0.1.0".to_string()]);
+    }
+
+    #[test]
+    fn wrap_versions_respects_width() {
+        let vs: Vec<String> = vec![
+            "0.3.14".to_string(),
+            "0.3.13".to_string(),
+            "0.3.11".to_string(),
+            "0.3.10".to_string(),
+            "0.3.9".to_string(),
+        ];
+        assert_eq!(
+            wrap_versions(vs.as_slice(), None),
+            vec!["0.3.14, 0.3.13, 0.3.11, 0.3.10, 0.3.9".to_string()]
+        );
+        assert_eq!(
+            wrap_versions(vs.as_slice(), Some(24)),
+            vec![
+                "0.3.14, 0.3.13, 0.3.11,".to_string(),
+                "0.3.10, 0.3.9".to_string(),
+            ]
         );
     }
 
@@ -1578,7 +2073,7 @@ mod tests {
             scope: Scope::Build,
             category: Category::BuildOutputs,
             label: label.to_string(),
-            pkg_kind: String::new(),
+            pkg_version: String::new(),
             paths: Vec::new(),
             bytes,
             files: 1,
