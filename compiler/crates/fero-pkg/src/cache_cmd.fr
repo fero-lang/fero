@@ -1,0 +1,1676 @@
+//! `fero cache` subcommands (`show`, `clean`, `dir`), unified cache scanning,
+//! stale compiler artifact detection, and automatic 5-day trimming.
+
+use std::{collections::HashMap, path::Path};
+
+use fero_base::{
+    cli::{CacheArgs, CacheCleanArgs, CacheCmd, CacheDirArgs, CacheShowArgs},
+    util,
+};
+use serde::Serialize;
+
+use crate::cache;
+
+const SECS_PER_DAY: u64 = 86400;
+const SHOW_DAYS: u64 = 5;
+const BAR_WIDTH: usize = 28;
+const MAX_TOP_PKGS: usize = 15;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Build,
+    Pkg,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Category {
+    CompiledCrates,
+    BuildOutputs,
+    Macros,
+    BuildScripts,
+    Metadata,
+    Packages,
+    Other,
+}
+
+impl Category {
+    fn key(self) -> &'static str {
+        match self {
+            Category::CompiledCrates => "compiled_crates",
+            Category::BuildOutputs => "build_outputs",
+            Category::Macros => "macros",
+            Category::BuildScripts => "build_scripts",
+            Category::Metadata => "metadata",
+            Category::Packages => "packages",
+            Category::Other => "other",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Category::CompiledCrates => "Compiled crates (.lib/.feroh)",
+            Category::BuildOutputs => "Build outputs (.out/.m/.w)",
+            Category::Macros => "Macros (.mexe/.dx/macros)",
+            Category::BuildScripts => "Build scripts (build/)",
+            Category::Metadata => "Metadata (kstat/cid)",
+            Category::Packages => "Packages ($FERO_PKG)",
+            Category::Other => "Other",
+        }
+    }
+
+    fn all() -> [Category; 7] {
+        [
+            Category::CompiledCrates,
+            Category::BuildOutputs,
+            Category::Macros,
+            Category::BuildScripts,
+            Category::Metadata,
+            Category::Packages,
+            Category::Other,
+        ]
+    }
+}
+
+struct Entry {
+    scope: Scope,
+    category: Category,
+    label: String,
+    pkg_kind: String,
+    paths: Vec<String>,
+    bytes: u64,
+    files: u64,
+    mtime: u64,
+    stale: bool,
+    auto_trimmable: bool,
+}
+
+/// Dispatches `fero cache <subcommand>`.
+pub(crate) fn cache_command(a: &CacheArgs) -> i32 {
+    match &a.cmd {
+        CacheCmd::Show(s) => show_command(s),
+        CacheCmd::Clean(c) => clean_command(c),
+        CacheCmd::Dir(d) => dir_command(d),
+    }
+}
+
+/// Automatic 5-day eviction used by `cache::trim()`.
+pub(crate) fn trim_dir(dir: &str, now: u64) {
+    let pkg = cache::resolve_pkg_dir();
+    let entries = scan_build_dir(dir, pkg.as_deref(), None);
+    let cutoff = now.saturating_sub(5 * SECS_PER_DAY);
+    for entry in entries.iter() {
+        if !entry.auto_trimmable {
+            continue;
+        }
+        if entry.mtime != 0 && entry.mtime < cutoff {
+            let mut n = (0u64, 0u64);
+            for p in entry.paths.iter() {
+                let _ = remove_path(p.as_str(), &mut n);
+            }
+        }
+    }
+    prune_empty_dir(util::path_join(dir, "macros").as_str());
+    prune_empty_dir(util::path_join(dir, "build").as_str());
+}
+
+fn dir_command(a: &CacheDirArgs) -> i32 {
+    if a.pkg {
+        match cache::resolve_pkg_dir() {
+            Some(d) => {
+                println!("{}", d);
+                0
+            }
+            None => {
+                eprintln!("fero cache dir: could not determine package cache directory (set FERO_PKG)");
+                1
+            }
+        }
+    } else {
+        if let Ok(v) = std::env::var("FERO_CACHE") {
+            if v == "off" {
+                eprintln!("fero cache dir: build cache is disabled (FERO_CACHE=off)");
+                return 1;
+            }
+        }
+        match cache::resolve_build_dir() {
+            Some(d) => {
+                println!("{}", d);
+                0
+            }
+            None => {
+                eprintln!("fero cache dir: could not determine build cache directory (set FERO_CACHE)");
+                1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanning & stale detection
+// ---------------------------------------------------------------------------
+
+fn scan_all(
+    build_dir: Option<&str>,
+    pkg_dir: Option<&str>,
+    include_build: bool,
+    include_pkg: bool,
+    current_cid: Option<&str>,
+) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    if include_build {
+        if let Some(d) = build_dir {
+            out.extend(scan_build_dir(d, pkg_dir, current_cid));
+        }
+    }
+    if include_pkg {
+        if let Some(k) = pkg_dir {
+            out.extend(scan_pkg_dir(k));
+        }
+    }
+    out
+}
+
+fn canonical_key(path: &str) -> String {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        if let Some(s) = c.to_str() {
+            return util::arg_path(util::without_verbatim(s).as_str());
+        }
+    }
+    util::arg_path(path)
+}
+
+fn scan_build_dir(dir: &str, pkg_dir: Option<&str>, current_cid: Option<&str>) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return entries;
+    };
+    let pkg_key = pkg_dir.map(canonical_key);
+
+    let mut slot_groups: HashMap<String, Vec<String>> = HashMap::new();
+    let mut dx_groups: HashMap<String, Vec<String>> = HashMap::new();
+
+    for e in rd {
+        let Ok(e) = e else {
+            continue;
+        };
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name == "trim.txt" {
+            continue;
+        }
+        let p = util::path_join(dir, name.as_str());
+        let Ok(meta) = std::fs::symlink_metadata(p.as_str()) else {
+            continue;
+        };
+        if meta.is_dir() || meta.file_type().is_symlink() {
+            if let Some(pk) = &pkg_key {
+                if canonical_key(p.as_str()) == *pk {
+                    continue;
+                }
+            }
+        }
+        if meta.is_dir() {
+            if name == "macros" {
+                scan_child_entries(p.as_str(), Category::Macros, true, &mut entries);
+            } else if name == "build" {
+                scan_child_entries(p.as_str(), Category::BuildScripts, true, &mut entries);
+            } else {
+                let (files, bytes, mt) = stat_tree(p.as_str());
+                entries.push(Entry {
+                    scope: Scope::Build,
+                    category: Category::Other,
+                    label: name,
+                    pkg_kind: String::new(),
+                    paths: vec![p],
+                    bytes,
+                    files,
+                    mtime: mt,
+                    stale: false,
+                    auto_trimmable: false,
+                });
+            }
+            continue;
+        }
+
+        if let Some(stem) = strip_any_suffix(
+            name.as_str(),
+            &[".lib", ".feroh", ".mdeps", ".m", ".out", ".w"],
+        ) {
+            slot_groups.entry(stem.to_string()).or_default().push(p);
+            continue;
+        }
+        if let Some(stem) = strip_any_suffix(name.as_str(), &[".dx.deps", ".dx"]) {
+            dx_groups.entry(stem.to_string()).or_default().push(p);
+            continue;
+        }
+
+        let mt = cache::mtime(p.as_str());
+        let bytes = meta.len();
+        if name.ends_with(".mexe.exe") || name.ends_with(".mexe") {
+            entries.push(Entry {
+                scope: Scope::Build,
+                category: Category::Macros,
+                label: name,
+                pkg_kind: String::new(),
+                paths: vec![p],
+                bytes,
+                files: 1,
+                mtime: mt,
+                stale: false,
+                auto_trimmable: true,
+            });
+        } else if name.starts_with("kstat-") && name.ends_with(".idx") {
+            entries.push(Entry {
+                scope: Scope::Build,
+                category: Category::Metadata,
+                label: name,
+                pkg_kind: String::new(),
+                paths: vec![p],
+                bytes,
+                files: 1,
+                mtime: mt,
+                stale: false,
+                auto_trimmable: true,
+            });
+        } else if name.starts_with("cid-") {
+            let stale = current_cid.is_some_and(|cid| is_cid_file_stale(p.as_str(), cid));
+            entries.push(Entry {
+                scope: Scope::Build,
+                category: Category::Metadata,
+                label: name,
+                pkg_kind: String::new(),
+                paths: vec![p],
+                bytes,
+                files: 1,
+                mtime: mt,
+                stale,
+                auto_trimmable: true,
+            });
+        } else {
+            entries.push(Entry {
+                scope: Scope::Build,
+                category: Category::Other,
+                label: name,
+                pkg_kind: String::new(),
+                paths: vec![p],
+                bytes,
+                files: 1,
+                mtime: mt,
+                stale: false,
+                auto_trimmable: false,
+            });
+        }
+    }
+
+    for (stem, paths) in slot_groups.into_iter() {
+        let mut has_crate = false;
+        let mut m_path: Option<String> = None;
+        let mut feroh_path: Option<String> = None;
+        let mut lib_path: Option<String> = None;
+        let mut bytes: u64 = 0;
+        let mut files: u64 = 0;
+        let mut mt: u64 = 0;
+        for p in paths.iter() {
+            if p.ends_with(".lib") {
+                has_crate = true;
+                lib_path = Some(p.clone());
+            } else if p.ends_with(".feroh") {
+                has_crate = true;
+                feroh_path = Some(p.clone());
+            } else if p.ends_with(".mdeps") {
+                has_crate = true;
+            } else if p.ends_with(".m") {
+                m_path = Some(p.clone());
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(p.as_str()) {
+                bytes += meta.len();
+                files += 1;
+            }
+            let t = cache::mtime(p.as_str());
+            if t > mt {
+                mt = t;
+            }
+        }
+        let category = if has_crate {
+            Category::CompiledCrates
+        } else {
+            Category::BuildOutputs
+        };
+        let stale = match current_cid {
+            Some(cid) => {
+                if let Some(mp) = &m_path {
+                    is_manifest_stale(mp.as_str(), cid)
+                } else if let Some(fp) = &feroh_path {
+                    is_feroh_stale(fp.as_str(), cid)
+                } else if let Some(lp) = &lib_path {
+                    is_lib_format_stale(lp.as_str())
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        entries.push(Entry {
+            scope: Scope::Build,
+            category,
+            label: stem,
+            pkg_kind: String::new(),
+            paths,
+            bytes,
+            files,
+            mtime: mt,
+            stale,
+            auto_trimmable: true,
+        });
+    }
+
+    for (stem, paths) in dx_groups.into_iter() {
+        let mut bytes: u64 = 0;
+        let mut files: u64 = 0;
+        let mut mt: u64 = 0;
+        for p in paths.iter() {
+            if let Ok(meta) = std::fs::symlink_metadata(p.as_str()) {
+                bytes += meta.len();
+                files += 1;
+            }
+            let t = cache::mtime(p.as_str());
+            if t > mt {
+                mt = t;
+            }
+        }
+        entries.push(Entry {
+            scope: Scope::Build,
+            category: Category::Macros,
+            label: stem,
+            pkg_kind: String::new(),
+            paths,
+            bytes,
+            files,
+            mtime: mt,
+            stale: false,
+            auto_trimmable: true,
+        });
+    }
+
+    entries
+}
+
+fn scan_child_entries(dir: &str, category: Category, auto_trimmable: bool, out: &mut Vec<Entry>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd {
+        let Ok(e) = e else {
+            continue;
+        };
+        let name = e.file_name().to_string_lossy().into_owned();
+        let p = util::path_join(dir, name.as_str());
+        let (files, bytes, mt) = stat_tree(p.as_str());
+        out.push(Entry {
+            scope: Scope::Build,
+            category,
+            label: name,
+            pkg_kind: String::new(),
+            paths: vec![p],
+            bytes,
+            files,
+            mtime: mt,
+            stale: false,
+            auto_trimmable,
+        });
+    }
+}
+
+fn scan_pkg_dir(dir: &str) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return entries;
+    };
+    for e in rd {
+        let Ok(e) = e else {
+            continue;
+        };
+        let name = e.file_name().to_string_lossy().into_owned();
+        let p = util::path_join(dir, name.as_str());
+        let Ok(meta) = std::fs::symlink_metadata(p.as_str()) else {
+            continue;
+        };
+        if meta.is_dir() && name == "registry" {
+            if let Ok(sub) = std::fs::read_dir(p.as_str()) {
+                for se in sub {
+                    let Ok(se) = se else {
+                        continue;
+                    };
+                    let sname = se.file_name().to_string_lossy().into_owned();
+                    let sp = util::path_join(p.as_str(), sname.as_str());
+                    let (files, bytes, mt) = stat_tree(sp.as_str());
+                    entries.push(Entry {
+                        scope: Scope::Pkg,
+                        category: Category::Packages,
+                        label: format_registry_pkg_label(sname.as_str()),
+                        pkg_kind: "registry".to_string(),
+                        paths: vec![sp],
+                        bytes,
+                        files,
+                        mtime: mt,
+                        stale: false,
+                        auto_trimmable: false,
+                    });
+                }
+            }
+        } else if meta.is_dir() && name == "git" {
+            if let Ok(repos) = std::fs::read_dir(p.as_str()) {
+                for re in repos {
+                    let Ok(re) = re else {
+                        continue;
+                    };
+                    let rname = re.file_name().to_string_lossy().into_owned();
+                    let rp = util::path_join(p.as_str(), rname.as_str());
+                    let Ok(rmeta) = std::fs::symlink_metadata(rp.as_str()) else {
+                        continue;
+                    };
+                    if rmeta.is_dir() {
+                        if let Ok(commits) = std::fs::read_dir(rp.as_str()) {
+                            for ce in commits {
+                                let Ok(ce) = ce else {
+                                    continue;
+                                };
+                                let cname = ce.file_name().to_string_lossy().into_owned();
+                                let cp = util::path_join(rp.as_str(), cname.as_str());
+                                let (files, bytes, mt) = stat_tree(cp.as_str());
+                                let short_c = if cname.len() > 8 {
+                                    &cname[..8]
+                                } else {
+                                    cname.as_str()
+                                };
+                                let label =
+                                    format_git_pkg_label(cp.as_str(), rname.as_str(), short_c);
+                                entries.push(Entry {
+                                    scope: Scope::Pkg,
+                                    category: Category::Packages,
+                                    label,
+                                    pkg_kind: "git".to_string(),
+                                    paths: vec![cp],
+                                    bytes,
+                                    files,
+                                    mtime: mt,
+                                    stale: false,
+                                    auto_trimmable: false,
+                                });
+                            }
+                        }
+                    } else {
+                        let (files, bytes, mt) = stat_tree(rp.as_str());
+                        entries.push(Entry {
+                            scope: Scope::Pkg,
+                            category: Category::Packages,
+                            label: format!("git/{}", rname),
+                            pkg_kind: "git".to_string(),
+                            paths: vec![rp],
+                            bytes,
+                            files,
+                            mtime: mt,
+                            stale: false,
+                            auto_trimmable: false,
+                        });
+                    }
+                }
+            }
+        } else {
+            let (files, bytes, mt) = stat_tree(p.as_str());
+            entries.push(Entry {
+                scope: Scope::Pkg,
+                category: Category::Packages,
+                label: name,
+                pkg_kind: "other".to_string(),
+                paths: vec![p],
+                bytes,
+                files,
+                mtime: mt,
+                stale: false,
+                auto_trimmable: false,
+            });
+        }
+    }
+    entries
+}
+
+fn format_registry_pkg_label(dir_name: &str) -> String {
+    // Expected format: `<name>-<version>-<16-char-sha>`
+    if let Some((prefix, sha)) = dir_name.rsplit_once('-') {
+        if sha.len() == 16 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Some((name, ver)) = prefix.rsplit_once('-') {
+                if !name.is_empty() && ver.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                    return format!("{} v{}", name, ver);
+                }
+            }
+        }
+    }
+    dir_name.to_string()
+}
+
+fn format_git_pkg_label(dir: &str, repo_hash: &str, short_commit: &str) -> String {
+    let manifest = util::path_join(dir, "fero.toml");
+    if let Ok(text) = std::fs::read_to_string(manifest.as_str()) {
+        let mut in_pkg = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                in_pkg = t == "[package]";
+                continue;
+            }
+            if in_pkg {
+                if let Some(rest) = t.strip_prefix("name") {
+                    let rest = rest.trim_start();
+                    if let Some(rest) = rest.strip_prefix('=') {
+                        let v = rest.trim().trim_matches('"');
+                        if !v.is_empty() {
+                            return format!("{} (git:{})", v, short_commit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    format!("git/{}/{}", repo_hash, short_commit)
+}
+
+fn strip_any_suffix<'a>(name: &'a str, suffixes: &[&str]) -> Option<&'a str> {
+    for suf in suffixes.iter() {
+        if let Some(stem) = name.strip_suffix(*suf) {
+            return Some(stem);
+        }
+    }
+    None
+}
+
+// Recursively sums (files, bytes, latest_mtime) for a file or directory.
+fn stat_tree(path: &str) -> (u64, u64, u64) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (0, 0, 0);
+    };
+    let self_mt = cache::mtime(path);
+    if !meta.is_dir() {
+        return (1, meta.len(), self_mt);
+    }
+    let mut files: u64 = 0;
+    let mut bytes: u64 = 0;
+    let mut max_mt: u64 = 0;
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for e in rd {
+            let Ok(e) = e else {
+                continue;
+            };
+            let name = e.file_name().to_string_lossy().into_owned();
+            let (f, b, mt) = stat_tree(util::path_join(path, name.as_str()).as_str());
+            files += f;
+            bytes += b;
+            if mt > max_mt {
+                max_mt = mt;
+            }
+        }
+    }
+    if max_mt == 0 {
+        max_mt = self_mt;
+    }
+    (files, bytes, max_mt)
+}
+
+fn is_manifest_stale(path: &str, current_cid: &str) -> bool {
+    let Some(head) = cache::read_prefix(path, 256) else {
+        return false;
+    };
+    let Ok(s) = std::str::from_utf8(head.as_slice()) else {
+        return false;
+    };
+    let first = s.lines().next().unwrap_or("");
+    first
+        .strip_prefix("compiler ")
+        .is_some_and(|recorded| recorded.trim() != current_cid)
+}
+
+fn is_feroh_stale(path: &str, current_cid: &str) -> bool {
+    let Some(buf) = cache::read_prefix(path, 512) else {
+        return false;
+    };
+    let disk_magic = b"ferohs2";
+    if buf.len() < disk_magic.len() + 1 {
+        return false;
+    }
+    if &buf[0..disk_magic.len()] != disk_magic {
+        return true;
+    }
+    let mut at = disk_magic.len();
+    let slen = buf[at] as usize;
+    at += 1 + slen;
+    if at >= buf.len() {
+        return false;
+    }
+    let alen = buf[at] as usize;
+    at += 1 + alen;
+    let inner_magic = b"feroh2\n";
+    if at + inner_magic.len() + 1 > buf.len() {
+        return false;
+    }
+    if &buf[at..at + inner_magic.len()] != inner_magic {
+        return true;
+    }
+    at += inner_magic.len();
+    let clen = buf[at] as usize;
+    at += 1;
+    if at + clen > buf.len() {
+        return false;
+    }
+    &buf[at..at + clen] != current_cid.as_bytes()
+}
+
+fn is_lib_format_stale(path: &str) -> bool {
+    let Some(buf) = cache::read_prefix(path, 32) else {
+        return false;
+    };
+    let want: [u8; 16] = [
+        8, 0, 0, 0, 0, 0, 0, 0, b'f', b'e', b'r', b'o', b'l', b'i', b'b', b'5',
+    ];
+    if buf.len() < want.len() {
+        return true;
+    }
+    buf[0..want.len()] != want
+}
+
+fn is_cid_file_stale(path: &str, current_cid: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() >= 4 {
+        parts[3] != current_cid
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `fero cache show`
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ShowJson {
+    build_dir: Option<String>,
+    pkg_dir: Option<String>,
+    total_bytes: u64,
+    total_files: u64,
+    build_bytes: u64,
+    build_files: u64,
+    pkg_bytes: u64,
+    pkg_files: u64,
+    stale_bytes: u64,
+    stale_files: u64,
+    buckets: Vec<BucketJson>,
+    categories: Vec<CategoryJson>,
+    packages: Vec<PackageJson>,
+}
+
+#[derive(Serialize)]
+struct BucketJson {
+    label: String,
+    min_days: u64,
+    max_days: Option<u64>,
+    bytes: u64,
+    files: u64,
+}
+
+#[derive(Serialize)]
+struct CategoryJson {
+    name: String,
+    label: String,
+    bytes: u64,
+    files: u64,
+}
+
+#[derive(Serialize)]
+struct PackageJson {
+    name: String,
+    kind: String,
+    bytes: u64,
+    files: u64,
+    age_secs: u64,
+}
+
+struct Bucket {
+    label: String,
+    min_days: u64,
+    max_days: Option<u64>,
+    bytes: u64,
+    files: u64,
+}
+
+fn build_buckets(entries: &[Entry], now: u64) -> Vec<Bucket> {
+    let n = SHOW_DAYS as usize;
+    let mut buckets: Vec<Bucket> = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let label = if i == 0 {
+            "Today".to_string()
+        } else if i == 1 {
+            "1 day ago".to_string()
+        } else {
+            format!("{} days ago", i)
+        };
+        buckets.push(Bucket {
+            label,
+            min_days: i as u64,
+            max_days: Some((i + 1) as u64),
+            bytes: 0,
+            files: 0,
+        });
+    }
+    buckets.push(Bucket {
+        label: format!("{}+ days", SHOW_DAYS),
+        min_days: SHOW_DAYS,
+        max_days: None,
+        bytes: 0,
+        files: 0,
+    });
+
+    for e in entries.iter() {
+        let age = if e.mtime == 0 {
+            0
+        } else {
+            now.saturating_sub(e.mtime)
+        };
+        let d = (age / SECS_PER_DAY) as usize;
+        let idx = if d >= n { n } else { d };
+        buckets[idx].bytes += e.bytes;
+        buckets[idx].files += e.files;
+    }
+    buckets
+}
+
+fn show_command(a: &CacheShowArgs) -> i32 {
+    let build_dir = cache::resolve_build_dir();
+    let pkg_dir = cache::resolve_pkg_dir();
+    let cid = cache::compiler_id();
+    let now = cache::now_secs();
+
+    let entries = scan_all(
+        build_dir.as_deref(),
+        pkg_dir.as_deref(),
+        true,
+        true,
+        cid.as_deref(),
+    );
+
+    let mut total_bytes: u64 = 0;
+    let mut total_files: u64 = 0;
+    let mut build_bytes: u64 = 0;
+    let mut build_files: u64 = 0;
+    let mut pkg_bytes: u64 = 0;
+    let mut pkg_files: u64 = 0;
+    let mut pkg_count: u64 = 0;
+    let mut stale_bytes: u64 = 0;
+    let mut stale_files: u64 = 0;
+
+    let mut cat_bytes: [u64; 7] = [0; 7];
+    let mut cat_files: [u64; 7] = [0; 7];
+
+    for e in entries.iter() {
+        total_bytes += e.bytes;
+        total_files += e.files;
+        match e.scope {
+            Scope::Build => {
+                build_bytes += e.bytes;
+                build_files += e.files;
+            }
+            Scope::Pkg => {
+                pkg_bytes += e.bytes;
+                pkg_files += e.files;
+                pkg_count += 1;
+            }
+        }
+        if e.stale {
+            stale_bytes += e.bytes;
+            stale_files += e.files;
+        }
+        let ci = category_index(e.category);
+        cat_bytes[ci] += e.bytes;
+        cat_files[ci] += e.files;
+    }
+
+    let buckets = build_buckets(entries.as_slice(), now);
+
+    let mut pkgs: Vec<&Entry> = entries.iter().filter(|e| e.scope == Scope::Pkg).collect();
+    pkgs.sort_by(|x, y| y.bytes.cmp(&x.bytes).then_with(|| x.label.cmp(&y.label)));
+
+    if a.json {
+        let payload = ShowJson {
+            build_dir,
+            pkg_dir,
+            total_bytes,
+            total_files,
+            build_bytes,
+            build_files,
+            pkg_bytes,
+            pkg_files,
+            stale_bytes,
+            stale_files,
+            buckets: buckets
+                .iter()
+                .map(|b| BucketJson {
+                    label: b.label.clone(),
+                    min_days: b.min_days,
+                    max_days: b.max_days,
+                    bytes: b.bytes,
+                    files: b.files,
+                })
+                .collect(),
+            categories: Category::all()
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| **c != Category::Other || cat_bytes[*i] > 0)
+                .map(|(i, c)| CategoryJson {
+                    name: c.key().to_string(),
+                    label: c.display_name().to_string(),
+                    bytes: cat_bytes[i],
+                    files: cat_files[i],
+                })
+                .collect(),
+            packages: pkgs
+                .iter()
+                .map(|p| PackageJson {
+                    name: p.label.clone(),
+                    kind: p.pkg_kind.clone(),
+                    bytes: p.bytes,
+                    files: p.files,
+                    age_secs: if p.mtime == 0 {
+                        0
+                    } else {
+                        now.saturating_sub(p.mtime)
+                    },
+                })
+                .collect(),
+        };
+        match json::to_string_pretty(&payload) {
+            Ok(s) => {
+                println!("{}", s);
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("fero cache show: {}", e);
+                return 1;
+            }
+        }
+    }
+
+    let color = term::detect::supports_color(term::Stream::Stdout);
+    let bold = term::Style::new().bold();
+    let dim = term::Style::new().dim();
+    let cyan = term::Style::new().cyan();
+    let yellow = term::Style::new().yellow();
+    let yellow_bold = term::Style::new().yellow().bold();
+
+    let build_path_str = match &build_dir {
+        Some(d) => d.as_str(),
+        None => "(disabled: FERO_CACHE=off)",
+    };
+    let pkg_path_str = match &pkg_dir {
+        Some(d) => d.as_str(),
+        None => "(unavailable)",
+    };
+
+    println!(
+        "{} {}",
+        bold.paint_if(color, "Build cache:"),
+        dim.paint_if(color, build_path_str)
+    );
+    println!(
+        "{} {}",
+        bold.paint_if(color, "Packages:   "),
+        dim.paint_if(color, pkg_path_str)
+    );
+    println!(
+        "{} {} ({})   Build: {}   Packages: {}",
+        bold.paint_if(color, "Total:      "),
+        bold.paint_if(color, format_bytes(total_bytes).as_str()),
+        format_files(total_files),
+        format_bytes(build_bytes),
+        format_bytes(pkg_bytes),
+    );
+    if stale_bytes > 0 {
+        println!(
+            "{} {} {}",
+            bold.paint_if(color, "Stale:      "),
+            yellow_bold.paint_if(color, format_bytes(stale_bytes).as_str()),
+            dim.paint_if(
+                color,
+                format!("({}, from older compiler versions)", format_files(stale_files)).as_str()
+            ),
+        );
+    }
+
+    println!();
+    println!("{}", bold.paint_if(color, "Disk Usage by Last Used:"));
+
+    let max_bucket_bytes = buckets.iter().map(|b| b.bytes).max().unwrap_or(0);
+    let label_width = buckets.iter().map(|b| b.label.len()).max().unwrap_or(10);
+    let last_idx = buckets.len() - 1;
+
+    for (i, b) in buckets.iter().enumerate() {
+        let padded_label = pad_right(b.label.as_str(), label_width);
+        let bar_raw = render_bar(b.bytes, max_bucket_bytes, BAR_WIDTH);
+        let bar_styled = if b.bytes == 0 {
+            dim.paint_if(color, bar_raw.as_str())
+        } else if i == last_idx {
+            yellow.paint_if(color, bar_raw.as_str())
+        } else {
+            cyan.paint_if(color, bar_raw.as_str())
+        };
+        let size_str = pad_left(format_bytes(b.bytes).as_str(), 10);
+        let pct = if total_bytes == 0 {
+            0.0
+        } else {
+            (b.bytes as f64) * 100.0 / (total_bytes as f64)
+        };
+        let meta = format!("({:>5.1}%, {})", pct, format_files(b.files));
+        println!(
+            "  {}  {}  {}  {}",
+            padded_label,
+            bar_styled,
+            size_str,
+            dim.paint_if(color, meta.as_str())
+        );
+    }
+
+    println!();
+    println!("{}", bold.paint_if(color, "By Category:"));
+    for (i, c) in Category::all().iter().enumerate() {
+        if *c == Category::Other && cat_bytes[i] == 0 {
+            continue;
+        }
+        let label = if *c == Category::Packages {
+            format!("Packages ({})", format_pkgs(pkg_count))
+        } else {
+            c.display_name().to_string()
+        };
+        println!(
+            "  {}  {}  {}",
+            pad_right(label.as_str(), 32),
+            pad_left(format_bytes(cat_bytes[i]).as_str(), 10),
+            dim.paint_if(color, format!("({})", format_files(cat_files[i])).as_str()),
+        );
+    }
+
+    if a.pkg {
+        println!();
+        println!("{}", bold.paint_if(color, "Downloaded Packages:"));
+        if pkgs.is_empty() {
+            println!("  {}", dim.paint_if(color, "(none)"));
+        } else {
+            let shown = std::cmp::min(pkgs.len(), MAX_TOP_PKGS);
+            let name_w = pkgs[0..shown]
+                .iter()
+                .map(|p| p.label.chars().count())
+                .max()
+                .unwrap_or(12)
+                .clamp(12, 40);
+            for p in pkgs[0..shown].iter() {
+                let age = if p.mtime == 0 {
+                    0
+                } else {
+                    now.saturating_sub(p.mtime)
+                };
+                println!(
+                    "  {}  {}  {}",
+                    pad_right(p.label.as_str(), name_w),
+                    pad_left(format_bytes(p.bytes).as_str(), 10),
+                    dim.paint_if(
+                        color,
+                        format!("({}, {})", format_files(p.files), format_age(age)).as_str()
+                    ),
+                );
+            }
+            if pkgs.len() > shown {
+                println!(
+                    "  {}",
+                    dim.paint_if(
+                        color,
+                        format!("... and {} more", pkgs.len() - shown).as_str()
+                    )
+                );
+            }
+        }
+    }
+
+    let older_bytes = buckets[last_idx].bytes;
+    if stale_bytes > 0 || older_bytes > 0 {
+        println!();
+        if stale_bytes > 0 && older_bytes > 0 {
+            println!(
+                "{} run `fero cache clean --stale` to reclaim {}, or `--days {}` for {} not used in {}+ days.",
+                dim.paint_if(color, "Tip:"),
+                format_bytes(stale_bytes),
+                SHOW_DAYS,
+                format_bytes(older_bytes),
+                SHOW_DAYS,
+            );
+        } else if stale_bytes > 0 {
+            println!(
+                "{} run `fero cache clean --stale` to reclaim {} from older compiler versions.",
+                dim.paint_if(color, "Tip:"),
+                format_bytes(stale_bytes),
+            );
+        } else {
+            println!(
+                "{} run `fero cache clean --days {}` to reclaim {} not used in {}+ days.",
+                dim.paint_if(color, "Tip:"),
+                SHOW_DAYS,
+                format_bytes(older_bytes),
+                SHOW_DAYS,
+            );
+        }
+    }
+
+    0
+}
+
+fn category_index(c: Category) -> usize {
+    match c {
+        Category::CompiledCrates => 0,
+        Category::BuildOutputs => 1,
+        Category::Macros => 2,
+        Category::BuildScripts => 3,
+        Category::Metadata => 4,
+        Category::Packages => 5,
+        Category::Other => 6,
+    }
+}
+
+fn render_bar(bytes: u64, max_bytes: u64, width: usize) -> String {
+    if bytes == 0 || max_bytes == 0 {
+        let mut s = String::from("·");
+        for _ in 1..width {
+            s.push(' ');
+        }
+        return s;
+    }
+    let blocks = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
+    let total_eighths = (width * 8) as f64;
+    let mut eighths = ((bytes as f64 / max_bytes as f64) * total_eighths).round() as usize;
+    if eighths == 0 {
+        eighths = 1;
+    }
+    if eighths > width * 8 {
+        eighths = width * 8;
+    }
+    let full = eighths / 8;
+    let rem = eighths % 8;
+    let mut s = String::new();
+    for _ in 0..full {
+        s.push('█');
+    }
+    let mut used = full;
+    if rem > 0 {
+        s.push_str(blocks[rem - 1]);
+        used += 1;
+    }
+    for _ in used..width {
+        s.push(' ');
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// `fero cache clean`
+// ---------------------------------------------------------------------------
+
+fn clean_command(a: &CacheCleanArgs) -> i32 {
+    let max_size_bytes: Option<u64> = match &a.max_size {
+        Some(raw) => match parse_size(raw.as_str()) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("fero cache clean: {}", e);
+                return 2;
+            }
+        },
+        None => None,
+    };
+
+    let include_build = a.build || !a.pkg;
+    let include_pkg = a.pkg || !a.build;
+    let has_filter = a.stale || a.days.is_some() || max_size_bytes.is_some();
+
+    let build_dir = cache::resolve_build_dir();
+    let pkg_dir = cache::resolve_pkg_dir();
+    let now = cache::now_secs();
+    let cid = if a.stale { cache::compiler_id() } else { None };
+
+    if include_build && !include_pkg && build_dir.is_none() {
+        if std::env::var("FERO_CACHE").is_ok_and(|v| v == "off") {
+            println!("build cache is disabled (FERO_CACHE=off)");
+            return 0;
+        }
+        eprintln!(
+            "fero cache clean: could not determine build cache directory (set FERO_CACHE)"
+        );
+        return 1;
+    }
+
+    if !has_filter {
+        return clean_all_in_scope(
+            build_dir.as_deref(),
+            pkg_dir.as_deref(),
+            include_build,
+            include_pkg,
+        );
+    }
+
+    let entries = scan_all(
+        build_dir.as_deref(),
+        pkg_dir.as_deref(),
+        include_build,
+        include_pkg,
+        cid.as_deref(),
+    );
+
+    let (to_remove, kept) = select_entries_to_clean(entries, a.stale, a.days, max_size_bytes, now);
+
+    let mut code = 0;
+    let mut removed_build = (0u64, 0u64);
+    let mut removed_pkg = (0u64, 0u64);
+    for entry in to_remove.iter() {
+        let counter = match entry.scope {
+            Scope::Build => &mut removed_build,
+            Scope::Pkg => &mut removed_pkg,
+        };
+        for p in entry.paths.iter() {
+            if let Err(err) = remove_path(p.as_str(), counter) {
+                eprintln!("fero cache clean: {}: {}", p, err);
+                code = 1;
+            }
+        }
+    }
+
+    if include_build {
+        if let Some(d) = &build_dir {
+            prune_empty_dir(util::path_join(d.as_str(), "macros").as_str());
+            prune_empty_dir(util::path_join(d.as_str(), "build").as_str());
+        }
+    }
+    if include_pkg {
+        if let Some(k) = &pkg_dir {
+            prune_pkg_empty_dirs(k.as_str());
+        }
+    }
+
+    let total_rem_files = removed_build.0 + removed_pkg.0;
+    let total_rem_bytes = removed_build.1 + removed_pkg.1;
+    let kept_files: u64 = kept.iter().map(|e| e.files).sum();
+    let kept_bytes: u64 = kept.iter().map(|e| e.bytes).sum();
+
+    if total_rem_files == 0 {
+        println!(
+            "nothing to clean (remaining: {}, {})",
+            format_files(kept_files),
+            format_bytes(kept_bytes)
+        );
+    } else {
+        println!(
+            "removed {} ({}); remaining: {} ({})",
+            format_files(total_rem_files),
+            format_bytes(total_rem_bytes),
+            format_files(kept_files),
+            format_bytes(kept_bytes),
+        );
+    }
+    code
+}
+
+fn clean_all_in_scope(
+    build_dir: Option<&str>,
+    pkg_dir: Option<&str>,
+    include_build: bool,
+    include_pkg: bool,
+) -> i32 {
+    let mut code = 0;
+    let pkg_key = pkg_dir.map(canonical_key);
+
+    if include_build {
+        if let Some(d) = build_dir {
+            let mut n = (0u64, 0u64);
+            if let Ok(rd) = std::fs::read_dir(d) {
+                for e in rd {
+                    let Ok(e) = e else {
+                        continue;
+                    };
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let p = util::path_join(d, name.as_str());
+                    if let Some(pk) = &pkg_key {
+                        if let Ok(ft) = e.file_type() {
+                            if (ft.is_dir() || ft.is_symlink()) && canonical_key(p.as_str()) == *pk
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    if let Err(err) = remove_path(p.as_str(), &mut n) {
+                        eprintln!("fero cache clean: {}: {}", p, err);
+                        code = 1;
+                    }
+                }
+            }
+            println!(
+                "removed the build cache ({}): {}, {}",
+                d,
+                format_files(n.0),
+                format_bytes(n.1)
+            );
+        }
+    }
+
+    if include_pkg {
+        if let Some(k) = pkg_dir {
+            let mut n = (0u64, 0u64);
+            if Path::new(k).exists() {
+                if let Err(err) = remove_path(k, &mut n) {
+                    eprintln!("fero cache clean: {}: {}", k, err);
+                    code = 1;
+                }
+            }
+            println!(
+                "removed downloaded packages ({}): {}, {}",
+                k,
+                format_files(n.0),
+                format_bytes(n.1)
+            );
+        }
+    }
+
+    code
+}
+
+/// Applies cleanup filters in deterministic pipeline order:
+/// 1. `--stale`: remove entries belonging to older compiler versions
+/// 2. `--days N`: remove remaining entries unused for >= N days
+/// 3. `--max-size SIZE`: evict oldest remaining entries until total size <= SIZE
+fn select_entries_to_clean(
+    entries: Vec<Entry>,
+    stale: bool,
+    days: Option<u64>,
+    max_size: Option<u64>,
+    now: u64,
+) -> (Vec<Entry>, Vec<Entry>) {
+    let mut remove: Vec<Entry> = Vec::new();
+    let mut keep: Vec<Entry> = entries;
+
+    if stale {
+        let mut next_keep: Vec<Entry> = Vec::new();
+        for e in keep.into_iter() {
+            if e.stale {
+                remove.push(e);
+            } else {
+                next_keep.push(e);
+            }
+        }
+        keep = next_keep;
+    }
+
+    if let Some(d) = days {
+        let cutoff = now.saturating_sub(d.saturating_mul(SECS_PER_DAY));
+        let mut next_keep: Vec<Entry> = Vec::new();
+        for e in keep.into_iter() {
+            if d == 0 || (e.mtime != 0 && e.mtime <= cutoff) {
+                remove.push(e);
+            } else {
+                next_keep.push(e);
+            }
+        }
+        keep = next_keep;
+    }
+
+    if let Some(limit) = max_size {
+        let mut remaining_bytes: u64 = keep.iter().map(|e| e.bytes).sum();
+        if remaining_bytes > limit {
+            // Sort oldest-first (LRU); break ties by larger entry first then label.
+            keep.sort_by(|a, b| {
+                a.mtime
+                    .cmp(&b.mtime)
+                    .then_with(|| b.bytes.cmp(&a.bytes))
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+            let mut next_keep: Vec<Entry> = Vec::new();
+            for e in keep.into_iter() {
+                if remaining_bytes > limit {
+                    remaining_bytes = remaining_bytes.saturating_sub(e.bytes);
+                    remove.push(e);
+                } else {
+                    next_keep.push(e);
+                }
+            }
+            keep = next_keep;
+        }
+    }
+
+    (remove, keep)
+}
+
+fn remove_path(path: &str, n: &mut (u64, u64)) -> std::io::Result<()> {
+    let m = std::fs::symlink_metadata(path)?;
+    if !m.is_dir() {
+        n.0 += 1;
+        n.1 += m.len();
+        return std::fs::remove_file(path);
+    }
+    for e in std::fs::read_dir(path)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        remove_path(util::path_join(path, name.as_str()).as_str(), n)?;
+    }
+    std::fs::remove_dir(path)
+}
+
+fn prune_empty_dir(path: &str) {
+    if let Ok(mut rd) = std::fs::read_dir(path) {
+        if rd.next().is_none() {
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+}
+
+fn prune_pkg_empty_dirs(pkg_dir: &str) {
+    prune_empty_dir(util::path_join(pkg_dir, "registry").as_str());
+    let git_dir = util::path_join(pkg_dir, "git");
+    if let Ok(rd) = std::fs::read_dir(git_dir.as_str()) {
+        for e in rd {
+            if let Ok(e) = e {
+                let name = e.file_name().to_string_lossy().into_owned();
+                prune_empty_dir(util::path_join(git_dir.as_str(), name.as_str()).as_str());
+            }
+        }
+    }
+    prune_empty_dir(git_dir.as_str());
+    prune_empty_dir(pkg_dir);
+}
+
+// ---------------------------------------------------------------------------
+// Parsing & formatting helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_size(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty size value".to_string());
+    }
+    let bytes = s.as_bytes();
+    let mut split = 0;
+    let mut seen_dot = false;
+    while split < bytes.len() {
+        let b = bytes[split];
+        if b.is_ascii_digit() {
+            split += 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+            split += 1;
+        } else {
+            break;
+        }
+    }
+    if split == 0 {
+        return Err(format!(
+            "invalid size '{}': expected a number with optional unit B, K, M, G, or T (e.g. 500M, 2G)",
+            raw
+        ));
+    }
+    let num_str = &s[0..split];
+    let unit = s[split..].trim().to_ascii_lowercase();
+    let mult: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
+        _ => {
+            return Err(format!(
+                "invalid size unit '{}' in '{}': use B, K, M, G, or T (e.g. 500M, 2G)",
+                s[split..].trim(),
+                raw
+            ));
+        }
+    };
+    if !seen_dot {
+        let n = num_str
+            .parse::<u64>()
+            .map_err(|_| format!("invalid size '{}'", raw))?;
+        n.checked_mul(mult)
+            .ok_or_else(|| format!("size '{}' is too large", raw))
+    } else {
+        let f = num_str
+            .parse::<f64>()
+            .map_err(|_| format!("invalid size '{}'", raw))?;
+        if !f.is_finite() || f < 0.0 {
+            return Err(format!("invalid size '{}'", raw));
+        }
+        let val = (f * (mult as f64)).round();
+        if val > (u64::MAX as f64) {
+            return Err(format!("size '{}' is too large", raw));
+        }
+        Ok(val as u64)
+    }
+}
+
+fn format_bytes(b: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if b >= 1 << 30 {
+        format!("{:.2} GiB", (b as f64) / GIB)
+    } else if b >= 1 << 20 {
+        format!("{:.1} MiB", (b as f64) / MIB)
+    } else if b >= 1 << 10 {
+        format!("{:.1} KiB", (b as f64) / KIB)
+    } else {
+        format!("{} B", b)
+    }
+}
+
+fn format_files(n: u64) -> String {
+    if n == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{} files", format_u64_commas(n))
+    }
+}
+
+fn format_pkgs(n: u64) -> String {
+    if n == 1 {
+        "1 pkg".to_string()
+    } else {
+        format!("{} pkgs", format_u64_commas(n))
+    }
+}
+
+fn format_u64_commas(n: u64) -> String {
+    let s = n.to_string();
+    let b = s.as_bytes();
+    if b.len() <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(b.len() + b.len() / 3);
+    for (i, ch) in b.iter().enumerate() {
+        let rem = b.len() - i;
+        if i > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*ch as char);
+    }
+    out
+}
+
+fn format_age(age_secs: u64) -> String {
+    let days = age_secs / SECS_PER_DAY;
+    if days == 0 {
+        "today".to_string()
+    } else if days == 1 {
+        "1d ago".to_string()
+    } else {
+        format!("{}d ago", days)
+    }
+}
+
+fn pad_right(s: &str, width: usize) -> String {
+    let len = s.chars().count();
+    let mut out = s.to_string();
+    if len < width {
+        for _ in 0..(width - len) {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn pad_left(s: &str, width: usize) -> String {
+    let len = s.chars().count();
+    let mut out = String::new();
+    if len < width {
+        for _ in 0..(width - len) {
+            out.push(' ');
+        }
+    }
+    out.push_str(s);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_size_units() {
+        assert_eq!(parse_size("0").unwrap(), 0);
+        assert_eq!(parse_size("512").unwrap(), 512);
+        assert_eq!(parse_size("512B").unwrap(), 512);
+        assert_eq!(parse_size("2k").unwrap(), 2048);
+        assert_eq!(parse_size("2KiB").unwrap(), 2048);
+        assert_eq!(parse_size("500M").unwrap(), 500 * 1024 * 1024);
+        assert_eq!(parse_size("1.5G").unwrap(), (1.5 * 1024.0 * 1024.0 * 1024.0) as u64);
+        assert_eq!(parse_size(" 2 GiB ").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert!(parse_size("").is_err());
+        assert!(parse_size("abc").is_err());
+        assert!(parse_size("10X").is_err());
+    }
+
+    #[test]
+    fn format_helpers() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+        assert_eq!(format_u64_commas(1234567), "1,234,567");
+        assert_eq!(
+            format_registry_pkg_label("serde-0.1.0-0123456789abcdef"),
+            "serde v0.1.0"
+        );
+        assert_eq!(
+            format_registry_pkg_label("my-crate-1.2.3-fedcba9876543210"),
+            "my-crate v1.2.3"
+        );
+    }
+
+    fn dummy_entry(label: &str, bytes: u64, mtime: u64, stale: bool) -> Entry {
+        Entry {
+            scope: Scope::Build,
+            category: Category::BuildOutputs,
+            label: label.to_string(),
+            pkg_kind: String::new(),
+            paths: Vec::new(),
+            bytes,
+            files: 1,
+            mtime,
+            stale,
+            auto_trimmable: true,
+        }
+    }
+
+    #[test]
+    fn select_pipeline_combines_stale_days_and_max_size() {
+        let now = 100 * SECS_PER_DAY;
+        let entries = vec![
+            dummy_entry("stale-fresh", 500, now - SECS_PER_DAY, true),
+            dummy_entry("old-10d", 400, now - 10 * SECS_PER_DAY, false),
+            dummy_entry("mid-3d", 300, now - 3 * SECS_PER_DAY, false),
+            dummy_entry("recent-1d", 250, now - SECS_PER_DAY, false),
+            dummy_entry("newest", 200, now - 60, false),
+        ];
+
+        // 1. stale removes `stale-fresh` (500)
+        // 2. days=7 removes `old-10d` (400)
+        // 3. remaining is 300 + 250 + 200 = 750; max_size=500 evicts oldest (`mid-3d`, 300) -> 450
+        //    <= 500
+        let (rem, kept) = select_entries_to_clean(entries, true, Some(7), Some(500), now);
+        let rem_labels: Vec<&str> = rem.iter().map(|e| e.label.as_str()).collect();
+        let kept_labels: Vec<&str> = kept.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(rem_labels, vec!["stale-fresh", "old-10d", "mid-3d"]);
+        assert_eq!(kept_labels, vec!["recent-1d", "newest"]);
+    }
+
+    #[test]
+    fn buckets_group_recent_and_older() {
+        let now = 20 * SECS_PER_DAY;
+        let entries = vec![
+            dummy_entry("a", 100, now - 100, false),
+            dummy_entry("b", 200, now - 2 * SECS_PER_DAY - 10, false),
+            dummy_entry("c", 300, now - 5 * SECS_PER_DAY - 10, false),
+            dummy_entry("d", 400, now - 12 * SECS_PER_DAY, false),
+        ];
+        let b = build_buckets(entries.as_slice(), now);
+        assert_eq!(b.len(), 6);
+        assert_eq!(b[0].label, "Today");
+        assert_eq!(b[0].bytes, 100);
+        assert_eq!(b[1].bytes, 0);
+        assert_eq!(b[2].label, "2 days ago");
+        assert_eq!(b[2].bytes, 200);
+        assert_eq!(b[5].label, "5+ days");
+        assert_eq!(b[5].bytes, 700);
+        assert_eq!(b[5].files, 2);
+    }
+
+    #[test]
+    fn stale_header_detection() {
+        let dir = std::env::temp_dir().join(format!("fero-cache-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        let m_cur = util::path_join(dir_s.as_str(), "cur.m");
+        let m_old = util::path_join(dir_s.as_str(), "old.m");
+        std::fs::write(m_cur.as_str(), b"compiler abc123\nhash path\n").unwrap();
+        std::fs::write(m_old.as_str(), b"compiler old999\nhash path\n").unwrap();
+        assert!(!is_manifest_stale(m_cur.as_str(), "abc123"));
+        assert!(is_manifest_stale(m_old.as_str(), "abc123"));
+
+        let f_cur = util::path_join(dir_s.as_str(), "cur.feroh");
+        let f_old = util::path_join(dir_s.as_str(), "old.feroh");
+        let make_feroh = |cid: &str| -> Vec<u8> {
+            let mut b: Vec<u8> = Vec::new();
+            b.extend_from_slice(b"ferohs2");
+            b.push(3);
+            b.extend_from_slice(b"stp");
+            b.push(3);
+            b.extend_from_slice(b"abi");
+            b.extend_from_slice(b"feroh2\n");
+            b.push(cid.len() as u8);
+            b.extend_from_slice(cid.as_bytes());
+            b
+        };
+        std::fs::write(f_cur.as_str(), make_feroh("abc123").as_slice()).unwrap();
+        std::fs::write(f_old.as_str(), make_feroh("old999").as_slice()).unwrap();
+        assert!(!is_feroh_stale(f_cur.as_str(), "abc123"));
+        assert!(is_feroh_stale(f_old.as_str(), "abc123"));
+
+        let cid_cur = util::path_join(dir_s.as_str(), "cid-1");
+        let cid_old = util::path_join(dir_s.as_str(), "cid-2");
+        std::fs::write(cid_cur.as_str(), b"100 200 0 abc123\n").unwrap();
+        std::fs::write(cid_old.as_str(), b"100 200 0 old999\n").unwrap();
+        assert!(!is_cid_file_stale(cid_cur.as_str(), "abc123"));
+        assert!(is_cid_file_stale(cid_old.as_str(), "abc123"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
