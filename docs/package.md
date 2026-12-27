@@ -2,17 +2,17 @@
 
 `fero package` builds a binary or example target and packages it into native platform installers with **zero external packaging tools** (no `hdiutil`, `codesign`, `dpkg-deb`, `rpmbuild`, `mksquashfs`, or WiX required). All installer formats are generated in pure Fero via the official [`packager`](https://github.com/fero-crates/packager) crate ecosystem.
 
-## Supported Formats & Targets
+## Supported Formats & Platforms
 
-| Format | Extension | Target OS | Supported `--target` Values | Default for OS |
+| Format | Extension | Target OS | Supported `--platform` Values | Default for OS |
 |---|---|---|---|---|
 | `msi` | `.msi` | Windows | `windows-x64` | Yes (Windows) |
-| `dmg` | `.dmg` | macOS | `macos-arm64`, `macos-x64` | Yes (macOS) |
+| `dmg` | `.dmg` | macOS | `macos-arm64`, `macos-x64`, `macos-universal` | Yes (macOS) |
 | `deb` | `.deb` | Linux | `linux-x64`, `linux-arm64` | Yes (Linux) |
 | `rpm` | `.rpm` | Linux | `linux-x64`, `linux-arm64` | No |
 | `appimage` | `.AppImage` | Linux | `linux-x64`, `linux-arm64` | No |
 
-Because Fero cross-compiles natively and every installer backend is implemented in pure Fero, you can package `.msi`, `.dmg`, `.deb`, `.rpm`, and `.AppImage` from **any** host OS using `--target` and `[...package.formats]` in `fero.toml`.
+Because Fero cross-compiles natively and every installer backend is implemented in pure Fero, you can package `.msi`, `.dmg` (including Universal2 `macos-universal` combining `macos-x64` and `macos-arm64`), `.deb`, `.rpm`, and `.AppImage` from **any** host OS using `--platform` and `[...package.formats]` in `fero.toml`.
 
 > **Note on AppImage**: AppImage Type 2 prepends a small Linux ELF runtime stub before the SquashFS image. Supply the path to a prebuilt AppImage Type 2 runtime binary via `[...package.appimage] runtime = "..."`.
 
@@ -33,8 +33,8 @@ fero package [OPTIONS] [PATH]
 | `--bin <NAME>` | Package a specific binary target (`src/main.fr` or `src/bin/<NAME>.fr`) |
 | `--all-bins` | Package every binary target in the selected package |
 | `--example <NAME>` | Package a specific example target (`examples/<NAME>.fr` or `examples/<NAME>/main.fr`) |
-| `--target <OS-ARCH>` | Compilation and packaging target (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`; default: host) |
-| `-o, --out-dir <DIR>` | Override output directory (default: `target/package/<os>-<arch>` or `.../examples` for examples) |
+| `--platform <PLATFORM>` | Packaging platform (`macos-arm64`, `macos-x64`, `macos-universal`, `linux-x64`, `linux-arm64`, `windows-x64`; default: host) |
+| `-o, --out-dir <DIR>` | Override output directory (default: `target/package/<platform>` or `.../examples` for examples) |
 | `-s` | Strip debug information (DWARF) and symbol tables from the compiled binary |
 | `-j, --jobs <N>` | Number of parallel build jobs |
 | `-F, --features <FEATURES>` | Activate features (comma- or space-separated, repeatable) |
@@ -276,8 +276,9 @@ Every `(target-triple, kind-name)` combination receives four isolated directorie
 | `FERO_PKG_DISPLAY_NAME` | Resolved application display name |
 | `FERO_PKG_IDENTIFIER` | Resolved reverse-DNS identifier |
 | `FERO_PKG_OS` | `"macos"`, `"linux"`, or `"windows"` |
-| `FERO_PKG_ARCH` | `"arm64"` or `"x64"` |
-| `FERO_PKG_TARGET` | Full target triple (e.g. `"macos-arm64"`, `"windows-x64"`) |
+| `FERO_PKG_ARCH` | `"arm64"`, `"x64"`, or `"universal"` |
+| `FERO_PKG_PLATFORM` | Full packaging platform (e.g. `"macos-arm64"`, `"macos-universal"`, `"windows-x64"`) |
+| `FERO_PKG_TARGET` | Alias for `FERO_PKG_PLATFORM` |
 | `FERO_PKG_TARGET_KIND` | `"bin"` or `"example"` |
 | `FERO_PKG_TARGET_NAME` | Binary or example target name |
 | `FERO_PKG_GUI` | `"1"` if GUI mode is enabled, `"0"` otherwise |
@@ -326,17 +327,18 @@ Configure output formats per OS under `[bin.<name>.package.formats]` in `fero.to
 # Package the default binary for the host platform
 fero package -s
 
-# Package for macOS Apple Silicon from any host OS
-fero package -s --target macos-arm64
+# Package for macOS Apple Silicon or Universal2 (arm64 + x64) from any host OS
+fero package -s --platform macos-arm64
+fero package -s --platform macos-universal
 
 # Package for Linux x64 from macOS or Windows (builds all formats listed under formats.linux)
-fero package -s --target linux-x64
+fero package -s --platform linux-x64
 
 # Package for Windows x64 from macOS or Linux
-fero package -s --target windows-x64
+fero package -s --platform windows-x64
 
 # Package a specific binary or example in a workspace
-fero package -p my-app --bin server --target linux-arm64
+fero package -p my-app --bin server --platform linux-arm64
 fero package --example demo
 ```
 
