@@ -1,0 +1,1031 @@
+//! `fero upgrade`: self-upgrades the Fero toolchain (`bin/fero` and `lib/std`)
+//! from GitHub Releases across macOS, Linux, and Windows.
+
+use std::{
+    fs,
+    io::{AsyncReadExt, Read},
+    path::Path,
+    time::Duration,
+};
+
+use compress::read::GzDecoder;
+use http::Client;
+
+use crate::{cli::UpgradeArgs, sha256, util};
+
+const DEFAULT_REPO_URL: &'static str = "https://github.com/fero-lang/fero";
+
+/// Entry point for `fero upgrade`.
+pub(crate) fn upgrade_command(a: &UpgradeArgs) -> i32 {
+    match run_upgrade(a) {
+        Ok(()) => 0,
+        Err(e) => {
+            let color = term::detect::supports_color(term::Stream::Stderr);
+            let prefix = term::Style::new()
+                .red()
+                .bold()
+                .paint_if(color, "fero upgrade:");
+            eprintln!("{} {}", prefix, e);
+            1
+        }
+    }
+}
+
+fn run_upgrade(a: &UpgradeArgs) -> Result<(), String> {
+    let (target_slug, ext) = host_release_target()?;
+    let root = resolve_upgrade_root(a.root.as_deref())?;
+    let bin_dir = util::path_join(root.as_str(), "bin");
+
+    // Clean up any leftover Windows `.old` executable from a previous upgrade.
+    cleanup_stale_old_exe(bin_dir.as_str());
+
+    let repo = upgrade_repo_url();
+    let tag = match &a.version {
+        Some(v) => normalize_version_tag(v.as_str())?,
+        None => {
+            status_note(a.quiet, "Checking", "latest Fero release");
+            resolve_latest_tag(repo.as_str())?
+        }
+    };
+
+    let current = current_version();
+    let target_ver = tag.strip_prefix('v').unwrap_or_else(|| tag.as_str());
+    let same_version = current == target_ver;
+
+    if a.check {
+        if same_version {
+            println!("fero {} is up to date", tag);
+        } else {
+            println!(
+                "Update available: {} -> {} (run `fero upgrade` to install)",
+                current, tag
+            );
+        }
+        return Ok(());
+    }
+
+    if same_version && !a.force {
+        println!("fero {} is already installed (use --force to reinstall)", tag);
+        return Ok(());
+    }
+
+    let pkg = format!("fero-{}-{}", tag, target_slug);
+    let archive_name = format!("{}.{}", pkg, ext);
+    let archive_url = format!("{}/releases/download/{}/{}", repo, tag, archive_name);
+    let sums_url = format!("{}/releases/download/{}/SHA256SUMS", repo, tag);
+
+    status_note(a.quiet, "Downloading", archive_name.as_str());
+    let archive_bytes = download_bytes(archive_url.as_str(), a.quiet, archive_name.as_str())?;
+    let sums_bytes = download_bytes(sums_url.as_str(), true, "SHA256SUMS")?;
+    let sums_text = String::from_utf8(sums_bytes)
+        .map_err(|_| format!("invalid UTF-8 in SHA256SUMS for {}", tag.as_str()))?;
+
+    let want = find_checksum(sums_text.as_str(), archive_name.as_str()).ok_or_else(|| {
+        format!(
+            "no checksum entry for {} in SHA256SUMS",
+            archive_name.as_str()
+        )
+    })?;
+    let got = sha256::hex(&sha256::sum(archive_bytes.as_slice()));
+    if got != want {
+        return Err(format!(
+            "checksum mismatch for {} (expected {}, got {})",
+            archive_name.as_str(),
+            want,
+            got
+        ));
+    }
+
+    fs::create_dir_all(bin_dir.as_str()).map_err(|e| format!("{}: {}", bin_dir.as_str(), e))?;
+
+    // Extract into a temporary directory under `root` so all subsequent renames
+    // remain on the same filesystem (avoiding cross-device EXDEV errors).
+    let pid = std::process::id();
+    let staging = util::path_join(root.as_str(), format!(".upgrade-tmp-{}", pid).as_str());
+    let _ = fs::remove_dir_all(staging.as_str());
+    fs::create_dir_all(staging.as_str()).map_err(|e| format!("{}: {}", staging.as_str(), e))?;
+
+    let target = InstallTarget {
+        root: root.as_str(),
+        bin_dir: bin_dir.as_str(),
+        staging: staging.as_str(),
+        pid,
+        quiet: a.quiet,
+    };
+    let install_res = extract_and_install(archive_bytes.as_slice(), ext, pkg.as_str(), &target);
+    let _ = fs::remove_dir_all(staging.as_str());
+    install_res?;
+
+    status_note(
+        a.quiet,
+        "Upgraded",
+        format!("fero {} in {}", tag, root).as_str(),
+    );
+    if !a.quiet && !dir_in_path(bin_dir.as_str()) {
+        print_path_hint(bin_dir.as_str());
+    }
+    Ok(())
+}
+
+struct InstallTarget<'a> {
+    root: &'a str,
+    bin_dir: &'a str,
+    staging: &'a str,
+    pid: u32,
+    quiet: bool,
+}
+
+fn extract_and_install(
+    archive_bytes: &[u8],
+    ext: &str,
+    pkg: &str,
+    t: &InstallTarget,
+) -> Result<(), String> {
+    status_note(t.quiet, "Installing", pkg);
+    if ext == "zip" {
+        zip::unpack_zip(archive_bytes, t.staging)
+            .map_err(|e| format!("extract {}.zip: {}", pkg, e))?;
+    } else {
+        unpack_tar_gz(archive_bytes, t.staging)
+            .map_err(|e| format!("extract {}.tar.gz: {}", pkg, e))?;
+    }
+
+    let pkg_dir = util::path_join(t.staging, pkg);
+    let new_lib_src = util::path_join(pkg_dir.as_str(), "lib");
+    let new_std_dir = util::path_join(new_lib_src.as_str(), "std");
+    let exe_name = fero_exe_name();
+    let new_bin_src = util::path_join(util::path_join(pkg_dir.as_str(), "bin").as_str(), exe_name);
+
+    if !Path::new(new_std_dir.as_str()).is_dir() {
+        return Err(format!(
+            "archive {} is missing lib/std ({})",
+            pkg, new_std_dir
+        ));
+    }
+    if !Path::new(new_bin_src.as_str()).is_file() {
+        return Err(format!(
+            "archive {} is missing bin/{} ({})",
+            pkg, exe_name, new_bin_src
+        ));
+    }
+
+    // 1. Atomically swap `lib` (with rollback on failure).
+    let dst_lib = util::path_join(t.root, "lib");
+    let old_lib = util::path_join(t.root, format!(".lib.old.{}", t.pid).as_str());
+    let _ = fs::remove_dir_all(old_lib.as_str());
+    let had_old_lib = Path::new(dst_lib.as_str()).exists();
+    if had_old_lib {
+        fs::rename(dst_lib.as_str(), old_lib.as_str())
+            .map_err(|e| format!("backup {}: {}", dst_lib.as_str(), e))?;
+    }
+    if let Err(e) = fs::rename(new_lib_src.as_str(), dst_lib.as_str()) {
+        if had_old_lib {
+            let _ = fs::rename(old_lib.as_str(), dst_lib.as_str());
+        }
+        return Err(format!("install {}: {}", dst_lib.as_str(), e));
+    }
+
+    // 2. Replace `bin/fero` (or `bin/fero.exe`) atomically; roll back `lib` on failure.
+    let dst_bin = util::path_join(t.bin_dir, exe_name);
+    if let Err(e) = replace_binary(
+        new_bin_src.as_str(),
+        dst_bin.as_str(),
+        t.bin_dir,
+        exe_name,
+        t.pid,
+    ) {
+        let _ = fs::remove_dir_all(dst_lib.as_str());
+        if had_old_lib {
+            let _ = fs::rename(old_lib.as_str(), dst_lib.as_str());
+        }
+        return Err(e);
+    }
+
+    if had_old_lib {
+        let _ = fs::remove_dir_all(old_lib.as_str());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn replace_binary(
+    new_src: &str,
+    dst_bin: &str,
+    bin_dir: &str,
+    exe_name: &str,
+    pid: u32,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_bin = util::path_join(bin_dir, format!(".{}.new.{}", exe_name, pid).as_str());
+    let _ = fs::remove_file(tmp_bin.as_str());
+    fs::rename(new_src, tmp_bin.as_str())
+        .map_err(|e| format!("stage {}: {}", tmp_bin.as_str(), e))?;
+    if let Err(e) = fs::set_permissions(tmp_bin.as_str(), fs::Permissions::from_mode(0o755)) {
+        let _ = fs::remove_file(tmp_bin.as_str());
+        return Err(format!("chmod {}: {}", tmp_bin.as_str(), e));
+    }
+    if let Err(e) = fs::rename(tmp_bin.as_str(), dst_bin) {
+        let _ = fs::remove_file(tmp_bin.as_str());
+        return Err(format!("install {}: {}", dst_bin, e));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn replace_binary(
+    new_src: &str,
+    dst_bin: &str,
+    bin_dir: &str,
+    exe_name: &str,
+    pid: u32,
+) -> Result<(), String> {
+    let tmp_bin = util::path_join(bin_dir, format!(".{}.new.{}", exe_name, pid).as_str());
+    let _ = fs::remove_file(tmp_bin.as_str());
+    fs::rename(new_src, tmp_bin.as_str())
+        .map_err(|e| format!("stage {}: {}", tmp_bin.as_str(), e))?;
+
+    // Windows forbids deleting or overwriting a running executable, but allows
+    // renaming it within the same directory. Move the active `fero.exe` aside to
+    // `fero.exe.old`, move the new binary into place, and remove `.old` if free
+    // (otherwise it will be cleaned up on the next `fero upgrade`).
+    let mut moved_old: Option<String> = None;
+    if Path::new(dst_bin).exists() {
+        let primary_old = util::path_join(bin_dir, format!("{}.old", exe_name).as_str());
+        let _ = fs::remove_file(primary_old.as_str());
+        let old_path = if Path::new(primary_old.as_str()).exists() {
+            util::path_join(bin_dir, format!(".{}.old.{}", exe_name, pid).as_str())
+        } else {
+            primary_old
+        };
+        if let Err(e) = fs::rename(dst_bin, old_path.as_str()) {
+            let _ = fs::remove_file(tmp_bin.as_str());
+            return Err(format!("move existing {}: {}", dst_bin, e));
+        }
+        moved_old = Some(old_path);
+    }
+
+    if let Err(e) = fs::rename(tmp_bin.as_str(), dst_bin) {
+        let _ = fs::remove_file(tmp_bin.as_str());
+        if let Some(old_p) = &moved_old {
+            let _ = fs::rename(old_p.as_str(), dst_bin);
+        }
+        return Err(format!("install {}: {}", dst_bin, e));
+    }
+
+    if let Some(old_p) = moved_old {
+        let _ = fs::remove_file(old_p.as_str());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_stale_old_exe(bin_dir: &str) {
+    let old = util::path_join(bin_dir, "fero.exe.old");
+    let _ = fs::remove_file(old.as_str());
+    if let Ok(entries) = fs::read_dir(bin_dir) {
+        for entry in entries {
+            if let Ok(e) = entry {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".fero.exe.old.") {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cleanup_stale_old_exe(_bin_dir: &str) {}
+
+#[cfg(target_os = "windows")]
+fn fero_exe_name() -> &'static str {
+    "fero.exe"
+}
+
+#[cfg(not(target_os = "windows"))]
+fn fero_exe_name() -> &'static str {
+    "fero"
+}
+
+fn current_version() -> &'static str {
+    std::build::package_version()
+}
+
+fn upgrade_repo_url() -> String {
+    match std::env::var("FERO_UPGRADE_REPO") {
+        Ok(v) if !v.trim().is_empty() => v.trim().trim_end_matches('/').to_string(),
+        _ => DEFAULT_REPO_URL.to_string(),
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn host_release_target() -> Result<(&'static str, &'static str), String> {
+    Ok(("macos-arm64", "tar.gz"))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn host_release_target() -> Result<(&'static str, &'static str), String> {
+    Ok(("macos-x64", "tar.gz"))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_release_target() -> Result<(&'static str, &'static str), String> {
+    Ok(("linux-x64", "tar.gz"))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn host_release_target() -> Result<(&'static str, &'static str), String> {
+    Ok(("linux-arm64", "tar.gz"))
+}
+
+#[cfg(all(
+    target_os = "windows",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn host_release_target() -> Result<(&'static str, &'static str), String> {
+    // Windows on Arm runs the x64 release package (matching install.ps1).
+    Ok(("windows-x64", "zip"))
+}
+
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(
+        target_os = "windows",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+fn host_release_target() -> Result<(&'static str, &'static str), String> {
+    Err("no prebuilt Fero release is available for this platform".to_string())
+}
+
+fn normalize_version_tag(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("version cannot be empty".to_string());
+    }
+    if s.contains('/') || s.contains('\\') || s.contains("..") {
+        return Err(format!("invalid release version `{}`", s));
+    }
+    let tag = if s.starts_with('v') {
+        s.to_string()
+    } else {
+        format!("v{}", s)
+    };
+    let rest = &tag[1..];
+    if rest.is_empty() || !rest.as_bytes()[0].is_ascii_digit() {
+        return Err(format!(
+            "invalid release version `{}` (expected e.g. `v0.16.0` or `0.16.0`)",
+            s
+        ));
+    }
+    Ok(tag)
+}
+
+fn is_http_url(s: &str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+fn local_path_from_url(url: &str) -> String {
+    if url.starts_with("file:///") {
+        let rest = &url[8..];
+        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            rest.to_string()
+        } else {
+            format!("/{}", rest)
+        }
+    } else if url.starts_with("file://") {
+        url[7..].to_string()
+    } else {
+        url.to_string()
+    }
+}
+
+fn resolve_latest_tag(repo: &str) -> Result<String, String> {
+    let latest_url = format!("{}/releases/latest", repo);
+    if !is_http_url(repo) {
+        let path = local_path_from_url(latest_url.as_str());
+        let text = fs::read_to_string(path.as_str())
+            .map_err(|e| format!("cannot read {}: {}", path, e))?;
+        return normalize_version_tag(text.trim());
+    }
+    std::task::block_on(async move {
+        // First issue a non-redirecting HEAD request to read the `Location`
+        // header in a single round-trip (GitHub redirects `/releases/latest`
+        // to `/releases/tag/vX.Y.Z`).
+        let no_redir = Client::builder()
+            .max_redirects(0)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("http client: {}", e))?;
+        let resp = no_redir
+            .head(latest_url.as_str())
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach {}: {}", latest_url.as_str(), e))?;
+
+        let status = resp.status().as_u16();
+        if status >= 300 && status < 400 {
+            if let Some(loc) = resp.header("location") {
+                if let Some(tag) = tag_from_release_url(loc) {
+                    return Ok(tag);
+                }
+            }
+        }
+
+        // Fallback: follow redirects and inspect the final URL.
+        let client = Client::builder()
+            .max_redirects(10)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("http client: {}", e))?;
+        let resp2 = client
+            .head(latest_url.as_str())
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach {}: {}", latest_url.as_str(), e))?;
+        if !resp2.status().is_success() {
+            return Err(format!(
+                "failed to resolve latest release from {}: HTTP {}",
+                latest_url,
+                resp2.status()
+            ));
+        }
+        if let Some(u) = resp2.url() {
+            if let Some(tag) = tag_from_release_url(u.as_str()) {
+                return Ok(tag);
+            }
+        }
+        Err(format!("no release tag found at {}", latest_url))
+    })
+}
+
+fn tag_from_release_url(url: &str) -> Option<String> {
+    let no_frag = match url.split_once('#') {
+        Some((p, _)) => p,
+        None => url,
+    };
+    let no_query = match no_frag.split_once('?') {
+        Some((p, _)) => p,
+        None => no_frag,
+    };
+    let trimmed = no_query.trim_end_matches('/');
+    let seg = match trimmed.rsplit_once('/') {
+        Some((_, s)) => s,
+        None => trimmed,
+    };
+    if seg.starts_with('v') && seg.len() > 1 && !seg.contains("..") {
+        Some(seg.to_string())
+    } else {
+        None
+    }
+}
+
+fn download_bytes(url: &str, quiet: bool, label: &str) -> Result<Vec<u8>, String> {
+    if !is_http_url(url) {
+        let path = local_path_from_url(url);
+        return fs::read(path.as_str()).map_err(|e| format!("read {}: {}", path, e));
+    }
+    let u = url.to_string();
+    let lbl = label.to_string();
+    let show_bar =
+        !quiet && term::detect::is_terminal(term::Stream::Stderr) && std::env::var("CI").is_err();
+
+    std::task::block_on(async move {
+        let client = Client::builder()
+            .max_redirects(10)
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|e| format!("http client: {}", e))?;
+
+        let mut last_err = String::new();
+        for attempt in 0..3usize {
+            if attempt > 0 {
+                std::time::sleep(Duration::from_secs(attempt as u64)).await;
+            }
+            match download_once(&client, u.as_str(), show_bar, lbl.as_str()).await {
+                Ok(bytes) => return Ok(bytes),
+                Err((retryable, msg)) => {
+                    last_err = msg;
+                    if !retryable {
+                        return Err(last_err);
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    })
+}
+
+async fn download_once(
+    client: &Client,
+    url: &str,
+    show_bar: bool,
+    label: &str,
+) -> Result<Vec<u8>, (bool, String)> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| (true, format!("download {}: {}", url, e)))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let retryable = status.as_u16() >= 500 || status.as_u16() == 429;
+        return Err((retryable, format!("download {}: HTTP {}", url, status)));
+    }
+
+    let total = resp.content_length();
+    let pb = if show_bar {
+        total.map(|len| {
+            let b = pbar::ProgressBar::new(len)
+                .with_style(pbar::ProgressStyle::default_bar())
+                .with_prefix(" Downloading")
+                .with_message(label);
+            b.enable_steady_tick(Duration::from_millis(80));
+            b
+        })
+    } else {
+        None
+    };
+
+    let mut out: Vec<u8> = match total {
+        Some(len) if len <= 256 * 1024 * 1024 => Vec::with_capacity(len as usize),
+        _ => Vec::new(),
+    };
+    let mut chunk = [0u8; 65536];
+    loop {
+        match resp.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                if let Some(b) = &pb {
+                    b.set_position(out.len() as u64);
+                }
+            }
+            Err(e) => {
+                if let Some(b) = pb {
+                    b.finish_and_clear();
+                }
+                return Err((true, format!("read {}: {}", url, e)));
+            }
+        }
+    }
+    if let Some(b) = pb {
+        b.finish_and_clear();
+    }
+    Ok(out)
+}
+
+/// Parses a `SHA256SUMS` file and returns the lowercase hex digest for `filename`.
+fn find_checksum(sums_text: &str, filename: &str) -> Option<String> {
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name_raw) = parts.next() else {
+            continue;
+        };
+        let name = name_raw.strip_prefix('*').unwrap_or(name_raw);
+        let name = name.strip_prefix("./").unwrap_or(name);
+        if name == filename && hash.len() == 64 {
+            return Some(hash.to_lowercase());
+        }
+    }
+    None
+}
+
+// --- Pure-Fero .tar.gz extraction (POSIX ustar + GNU LongName + PAX path) ---
+
+fn unpack_tar_gz(gz_bytes: &[u8], dest: &str) -> Result<(), String> {
+    let mut dec = GzDecoder::new(gz_bytes);
+    let mut tar_bytes: Vec<u8> = Vec::new();
+    dec.read_to_end(&mut tar_bytes)
+        .map_err(|e| format!("gzip decompress: {}", e))?;
+    unpack_tar(tar_bytes.as_slice(), dest)
+}
+
+fn unpack_tar(tar: &[u8], dest: &str) -> Result<(), String> {
+    let mut off: usize = 0;
+    let mut next_long_name: Option<String> = None;
+
+    while off + 512 <= tar.len() {
+        let hdr = &tar[off..off + 512];
+        off += 512;
+
+        // Two consecutive zero blocks mark end of archive (stop on first zero block).
+        if hdr.iter().all(|b| *b == 0) {
+            break;
+        }
+
+        let size = parse_tar_size(&hdr[124..136])?;
+        let mode = parse_tar_octal(&hdr[100..108]).unwrap_or(0o644) as u32;
+        let typeflag = hdr[156];
+
+        let data_end = off
+            .checked_add(size)
+            .ok_or_else(|| "tar entry size overflow".to_string())?;
+        if data_end > tar.len() {
+            return Err("truncated tar entry".to_string());
+        }
+        let data = &tar[off..data_end];
+        let padded = (size + 511) & !511usize;
+        off = off
+            .checked_add(padded)
+            .ok_or_else(|| "tar archive offset overflow".to_string())?;
+
+        // GNU long filename entry ('L') applies to the immediately following entry.
+        if typeflag == b'L' {
+            let s = cstr_from_bytes(data);
+            next_long_name = Some(s);
+            continue;
+        }
+        // PAX extended header ('x') may carry a `path=` override for the next entry.
+        if typeflag == b'x' {
+            if let Some(p) = parse_pax_path(data) {
+                next_long_name = Some(p);
+            }
+            continue;
+        }
+        // PAX global header ('g'): skip.
+        if typeflag == b'g' {
+            continue;
+        }
+
+        let raw_name = match next_long_name.take() {
+            Some(n) => n,
+            None => tar_entry_name(hdr),
+        };
+        let rel = sanitize_archive_path(raw_name.as_str())?;
+        if rel.is_empty() {
+            continue;
+        }
+
+        let full_path = util::path_join(dest, rel.as_str());
+        if typeflag == b'5' || raw_name.ends_with('/') {
+            fs::create_dir_all(full_path.as_str())
+                .map_err(|e| format!("mkdir {}: {}", full_path.as_str(), e))?;
+        } else if typeflag == 0 || typeflag == b'0' {
+            if let Some(parent) = Path::new(full_path.as_str()).parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+            }
+            fs::write(full_path.as_str(), data)
+                .map_err(|e| format!("write {}: {}", full_path.as_str(), e))?;
+            apply_unix_mode(full_path.as_str(), mode)?;
+        } else {
+            return Err(format!(
+                "unsupported tar entry type '{}' for {}",
+                typeflag as char, rel
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_unix_mode(path: &str, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let perm = if (mode & 0o111) != 0 { 0o755 } else { 0o644 };
+    fs::set_permissions(path, fs::Permissions::from_mode(perm))
+        .map_err(|e| format!("chmod {}: {}", path, e))
+}
+
+#[cfg(target_os = "windows")]
+fn apply_unix_mode(_path: &str, _mode: u32) -> Result<(), String> {
+    Ok(())
+}
+
+fn cstr_from_bytes(b: &[u8]) -> String {
+    let end = b.iter().position(|x| *x == 0).unwrap_or_else(|| b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+fn tar_entry_name(hdr: &[u8]) -> String {
+    let name = cstr_from_bytes(&hdr[0..100]);
+    if &hdr[257..262] == b"ustar" {
+        let prefix = cstr_from_bytes(&hdr[345..500]);
+        if !prefix.is_empty() {
+            return format!("{}/{}", prefix, name);
+        }
+    }
+    name
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
+    let mut val: u64 = 0;
+    let mut saw_digit = false;
+    for b in field.iter() {
+        let c = *b;
+        if c == 0 || c == b' ' {
+            if saw_digit {
+                break;
+            }
+            continue;
+        }
+        if c < b'0' || c > b'7' {
+            return Err(format!("invalid octal digit {} in tar header", c));
+        }
+        saw_digit = true;
+        val = val
+            .checked_mul(8)
+            .and_then(|v| v.checked_add((c - b'0') as u64))
+            .ok_or_else(|| "tar octal field overflow".to_string())?;
+    }
+    Ok(val)
+}
+
+fn parse_tar_size(field: &[u8]) -> Result<usize, String> {
+    if !field.is_empty() && (field[0] & 0x80) != 0 {
+        // GNU base-256 big-endian encoding.
+        let mut val: u64 = (field[0] & 0x7f) as u64;
+        for b in field[1..].iter() {
+            val = val
+                .checked_mul(256)
+                .and_then(|v| v.checked_add(*b as u64))
+                .ok_or_else(|| "tar binary size overflow".to_string())?;
+        }
+        return Ok(val as usize);
+    }
+    Ok(parse_tar_octal(field)? as usize)
+}
+
+fn parse_pax_path(data: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(data).ok()?;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let (len_str, after_sp) = rest.split_once(' ')?;
+        let rec_len = len_str.parse::<usize>().ok()?;
+        if rec_len == 0 || rec_len > rest.len() {
+            break;
+        }
+        let record = &rest[len_str.len() + 1..rec_len];
+        let trimmed = record.strip_suffix('\n').unwrap_or(record);
+        if let Some(val) = trimmed.strip_prefix("path=") {
+            return Some(val.to_string());
+        }
+        let _ = after_sp;
+        rest = &rest[rec_len..];
+    }
+    None
+}
+
+fn sanitize_archive_path(raw: &str) -> Result<String, String> {
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(format!("unsafe absolute path in archive: {}", raw));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains('\\') || seg.contains(':') {
+            return Err(format!("unsafe path traversal in archive: {}", raw));
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
+// --- Install root & PATH helpers ---
+
+fn resolve_upgrade_root(opt: Option<&str>) -> Result<String, String> {
+    if let Some(r) = opt {
+        let trimmed = r.trim();
+        if trimmed.is_empty() {
+            return Err("--root cannot be empty".to_string());
+        }
+        let p = util::arg_path(trimmed);
+        return Ok(abs_path(p.as_str()));
+    }
+    if let Ok(v) = std::env::var("FERO_HOME") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Ok(abs_path(trimmed));
+        }
+    }
+    let home = home_dir_env()?;
+    Ok(util::path_join(home.as_str(), ".fero"))
+}
+
+#[cfg(target_os = "windows")]
+fn home_dir_env() -> Result<String, String> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|_| "could not determine home directory (set FERO_HOME or --root)".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn home_dir_env() -> Result<String, String> {
+    std::env::var("HOME")
+        .map_err(|_| "could not determine home directory (set FERO_HOME or --root)".to_string())
+}
+
+fn abs_path(p: &str) -> String {
+    if Path::new(p).is_absolute() {
+        return p.to_string();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => util::path_join(cwd.to_string_lossy().as_ref(), p),
+        Err(_) => p.to_string(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn path_sep() -> char {
+    ';'
+}
+
+#[cfg(not(target_os = "windows"))]
+fn path_sep() -> char {
+    ':'
+}
+
+#[cfg(target_os = "windows")]
+fn path_entry_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn path_entry_eq(a: &str, b: &str) -> bool {
+    a == b
+}
+
+fn dir_in_path(dir: &str) -> bool {
+    let Ok(path_env) = std::env::var("PATH") else {
+        return false;
+    };
+    let want = dir.trim_end_matches('/').trim_end_matches('\\');
+    for entry in path_env.split(path_sep()) {
+        let e = entry.trim_end_matches('/').trim_end_matches('\\');
+        if path_entry_eq(e, want) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn print_path_hint(bin_dir: &str) {
+    eprintln!("note: `{}` is not in your PATH", bin_dir);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn print_path_hint(bin_dir: &str) {
+    eprintln!(
+        "note: add `{}` to PATH (e.g. `export PATH=\"{}:$PATH\"`)",
+        bin_dir, bin_dir
+    );
+}
+
+fn status_note(quiet: bool, action: &str, msg: &str) {
+    if quiet {
+        return;
+    }
+    let color = term::detect::supports_color(term::Stream::Stderr);
+    let styled = term::Style::new().green().bold().paint_if(color, action);
+    eprintln!("{:>12} {}", styled, msg);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use compress::{Compression, write::GzEncoder};
+
+    use super::*;
+
+    fn make_tar_header(name: &str, mode: u32, size: usize, typeflag: u8) -> [u8; 512] {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len()].copy_from_slice(nb);
+        let mode_s = format!("{:07o}\0", mode);
+        hdr[100..108].copy_from_slice(mode_s.as_bytes());
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_s = format!("{:011o}\0", size);
+        hdr[124..136].copy_from_slice(size_s.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        for i in 148..156 {
+            hdr[i] = b' ';
+        }
+        hdr[156] = typeflag;
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let mut sum: u32 = 0;
+        for b in hdr.iter() {
+            sum += *b as u32;
+        }
+        let sum_s = format!("{:06o}\0 ", sum);
+        hdr[148..156].copy_from_slice(sum_s.as_bytes());
+        hdr
+    }
+
+    fn append_tar_entry(tar: &mut Vec<u8>, name: &str, mode: u32, data: &[u8], typeflag: u8) {
+        let hdr = make_tar_header(name, mode, data.len(), typeflag);
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            for _ in 0..(512 - rem) {
+                tar.push(0);
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_version_tags() {
+        assert_eq!(normalize_version_tag("0.16.0").unwrap(), "v0.16.0");
+        assert_eq!(normalize_version_tag("v0.16.0").unwrap(), "v0.16.0");
+        assert_eq!(normalize_version_tag("  0.16.0-rc.1 ").unwrap(), "v0.16.0-rc.1");
+        assert!(normalize_version_tag("").is_err());
+        assert!(normalize_version_tag("../v0.16.0").is_err());
+        assert!(normalize_version_tag("v0.16.0/evil").is_err());
+        assert!(normalize_version_tag("latest").is_err());
+    }
+
+    #[test]
+    fn parse_release_urls_and_checksums() {
+        assert_eq!(
+            tag_from_release_url("https://github.com/fero-lang/fero/releases/tag/v0.16.0"),
+            Some("v0.16.0".to_string())
+        );
+        assert_eq!(
+            tag_from_release_url("/fero-lang/fero/releases/tag/v0.16.0?ref=1#top"),
+            Some("v0.16.0".to_string())
+        );
+        assert_eq!(
+            tag_from_release_url("https://github.com/fero-lang/fero/releases"),
+            None
+        );
+
+        let sums = "23b8af4a7f07c2626bdbfafc07cff2a612953fe216234edb6a308d5ad9a87a82  fero-v0.16.0-macos-arm64.tar.gz\nF769C31E9FDFE45DF4260E444D9148DA083B661207B5AFE185225D9095FD3F3E *fero-v0.16.0-windows-x64.zip\n";
+        assert_eq!(
+            find_checksum(sums, "fero-v0.16.0-macos-arm64.tar.gz"),
+            Some("23b8af4a7f07c2626bdbfafc07cff2a612953fe216234edb6a308d5ad9a87a82".to_string())
+        );
+        assert_eq!(
+            find_checksum(sums, "fero-v0.16.0-windows-x64.zip"),
+            Some("f769c31e9fdfe45df4260e444d9148da083b661207b5afe185225d9095fd3f3e".to_string())
+        );
+        assert_eq!(find_checksum(sums, "missing.tar.gz"), None);
+    }
+
+    #[test]
+    fn unpack_tar_gz_and_reject_traversal() {
+        let mut tar: Vec<u8> = Vec::new();
+        append_tar_entry(&mut tar, "fero-v0.16.0/bin/", 0o755, b"", b'5');
+        append_tar_entry(
+            &mut tar,
+            "fero-v0.16.0/bin/fero",
+            0o755,
+            b"#!/bin/sh\n",
+            b'0',
+        );
+        append_tar_entry(
+            &mut tar,
+            "fero-v0.16.0/lib/std/lib.fr",
+            0o644,
+            b"// std\n",
+            b'0',
+        );
+        for _ in 0..1024 {
+            tar.push(0);
+        }
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(tar.as_slice()).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let tmp = util::path_join(
+            std::env::temp_dir().to_str().unwrap_or("."),
+            format!("fero-upgrade-tar-test-{}", std::process::id()).as_str(),
+        );
+        let _ = fs::remove_dir_all(tmp.as_str());
+        fs::create_dir_all(tmp.as_str()).unwrap();
+        unpack_tar_gz(gz.as_slice(), tmp.as_str()).unwrap();
+
+        let bin_p = util::path_join(tmp.as_str(), "fero-v0.16.0/bin/fero");
+        let std_p = util::path_join(tmp.as_str(), "fero-v0.16.0/lib/std/lib.fr");
+        assert_eq!(fs::read(bin_p.as_str()).unwrap(), b"#!/bin/sh\n");
+        assert_eq!(fs::read(std_p.as_str()).unwrap(), b"// std\n");
+        let _ = fs::remove_dir_all(tmp.as_str());
+
+        assert!(sanitize_archive_path("../evil").is_err());
+        assert!(sanitize_archive_path("/etc/passwd").is_err());
+        assert!(sanitize_archive_path("a/../../b").is_err());
+        assert_eq!(sanitize_archive_path("./a/b/c").unwrap(), "a/b/c");
+    }
+}
