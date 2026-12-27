@@ -15,7 +15,7 @@
 - **Fast native compilation** — Purpose-built SSA backend, built-in object/linker pipeline (PE, ELF, Mach-O, WebAssembly), incremental crate caching, and parallel compilation.
 - **Effortless cross-compilation** — Build for any supported target from any host OS with a single `--target` flag and no external toolchain.
 - **Minimal standard library + official crate ecosystem** — Core collections, OS/file I/O, `async` tasks, TCP/UDP networking, and browser WebAssembly bindings (`std::js`) in `std`, with official crates (`http`, `tls`, `crypto`, `json`, `toml`, `regex`, `cli`, `term`, `zip`, `serde`, ...) on the [Fero Registry](https://fero-lang.github.io/registry/).
-- **Integrated tooling** — `fero build`, `fero run`, `fero test` (unit, integration, and doctests), `fero bench`, `fero check` (static linter), `fero fmt`, `fero doc`, `fero search`, `fero publish`, `fero targets`, `fero new`/`init`, and `fero lsp` in one self-contained binary.
+- **Integrated tooling** — `fero build`, `fero run`, `fero test` (unit, integration, and doctests), `fero bench`, `fero check` (static linter), `fero fmt`, `fero doc`, `fero package` (pure-Fero MSI/DMG/DEB/RPM/AppImage installers), `fero search`, `fero publish`, `fero targets`, `fero new`/`init`, and `fero lsp` in one self-contained binary.
 - **Macros** — Module-scoped `macro_rules!`, built-in `format!` / `println!` / `panic!` / `quote!` / `stringify!`, `#[derive(...)]`, and attribute macros.
 
 ## Example
@@ -55,6 +55,7 @@ fero new hello && cd hello       # creates fero.toml and src/main.fr
 fero run                         # builds target/hello and runs it
 fero test                        # runs unit tests, tests/*.fr, and doctests
 fero doc --open                  # generates HTML docs for the crate, deps, and std
+fero package                     # builds native platform installers (MSI, DMG, DEB, RPM, AppImage)
 fero build --target linux-x64    # cross-compiles to target/linux-x64/hello
 fero run script.fr               # runs a single .fr file without a project
 ```
@@ -75,6 +76,7 @@ Run `fero targets` to list every supported compilation target and highlight the 
 - [Standard Library Differences from Rust `std`](docs/spec/std-diff.md)
 - [Migrating from Rust to Fero](docs/migrating-from-rust.md)
 - [Packages, Workspaces & Build Scripts](docs/packages.md)
+- [Application Packaging (`fero package`)](docs/package.md)
 - [Library Crate Guidelines](docs/library-guidelines.md)
 - [Async & Futures](docs/async.md)
 - [Borrow Checker & Drop Elaboration](docs/borrowck.md)

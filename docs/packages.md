@@ -264,7 +264,7 @@ foo = { path = "../foo" }
 
 ## 11. Application Packaging (`fero package`)
 
-`fero package` compiles a binary or example target and packages it into native platform installers using the pure-Fero `packager` ecosystem (`.msi`, `.dmg`, `.deb`, `.rpm`, and `.AppImage`) with zero external packaging tools required:
+`fero package` compiles a binary or example target and packages it into native platform installers using the pure-Fero `packager` ecosystem (`.msi`, `.dmg`, `.deb`, `.rpm`, and `.AppImage`) with zero external packaging tools required (see [package.md](package.md) for the complete CLI and format option reference):
 
 ```toml
 [package]
