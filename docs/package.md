@@ -35,7 +35,6 @@ fero package [OPTIONS] [PATH]
 | `--example <NAME>` | Package a specific example target (`examples/<NAME>.fr` or `examples/<NAME>/main.fr`) |
 | `--target <OS-ARCH>` | Compilation and packaging target (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`; default: host) |
 | `--format <FORMATS>` | Comma-separated output formats overriding `fero.toml` (e.g. `--format deb,rpm`) |
-| `--gui` | Force GUI packaging mode (overrides `gui = false` in `fero.toml`) |
 | `-o, --out-dir <DIR>` | Override output directory (default: `target/package/<os>-<arch>` or `.../examples` for examples) |
 | `--skip-script` | Skip compiling and executing `package.fr` hook scripts |
 | `--clean` | Clear the target's `FERO_PKG_CACHE_DIR` (in addition to `FERO_PKG_TEMP_DIR`) before packaging |
@@ -45,7 +44,6 @@ fero package [OPTIONS] [PATH]
 | `--all-features` | Activate all available features |
 | `--no-default-features` | Disable the `default` feature |
 | `--var <NAME=VALUE>` | Set a build variable read by `std::build::var` (repeatable) |
-| `--timings` | Print compiler phase timing breakdown |
 | `-q, --quiet` | Suppress progress output |
 
 ### Target Selection Rules
