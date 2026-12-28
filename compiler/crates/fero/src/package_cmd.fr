@@ -322,6 +322,7 @@ fn target_config(member: Ref<Member>, t: &PkgTarget) -> TargetPackageConfig {
 
 fn resolve_formats(
     cfg: &TargetPackageConfig,
+    t: &PkgTarget,
     platform: &TargetPlatform,
 ) -> Result<Vec<PackageFormat>, String> {
     let configured = match platform.os {
@@ -329,18 +330,26 @@ fn resolve_formats(
         TargetOs::MacOs => &cfg.formats.macos,
         TargetOs::Linux => &cfg.formats.linux,
     };
-    let names: Vec<String> = if !configured.is_empty() {
-        configured.clone()
-    } else {
-        match platform.os {
-            TargetOs::Windows => vec!["msi".to_string()],
-            TargetOs::MacOs => vec!["dmg".to_string()],
-            TargetOs::Linux => vec!["deb".to_string()],
-        }
-    };
+    if configured.is_empty() {
+        let table = format!("[{}.{}.package.formats]", t.kind(), t.name);
+        let (os_label, key, example, supported) = match platform.os {
+            TargetOs::Windows => ("Windows", "windows", "\"msi\"", "\"msi\""),
+            TargetOs::MacOs => ("macOS", "macos", "\"dmg\"", "\"dmg\""),
+            TargetOs::Linux => (
+                "Linux",
+                "linux",
+                "\"appimage\"",
+                "\"deb\", \"rpm\", \"appimage\"",
+            ),
+        };
+        return Err(format!(
+            "no {} package formats configured for `{}` (`{}`); add {} in fero.toml:\n\n  {}\n  {} = [{}]  # supported: {}",
+            os_label, t.name, platform.triple, table, table, key, example, supported
+        ));
+    }
 
-    let mut formats: Vec<PackageFormat> = Vec::with_capacity(names.len());
-    for n in names.iter() {
+    let mut formats: Vec<PackageFormat> = Vec::with_capacity(configured.len());
+    for n in configured.iter() {
         let fmt = PackageFormat::parse(n.as_str()).map_err(|e| format!("{}", e))?;
         if fmt.target_os() != platform.os {
             return Err(format!(
@@ -376,7 +385,7 @@ fn package_one(
 ) -> Result<(), String> {
     let cfg = target_config(member, t);
     let gui = cfg.gui;
-    let formats = resolve_formats(&cfg, platform)?;
+    let formats = resolve_formats(&cfg, t, platform)?;
 
     let pkg_root = util::path_join(proj.root.as_str(), "target/package");
     let slot = format!("{}-{}", t.kind(), t.name);
@@ -558,12 +567,20 @@ fn package_one(
         spec.resources.push(rf);
     }
 
+    let need_appimage = formats.iter().any(|f| *f == PackageFormat::AppImage);
     spec = spec
         .with_dmg(build_dmg_options(&cfg))
         .with_msi(build_msi_options(&cfg))
         .with_deb(build_deb_options(member.dir.as_str(), &cfg)?)
         .with_rpm(build_rpm_options(member.dir.as_str(), &cfg)?)
-        .with_appimage(build_appimage_options(member.dir.as_str(), &cfg)?);
+        .with_appimage(build_appimage_options(
+            member.dir.as_str(),
+            &cfg,
+            platform,
+            cache_dir.as_str(),
+            need_appimage,
+            a.quiet,
+        )?);
 
     // 5. Build and write each requested installer format.
     let mut artifact_paths: Vec<String> = Vec::with_capacity(formats.len());
@@ -1129,22 +1146,147 @@ fn build_rpm_options(manifest_dir: &str, cfg: &TargetPackageConfig) -> Result<Rp
     Ok(opts)
 }
 
+const DEFAULT_APPIMAGE_RUNTIME_BASE: &str =
+    "https://github.com/AppImage/type2-runtime/releases/download/continuous";
+
+fn appimage_runtime_filename(arch: TargetArch) -> Result<&'static str, String> {
+    match arch {
+        TargetArch::X86_64 => Ok("runtime-x86_64"),
+        TargetArch::Aarch64 => Ok("runtime-aarch64"),
+        _ => Err("AppImage is only supported on linux-x64 and linux-arm64".to_string()),
+    }
+}
+
+fn appimage_runtime_valid_elf(bytes: &[u8], arch: TargetArch) -> bool {
+    if bytes.len() < 64 {
+        return false;
+    }
+    // Check ELF magic, 64-bit class (EI_CLASS = 2), and little-endian (EI_DATA = 1).
+    if bytes[0] != 0x7f
+        || bytes[1] != b'E'
+        || bytes[2] != b'L'
+        || bytes[3] != b'F'
+        || bytes[4] != 2
+        || bytes[5] != 1
+    {
+        return false;
+    }
+    // ELF64 little-endian e_machine at offset 18..20: x86_64 = 62 (0x3e), aarch64 = 183 (0xb7).
+    let machine = (bytes[18] as u16) | ((bytes[19] as u16) << 8);
+    match arch {
+        TargetArch::X86_64 => machine == 62,
+        TargetArch::Aarch64 => machine == 183,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn remove_dest_if_windows(path: &str) {
+    let _ = fs::remove_file(path);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn remove_dest_if_windows(_path: &str) {}
+
+fn resolve_appimage_runtime(
+    platform: &TargetPlatform,
+    fallback_cache_dir: &str,
+    quiet: bool,
+) -> Result<Vec<u8>, String> {
+    let filename = appimage_runtime_filename(platform.arch)?;
+
+    let env_override = std::env::var("FERO_APPIMAGE_RUNTIME_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    // If `FERO_APPIMAGE_RUNTIME_URL` points directly to a local file, load it
+    // directly without consulting or overwriting the shared cache.
+    if let Some(raw) = &env_override {
+        if !raw.starts_with("http://") && !raw.starts_with("https://") {
+            let local = raw.strip_prefix("file://").unwrap_or_else(|| raw.as_str());
+            if Path::new(local).is_file() {
+                let bytes = fs::read(local)
+                    .map_err(|e| format!("failed to read AppImage runtime {}: {}", local, e))?;
+                if !appimage_runtime_valid_elf(bytes.as_slice(), platform.arch) {
+                    return Err(format!(
+                        "AppImage runtime {} is not a valid {} ELF binary",
+                        local, platform.triple
+                    ));
+                }
+                return Ok(bytes);
+            }
+        }
+    }
+
+    // Choose shared Fero package cache (`$FERO_PKG/appimage/<filename>`),
+    // falling back to the project's `target/package/cache/.../appimage/`.
+    let dir = crate::cache::pkg_dir().map_or_else(
+        || util::path_join(fallback_cache_dir, "appimage"),
+        |base| util::path_join(base.as_str(), "appimage"),
+    );
+    let cached_path = util::path_join(dir.as_str(), filename);
+
+    if let Ok(bytes) = fs::read(cached_path.as_str()) {
+        if appimage_runtime_valid_elf(bytes.as_slice(), platform.arch) {
+            crate::cache::mark_used(cached_path.as_str());
+            return Ok(bytes);
+        }
+    }
+
+    let url = match &env_override {
+        Some(v) => {
+            let trimmed = v.trim_end_matches('/').trim_end_matches('\\');
+            if trimmed.ends_with(filename) {
+                trimmed.to_string()
+            } else {
+                format!("{}/{}", trimmed, filename)
+            }
+        }
+        None => format!("{}/{}", DEFAULT_APPIMAGE_RUNTIME_BASE, filename),
+    };
+
+    status_note(
+        quiet,
+        "Downloading",
+        format!("AppImage {}", filename).as_str(),
+    );
+    let bytes = crate::upgrade_cmd::download_bytes(url.as_str(), quiet, filename)?;
+    if !appimage_runtime_valid_elf(bytes.as_slice(), platform.arch) {
+        return Err(format!(
+            "downloaded AppImage runtime from {} is not a valid {} ELF binary",
+            url, platform.triple
+        ));
+    }
+
+    // Store atomically in cache for reuse across builds and projects.
+    if fs::create_dir_all(dir.as_str()).is_ok() {
+        let tmp = format!("{}.tmp.{}", cached_path, std::process::id());
+        if fs::write(tmp.as_str(), bytes.as_slice()).is_ok() {
+            remove_dest_if_windows(cached_path.as_str());
+            if fs::rename(tmp.as_str(), cached_path.as_str()).is_err() {
+                let _ = fs::remove_file(tmp.as_str());
+            }
+        }
+    }
+
+    Ok(bytes)
+}
+
 fn build_appimage_options(
     manifest_dir: &str,
     cfg: &TargetPackageConfig,
+    platform: &TargetPlatform,
+    fallback_cache_dir: &str,
+    need_runtime: bool,
+    quiet: bool,
 ) -> Result<AppImageOptions, String> {
     let mut opts = AppImageOptions::default().with_categories(cfg.appimage.categories.clone());
-    if cfg.appimage.runtime.len() > 0 {
-        let p = if Path::new(cfg.appimage.runtime.as_str()).is_absolute() {
-            cfg.appimage.runtime.clone()
-        } else {
-            util::path_join(manifest_dir, cfg.appimage.runtime.as_str())
-        };
-        let bytes = fs::read(p.as_str())
-            .map_err(|e| format!("failed to read AppImage runtime {}: {}", p, e))?;
+    if need_runtime {
+        let bytes = resolve_appimage_runtime(platform, fallback_cache_dir, quiet)?;
         opts = opts.with_runtime(bytes);
     }
-    if cfg.appimage.custom_apprun.len() > 0 {
+    if !cfg.appimage.custom_apprun.is_empty() {
         if let Some(s) = load_script_or_inline(manifest_dir, cfg.appimage.custom_apprun.as_str())? {
             opts = opts.with_custom_apprun(s.into_bytes());
         }
@@ -1182,5 +1324,84 @@ mod tests {
         assert_eq!(p.arch_str, "universal");
         assert!(p.universal);
         assert!(resolve_platform(&Some(Some("js-wasm32".to_string()))).is_err());
+    }
+
+    #[test]
+    fn resolve_formats_requires_explicit_config() {
+        let mut cfg = empty_target_package("my-app");
+        let target = PkgTarget {
+            name: "my-app".to_string(),
+            is_example: false,
+            build_dir: String::new(),
+        };
+
+        let linux = resolve_platform(&Some(Some("linux-x64".to_string()))).unwrap();
+        let err_linux = resolve_formats(&cfg, &target, &linux).err().unwrap();
+        assert!(err_linux.contains("[bin.my-app.package.formats]"));
+        assert!(err_linux.contains("linux ="));
+
+        let mac = resolve_platform(&Some(Some("macos-arm64".to_string()))).unwrap();
+        let err_mac = resolve_formats(&cfg, &target, &mac).err().unwrap();
+        assert!(err_mac.contains("[bin.my-app.package.formats]"));
+        assert!(err_mac.contains("macos ="));
+
+        let win = resolve_platform(&Some(Some("windows-x64".to_string()))).unwrap();
+        let err_win = resolve_formats(&cfg, &target, &win).err().unwrap();
+        assert!(err_win.contains("[bin.my-app.package.formats]"));
+        assert!(err_win.contains("windows ="));
+
+        cfg.formats.linux = vec!["appimage".to_string()];
+        cfg.formats.macos = vec!["dmg".to_string()];
+        cfg.formats.windows = vec!["msi".to_string()];
+        assert_eq!(
+            resolve_formats(&cfg, &target, &linux).unwrap(),
+            vec![PackageFormat::AppImage]
+        );
+        assert_eq!(
+            resolve_formats(&cfg, &target, &mac).unwrap(),
+            vec![PackageFormat::Dmg]
+        );
+        assert_eq!(
+            resolve_formats(&cfg, &target, &win).unwrap(),
+            vec![PackageFormat::Msi]
+        );
+    }
+
+    #[test]
+    fn appimage_runtime_elf_validation() {
+        assert_eq!(appimage_runtime_filename(TargetArch::X86_64).unwrap(), "runtime-x86_64");
+        assert_eq!(appimage_runtime_filename(TargetArch::Aarch64).unwrap(), "runtime-aarch64");
+        assert!(appimage_runtime_filename(TargetArch::Universal).is_err());
+
+        let mut x64 = vec![0u8; 64];
+        x64[0] = 0x7f;
+        x64[1] = b'E';
+        x64[2] = b'L';
+        x64[3] = b'F';
+        x64[4] = 2; // ELFCLASS64
+        x64[5] = 1; // ELFDATA2LSB
+        x64[18] = 62;
+        assert!(appimage_runtime_valid_elf(x64.as_slice(), TargetArch::X86_64));
+        assert!(!appimage_runtime_valid_elf(x64.as_slice(), TargetArch::Aarch64));
+
+        // 32-bit or big-endian ELF headers must be rejected.
+        let mut x32 = x64.clone();
+        x32[4] = 1;
+        assert!(!appimage_runtime_valid_elf(x32.as_slice(), TargetArch::X86_64));
+        let mut be = x64.clone();
+        be[5] = 2;
+        assert!(!appimage_runtime_valid_elf(be.as_slice(), TargetArch::X86_64));
+
+        let mut arm64 = vec![0u8; 64];
+        arm64[0] = 0x7f;
+        arm64[1] = b'E';
+        arm64[2] = b'L';
+        arm64[3] = b'F';
+        arm64[4] = 2;
+        arm64[5] = 1;
+        arm64[18] = 183;
+        assert!(appimage_runtime_valid_elf(arm64.as_slice(), TargetArch::Aarch64));
+        assert!(!appimage_runtime_valid_elf(arm64.as_slice(), TargetArch::X86_64));
+        assert!(!appimage_runtime_valid_elf(b"not an elf", TargetArch::X86_64));
     }
 }

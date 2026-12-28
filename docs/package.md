@@ -4,17 +4,17 @@
 
 ## Supported Formats & Platforms
 
-| Format | Extension | Target OS | Supported `--platform` Values | Default for OS |
-|---|---|---|---|---|
-| `msi` | `.msi` | Windows | `windows-x64` | Yes (Windows) |
-| `dmg` | `.dmg` | macOS | `macos-arm64`, `macos-x64`, `macos-universal` | Yes (macOS) |
-| `deb` | `.deb` | Linux | `linux-x64`, `linux-arm64` | Yes (Linux) |
-| `rpm` | `.rpm` | Linux | `linux-x64`, `linux-arm64` | No |
-| `appimage` | `.AppImage` | Linux | `linux-x64`, `linux-arm64` | No |
+| Format | Extension | Target OS | Supported `--platform` Values |
+|---|---|---|---|
+| `msi` | `.msi` | Windows | `windows-x64` |
+| `dmg` | `.dmg` | macOS | `macos-arm64`, `macos-x64`, `macos-universal` |
+| `deb` | `.deb` | Linux | `linux-x64`, `linux-arm64` |
+| `rpm` | `.rpm` | Linux | `linux-x64`, `linux-arm64` |
+| `appimage` | `.AppImage` | Linux | `linux-x64`, `linux-arm64` |
 
 Because Fero cross-compiles natively and every installer backend is implemented in pure Fero, you can package `.msi`, `.dmg` (including Universal2 `macos-universal` combining `macos-x64` and `macos-arm64`), `.deb`, `.rpm`, and `.AppImage` from **any** host OS using `--platform` and `[...package.formats]` in `fero.toml`.
 
-> **Note on AppImage**: AppImage Type 2 prepends a small Linux ELF runtime stub before the SquashFS image. Supply the path to a prebuilt AppImage Type 2 runtime binary via `[...package.appimage] runtime = "..."`.
+> **Note on AppImage**: On first use for a given architecture, `fero package` automatically downloads and caches the official AppImage Type 2 ELF runtime (`runtime-x86_64` or `runtime-aarch64`) from `AppImage/type2-runtime`—no manual runtime configuration is required.
 
 ---
 
@@ -132,7 +132,6 @@ requires = ["glibc"]
 categories = ["Game"]
 
 [bin.starlight.package.appimage]
-runtime = "packaging/runtime-x86_64"
 categories = ["Game"]
 
 [example.demo.package]
@@ -173,11 +172,13 @@ If a binary or example name contains `-`, quote the table key (for example `[bin
 
 ### `[...package.formats]`
 
-| Key | Type | Default | Allowed Values |
+Output formats must be declared explicitly for the target OS being packaged:
+
+| Key | Type | Required | Allowed Values |
 |---|---|---|---|
-| `windows` | `string[]` | `["msi"]` | `"msi"` |
-| `macos` | `string[]` | `["dmg"]` | `"dmg"` |
-| `linux` | `string[]` | `["deb"]` | `"deb"`, `"rpm"`, `"appimage"` |
+| `windows` | `string[]` | Required for Windows targets | `"msi"` |
+| `macos` | `string[]` | Required for macOS targets | `"dmg"` |
+| `linux` | `string[]` | Required for Linux targets | `"deb"`, `"rpm"`, `"appimage"` |
 
 ### `[...package.dmg]` (macOS `.dmg`)
 
@@ -246,10 +247,11 @@ If a binary or example name contains `-`, quote the table key (for example `[bin
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `runtime` | `string` | *(required for `appimage`)* | Path to prebuilt AppImage Type 2 ELF runtime binary |
 | `categories` | `string[]` | `["Utility"]` | `.desktop` `Categories=` entries |
 | `custom-apprun` | `string` | *(auto-generated)* | File path or inline script replacing the generated `AppRun` |
 | `extra-desktop-entries` | `table<string, string>` | `{}` | Extra key-value lines written into the root `.desktop` file |
+
+The official AppImage Type 2 ELF runtime (`runtime-x86_64` / `runtime-aarch64`) is downloaded automatically on demand and cached under the Fero package cache (`$FERO_PKG/appimage/`). Set `FERO_APPIMAGE_RUNTIME_URL` to override the download base URL (or point to a local mirror/file path).
 
 ### `[...package.l10n.<locale>]` (Desktop & Bundle Localization)
 
@@ -389,7 +391,7 @@ fn main() {
 
 ## Cross-Platform Packaging Examples
 
-Configure output formats per OS under `[bin.<name>.package.formats]` in `fero.toml` (if omitted, defaults to `msi` on Windows, `dmg` on macOS, `deb` on Linux), then invoke `fero package`:
+Configure output formats explicitly per OS under `[bin.<name>.package.formats]` in `fero.toml` (`windows`, `macos`, `linux`), then invoke `fero package`:
 
 ```sh
 # Package the default binary for the host platform
