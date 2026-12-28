@@ -170,6 +170,29 @@ pub fn func_origin(f: Mut<Func>) -> (u32, String) {
     }
 }
 
+fn inline_size(f: Mut<Func>) -> usize {
+    let mut n = 0usize;
+    for b in f.blocks.iter() {
+        for s in b.stmts.iter() {
+            if let Stmt::Assign { place, rv } = s {
+                if place.proj.len() == 0 {
+                    if let Rvalue::Use(x) = rv {
+                        if x.is_place() && x.place().proj.len() == 0 {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Stmt::StorageLive(_) | Stmt::StorageDead(_) = s {
+                continue;
+            }
+            n += 1;
+        }
+        n += 1;
+    }
+    n
+}
+
 fn might_inline(f: Mut<Func>) -> bool {
     if f.closure {
         return true;
@@ -186,17 +209,13 @@ fn might_inline(f: Mut<Func>) -> bool {
     if d.is_inline_always() || d.is_inline_hint() {
         return true;
     }
+    // Leave headroom above `mir::inline`'s MAX_BLOCKS=12 / MAX_SIZE=48 because
+    // `lower_builtin_calls` + `simplify` can shrink a function between inline
+    // rounds and make it newly inlinable in round 2+.
     if f.blocks.len() > 24 {
         return false;
     }
-    let mut n = 0usize;
-    for b in f.blocks.iter() {
-        n += b.stmts.len() + 1;
-        if n > 128 {
-            return false;
-        }
-    }
-    true
+    inline_size(f) <= 96
 }
 
 fn is_eligible(f: Mut<Func>, is_tmpl: bool) -> bool {
@@ -991,9 +1010,6 @@ pub fn plan_incremental(
     seen.resize(n, 0);
     let mut stamp: u32 = 0;
     for i in 0..n {
-        if mi[i] {
-            p.inlinable_syms.insert(syms[i].clone(), true);
-        }
         stamp += 1;
         seen[i] = stamp;
         let mut queue: Vec<(usize, u8)> = Vec::new();
@@ -1172,10 +1188,39 @@ fn fe_disallowed_attr(attrs: &Vec<Ref<crate::syntax::ast::Attr>>) -> bool {
     false
 }
 
-fn fe_body_is_ineligible(
+fn fe_closure_has_special(body: Ref<crate::syntax::ast::Expr>) -> bool {
+    use crate::syntax::{
+        ast::{ExprKind, Stmt},
+        walk::{self, Visit},
+    };
+    let mut special = false;
+    walk::inspect_expr(body, |v: Visit| -> bool {
+        match v {
+            Visit::Stmt(s) => {
+                if let Stmt::Item(it) = s.r() {
+                    if !matches!(it, crate::syntax::ast::Item::Use(_)) {
+                        special = true;
+                    }
+                }
+            }
+            Visit::Expr(e) => match &e.kind {
+                ExprKind::Async { .. }
+                | ExprKind::Closure { is_async: true, .. }
+                | ExprKind::MacroCall(_) => special = true,
+                ExprKind::Block(blk) if blk.is_const => special = true,
+                _ => {}
+            },
+            _ => {}
+        }
+        !special
+    });
+    special
+}
+
+fn fe_body_eligibility(
     f: Mut<crate::syntax::ast::FnDecl>,
     body: Ref<crate::syntax::ast::Expr>,
-) -> bool {
+) -> Option<bool> {
     use crate::syntax::{
         ast::{ExprKind, Stmt},
         walk::{self, Visit},
@@ -1190,32 +1235,54 @@ fn fe_body_is_ineligible(
             break;
         }
     }
+    if !inline_never && crate::feroh::small_body(f) {
+        return None;
+    }
     let mut special = false;
+    let mut has_closure = false;
     let mut mir_ops = 0usize;
+    let mut blocks_lb = 1usize;
     walk::inspect_expr(body, |v: Visit| -> bool {
         match v {
             Visit::Stmt(s) => match s.r() {
+                Stmt::Item(crate::syntax::ast::Item::Use(_)) => {}
                 Stmt::Item(_) => special = true,
-                Stmt::Let(_) => mir_ops += 1,
                 _ => {}
             },
             Visit::Expr(e) => match &e.kind {
-                ExprKind::Closure { .. } | ExprKind::Async { .. } | ExprKind::MacroCall(_) => {
+                ExprKind::Async { .. } | ExprKind::MacroCall(_) => {
                     special = true;
+                }
+                ExprKind::Closure {
+                    is_async,
+                    body: cbody,
+                    ..
+                } => {
+                    if *is_async || fe_closure_has_special(*cbody) {
+                        special = true;
+                    } else {
+                        has_closure = true;
+                        mir_ops += 1;
+                    }
+                    return false;
                 }
                 ExprKind::Block(blk) if blk.is_const => {
                     special = true;
                 }
-                ExprKind::Binary { .. }
-                | ExprKind::Assign { .. }
-                | ExprKind::Call { .. }
-                | ExprKind::MethodCall { .. }
-                | ExprKind::If { .. }
+                ExprKind::Binary { .. } | ExprKind::Assign { .. } => {
+                    mir_ops += 1;
+                }
+                ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
+                    mir_ops += 1;
+                    blocks_lb += 1;
+                }
+                ExprKind::If { .. }
                 | ExprKind::Match { .. }
                 | ExprKind::Loop { .. }
                 | ExprKind::While { .. }
                 | ExprKind::For { .. } => {
-                    mir_ops += 1;
+                    mir_ops += 2;
+                    blocks_lb += 2;
                 }
                 _ => {}
             },
@@ -1224,12 +1291,15 @@ fn fe_body_is_ineligible(
         !special
     });
     if special {
-        return true;
+        return None;
     }
     // `mir::inline` inlines non-#[inline(never)] functions up to MAX_SIZE = 48
-    // MIR statements; require a generous margin of guaranteed MIR ops so an
-    // inlinable body is never treated as a hole in `sig_hash`.
-    !inline_never && mir_ops <= 64
+    // MIR statements and MAX_BLOCKS = 12 blocks; require a safe lower bound so
+    // an inlinable body is never treated as a hole in `sig_hash`.
+    if !inline_never && mir_ops <= 56 && blocks_lb <= 16 {
+        return None;
+    }
+    Some(has_closure)
 }
 
 fn fe_body_has_env_or_pos_macro(slice: &str) -> bool {
@@ -1263,6 +1333,7 @@ struct EligibleFn {
     body_hash: u64,
     start_line: u32,
     display_file: String,
+    has_closure: bool,
 }
 
 fn collect_eligible_fns(
@@ -1328,16 +1399,19 @@ fn collect_eligible_fns(
                 if sb[lo] != b'{' || sb[hi - 1] != b'}' {
                     continue;
                 }
-                if fe_body_is_ineligible(f, body) {
+                let Some(has_closure) = fe_body_eligibility(f, body) else {
                     continue;
-                }
+                };
                 let body_str = &src[lo..hi];
                 if fe_body_has_env_or_pos_macro(body_str) {
                     continue;
                 }
                 let sym = symbols::symbol("_fero_", d.name.as_str(), symbols::def_id(d).as_str());
-                let body_hash = fnv1a_64_pair(rel_path, body_str.as_bytes());
                 let start_line = file.line_of(d.pos);
+                let lbrace_rel = (file.line_of(blk.lbrace) as i64 - start_line as i64) as u64;
+                let mut body_hash = fnv1a_64_pair(rel_path, body_str.as_bytes());
+                body_hash = (body_hash ^ 0xfeu64).wrapping_mul(0x100000001b3);
+                body_hash = (body_hash ^ lbrace_rel).wrapping_mul(0x100000001b3);
                 holes.push((lo, hi));
                 out.push(EligibleFn {
                     def: d,
@@ -1345,6 +1419,7 @@ fn collect_eligible_fns(
                     body_hash,
                     start_line,
                     display_file: display_file.to_string(),
+                    has_closure,
                 });
             }
             _ => {}
@@ -1525,13 +1600,14 @@ pub fn plan_frontend_inc(mut info: Mut<Info>, fin: &crate::types::collect::Front
     let (Some(prev_bodies), Some(prev_funcs)) = (fin.prev_fe_bodies, fin.prev_funcs) else {
         return;
     };
+    info.fe_sig_matched = true;
     for ef in eligible.iter() {
         let mut skipped = false;
         if let Some(&prev_bh) = prev_bodies.get(&ef.sym) {
             if prev_bh == ef.body_hash {
                 if let Some((_, _, prev_sl, prev_file, has_code_line)) = prev_funcs.get(&ef.sym) {
                     if *prev_file == ef.display_file
-                        && (!*has_code_line || *prev_sl == ef.start_line)
+                        && ((!ef.has_closure && !*has_code_line) || *prev_sl == ef.start_line)
                     {
                         info.fe_skipped.insert(ef.def.id, ef.sym.clone());
                         info.fe_skipped_lines.insert(ef.sym.clone(), ef.start_line);

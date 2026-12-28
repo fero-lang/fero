@@ -186,6 +186,8 @@ pub fn monomorphize(mut p: Mut<Program>, funcs: &Vec<Mut<Func>>) -> Vec<Mut<Func
         seen_vtables: HashMap::new(),
         reified: HashMap::new(),
         drop_glue_ops: HashMap::new(),
+        needs_drop_local: HashMap::new(),
+        has_closure_cache: HashMap::new(),
         pending: Vec::new(),
         work: Vec::new(),
         out: Vec::new(),
@@ -290,6 +292,8 @@ struct Mono {
     seen_vtables: HashMap<(u32, u32), bool>,
     reified: HashMap<u32, Vec<Mut<Func>>>,
     drop_glue_ops: HashMap<u32, Operand>,
+    needs_drop_local: HashMap<u32, bool>,
+    has_closure_cache: HashMap<u32, bool>,
     pending: Vec<PendingInst>,
     work: Vec<(Mut<Func>, usize, bool)>,
     out: Vec<Mut<Func>>,
@@ -739,7 +743,7 @@ impl Mono {
                             }
                             continue;
                         }
-                        if !has_closure(*st_raw) {
+                        if !self.has_closure_cached(*st_raw) {
                             continue;
                         }
                         let from_body = if f.mono {
@@ -758,7 +762,11 @@ impl Mono {
                     Stmt::Assign {
                         rv: Rvalue::Aggregate { kind, ty, .. },
                         ..
-                    } if *kind == AGG_ADT && ty.kind == crate::types::K_ADT && has_closure(*ty) => {
+                    } if *kind == AGG_ADT
+                        && ty.kind == crate::types::K_ADT
+                        && !ty.args.is_empty()
+                        && self.has_closure_cached(*ty) =>
+                    {
                         let g = info.generics_of(ty.d());
                         let all = g.all();
                         let mut m: ParamMap = HashMap::new();
@@ -834,8 +842,11 @@ impl Mono {
             let Some(d) = r.def else {
                 continue;
             };
-            let on_self = r.self_ty.is_some_and(has_closure);
-            if !on_self && !r.args.iter().any(|a| has_closure(*a)) {
+            if r.self_ty.is_none() && r.args.is_empty() {
+                continue;
+            }
+            let on_self = r.self_ty.is_some_and(|st| self.has_closure_cached(st));
+            if !on_self && !r.args.iter().any(|a| self.has_closure_cached(*a)) {
                 continue;
             }
             let mut r_tmpl: Option<Ref<FnRef>> = None;
@@ -1180,35 +1191,56 @@ impl Mono {
                         }
                     }
                 };
-                if let Some(op) = self.drop_glue_ops.get(&t.id) {
-                    u.drops[k].glue = Some(op.clone());
-                    k += 1;
-                    continue;
-                }
-                let key = format!("drop.{}", t.id);
-                let fresh = !self.p.shims.contains_key(&key);
-                let g = self.p.drop_glue(t);
-                if fresh {
-                    self.out.push(g);
-                    self.work.push((g, depth, false));
-                }
-                let mut targs: Vec<Ref<Type>> = Vec::new();
-                targs.push(t);
-                let mut c = cnst(C_FN, None);
-                c.fn_ref = Some(alloc(FnRef {
-                    def: Some(d),
-                    args: targs,
-                    self_ty: None,
-                    closure: None,
-                    ctor: false,
-                    inst: Some(g),
-                }));
-                let op = const_op(c.as_ref());
-                self.drop_glue_ops.insert(t.id, op.clone());
+                let op = self.drop_glue_op(d, t, depth);
                 u.drops[k].glue = Some(op);
                 k += 1;
             }
         }
+    }
+
+    fn has_closure_cached(&mut self, t: Ref<Type>) -> bool {
+        if let Some(&v) = self.has_closure_cache.get(&t.id) {
+            return v;
+        }
+        let v = has_closure(t);
+        self.has_closure_cache.insert(t.id, v);
+        v
+    }
+
+    fn needs_drop_cached(&mut self, t: Ref<Type>) -> bool {
+        if let Some(&v) = self.needs_drop_local.get(&t.id) {
+            return v;
+        }
+        let v = self.p.info.m().needs_drop(None, t);
+        self.needs_drop_local.insert(t.id, v);
+        v
+    }
+
+    fn drop_glue_op(&mut self, d: Mut<Def>, t: Ref<Type>, depth: usize) -> Operand {
+        if let Some(op) = self.drop_glue_ops.get(&t.id) {
+            return op.clone();
+        }
+        let key = format!("drop.{}", t.id);
+        let fresh = !self.p.shims.contains_key(&key);
+        let g = self.p.drop_glue(t);
+        if fresh {
+            self.out.push(g);
+            self.work.push((g, depth, false));
+        }
+        let mut targs: Vec<Ref<Type>> = Vec::new();
+        targs.push(t);
+        let mut c = cnst(C_FN, None);
+        c.fn_ref = Some(alloc(FnRef {
+            def: Some(d),
+            args: targs,
+            self_ty: None,
+            closure: None,
+            ctor: false,
+            inst: Some(g),
+        }));
+        let op = const_op(c.as_ref());
+        self.drop_glue_ops.insert(t.id, op.clone());
+        op
     }
 
     // Each drop of a value with something to drop becomes a call of its
@@ -1230,15 +1262,22 @@ impl Mono {
                     continue;
                 }
             };
-            let Some(t) = self.place_type(f, &place) else {
-                bi += 1;
-                continue;
+            let t = if place.proj.is_empty() && place.local < f.locals.len() {
+                f.locals[place.local].ty
+            } else {
+                match self.place_type(f, &place) {
+                    Some(ty) => ty,
+                    None => {
+                        bi += 1;
+                        continue;
+                    }
+                }
             };
             if !concrete(t) {
                 bi += 1;
                 continue;
             }
-            if !self.p.info.m().needs_drop(None, t) {
+            if !self.needs_drop_cached(t) {
                 b.term = Term::Goto(target);
                 bi += 1;
                 continue;
@@ -1262,12 +1301,7 @@ impl Mono {
                 bi += 1;
                 continue;
             };
-            let mut c = cnst(C_FN, None);
-            let mut targs: Vec<Ref<Type>> = Vec::new();
-            targs.push(t);
-            c.fn_ref = Some(fn_ref(d, targs, None));
-            let op0 = const_op(c.as_ref());
-            let op = self.op(&op0, depth).unwrap_or(op0);
+            let op = self.drop_glue_op(d, t, depth);
             b.term = Term::Call {
                 fn_op: op,
                 args: {
@@ -1867,10 +1901,27 @@ impl Mono {
             made_all.push(Vec::new());
             i += 1;
         }
+        let mut order: Vec<usize> = (0..pending.len()).collect();
+        if order.len() > 1 {
+            order.sort_by(|a, b| {
+                let cmp = pending[*b]
+                    .tmpl
+                    .blocks
+                    .len()
+                    .cmp(&pending[*a].tmpl.blocks.len());
+                if cmp == std::cmp::Ordering::Equal {
+                    a.cmp(b)
+                } else {
+                    cmp
+                }
+            });
+        }
         let p_info = self.p.info;
         let mut ctx = p_info.ctx;
         ctx.enter_threads();
-        crate::util::par_for(pending.len(), 4, |idx| {
+        let chunk = if order.len() >= 8 { 1 } else { 4 };
+        crate::util::par_for(order.len(), chunk, |oi| {
+            let idx = order[oi];
             let pi = &pending[idx];
             let mut made_i: Vec<Mut<Func>> = Vec::new();
             crate::mir::inline::instantiate_into(p_info, pi.tmpl, pi.nf, &pi.m, pi.st, &mut made_i);
