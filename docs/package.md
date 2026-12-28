@@ -77,11 +77,21 @@ gui = true
 name = "Starlight"
 identifier = "com.example.starlight"
 icon = "assets/icon.png"
+default-locale = "en"
 resources = ["assets/audio", "assets/data", "LICENSE"]
 # Optional custom script path (default: package.fr at package root)
 # script = "scripts/package.fr"
 # Optional hook stages (default: ["before"])
 stages = ["before", "after"]
+
+[bin.starlight.package.l10n.zh-CN]
+name = "星光"
+description = "跨平台桌面应用"
+copyright = "版权所有 2026 Example Studio"
+
+[bin.starlight.package.l10n.ja]
+name = "スターライト"
+description = "クロスプラットフォームデスクトップアプリ"
 
 [bin.starlight.package.formats]
 windows = ["msi"]
@@ -155,6 +165,8 @@ If a binary or example name contains `-`, quote the table key (for example `[bin
 | `name` | `string` | target name | Human-readable application display name |
 | `identifier` | `string` | `com.fero.<target>` | Reverse-DNS identifier (macOS `CFBundleIdentifier`, MSI deterministic GUID seed, Linux desktop ID) |
 | `icon` | `string` | *(none)* | Path to a PNG icon (resolved relative to package root, then `FERO_PKG_RESOURCES_DIR`); converted automatically to `.icns` / `.ico` / hicolor PNG |
+| `default-locale` | `string` | `"en"` | Default / development locale tag (used as macOS `CFBundleDevelopmentRegion`) |
+| `l10n` | `table<locale, table>` | `{}` | Localized metadata tables under `[...package.l10n.<locale>]` (`name`, `description`, `copyright`) |
 | `resources` | `string[]` | `[]` | Files or directories (relative to package root) copied into `FERO_PKG_RESOURCES_DIR` before packaging |
 | `script` | `string` | `package.fr` | Path to custom Fero packaging hook script (relative to package root or absolute) |
 | `stages` | `string[]` | `["before"]` | Hook stages to run: `"before"`, `"after"`, or both |
@@ -238,6 +250,62 @@ If a binary or example name contains `-`, quote the table key (for example `[bin
 | `categories` | `string[]` | `["Utility"]` | `.desktop` `Categories=` entries |
 | `custom-apprun` | `string` | *(auto-generated)* | File path or inline script replacing the generated `AppRun` |
 | `extra-desktop-entries` | `table<string, string>` | `{}` | Extra key-value lines written into the root `.desktop` file |
+
+### `[...package.l10n.<locale>]` (Desktop & Bundle Localization)
+
+Declare one sub-table per locale (using standard BCP-47 tags such as `zh-CN`, `zh-TW`, `ja`, `fr`, `de`, `pt-BR`):
+
+| Key | Type | Description |
+|---|---|---|
+| `name` | `string` | Localized application display name |
+| `description` | `string` | Localized short description / Linux `.desktop` `Comment[...]` |
+| `copyright` | `string` | Optional localized copyright notice (macOS `NSHumanReadableCopyright`) |
+
+How each installer format applies `[...package.l10n.<locale>]`:
+
+- **macOS (`.dmg` / `.app`)**: Writes `CFBundleDevelopmentRegion` (from `default-locale`), `CFBundleLocalizations`, and `LSHasLocalizedDisplayName = true` in `Contents/Info.plist`, generates `Contents/Resources/<lproj>.lproj/InfoPlist.strings` (mapping `zh-CN` → `zh-Hans`, `zh-TW` → `zh-Hant`, etc.), and seals every `.lproj` file into `Contents/_CodeSignature/CodeResources` so Finder displays the localized app name automatically.
+- **Linux (`.deb`, `.rpm`, `.AppImage`)**: Emits FreeDesktop `Name[<posix_locale>]=...` and `Comment[<posix_locale>]=...` entries (e.g. `Name[zh_CN]=星光`, `Comment[zh_CN]=...`) in the `.desktop` file.
+- **Windows (`.msi`)**: Uses UTF-8 string tables and automatically applies the localized `name` and `description` when `[...package.msi] language-id` matches a configured locale (for example `language-id = 2052` picks up `zh-CN`).
+
+### Combining with `i18n` in `package.fr` for In-App Translations
+
+`[...package.l10n.<locale>]` handles OS-level installer and launcher metadata. For **in-app runtime translations** (menus, dialogs, game text), pair the official [`i18n`](https://github.com/fero-crates/i18n) crate with `package.fr` to audit translation completeness and pre-compile `.ftl` files into fast binary `.ftlb` resources at packaging time:
+
+```toml
+[dependencies]
+i18n = "0.3"
+
+[package-dependencies]
+i18n = "0.3"
+```
+
+```fero
+// package.fr
+use i18n::prelude::*;
+
+fn main() {
+    if std::env::var("FERO_PKG_STAGE").unwrap_or_default() != "before" {
+        return;
+    }
+    let res_dir = std::env::var("FERO_PKG_RESOURCES_DIR").unwrap();
+    let out_dir = format!("{}/locales", res_dir);
+    std::fs::create_dir_all(out_dir.as_str()).unwrap();
+
+    let mut catalog = Catalog::new(Locale::en_us());
+    catalog.load_dir("locales").unwrap();
+
+    let report = catalog.audit(&Locale::en_us());
+    if !report.is_clean() {
+        eprintln!("incomplete translations: {:?}", report);
+        std::process::exit(1);
+    }
+
+    for loc in catalog.available_locales() {
+        let bytes = catalog.export_binary(&loc).unwrap();
+        std::fs::write(format!("{}/{}.ftlb", out_dir, loc), bytes).unwrap();
+    }
+}
+```
 
 ---
 

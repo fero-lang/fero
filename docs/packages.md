@@ -283,11 +283,16 @@ gui = true
 name = "My App"
 identifier = "com.example.my-app"
 icon = "assets/icon.png"
+default-locale = "en"
 resources = ["assets/data", "LICENSE"]
 # Optional custom hook script path (default: package.fr at manifest root)
 # script = "scripts/package.fr"
 # Optional hook stages (default: ["before"])
 stages = ["before", "after"]
+
+[bin.my-app.package.l10n.zh-CN]
+name = "我的应用"
+description = "跨平台示例应用"
 
 [bin.my-app.package.formats]
 windows = ["msi"]
@@ -322,6 +327,7 @@ resources = ["examples/demo/assets"]
 - **Target independence**: Packaging configurations live under `[bin.<name>.package]` and `[example.<name>.package]` with no implicit inheritance between targets. By default `fero package` packages the package's main binary (`src/main.fr`) or sole binary; use `--bin <name>`, `--all-bins`, or `--example <name>` to select targets explicitly.
 - **GUI mode vs Windows subsystem**: `gui = true` controls macOS `.app` bundle layout, Linux `.desktop` `Terminal=false`, and Windows MSI shortcuts. On Windows, the PE executable subsystem (`console` vs `windows`) remains solely controlled by `#![windows_subsystem = "windows"]` in source code.
 - **Format selection**: Formats default per target OS (`msi` on Windows, `dmg` on macOS, `deb` on Linux) and are configured per OS under `[...package.formats]` (paired with `--platform <platform>` for cross-packaging, including `macos-universal`).
+- **Localization (`l10n`)**: Set `default-locale` and `[...package.l10n.<locale>]` (`name`, `description`, `copyright`) to emit macOS `.lproj/InfoPlist.strings` + `CFBundleLocalizations`, Linux `.desktop` `Name[...]` / `Comment[...]` entries, and matching Windows MSI `language-id` metadata.
 - **Hook scripts (`package.fr`) & isolated directories**:
   - When a package contains `package.fr` (or specifies `script = "..."`), Fero compiles it once using `[package-dependencies]` (never loaded during normal `build`/`run`/`test`) and executes it for each configured stage (`before` after binary compilation and static `resources` copy; optional `after` after installers are written, receiving `FERO_PKG_ARTIFACTS`).
   - Every target and build triple receives four isolated directories passed via environment variables:
