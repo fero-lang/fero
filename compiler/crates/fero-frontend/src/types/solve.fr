@@ -1,7 +1,7 @@
 //! The trait solver: selecting impls for trait bounds, pending
 //! obligations, and normalization of associated type projections.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     arena::{Mut, Ref, alloc, alloc_mut},
@@ -112,7 +112,7 @@ pub const SEL_YES: SelStatus = 0;
 pub const SEL_NO: SelStatus = 1;
 pub const SEL_AMBIG: SelStatus = 2;
 
-const MAX_SOLVE_DEPTH: i32 = 32;
+const MAX_SOLVE_DEPTH: i32 = 128;
 
 pub fn trait_ref_has_infer(tr: Ref<TraitRef>) -> bool {
     if let Some(s) = tr.self_ty {
@@ -144,7 +144,7 @@ fn trait_ref_has_param(tr: Ref<TraitRef>) -> bool {
     false
 }
 
-fn has_proj(t: Ref<Type>) -> bool {
+pub fn has_proj(t: Ref<Type>) -> bool {
     crate::types::lower::mentions(t, K_PROJ, false)
 }
 
@@ -267,6 +267,18 @@ impl FnCtx {
         self.args_may_match(a, b)
     }
 
+    // bound and its supertraits that match tr (trait A: B<i32> + B<u8> has
+    // two for B<?T>).
+    fn super_hits(&mut self, bound: Ref<TraitRef>, tr: Ref<TraitRef>) -> Vec<Ref<TraitRef>> {
+        let mut out = Vec::new();
+        for s in self.c.supertraits(bound).iter() {
+            if s.trait_def().id == tr.trait_def().id && self.probe_match(*s, tr) {
+                out.push(*s);
+            }
+        }
+        out
+    }
+
     /// Runs match_trait_ref in a probe.
     pub fn probe_match(&mut self, have: Ref<TraitRef>, want: Ref<TraitRef>) -> bool {
         let snap = self.snap();
@@ -288,11 +300,11 @@ impl FnCtx {
         let mut key_tr = tr;
         if !concrete_trait_ref(tr) {
             if !trait_ref_has_infer(tr) {
-                return self.select_trait_now(tr, depth);
+                return self.select_memo(tr, tr, depth);
             }
             let r = self.inf.resolve_trait_ref(tr);
             if !concrete_trait_ref(r) {
-                return self.select_trait_now(tr, depth);
+                return self.select_memo(tr, r, depth);
             }
             key_tr = r;
         }
@@ -300,7 +312,7 @@ impl FnCtx {
         // answers may change, nor async blocks, whose futures' parts are
         // known only once built: crate::mir::coroutine.)
         if self.auto_stack.len() > 0 || unsettled_ref(self.info, key_tr) {
-            return self.select_trait_now(tr, depth);
+            return self.select_memo(tr, key_tr, depth);
         }
         // Numbers, not a formatted key, for the usual trait refs (at most
         // one argument).
@@ -321,7 +333,7 @@ impl FnCtx {
             return (Some(copy_selection(s)), SEL_YES);
         }
         let before = self.c.attempts;
-        let (sel, st) = self.select_trait_now(tr, depth);
+        let (sel, st) = self.select_memo(tr, key_tr, depth);
         if st == SEL_YES && self.c.attempts == before {
             if let Some(s) = sel {
                 if s.kind != SEL_PARAM {
@@ -370,14 +382,55 @@ impl FnCtx {
         (sel, st)
     }
 
+    // select_trait_now, with r (tr resolved) known not to be cached for every
+    // body: within one selection the same bounds come up again and again
+    // (each adapter of an iterator chain asks its source's several times),
+    // so which impl was chosen is kept until the outermost one is done.
+    fn select_memo(
+        &mut self,
+        tr: Ref<TraitRef>,
+        r: Ref<TraitRef>,
+        depth: i32,
+    ) -> (Option<Mut<Selection>>, SelStatus) {
+        if self.memo_level == 0 {
+            self.memo.clear();
+            self.too_deep = false;
+        }
+        let keep = self.auto_stack.len() == 0 && r.args.len() <= 1;
+        let key = if keep { sel_key(r) } else { (0u64, 0u64) };
+        if let Some(m) = self.memo.get(&key).copied() {
+            match m.0 {
+                Some(ii) => {
+                    if let Some(sel) = self.match_impl(ii, tr) {
+                        return (Some(sel), SEL_YES);
+                    }
+                }
+                None => return (None, m.1),
+            }
+        }
+        let errors = self.c.attempts;
+        self.memo_level += 1;
+        let (sel, status) = self.select_trait_now(tr, depth);
+        self.memo_level -= 1;
+        let impl_info = sel.and_then(|s| s.impl_info);
+        if keep && self.c.attempts == errors && (status != SEL_YES || impl_info.is_some()) {
+            self.memo.insert(key, (impl_info, status));
+        }
+        (sel, status)
+    }
+
     fn select_trait_now(
         &mut self,
         tr: Ref<TraitRef>,
         depth: i32,
     ) -> (Option<Mut<Selection>>, SelStatus) {
-        if depth > MAX_SOLVE_DEPTH {
+        // (Past the limit all of the outermost selection stays undecided:
+        // bounds that grow without end can branch too.)
+        if depth > MAX_SOLVE_DEPTH || self.too_deep {
+            self.too_deep = true;
             return (None, SEL_AMBIG);
         }
+        let tr = self.normalize_args(tr);
         let self_ty = self.inf.shallow(tr.self_ty.unwrap());
         let tn = self.lang_name(tr.trait_def());
         let is_auto = (tn == "Send" || tn == "Sync" || tn == "Unpin")
@@ -550,19 +603,15 @@ impl FnCtx {
                     args: b.args.clone(),
                     bindings: b.bindings.clone(),
                 });
-                let mut hit: Option<Ref<TraitRef>> = None;
-                for s in self.c.supertraits(bound).iter() {
-                    if hit.is_none() && s.trait_def().id == tr.trait_def().id {
-                        hit = Some(*s);
-                    }
+                let hits = self.super_hits(bound, tr);
+                if hits.len() > 1 {
+                    return (None, SEL_AMBIG);
                 }
-                if let Some(h) = hit {
-                    if self.probe_match(h, tr) {
-                        self.match_trait_ref(h, tr);
-                        let mut sel = selection(SEL_DYN);
-                        sel.pred = Some(h);
-                        return (Some(sel), SEL_YES);
-                    }
+                if hits.len() == 1 {
+                    self.match_trait_ref(hits[0], tr);
+                    let mut sel = selection(SEL_DYN);
+                    sel.pred = Some(hits[0]);
+                    return (Some(sel), SEL_YES);
                 }
             }
         }
@@ -594,19 +643,15 @@ impl FnCtx {
                         args: nb.args.clone(),
                         bindings: nb.bindings.clone(),
                     });
-                    let mut hit: Option<Ref<TraitRef>> = None;
-                    for s in self.c.supertraits(bound).iter() {
-                        if hit.is_none() && s.trait_def().id == tr.trait_def().id {
-                            hit = Some(*s);
-                        }
+                    let hits = self.super_hits(bound, tr);
+                    if hits.len() > 1 {
+                        return (None, SEL_AMBIG);
                     }
-                    if let Some(h) = hit {
-                        if self.probe_match(h, tr) {
-                            self.match_trait_ref(h, tr);
-                            let mut sel = selection(SEL_PARAM);
-                            sel.pred = Some(h);
-                            return (Some(sel), SEL_YES);
-                        }
+                    if hits.len() == 1 {
+                        self.match_trait_ref(hits[0], tr);
+                        let mut sel = selection(SEL_PARAM);
+                        sel.pred = Some(hits[0]);
+                        return (Some(sel), SEL_YES);
                     }
                 }
             }
@@ -687,6 +732,21 @@ impl FnCtx {
             sel = self.match_impl(ii, tr).unwrap();
         }
         (Some(sel), SEL_YES)
+    }
+
+    // tr with the projections in its arguments (FnMut<(I::Item,)>) replaced
+    // by what they are: impls and bounds are matched against them.
+    fn normalize_args(&mut self, tr: Ref<TraitRef>) -> Ref<TraitRef> {
+        if !tr.args.iter().any(|a| has_proj(*a)) {
+            return tr;
+        }
+        let args = self.normalize_list(&tr.args);
+        alloc(TraitRef {
+            tdef: tr.tdef,
+            self_ty: tr.self_ty,
+            args,
+            bindings: tr.bindings.clone(),
+        })
     }
 
     // How many impls tr may be from, compared without instantiating.
@@ -811,10 +871,25 @@ impl FnCtx {
         let (m, vars) = self.instantiate(ii.generics);
         let itr0 = subst_trait_ref(self.ctx(), ii.trait_ref.unwrap(), &m, None);
         let ns = self.normalize(itr0.self_ty.unwrap());
+        let mut nested = Vec::new();
+        for p in ii.generics.all_preds().iter() {
+            nested.push(subst_trait_ref(self.ctx(), p.trait_ref, &m, None));
+        }
+        let mut args = itr0.args.clone();
+        if args.iter().any(|a| has_proj(*a)) {
+            // (impl<I: Iterator> Tr<I::Item> for I: known with I, if that
+            // is an Iterator.)
+            if !self.inf.unify(ns, tr.self_ty.unwrap())
+                || self.nested_hold(&nested, self.memo_level as i32) == SEL_NO
+            {
+                return None;
+            }
+            args = self.normalize_list(&args);
+        }
         let itr = alloc(TraitRef {
             tdef: Some(itr0.trait_def()),
             self_ty: Some(ns),
-            args: itr0.args.clone(),
+            args,
             bindings: itr0.bindings.clone(),
         });
         if !self.match_trait_ref(itr, tr) {
@@ -823,15 +898,10 @@ impl FnCtx {
         let mut sel = selection(SEL_IMPL);
         sel.impl_info = Some(ii);
         sel.args = vars;
-        for p in ii.generics.all_preds().iter() {
-            sel.nested
-                .push(subst_trait_ref(self.ctx(), p.trait_ref, &m, None));
-        }
+        sel.nested = nested;
         Some(sel)
     }
 
-    /// Tries to discharge pending obligations; errors are reported for those
-    /// that cannot hold. With final set, ambiguity is reported too.
     // tr's self type normalized, if it is a projection that normalizes
     // now (to something not a projection).
     fn normalize_self_proj(&mut self, tr: Ref<TraitRef>) -> Option<Ref<Type>> {
@@ -866,13 +936,19 @@ impl FnCtx {
         }
     }
 
+    /// Tries to discharge pending obligations; errors are reported for those
+    /// that cannot hold. With final set, ambiguity is reported too.
     pub fn solve_pending(&mut self, final_: bool) {
         let mut progress = true;
         let debug = crate::dflags::on("solvedebug");
         let mut rounds = 0;
         let mut seen_auto: HashMap<(u32, u32), bool> = HashMap::new();
+        // Bounds found to hold (what they need added to pending), and those
+        // not decided yet in this round: the same ones again add nothing.
+        let mut held: HashSet<(u64, u64)> = HashSet::new();
         while progress {
             progress = false;
+            let mut open: HashSet<(u64, u64)> = HashSet::new();
             rounds += 1;
             if debug && rounds > 50 && rounds < 56 {
                 eprintln!("solve round {}: {} pending", rounds, self.pending.len());
@@ -936,9 +1012,49 @@ impl FnCtx {
                         }
                     }
                 }
-                let (sel, st) = self.select_trait(ob.tr, 0);
+                let r = self.inf.resolve_trait_ref(ob.tr);
+                let key = if r.args.len() <= 1 {
+                    Some(sel_key(r))
+                } else {
+                    None
+                };
+                if key.is_some_and(|k| held.contains(&k)) {
+                    self.apply_bindings(ob.tr, ob.pos);
+                    progress = true;
+                    continue;
+                }
+                // (Not decided yet: undone with what normalizing its arguments
+                // added, or that would be added again each round.)
+                let snap = if ob.tr.args.iter().any(|a| has_proj(*a)) {
+                    Some(self.snap())
+                } else {
+                    None
+                };
+                self.too_deep = false;
+                let (sel, mut st) = self.select_trait(ob.tr, 0);
+                // (What it needs grows without end: an error once all of it
+                // is known, not a bound more to solve each round.)
+                if self.too_deep && trait_ref_has_infer(r) {
+                    st = SEL_AMBIG;
+                } else if self.too_deep {
+                    let d = self.describe_bound(r);
+                    self.errorf(
+                        ob.pos,
+                        format!("overflow deciding whether {} holds: its bounds nest more than {} deep", d, MAX_SOLVE_DEPTH),
+                    );
+                    progress = true;
+                    continue;
+                }
+                if st == SEL_AMBIG {
+                    if let Some(s) = snap {
+                        self.undo(s);
+                    }
+                }
                 match st {
                     SEL_YES => {
+                        if let Some(k) = key {
+                            held.insert(k);
+                        }
                         let s = sel.unwrap();
                         for n in s.nested.iter() {
                             self.pending.push(alloc_mut(Obligation {
@@ -947,7 +1063,7 @@ impl FnCtx {
                                 proj: None,
                             }));
                         }
-                        self.apply_bindings(ob.tr, s, ob.pos);
+                        self.apply_bindings(ob.tr, ob.pos);
                         progress = true;
                     }
                     SEL_NO => {
@@ -955,7 +1071,11 @@ impl FnCtx {
                         progress = true;
                     }
                     _ => {
-                        self.pending.push(*ob);
+                        let again =
+                            ob.tr.bindings.len() == 0 && key.is_some_and(|k| !open.insert(k));
+                        if !again {
+                            self.pending.push(*ob);
+                        }
                     }
                 }
             }
@@ -977,7 +1097,7 @@ impl FnCtx {
 
     /// Unifies Item = T bindings of a bound with the selected impl's
     /// associated types.
-    pub fn apply_bindings(&mut self, tr: Ref<TraitRef>, _sel: Mut<Selection>, pos: Pos) {
+    pub fn apply_bindings(&mut self, tr: Ref<TraitRef>, pos: Pos) {
         for b in tr.bindings.iter() {
             let base = alloc(TraitRef {
                 tdef: Some(tr.trait_def()),
@@ -1207,6 +1327,7 @@ impl FnCtx {
         if self_ty.kind == K_INFER && self.inf.vars[self_ty.var as usize].kind == VAR_GENERAL {
             return None;
         }
+        let tr = self.normalize_args(tr);
         // Where clauses with a binding for this associated type.
         let parent = assoc.parent.unwrap();
         for p in self.preds.clone().iter() {
@@ -1250,6 +1371,18 @@ impl FnCtx {
                 }
             }
         }
+        // (Decided before with the bounds that say more of it still pending:
+        // the same type, not those bounds again.)
+        let key = if tr.args.len() <= 1 && gat_args.len() == 0 {
+            let (a, b) = sel_key(self.inf.resolve_trait_ref(tr));
+            Some((assoc.id, a, b))
+        } else {
+            None
+        };
+        if let Some(t) = key.and_then(|k| self.projs.get(&k).copied()) {
+            return Some(t);
+        }
+        let errors = self.c.attempts;
         let snap = self.snap();
         let (mut osel, st) = self.select_trait(tr, 0);
         if st == SEL_AMBIG {
@@ -1281,7 +1414,7 @@ impl FnCtx {
                     let item = ii.items.get(&assoc.name).copied().unwrap_or(assoc);
                     let (v, ok) = self.c.const_value(item);
                     return Some(if ok {
-                        self.ctx().const_val(v)
+                        self.ctx().const_val(v as i64)
                     } else {
                         self.ctx().err
                     });
@@ -1345,7 +1478,14 @@ impl FnCtx {
                     }));
                 }
                 let st2 = subst(self.ctx(), v, &m, st_sub);
-                return Some(self.normalize(st2));
+                let t = self.normalize(st2);
+                if open && self.c.attempts == errors {
+                    if let Some(k) = key {
+                        self.projs.insert(k, t);
+                        self.proj_log.push(k);
+                    }
+                }
+                return Some(t);
             }
             SEL_BUILTIN => {
                 return match sel.assoc.get(&assoc.name) {

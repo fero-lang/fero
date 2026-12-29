@@ -3,14 +3,19 @@
 use std::collections::HashMap;
 
 use crate::{
-    arena::{Mut, Ref},
+    arena::{Mut, Ref, alloc},
     resolve::{self, Def, Res},
     syntax::{
-        ast::{self, Expr, ExprKind, Pat, PatKind, Path},
+        ast::{Expr, ExprKind, LitKind, Pat, PatKind, Path},
         print,
         source::Pos,
     },
-    types::{body::*, builtin::is_num_t, lower::*, *},
+    types::{
+        body::*,
+        builtin::{derives, is_num_t},
+        lower::*,
+        *,
+    },
 };
 
 pub type BindMode = u8;
@@ -39,27 +44,38 @@ pub fn is_plain_rest(p: Ref<Pat>) -> bool {
     }
 }
 
-fn has_rest_pat(ps: &Vec<Ref<Pat>>) -> bool {
-    for p in ps.iter() {
-        if is_rest(*p) {
-            return true;
-        }
-    }
-    false
-}
-
 /// A path expression standing for a pattern path (to type it as a value).
+// The path of a pattern as an expression: what it names is recorded by
+// the path's own id (BodyInfo::callees), where lowering finds it.
 fn path_expr(p: Ref<Path>) -> Ref<Expr> {
-    ast::expr(ExprKind::Path(p))
+    alloc(Expr {
+        id: p.id,
+        kind: ExprKind::Path(p),
+    })
 }
 
 impl FnCtx {
     /// Type-checks a pattern against the type of the value it matches.
     pub fn check_pat(&mut self, p: Ref<Pat>, expected: Ref<Type>, refutable: bool) {
+        self.pat_need = NEED_NONE;
         self.pat(p, expected, BY_VALUE);
         if !refutable {
             self.check_irrefutable(p, expected, "this");
         }
+    }
+
+    /// check_pat, of the value of x: a place, if x is one, that the
+    /// pattern's mutable bindings borrow.
+    pub fn check_pat_of(
+        &mut self,
+        p: Ref<Pat>,
+        x: Ref<Expr>,
+        expected: Ref<Type>,
+        refutable: bool,
+    ) {
+        self.check_pat(p, expected, refutable);
+        let need = self.pat_need;
+        self.check_need(x, 0, need, p.pos());
     }
 
     /// Match ergonomics: a non-reference pattern matching a reference
@@ -116,9 +132,18 @@ impl FnCtx {
                     } else {
                         BY_REF
                     }
+                } else if *is_mut {
+                    // (As Rust 2021's: mut x takes the value even where the
+                    // others borrow.)
+                    BY_VALUE
                 } else {
                     mode
                 };
+                if bmode == BY_REF_MUT {
+                    let through = mode == BY_REF_MUT || self.pat_through;
+                    let need = if through { NEED_UNIQUE } else { NEED_MUT };
+                    self.pat_need = self.pat_need.max(need);
+                }
                 if (bmode == BY_REF || bmode == BY_REF_MUT)
                     && self.pat_packed > 0
                     && !self.known_align_at_most(exp, self.pat_packed)
@@ -156,11 +181,11 @@ impl FnCtx {
                 }
                 return;
             }
-            PatKind::Ref { amp, pat } => {
+            PatKind::Ref { amp, is_mut, pat } => {
                 let mut e = self.inf.shallow(exp);
                 if e.kind == K_INFER {
                     let elem = self.inf.fresh();
-                    let r = self.ctx().reference(false, elem);
+                    let r = self.ctx().reference(*is_mut, elem);
                     self.inf.unify(e, r);
                     e = self.inf.shallow(exp);
                 }
@@ -176,14 +201,25 @@ impl FnCtx {
                     self.pat(*pat, err, BY_VALUE);
                     return;
                 }
+                if e.is_mut != *is_mut {
+                    let re = self.inf.resolve(e);
+                    let what = if *is_mut { "&mut" } else { "&" };
+                    self.errorf(
+                        *amp,
+                        format!("mismatched types: expected {}, found a {} pattern", re, what),
+                    );
+                }
                 let prev_shared = self.pat_shared;
                 let prev_packed = self.pat_packed;
+                let prev_through = self.pat_through;
                 if !e.is_mut {
                     self.pat_shared = true;
                 }
+                self.pat_through = true;
                 self.pat_packed = 0;
                 self.pat(*pat, e.el(), BY_VALUE);
                 self.pat_shared = prev_shared;
+                self.pat_through = prev_through;
                 self.pat_packed = prev_packed;
                 return;
             }
@@ -194,7 +230,24 @@ impl FnCtx {
                 return;
             }
             PatKind::Lit(x) => {
-                let lt = self.infer(*x, None);
+                let mut lt = self.infer(*x, None);
+                // (A byte string is a slice where one is matched.)
+                let is_bytes = match &x.kind {
+                    ExprKind::Lit { kind, .. } => *kind == LitKind::ByteStr,
+                    _ => false,
+                };
+                if is_bytes {
+                    let mut s = self.inf.shallow(exp);
+                    while s.kind == K_REF {
+                        s = self.inf.shallow(s.el());
+                    }
+                    if s.kind == K_SLICE {
+                        let u = self.ctx().int(U8);
+                        let bytes = self.ctx().slice(u);
+                        lt = self.ctx().reference(false, bytes);
+                        self.record(*x, lt);
+                    }
+                }
                 // String literal patterns have type &str; match ergonomics stop
                 // there.
                 loop {
@@ -242,8 +295,13 @@ impl FnCtx {
                 let ctor_like = res.kind == resolve::RES_DEF
                     && (res.def.unwrap().kind == resolve::DEF_STRUCT
                         || res.def.unwrap().kind == resolve::DEF_VARIANT);
-                if ctor_like || res.rest.len() > 0 {
-                    t = self.value_path(path_expr(*path), *path);
+                if ctor_like || res.rest.len() > 0 || res.kind == resolve::RES_QUALIFIED {
+                    let px = path_expr(*path);
+                    t = self.value_path(px, *path);
+                    let cl = self.body.callees.get(&px.id).map(|c| c.def);
+                    if cl.is_some_and(|d| d.kind == resolve::DEF_ASSOC_CONST) {
+                        self.check_structural(p.pos(), t, 0);
+                    }
                     if self.inf.shallow(t).kind == K_FN {
                         let d = print::path(*path);
                         self.errorf(
@@ -252,6 +310,7 @@ impl FnCtx {
                         );
                         return;
                     }
+                    self.concrete_const_pat(p.pos(), *path);
                 }
                 if !self.inf.try_unify(t, exp) {
                     self.mismatch(p.pos(), exp, t);
@@ -335,7 +394,12 @@ impl FnCtx {
                         self.pat(fp.pat, err, mode);
                         continue;
                     };
-                    seen.insert(fd.name.clone(), true);
+                    if seen.insert(fd.name.clone(), true).is_some() {
+                        self.errorf(
+                            fp.name.pos,
+                            format!("field {} is bound more than once in the pattern", fd.name),
+                        );
+                    }
                     let accessible = self.module.is_none_or(|md| fd.vis.accessible_from(md));
                     if !accessible {
                         self.errorf(fp.name.pos, format!("field {} is private", fd.name));
@@ -345,7 +409,14 @@ impl FnCtx {
                     self.pat(fp.pat, nft, mode);
                 }
                 self.pat_packed = prev_packed;
-                if !*rest {
+                if ai.is_union {
+                    if fps.len() != 1 || *rest {
+                        self.errorf(
+                            p.pos(),
+                            format!("a pattern of union {} names exactly one field", sa.d().name),
+                        );
+                    }
+                } else if !*rest {
                     let mut missing: Vec<String> = Vec::new();
                     for f in fields.iter() {
                         if !seen.contains_key(&f.name) {
@@ -405,14 +476,27 @@ impl FnCtx {
                     self.ctx().err
                 };
                 let mut fixed = 0;
+                let nfixed = elems.iter().filter(|el| !is_rest(**el)).count() as i64;
+                let mut rests = 0;
                 for el in elems.iter() {
                     if is_rest(*el) {
-                        if let PatKind::Ident { .. } = &el.kind {
-                            if let Some(l) = self.info.res.get_binding(el.id) {
+                        rests += 1;
+                        if rests == 2 {
+                            self.errorf(
+                                el.pos(),
+                                ".. can only be used once per slice pattern".to_string(),
+                            );
+                        }
+                        if let PatKind::Ident { by_ref, .. } = &el.kind {
+                            // The rest of an array is an array, of a slice a
+                            // slice (that by value binds by reference).
+                            if e.kind == K_ARRAY && e.len >= nfixed {
+                                let t = self.ctx().array(elem, e.len - nfixed);
+                                self.pat(*el, t, mode);
+                            } else {
                                 let t = self.ctx().slice(elem);
-                                let rt = self.ctx().reference(mode == BY_REF_MUT, t);
-                                self.set_local(l, rt);
-                                self.body.ref_bindings.insert(el.id, true);
+                                let by_value = mode == BY_VALUE && !*by_ref;
+                                self.pat(*el, t, if by_value { BY_REF } else { mode });
                             }
                         }
                         continue;
@@ -420,10 +504,20 @@ impl FnCtx {
                     fixed += 1;
                     self.pat(*el, elem, mode);
                 }
-                if e.kind == K_ARRAY && !has_rest_pat(elems) && fixed as i64 != e.len {
+                if e.kind == K_ARRAY && e.len >= 0 && nfixed > e.len && rests > 0 {
                     self.errorf(
                         p.pos(),
-                        format!("pattern has {} elements but the array has {}", fixed, e.len),
+                        format!("pattern requires at least {} elements but the array has {}", fixed, e.len),
+                    );
+                }
+                if e.kind == K_ARRAY && rests == 0 && fixed as i64 != e.len {
+                    self.errorf(
+                        p.pos(),
+                        if e.len < 0 {
+                            format!("a pattern of {} elements needs an array of a known length, found {}", fixed, e)
+                        } else {
+                            format!("pattern has {} elements but the array has {}", fixed, e.len)
+                        },
                     );
                 }
             }
@@ -504,7 +598,9 @@ impl FnCtx {
                 if k == resolve::DEF_STATIC && ci.is_mut {
                     self.require_unsafe(pos, format!("use of mutable static {}", d.name));
                 }
-                return self.normalize(ci.ty);
+                let t = self.normalize(ci.ty);
+                self.check_structural(pos, t, 0);
+                return t;
             }
             resolve::DEF_STRUCT => {
                 let ai = self.c.adt(d);
@@ -520,6 +616,64 @@ impl FnCtx {
             _ => {}
         }
         self.ctx().err
+    }
+
+    // A pattern names one value: an associated constant that depends on the
+    // function's generic parameters is an error (Rust's E0158).
+    fn concrete_const_pat(&mut self, pos: Pos, path: Ref<Path>) {
+        let Some(cl) = self.body.callees.get(&path.id).map(|c| *c) else {
+            return;
+        };
+        if cl.def.kind != resolve::DEF_ASSOC_CONST {
+            return;
+        }
+        let mut ts = cl.args.clone();
+        if let Some(s) = cl.self_ty {
+            ts.push(s);
+        }
+        for t in ts.iter() {
+            let r = self.inf.resolve(*t);
+            if mentions(r, K_PARAM, false) || mentions(r, K_PROJ, false) {
+                self.errorf(
+                    pos,
+                    "constant pattern cannot depend on generic parameters".to_string(),
+                );
+                return;
+            }
+        }
+    }
+
+    // A constant of type t as a pattern matches by its structure: a struct
+    // or enum in it must compare that way (#[derive(PartialEq)], as Rust's).
+    // (An enum's payloads: not looked at, its value may have none.)
+    fn check_structural(&mut self, pos: Pos, t0: Ref<Type>, depth: i32) {
+        let t = self.inf.shallow(t0);
+        match t.kind {
+            K_REF | K_ARRAY | K_SLICE => self.check_structural(pos, t.el(), depth),
+            K_TUPLE => {
+                for e in t.elems.iter() {
+                    self.check_structural(pos, *e, depth);
+                }
+            }
+            K_ADT if !t.d().krate.preloaded && depth < 16 => {
+                if !derives(t.d(), "PartialEq") {
+                    let s = self.show(t);
+                    self.errorf(
+                        pos,
+                        format!("a constant of type {} cannot be a pattern: {} must derive PartialEq", s, s),
+                    );
+                    return;
+                }
+                let ai = self.c.adt(t.d());
+                let m = param_map(Some(ai.generics), &t.args);
+                for f in ai.fields.iter() {
+                    let ft = subst(self.ctx(), f.ty, &m, None);
+                    let ft = self.normalize(ft);
+                    self.check_structural(pos, ft, depth + 1);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Resolves the path of a struct pattern to its ADT type and fields.
@@ -541,8 +695,17 @@ impl FnCtx {
             match d.kind {
                 resolve::DEF_STRUCT => {
                     let ai = self.c.adt(d);
-                    let (_, vars) = self.instantiate(ai.generics);
+                    let (m, vars) = self.instantiate(ai.generics);
+                    self.explicit_args(
+                        &ai.generics.params,
+                        path.segments[path.segments.len() - 1].args,
+                        &m,
+                        format!("struct {}", d.name),
+                    );
                     adt = Some(self.ctx().adt(d, vars));
+                }
+                resolve::DEF_TYPE_ALIAS => {
+                    adt = self.alias_adt(path, d);
                 }
                 resolve::DEF_VARIANT => {
                     let ai = self.c.adt(d.parent.unwrap());
@@ -573,6 +736,13 @@ impl FnCtx {
         }
         let ai = self.c.adt(self.inf.shallow(adt.unwrap()).d());
         let Some(vd) = variant else {
+            if ai.is_enum {
+                self.errorf(
+                    path.pos(),
+                    format!("expected a struct or variant, found enum {}", ai.def.name),
+                );
+                return (None, Vec::new());
+            }
             return (adt, ai.fields.clone());
         };
         for v in ai.variants.iter() {

@@ -1,129 +1,476 @@
 //! Integer constant evaluation for array lengths, enum discriminants and
-//! patterns (full const evaluation runs on MIR).
+//! patterns (full const evaluation runs on MIR). Calls of const fns:
+//! types/constfn.fr.
 
 use crate::{
     arena::{Mut, Ref},
     resolve::{self, Def, Node},
     syntax::{
-        ast::{Expr, ExprKind, Item, LitKind},
-        source::File,
+        ast::{self, Expr, ExprKind, Item, LitKind},
+        source::{File, Pos},
         token,
     },
-    types::collect::Collector,
+    types::{
+        collect::Collector,
+        exhaustive::{char_value, int_bits},
+        *,
+    },
 };
 
-fn go_shl(a: i64, b: i64) -> i64 {
-    if b < 0 || b >= 64 {
-        return 0;
-    }
-    ((a as u64) << (b as u32)) as i64
+/// Why an expression has no value here.
+pub(crate) enum Fail {
+    /// Not an expression this evaluator knows.
+    Unknown,
+    /// Reported where it is.
+    Reported,
+    At(Pos, String),
+    /// In a const fn: what leaves the expression, not a failure.
+    Return(Value),
+    Break(Value),
+    Continue,
 }
 
-fn go_shr(a: i64, b: i64) -> i64 {
-    if b < 0 || b >= 64 {
-        return if a < 0 { -1 } else { 0 };
+/// A value and its type: an integer (a u128 past i128's range is not
+/// known here), a bool (0 or 1) or a char. An integer literal, and what is
+/// computed of literals alone, has no type yet.
+#[derive(Clone, Copy)]
+pub(crate) struct Value {
+    pub(crate) ty: Option<Ref<Type>>,
+    pub(crate) v: i128,
+}
+
+pub(crate) fn known(ty: Ref<Type>, v: i128) -> Result<Value, Fail> {
+    Ok(Value { ty: Some(ty), v })
+}
+
+/// The least and the greatest value of integer type t (of u128: that is
+/// known here).
+pub fn int_range(t: Ref<Type>) -> (i128, i128) {
+    let bits = int_bits(t.int);
+    if int_signed(t.int) {
+        if bits == 128 {
+            return (i128::MIN, i128::MAX);
+        }
+        let m = 1i128 << (bits - 1);
+        return (-m, m - 1);
     }
-    a >> (b as u32)
+    if bits == 128 {
+        return (0, i128::MAX);
+    }
+    (0, (1i128 << bits) - 1)
+}
+
+/// v as integer type t: its low bits.
+fn wrap(t: Ref<Type>, v: i128) -> i128 {
+    let bits = int_bits(t.int);
+    if bits == 128 {
+        return v;
+    }
+    let low = v & ((1i128 << bits) - 1);
+    if int_signed(t.int) && low >> (bits - 1) != 0 {
+        return low - (1i128 << bits);
+    }
+    low
+}
+
+fn is_cmp(o: token::Kind) -> bool {
+    o == token::EQ_EQ
+        || o == token::NE
+        || o == token::LT
+        || o == token::LE
+        || o == token::GT
+        || o == token::GE
+}
+
+// v as the value of a computation of type ty, in its range.
+pub(crate) fn fit(
+    ty: Option<Ref<Type>>,
+    v: Option<i128>,
+    pos: Pos,
+    what: &str,
+) -> Result<Value, Fail> {
+    if let Some(x) = v {
+        let Some(t) = ty else {
+            return Ok(Value { ty, v: x });
+        };
+        let (lo, hi) = int_range(t);
+        if x >= lo && x <= hi {
+            return Ok(Value { ty, v: x });
+        }
+        if t.int == U128 && x >= 0 {
+            return Err(Fail::Unknown);
+        }
+    }
+    Err(Fail::At(pos, what.to_string()))
 }
 
 impl Collector {
-    /// Evaluates an integer constant expression: literals, constants,
-    /// arithmetic, bit operations and casts.
-    pub fn eval_const(&mut self, file: Option<Ref<File>>, x: Ref<Expr>) -> (i64, bool) {
-        let (v, ok) = self.eval(file, x);
-        if !ok {
-            self.errorf(
-                file,
+    /// Evaluates a constant expression of type want (an integer, bool or
+    /// char type): literals, constants, arithmetic, comparisons, casts and
+    /// if. The bits of the value (a u64's too), or false: reported.
+    pub fn eval_const(
+        &mut self,
+        file: Option<Ref<File>>,
+        x: Ref<Expr>,
+        want: Ref<Type>,
+    ) -> (i64, bool) {
+        let msg = match self.eval(file, x, Some(want)) {
+            Ok(r) => match r.ty {
+                Some(t) if !same(t, want) => (
+                    x.pos(),
+                    format!("mismatched types: expected {}, found {}", want, t),
+                ),
+                None if want.kind != K_INT => (
+                    x.pos(),
+                    format!("mismatched types: expected {}, found an integer", want),
+                ),
+                _ if r.v >= i64::MIN as i128 && r.v <= u64::MAX as i128 => {
+                    return (r.v as i64, true);
+                }
+                _ => (
+                    x.pos(),
+                    "constant values past 64 bits are not supported here".to_string(),
+                ),
+            },
+            Err(Fail::At(pos, m)) => (pos, m),
+            Err(Fail::Reported) => return (0, false),
+            Err(_) => (
                 x.pos(),
                 "expected a constant integer expression".to_string(),
-            );
-        }
-        (v, ok)
+            ),
+        };
+        self.errorf(file, msg.0, msg.1);
+        (0, false)
     }
 
-    fn eval(&mut self, file: Option<Ref<File>>, x: Ref<Expr>) -> (i64, bool) {
+    /// The length of an array written x: a usize no object is too long for.
+    pub fn eval_len(&mut self, file: Option<Ref<File>>, x: Ref<Expr>) -> (i64, bool) {
+        let us = self.info.ctx.usize_();
+        let (n, ok) = self.eval_const(file, x, us);
+        if ok && n < 0 {
+            self.errorf(file, x.pos(), "array length is too large".to_string());
+            return (0, false);
+        }
+        (n, ok)
+    }
+
+    pub(crate) fn eval(
+        &mut self,
+        file: Option<Ref<File>>,
+        x: Ref<Expr>,
+        want: Option<Ref<Type>>,
+    ) -> Result<Value, Fail> {
+        let ctx = self.info.ctx;
+        // (An operand's type, when it is not known: an integer's only.)
+        let int_want = want.filter(|t| t.kind == K_INT);
         match &x.kind {
-            ExprKind::Lit { kind, value, .. } => {
-                if *kind != LitKind::Int {
-                    return (0, false);
-                }
-                parse_int_lit(value.as_str())
-            }
-            ExprKind::Paren { x, .. } => self.eval(file, *x),
-            ExprKind::Unary { op, x, .. } => {
-                let (v, ok) = self.eval(file, *x);
-                if !ok {
-                    return (0, false);
-                }
+            ExprKind::Lit { kind, value, .. } => match *kind {
+                LitKind::Int => self.eval_int(x, value.as_str(), int_want, false),
+                LitKind::Bool => known(ctx.bool_, if value == "true" { 1 } else { 0 }),
+                LitKind::Char => match char_value(value.as_str()) {
+                    (v, true) => known(ctx.char_, v),
+                    _ => Err(Fail::Unknown),
+                },
+                LitKind::Byte => match char_value(&value[1..]) {
+                    (v, true) => known(ctx.int(U8), v),
+                    _ => Err(Fail::Unknown),
+                },
+                _ => Err(Fail::Unknown),
+            },
+            ExprKind::Paren { x, .. } => self.eval(file, *x, want),
+            ExprKind::Block(b) => self.eval_block(file, *b, want),
+            ExprKind::Unary { op, x: inner, .. } => {
                 if *op == token::MINUS {
-                    return (v.wrapping_neg(), true);
+                    if let ExprKind::Lit { kind, value, .. } = &inner.kind {
+                        if *kind == LitKind::Int {
+                            return self.eval_int(x, value.as_str(), int_want, true);
+                        }
+                    }
                 }
-                if *op == token::NOT {
-                    return (!v, true);
+                let r = self.eval(file, *inner, want)?;
+                let is_int = r.ty.is_none_or(|t| t.kind == K_INT);
+                if *op == token::MINUS && is_int {
+                    return fit(
+                        r.ty,
+                        r.v.checked_neg(),
+                        x.pos(),
+                        "attempt to negate with overflow in a constant expression",
+                    );
                 }
-                (0, false)
+                if *op != token::NOT {
+                    return Err(Fail::Unknown);
+                }
+                match r.ty {
+                    Some(t) if t.kind == K_BOOL => known(t, 1 - r.v),
+                    Some(t) if t.kind == K_INT => {
+                        if t.int == U128 {
+                            return Err(Fail::Unknown);
+                        }
+                        known(t, wrap(t, !r.v))
+                    }
+                    None if self.const_frame.is_none() => Ok(Value { ty: None, v: !r.v }),
+                    _ => Err(Fail::Unknown),
+                }
             }
-            ExprKind::Cast { x, .. } => self.eval(file, *x),
+            ExprKind::Cast { x: inner, ty } => {
+                let Some(t) = self.cast_type(*ty) else {
+                    return Err(Fail::Unknown);
+                };
+                let mut r = self.eval(file, *inner, None)?;
+                if r.ty.is_none() {
+                    // (A literal with no other type is an i32.)
+                    r = self.eval(file, *inner, Some(ctx.int(I32)))?;
+                }
+                if t.kind == K_INT {
+                    if t.int == U128 && r.v < 0 {
+                        return Err(Fail::Unknown);
+                    }
+                    return known(t, wrap(t, r.v));
+                }
+                if r.ty.is_some_and(|f| same(f, t))
+                    || t.kind == K_CHAR && r.ty.is_some_and(|f| f.kind == K_INT && f.int == U8)
+                {
+                    return known(t, r.v);
+                }
+                Err(Fail::Unknown)
+            }
+            ExprKind::If {
+                cond, then, els, ..
+            } => {
+                let c = self.eval(file, *cond, Some(ctx.bool_))?;
+                if !c.ty.is_some_and(|t| t.kind == K_BOOL) {
+                    return Err(Fail::Unknown);
+                }
+                if c.v != 0 {
+                    return self.eval(file, *then, want);
+                }
+                match els {
+                    Some(e) => self.eval(file, *e, want),
+                    None => known(ctx.unit, 0),
+                }
+            }
             ExprKind::Binary { op, op_pos, x, y } => {
-                let (a, ok1) = self.eval(file, *x);
-                let (b, ok2) = self.eval(file, *y);
-                if !ok1 || !ok2 {
-                    return (0, false);
-                }
-                let o = *op;
-                match o {
-                    token::PLUS => return (a.wrapping_add(b), true),
-                    token::MINUS => return (a.wrapping_sub(b), true),
-                    token::STAR => return (a.wrapping_mul(b), true),
-                    _ => {}
-                }
-                if o == token::SLASH || o == token::PERCENT {
-                    if b == 0 {
-                        self.errorf(
-                            file,
-                            *op_pos,
-                            "division by zero in a constant expression".to_string(),
-                        );
-                        return (0, false);
-                    }
-                    if a == i64::MIN && b == -1 {
-                        return if o == token::SLASH {
-                            (a, true)
-                        } else {
-                            (0, true)
-                        };
-                    }
-                    if o == token::SLASH {
-                        return (a / b, true);
-                    }
-                    return (a % b, true);
-                }
-                match o {
-                    token::SHL => (go_shl(a, b), true),
-                    token::SHR => (go_shr(a, b), true),
-                    token::AND => (a & b, true),
-                    token::OR => (a | b, true),
-                    token::CARET => (a ^ b, true),
-                    _ => (0, false),
-                }
+                self.eval_binary(file, *op, *op_pos, *x, *y, want)
             }
             ExprKind::Path(p) => {
                 let Some(res) = self.info.res.get_path(p.id) else {
-                    return (0, false);
+                    return Err(Fail::Unknown);
                 };
+                // i32::MAX, u8::BITS.
+                if res.kind == resolve::RES_PRIM && res.rest.len() == 1 {
+                    let t = self.prim(res.prim.as_str());
+                    if t.kind != K_INT {
+                        return Err(Fail::Unknown);
+                    }
+                    let (lo, hi) = int_range(t);
+                    return match res.rest[0].name.value.as_str() {
+                        "MIN" => known(t, lo),
+                        "MAX" if t.int != U128 => known(t, hi),
+                        "BITS" => known(ctx.int(U32), int_bits(t.int) as i128),
+                        _ => Err(Fail::Unknown),
+                    };
+                }
+                if res.kind == resolve::RES_LOCAL {
+                    return self.eval_local(res.local.unwrap(), int_want, x.pos());
+                }
                 if res.kind != resolve::RES_DEF
                     || res.def.unwrap().kind != resolve::DEF_CONST
                     || res.rest.len() > 0
                 {
-                    return (0, false);
+                    return Err(Fail::Unknown);
                 }
-                self.const_value(res.def.unwrap())
+                let d = res.def.unwrap();
+                let (v, ok) = self.const_value(d);
+                if !ok {
+                    return Err(self.why_unknown(d, x.pos()));
+                }
+                known(self.const_type(d), v)
             }
-            _ => (0, false),
+            ExprKind::Call { fun, args, .. } => self.eval_call(file, x, *fun, args),
+            _ if self.const_frame.is_some() => self.eval_flow(file, x, want),
+            _ => Err(Fail::Unknown),
         }
     }
 
-    pub fn const_value(&mut self, d: Mut<Def>) -> (i64, bool) {
+    // Why constant d, named at pos, has no value.
+    fn why_unknown(&mut self, d: Mut<Def>, pos: Pos) -> Fail {
+        if self.busy.contains_key(&d.id) {
+            return Fail::Reported;
+        }
+        if let Node::Item(Item::Const(n)) = &d.node {
+            if let Some(v) = n.value {
+                let t = self.const_type(d);
+                self.busy.insert(d.id, true);
+                let r = self.eval(d.file, v, Some(t));
+                self.busy.remove(&d.id);
+                match r {
+                    Err(Fail::At(_, m)) => {
+                        return Fail::At(pos, format!("constant {} has no value: {}", d.name, m));
+                    }
+                    Err(Fail::Reported) => return Fail::Reported,
+                    _ => {}
+                }
+            }
+        }
+        Fail::Unknown
+    }
+
+    // Integer literal lit (negated: neg), of its suffix's type, else want.
+    fn eval_int(
+        &mut self,
+        x: Ref<Expr>,
+        lit: &str,
+        want: Option<Ref<Type>>,
+        neg: bool,
+    ) -> Result<Value, Fail> {
+        let (h, l, ok) = parse_int_bits128(lit);
+        let float = !lit.starts_with("0x") && (lit.ends_with("f32") || lit.ends_with("f64"));
+        if !ok || h >> 63 != 0 || float {
+            return Err(Fail::Unknown);
+        }
+        let v = ((h as u128) << 64 | l as u128) as i128;
+        let ty = match int_suffix(lit) {
+            Some(k) => Some(self.info.ctx.int(k)),
+            None => want,
+        };
+        let what = ty.map_or_else(String::new, |t| format!("literal out of range for {}", t));
+        fit(ty, Some(if neg { -v } else { v }), x.pos(), what.as_str())
+    }
+
+    fn eval_binary(
+        &mut self,
+        file: Option<Ref<File>>,
+        o: token::Kind,
+        pos: Pos,
+        x: Ref<Expr>,
+        y: Ref<Expr>,
+        want: Option<Ref<Type>>,
+    ) -> Result<Value, Fail> {
+        let ctx = self.info.ctx;
+        let logic = o == token::AND_AND || o == token::OR_OR;
+        let cmp = is_cmp(o);
+        let shift = o == token::SHL || o == token::SHR;
+        let mut a = self.eval(file, x, if cmp || logic { None } else { want })?;
+        if logic {
+            if !a.ty.is_some_and(|t| t.kind == K_BOOL) {
+                return Err(Fail::Unknown);
+            }
+            if (a.v != 0) == (o == token::OR_OR) {
+                return Ok(a);
+            }
+            return self.eval(file, y, Some(ctx.bool_));
+        }
+        let b = self.eval(file, y, if shift { None } else { a.ty.or(want) })?;
+        if !shift && a.ty.is_none() && b.ty.is_some() {
+            a = self.eval(file, x, b.ty)?;
+        }
+        if !shift {
+            if let (Some(t), Some(u)) = (a.ty, b.ty) {
+                if !same(t, u) {
+                    return Err(Fail::At(
+                        y.pos(),
+                        format!("mismatched types: expected {}, found {}", t, u),
+                    ));
+                }
+            }
+        }
+        self.compute(o, pos, a, b)
+    }
+
+    /// The value of a o b (operands of one type but for a shift's).
+    pub(crate) fn compute(
+        &mut self,
+        o: token::Kind,
+        pos: Pos,
+        a: Value,
+        b: Value,
+    ) -> Result<Value, Fail> {
+        let ctx = self.info.ctx;
+        let shift = o == token::SHL || o == token::SHR;
+        if is_cmp(o) {
+            let r = match o {
+                token::EQ_EQ => a.v == b.v,
+                token::NE => a.v != b.v,
+                token::LT => a.v < b.v,
+                token::LE => a.v <= b.v,
+                token::GT => a.v > b.v,
+                _ => a.v >= b.v,
+            };
+            return known(ctx.bool_, r as i128);
+        }
+        let bits = match a.ty {
+            Some(t) if t.kind == K_BOOL => {
+                return match o {
+                    token::AND => known(t, a.v & b.v),
+                    token::OR => known(t, a.v | b.v),
+                    token::CARET => known(t, a.v ^ b.v),
+                    _ => Err(Fail::Unknown),
+                };
+            }
+            Some(t) if t.kind == K_INT => int_bits(t.int) as i128,
+            None if self.const_frame.is_none() || !shift => 32,
+            _ => return Err(Fail::Unknown),
+        };
+        if (o == token::SLASH || o == token::PERCENT) && b.v == 0 {
+            return Err(Fail::At(
+                pos,
+                "division by zero in a constant expression".to_string(),
+            ));
+        }
+        if shift && (b.v < 0 || b.v >= bits) {
+            return Err(Fail::At(
+                pos,
+                "attempt to shift with overflow in a constant expression".to_string(),
+            ));
+        }
+        let r = match o {
+            token::PLUS => a.v.checked_add(b.v),
+            token::MINUS => a.v.checked_sub(b.v),
+            token::STAR => a.v.checked_mul(b.v),
+            token::SLASH => a.v.checked_div(b.v),
+            token::PERCENT => a.v.checked_rem(b.v),
+            token::SHL => match a.ty {
+                Some(t) if t.int == U128 => return Err(Fail::Unknown),
+                Some(t) => Some(wrap(t, a.v << b.v)),
+                None => Some(a.v << b.v),
+            },
+            token::SHR => Some(a.v >> b.v),
+            token::AND => Some(a.v & b.v),
+            token::OR => Some(a.v | b.v),
+            token::CARET => Some(a.v ^ b.v),
+            _ => return Err(Fail::Unknown),
+        };
+        fit(
+            a.ty,
+            r,
+            pos,
+            "attempt to compute a constant expression with overflow",
+        )
+    }
+
+    // The integer, bool or char type a cast names (an alias's too).
+    pub(crate) fn cast_type(&mut self, t: Ref<ast::Type>) -> Option<Ref<Type>> {
+        let ast::TypeKind::Path(p) = &t.kind else {
+            return None;
+        };
+        let res = self.info.res.get_path(p.id)?;
+        let r = if res.kind == resolve::RES_PRIM {
+            self.prim(res.prim.as_str())
+        } else if res.kind == resolve::RES_DEF && res.def?.kind == resolve::DEF_TYPE_ALIAS {
+            self.alias(res.def.unwrap())?.ty
+        } else {
+            return None;
+        };
+        if res.rest.len() == 0 && (r.kind == K_INT || r.kind == K_BOOL || r.kind == K_CHAR) {
+            Some(r)
+        } else {
+            None
+        }
+    }
+
+    /// Constant d's value (an integer, bool or char): false if this
+    /// evaluator does not know it.
+    pub fn const_value(&mut self, d: Mut<Def>) -> (i128, bool) {
         // Every copy of the Collector (workers, a query's solver, the main
         // one checking a std body lazily) shares the cache: one evaluates
         // at a time. (Evaluation calls nothing but itself: no other lock is
@@ -142,7 +489,7 @@ impl Collector {
         r
     }
 
-    fn const_value_now(&mut self, d: Mut<Def>) -> (i64, bool) {
+    fn const_value_now(&mut self, d: Mut<Def>) -> (i128, bool) {
         if let Some(v) = self.consts.get(&d.id) {
             return (*v, true);
         }
@@ -163,12 +510,27 @@ impl Collector {
             return (0, false);
         }
         self.busy.insert(d.id, true);
-        let (v, ok) = self.eval(d.file, value);
-        if ok {
-            self.consts.insert(d.id, v);
-        }
+        let t = self.const_type(d);
+        let frame = self.const_frame.take();
+        let v = self.eval(d.file, value, Some(t));
+        self.const_frame = frame;
+        let r = match v {
+            Ok(r) if r.ty.is_some_and(|x| same(x, t)) => {
+                self.consts.insert(d.id, r.v);
+                (r.v, true)
+            }
+            _ => (0, false),
+        };
         self.busy.remove(&d.id);
-        (v, ok)
+        r
+    }
+
+    // (Not const_info of a constant already known: that evaluates it.)
+    fn const_type(&mut self, d: Mut<Def>) -> Ref<Type> {
+        if let Some(ci) = self.info.consts.get(&d.id) {
+            return ci.ty;
+        }
+        self.const_info(d).ty
     }
 }
 
@@ -176,14 +538,17 @@ const INT_SUFFIXES: [&'static str; 12] = [
     "isize", "usize", "i128", "u128", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
 ];
 
-/// Parses an integer literal such as 1_000, 0xff or 10u8.
-pub fn parse_int_lit(lit: &str) -> (i64, bool) {
-    let (u, ok) = parse_int_bits(lit, false);
-    if !ok || u > 0x7FFFFFFFFFFFFFFF {
-        (0, false)
-    } else {
-        (u as i64, true)
+/// The type an integer literal's suffix names.
+pub fn int_suffix(lit: &str) -> Option<IntKind> {
+    // (From the first i or u, which no digit is, a hex one included:
+    // 0xffusize.)
+    let b = lit.as_bytes();
+    let mut j = 0;
+    while j < b.len() && b[j] != b'i' && b[j] != b'u' {
+        j += 1;
     }
+    let suf = &lit[j..];
+    (0u8..NUM_INTS).find(|k| suf == int_name(*k))
 }
 
 /// The 128 bits of an integer literal as (high, low) halves (false if it

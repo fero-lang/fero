@@ -9,6 +9,7 @@ use crate::{
         ast::{self, Expr, ExprKind, FieldInit, FormatPiece, LitKind, MatchArm, Stmt, StructKind},
         source::Pos,
         token::{self, kind_name},
+        walk::{self, Visit},
     },
     types::{body::*, builtin::*, collect::*, infer::*, lower::*, solve::*, *},
 };
@@ -53,7 +54,7 @@ fn bin_trait(op: token::Kind) -> &'static str {
 }
 
 /// The binary operator of a compound assignment token.
-fn assign_base(op: token::Kind) -> token::Kind {
+pub(crate) fn assign_base(op: token::Kind) -> token::Kind {
     match op {
         token::PLUS_EQ => token::PLUS,
         token::MINUS_EQ => token::MINUS,
@@ -73,7 +74,13 @@ impl FnCtx {
     /// Type-checks x expecting want (with coercion).
     pub fn check(&mut self, x: Ref<Expr>, want: Ref<Type>) -> Ref<Type> {
         let got = self.infer(x, Some(want));
+        let w = self.inf.shallow(want);
         self.coerce_to(x, got, want, x.pos());
+        // (A &mut used as one is reborrowed: *x of an x: &&mut T cannot be.)
+        if w.kind == K_REF && w.is_mut && !matches!(&x.kind, ExprKind::Path(_)) && is_place_expr(x)
+        {
+            self.check_need(x, 0, NEED_UNIQUE, x.pos());
+        }
         got
     }
 
@@ -161,9 +168,10 @@ impl FnCtx {
             ExprKind::Cast { x: inner, ty } => {
                 let from = self.infer(*inner, None);
                 let to = self.lower(*ty);
-                // (x as &dyn Trait, x as Box<dyn Trait>: a coercion, as
-                // Rust's casts allow.)
-                if self.to_dyn_target(to) {
+                self.note_written(x.id, Some(*ty), to);
+                // (x as &dyn Trait, a as &[T], x as Box<dyn Trait>: a
+                // coercion, as Rust's casts allow.)
+                if self.inf.shallow(to).kind == K_REF || self.coerce_input_target(to) {
                     self.coerce_to(*inner, from, to, inner.pos());
                     return to;
                 }
@@ -278,7 +286,7 @@ impl FnCtx {
                     self.repeat_copy(*value, el, -1);
                     return self.ctx().array_n(el, ln);
                 }
-                let (n, ok) = self.c.eval_const(self.file, *count);
+                let (n, ok) = self.c.eval_len(self.file, *count);
                 if !ok {
                     return self.ctx().err;
                 }
@@ -379,6 +387,9 @@ impl FnCtx {
                 match value {
                     Some(v) => {
                         self.check(*v, rt);
+                        if self.closures.len() > 0 {
+                            self.moved_out(*v);
+                        }
                     }
                     None => {
                         let unit = self.ctx().unit;
@@ -445,25 +456,8 @@ impl FnCtx {
     fn literal(&mut self, kind: LitKind, value: &str, h: Option<Ref<Type>>) -> Ref<Type> {
         match kind {
             LitKind::Int => {
-                // (The suffix: from the first i or u, which no digit is, a
-                // hex one included: 0xffusize.)
-                let b = value.as_bytes();
-                let mut j = if value.starts_with("0x")
-                    || value.starts_with("0o")
-                    || value.starts_with("0b")
-                {
-                    2
-                } else {
-                    0
-                };
-                while j < b.len() && b[j] != b'i' && b[j] != b'u' {
-                    j += 1;
-                }
-                let suf = &value[j..];
-                for k in 0u8..NUM_INTS {
-                    if suf == int_name(k) {
-                        return self.ctx().int(k);
-                    }
+                if let Some(k) = crate::types::consteval::int_suffix(value) {
+                    return self.ctx().int(k);
                 }
                 if value.ends_with("f32") && !value.starts_with("0x") {
                     return self.ctx().f32;
@@ -499,9 +493,10 @@ impl FnCtx {
                 self.ctx().reference(false, s)
             }
             LitKind::ByteStr => {
+                let n = crate::syntax::lexer::unquote(&value[1..]).len();
                 let u = self.ctx().int(U8);
-                let s = self.ctx().slice(u);
-                self.ctx().reference(false, s)
+                let a = self.ctx().array(u, n as i64);
+                self.ctx().reference(false, a)
             }
             LitKind::Bool => self.ctx().bool_,
         }
@@ -743,7 +738,37 @@ impl FnCtx {
                 }
             }
         }
+        let r = self.coerce_rhs(bin_trait(op), l, r, xr);
         self.op_trait(bin_trait(op), l, Some(r), op_pos)
+    }
+
+    // The type of right operand xr (r, a reference) once coerced to the only
+    // type that the overloaded operator name of l takes there, as Rust's:
+    // string + &other_string is String's Add<&str>.
+    fn coerce_rhs(&mut self, name: &str, l: Ref<Type>, r: Ref<Type>, xr: Ref<Expr>) -> Ref<Type> {
+        let (rr, ll) = (self.inf.resolve(r), self.inf.resolve(l));
+        if rr.kind != K_REF || has_infer(rr) || has_infer(ll) {
+            return r;
+        }
+        let Some(d) = self.lang(name) else {
+            return r;
+        };
+        if self.holds(trait_ref(d, Some(l), vec![r])) != SEL_NO {
+            return r;
+        }
+        let snap = self.snap();
+        let v = self.inf.fresh();
+        let (_, st) = self.select_trait(trait_ref(d, Some(l), vec![v]), 0);
+        let want = self.inf.resolve(v);
+        self.undo(snap);
+        if st != SEL_YES || want.kind != K_REF || has_infer(want) {
+            return r;
+        }
+        if self.coerce(Some(xr), r, want) {
+            want
+        } else {
+            r
+        }
     }
 
     pub fn int_like(&self, t0: Ref<Type>) -> bool {
@@ -802,7 +827,15 @@ impl FnCtx {
                 }
             }
         }
+        // (A number not of a known type yet: total += &1.)
+        if rs.kind == K_REF && !rs.is_mut && self.inf.var_kind_of(ls).is_some() {
+            let e = self.inf.shallow(rs.el());
+            if self.num_like(ls) && self.num_like(e) && base != token::SHL && base != token::SHR {
+                self.inf.try_unify(ls, e);
+            }
+        }
         let name = format!("{}Assign", bin_trait(base));
+        let r = self.coerce_rhs(name.as_str(), l, r, xr);
         if let Some(d) = self.lang(name.as_str()) {
             let mut args = Vec::new();
             args.push(r);
@@ -814,10 +847,10 @@ impl FnCtx {
             });
             let res = self.inf.resolve(l);
             if !has_infer(res) && res.kind != K_ERROR && self.holds(tr) == SEL_NO {
-                let rr = self.inf.resolve(r);
+                let (a, b) = (self.show(res), self.show(r));
                 self.errorf(
                     op_pos,
-                    format!("cannot apply {} to {} and {}", kind_name(op), res, rr),
+                    format!("cannot apply {} to {} and {}", kind_name(op), a, b),
                 );
                 return unit;
             }
@@ -831,28 +864,18 @@ impl FnCtx {
     // Whether an argument coerces to expected input type t (rustc's
     // expected inputs): a reference or Box to an unsized type or a trait
     // object (Some(&[1, 2]) as an Option<&[u8]>, Some(&s) as an
-    // Option<&str>, Some(Box::new([1])) as an Option<Box<[u8]>>).
+    // Option<&str>, Some(Box::new([1])) as an Option<Box<[u8]>>), or a
+    // &mut reference (Some(r) as an Option<&mut T> reborrows r).
     fn coerce_input_target(&mut self, t: Ref<Type>) -> bool {
         let t = self.inf.shallow(t);
         let unsized_el = |k| k == K_DYN || k == K_SLICE || k == K_STR;
         if t.kind == K_REF {
-            return unsized_el(self.inf.shallow(t.el()).kind);
+            return t.is_mut || unsized_el(self.inf.shallow(t.el()).kind);
         }
         t.kind == K_ADT
             && t.args.len() == 1
             && self.lang_name(t.d()) == "Box"
             && unsized_el(self.inf.shallow(t.args[0]).kind)
-    }
-
-    fn to_dyn_target(&mut self, t: Ref<Type>) -> bool {
-        let t = self.inf.shallow(t);
-        if t.kind == K_REF {
-            return self.inf.shallow(t.el()).kind == K_DYN;
-        }
-        t.kind == K_ADT
-            && t.args.len() == 1
-            && self.lang_name(t.d()) == "Box"
-            && self.inf.shallow(t.args[0]).kind == K_DYN
     }
 
     pub fn check_cast(&mut self, ty: Ref<ast::Type>, from: Ref<Type>, to: Ref<Type>) {
@@ -881,9 +904,18 @@ impl FnCtx {
             true
         } else if f.kind == K_REF && t.kind == K_PTR {
             self.inf.try_unify(f.el(), t.el()) && (f.is_mut || !t.is_mut)
-        } else if f.kind == K_PTR && (is_int_t(t) || t.kind == K_PTR)
-            || is_int_t(f) && t.kind == K_PTR
-        {
+        } else if (f.kind == K_PTR || is_int_t(f)) && t.kind == K_PTR {
+            // (An address alone is no pointer to a slice, str or dyn.)
+            let to = self.inf.shallow(t.el()).kind;
+            let fat = to == K_SLICE || to == K_STR || to == K_DYN;
+            let sized = self.c.lang_name_def("Sized");
+            let thin = f.kind == K_INT
+                || fat
+                    && sized.is_some_and(|d| {
+                        self.holds(trait_ref(d, Some(f.el()), Vec::new())) == SEL_YES
+                    });
+            !(fat && thin)
+        } else if f.kind == K_PTR && is_int_t(t) {
             true
         } else if f.kind == K_ADT && is_int_t(t) {
             let ai = self.c.adt(f.d());
@@ -1548,6 +1580,20 @@ impl FnCtx {
         t.args[0]
     }
 
+    /// What path, naming type alias d, is in a struct literal or pattern.
+    pub fn alias_adt(&mut self, path: Ref<ast::Path>, d: Mut<Def>) -> Option<Ref<Type>> {
+        let ai = self.c.alias(d)?;
+        let (m, _) = self.instantiate(ai.generics);
+        self.explicit_args(
+            &ai.generics.params,
+            path.segments[path.segments.len() - 1].args,
+            &m,
+            format!("type alias {}", d.name),
+        );
+        let t = subst(self.ctx(), ai.ty, &m, None);
+        Some(self.normalize(t))
+    }
+
     fn struct_lit(
         &mut self,
         path: Ref<ast::Path>,
@@ -1585,11 +1631,7 @@ impl FnCtx {
                     variant = Some(d);
                 }
                 resolve::DEF_TYPE_ALIAS => {
-                    if let Some(ai) = self.c.alias(d) {
-                        let (m, _) = self.instantiate(ai.generics);
-                        let t = subst(self.ctx(), ai.ty, &m, None);
-                        adt = Some(self.normalize(t));
-                    }
+                    adt = self.alias_adt(path, d);
                 }
                 _ => {}
             }
@@ -1680,10 +1722,27 @@ impl FnCtx {
             let nt = self.normalize(st);
             self.check(fi.value, nt);
         }
+        self.require_adt(at, path.pos());
+        if ai.is_union && fis.len() != 1 {
+            self.errorf(
+                path.pos(),
+                format!("the initializer of union {} must set exactly one field", aname),
+            );
+        }
         match base {
             Some(b) => {
                 self.check(b, at);
+                if ai.is_union || variant.is_some() {
+                    self.errorf(b.pos(), "only a struct can be updated with ..".to_string());
+                }
+                for f in fields.iter() {
+                    let accessible = self.module.is_none_or(|md| f.vis.accessible_from(md));
+                    if !accessible && !seen.contains_key(&f.name) {
+                        self.errorf(b.pos(), format!("field {} of {} is private", f.name, aname));
+                    }
+                }
             }
+            None if ai.is_union => {}
             None => {
                 if kind != StructKind::Unit || fields.len() > 0 {
                     let mut missing: Vec<String> = Vec::new();
@@ -1706,7 +1765,8 @@ impl FnCtx {
     fn cond(&mut self, c: Ref<Expr>) {
         if let ExprKind::Let { pat, x, .. } = &c.kind {
             let t = self.infer(*x, None);
-            self.check_pat(*pat, t, true);
+            self.check_pat_of(*pat, *x, t, true);
+            self.note_pat(*x, *pat);
             return;
         }
         if crate::syntax::ast::has_let(c) {
@@ -1775,10 +1835,21 @@ impl FnCtx {
             }
         }
         for arm in arms.iter() {
-            self.check_pat(arm.pat, scrut, true);
+            self.check_pat_of(arm.pat, scrut_x, scrut, true);
+            self.note_pat(scrut_x, arm.pat);
             if let Some(g) = arm.guard {
                 let b = self.ctx().bool_;
+                let n = self.guard_binds.len();
+                walk::inspect_pat(arm.pat, |v| {
+                    if let Visit::Pat(p) = v {
+                        if let Some(l) = self.info.res.get_binding(p.id) {
+                            self.guard_binds.push(l.id);
+                        }
+                    }
+                    true
+                });
                 self.check(g, b);
+                self.guard_binds.truncate(n);
             }
             let t = self.infer(arm.body, result);
             match result {
@@ -1891,6 +1962,7 @@ impl FnCtx {
             }
         }
         self.coerce_to(body, bt, ret, at_x.pos());
+        self.moved_out(body);
         self.in_async.pop();
         self.closures.pop();
         self.ret = old_ret;
@@ -1908,17 +1980,7 @@ impl FnCtx {
                 args.push(self.ctx().self_param(p));
             }
         }
-        let (line, col) = self.file.map_or((0, 0), |f| f.line_col(at));
-        let owner_line = match (self.file, owner.file) {
-            (Some(f), Some(of)) if f.is_same(of) => f.line_of(owner.pos),
-            _ => 0,
-        };
-        let rel_line = if line >= owner_line {
-            line - owner_line
-        } else {
-            line
-        };
-        let key = (rel_line as i32) * 4096 + col as i32;
+        let key = self.closure_key(id, at);
         self.ctx().async_block(owner, id, key, sig, args)
     }
 
@@ -2125,6 +2187,9 @@ impl FnCtx {
         for i in 0..params.len() {
             let p = params[i];
             let mut t: Option<Ref<Type>> = p.ty.map(|ty| self.lower(ty));
+            if let Some(lt) = t {
+                self.note_written(p.pat.id, p.ty, lt);
+            }
             if let Some(fh) = fn_hint {
                 if fh.elems.len() == params.len() {
                     match t {
@@ -2145,7 +2210,11 @@ impl FnCtx {
             self.check_pat(p.pat, pt, false);
         }
         let ret = match result {
-            Some(r) => self.lower(r),
+            Some(r) => {
+                let t = self.lower(r);
+                self.note_written(id, result, t);
+                t
+            }
             None => match fn_hint {
                 Some(fh) => {
                     if is_async && !from_async_bound {
@@ -2178,6 +2247,7 @@ impl FnCtx {
             }
         }
         self.coerce_to(body, bt, ret, at_x.pos());
+        self.moved_out(body);
         self.in_async.pop();
         let (_, writes) = self.closures.pop().unwrap();
         self.ret = old_ret;
@@ -2202,17 +2272,7 @@ impl FnCtx {
                 args.push(self.ctx().self_param(p));
             }
         }
-        let (line, col) = self.file.map_or((0, 0), |f| f.line_col(at));
-        let owner_line = match (self.file, owner.file) {
-            (Some(f), Some(of)) if f.is_same(of) => f.line_of(owner.pos),
-            _ => 0,
-        };
-        let rel_line = if line >= owner_line {
-            line - owner_line
-        } else {
-            line
-        };
-        let key = (rel_line as i32) * 4096 + col as i32;
+        let key = self.closure_key(id, at);
         let once = self.moves_captures(id, body);
         if is_async {
             let kind: IntKind = if once {
@@ -2227,6 +2287,34 @@ impl FnCtx {
                 .async_closure(owner, id, key, sig, args, writes, kind);
         }
         self.ctx().closure(owner, id, key, sig, args, writes, once)
+    }
+
+    // What tells closure or async block id, at at, from the owner's others
+    // in the symbols: its position from the owner's on (the same after edits
+    // before the owner), or a number below 0 for one whose position another
+    // has (a macro's argument used twice).
+    fn closure_key(&mut self, id: u32, at: Pos) -> i32 {
+        let owner = self.owner;
+        let (line, col) = self.file.map_or((0, 0), |f| f.line_col(at));
+        let owner_line = match (self.file, owner.file) {
+            (Some(f), Some(of)) if f.is_same(of) => f.line_of(owner.pos),
+            _ => 0,
+        };
+        let rel_line = if line >= owner_line {
+            line - owner_line
+        } else {
+            line
+        };
+        let mut key = (rel_line as i32) * 4096 + col as i32;
+        while self
+            .closure_keys
+            .get(&key)
+            .is_some_and(|other| *other != id)
+        {
+            key = if key < 0 { key - 1 } else { -1 };
+        }
+        self.closure_keys.insert(key, id);
+        key
     }
 
     // Whether an async closure lends from its environment (so it implements
@@ -2318,6 +2406,9 @@ impl FnCtx {
     // Whether x, used by value, moves a capture (and so does anything in
     // it).
     fn consumes(&mut self, x: Ref<Expr>, inside: &HashMap<u32, bool>) -> bool {
+        if self.body.reborrows.contains_key(&x.id) && is_place_expr(x) {
+            return self.uses(x, inside);
+        }
         match &x.kind {
             ExprKind::Path(_) | ExprKind::Field { .. } => {
                 if self.captured_place(x, inside) {
@@ -2333,6 +2424,10 @@ impl FnCtx {
             ExprKind::Ref { x: inner, .. } => self.uses(*inner, inside),
             ExprKind::Unary { op, x: inner, .. } => {
                 if *op == crate::syntax::token::STAR {
+                    // (*b of a box is a part of b.)
+                    if self.captured_place(x, inside) {
+                        return !self.is_copy_expr(x);
+                    }
                     self.uses(*inner, inside)
                 } else {
                     self.consumes(*inner, inside)
@@ -2442,14 +2537,8 @@ impl FnCtx {
             ExprKind::Block(b) => {
                 for s in b.stmts.iter() {
                     let m = match s.r() {
-                        Stmt::Let(l) => match l.init {
-                            // (let _ = x does not move.)
-                            Some(i) => match &l.pat.kind {
-                                ast::PatKind::Wild(_) => self.uses(i, inside),
-                                _ => self.consumes(i, inside),
-                            },
-                            None => false,
-                        },
+                        // (let _ = x does not move.)
+                        Stmt::Let(l) => l.init.is_some_and(|i| self.matched(i, l.pat, inside)),
                         Stmt::Expr { x, .. } => self.consumes(*x, inside),
                         _ => false,
                     };
@@ -2470,11 +2559,11 @@ impl FnCtx {
                     }
             }
             ExprKind::Match { x: scrut, arms, .. } => {
-                if self.uses(*scrut, inside) {
-                    return true;
-                }
                 for a in arms.iter() {
-                    if self.consumes(a.body, inside) {
+                    if self.matched(*scrut, a.pat, inside)
+                        || a.guard.is_some_and(|g| self.uses(g, inside))
+                        || self.consumes(a.body, inside)
+                    {
                         return true;
                     }
                 }
@@ -2529,11 +2618,63 @@ impl FnCtx {
         false
     }
 
+    // Whether matching x against pattern p moves a capture: x is moved
+    // (some of it) if a binding by value is of a type that is not Copy.
+    fn matched(&mut self, x: Ref<Expr>, p: Ref<ast::Pat>, inside: &HashMap<u32, bool>) -> bool {
+        let mut taken: Vec<Ref<Type>> = Vec::new();
+        walk::inspect_pat(p, |v| {
+            if let Visit::Pat(q) = v {
+                if !self.body.ref_bindings.contains_key(&q.id) {
+                    if let Some(l) = self.info.res.get_binding(q.id) {
+                        if let Some(t) = self.body.locals.get(&l.id) {
+                            taken.push(*t);
+                        }
+                    }
+                }
+            }
+            true
+        });
+        if taken.iter().any(|t| !self.is_copy_known(*t)) {
+            self.consumes(x, inside)
+        } else {
+            self.uses(x, inside)
+        }
+    }
+
+    // x is a closure's result: a &mut place there is moved out of the
+    // closure (which is FnOnce then), not reborrowed from what it captured.
+    fn moved_out(&mut self, x: Ref<Expr>) {
+        self.body.reborrows.remove(&x.id);
+        match &x.kind {
+            ExprKind::Paren { x: inner, .. } => self.moved_out(*inner),
+            ExprKind::Block(b) => {
+                if let Some(t) = b.tail {
+                    self.moved_out(t);
+                }
+            }
+            ExprKind::If { then, els, .. } => {
+                self.moved_out(*then);
+                if let Some(e) = els {
+                    self.moved_out(*e);
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for a in arms.iter() {
+                    self.moved_out(a.body);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Whether x, not used by value itself, moves a capture inside it.
     fn uses(&mut self, x: Ref<Expr>, inside: &HashMap<u32, bool>) -> bool {
         match &x.kind {
             ExprKind::Path(_) => false,
             ExprKind::Field { x: base, .. } | ExprKind::Paren { x: base, .. } => {
+                self.uses(*base, inside)
+            }
+            ExprKind::Unary { op, x: base, .. } if *op == crate::syntax::token::STAR => {
                 self.uses(*base, inside)
             }
             ExprKind::Index { x: base, index, .. } => {
@@ -2548,7 +2689,7 @@ impl FnCtx {
                 }
                 false
             }
-            ExprKind::Let { x: init, .. } => self.uses(*init, inside),
+            ExprKind::Let { pat, x: init, .. } => self.matched(*init, *pat, inside),
             ExprKind::Loop { body, .. } => self.consumes(*body, inside),
             ExprKind::While { cond, body, .. } => {
                 self.uses(*cond, inside) || self.consumes(*body, inside)
@@ -2579,7 +2720,7 @@ impl FnCtx {
         self.consumes_all(&kids, inside)
     }
 
-    // Whether x is a captured variable, or a field of one.
+    // Whether x is a captured variable, or a field or box's value of one.
     fn captured_place(&self, x: Ref<Expr>, inside: &HashMap<u32, bool>) -> bool {
         match &x.kind {
             ExprKind::Path(p) => match self.info.res.get_path(p.id) {
@@ -2591,6 +2732,13 @@ impl FnCtx {
             ExprKind::Field { x: base, .. } | ExprKind::Paren { x: base, .. } => {
                 self.captured_place(*base, inside)
             }
+            ExprKind::Unary { op, x: base, .. } if *op == crate::syntax::token::STAR => {
+                self.captured_place(*base, inside)
+                    && self.body.types.get(&base.id).is_some_and(|t| {
+                        let t = self.inf.shallow(*t);
+                        t.kind == K_ADT && self.lang_name(t.d()) == "Box"
+                    })
+            }
             _ => false,
         }
     }
@@ -2600,10 +2748,17 @@ impl FnCtx {
     // FnOnce only, a reference, or a value whose type is FnMut (Fn is too),
     // as rustc's call of an FnMut or Fn is.
     fn called_by_ref(&mut self, x: Ref<Expr>) -> bool {
-        let t = match self.body.types.get(&x.id).map(|t| *t) {
-            Some(t) => self.inf.shallow(t),
-            None => return false,
+        let Some(t) = self.body.types.get(&x.id).map(|t| *t) else {
+            return false;
         };
+        // (Through a Box too: a Box<dyn Fn()> is borrowed as its dyn Fn is.)
+        self.autoderef(t, false)
+            .iter()
+            .any(|s| self.borrowed_by_call(*s))
+    }
+
+    fn borrowed_by_call(&mut self, t0: Ref<Type>) -> bool {
+        let t = self.inf.shallow(t0);
         if t.kind == K_REF {
             return true;
         }
@@ -2635,10 +2790,12 @@ impl FnCtx {
     }
 
     fn is_copy_expr(&mut self, x: Ref<Expr>) -> bool {
-        let t = match self.body.types.get(&x.id).map(|t| *t) {
-            Some(t) => self.inf.shallow(t),
-            None => return true,
-        };
+        let t = self.body.types.get(&x.id).map(|t| *t);
+        t.map_or(true, |t| self.is_copy_known(t))
+    }
+
+    fn is_copy_known(&mut self, t: Ref<Type>) -> bool {
+        let t = self.inf.shallow(t);
         if t.kind == K_INFER || t.kind == K_ERROR {
             return true;
         }
@@ -2703,10 +2860,7 @@ impl FnCtx {
     // x (a place) is assigned to or borrowed &mut: the closures being
     // checked that capture its variable write what they capture (FnMut
     // only: through & their captures read as &, as any &mut field does).
-    fn note_write(&mut self, x: Ref<Expr>) {
-        if self.closures.len() == 0 {
-            return;
-        }
+    fn note_write(&mut self, x: Ref<Expr>, borrowed: bool) {
         let mut e = x;
         loop {
             match &e.kind {
@@ -2725,13 +2879,88 @@ impl FnCtx {
             _ => return,
         };
         let home = l.fn_node.id();
+        if borrowed {
+            self.body.lent.insert(l.id, true);
+        }
         let mut i = self.closures.len();
         while i > 0 {
             i -= 1;
             if self.closures[i].0 == home {
                 return;
             }
+            self.body.lent.insert(l.id, true);
             self.closures[i].1 = true;
+        }
+    }
+
+    /// x, of type t, is used as a value where a reference is taken: if it is
+    /// a &mut in a place, what it refers to is reborrowed mutably.
+    pub fn note_reborrow(&mut self, x: Ref<Expr>, t: Ref<Type>) {
+        let t = self.inf.shallow(t);
+        if t.kind != K_REF || !t.is_mut || !is_place_expr(x) {
+            return;
+        }
+        self.note_write(x, true);
+        if self.guard_binding(x, 0) {
+            self.errorf(
+                x.pos(),
+                "cannot borrow as mutable a binding of the pattern in its guard".to_string(),
+            );
+        }
+    }
+
+    /// x, of &mut type t, is coerced to a reference (mutable: is_mut): the
+    /// place it is, or those its value is, are reborrowed.
+    pub fn reborrowed(&mut self, x: Ref<Expr>, t: Ref<Type>, is_mut: bool) {
+        self.body.reborrows.insert(x.id, is_mut);
+        match &x.kind {
+            ExprKind::Paren { x: inner, .. } => self.reborrowed(*inner, t, is_mut),
+            ExprKind::Block(b) => {
+                if let Some(e) = b.tail {
+                    self.reborrowed(e, t, is_mut);
+                }
+            }
+            ExprKind::If { then, els, .. } => {
+                self.reborrowed(*then, t, is_mut);
+                if let Some(e) = els {
+                    self.reborrowed(*e, t, is_mut);
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for a in arms.iter() {
+                    self.reborrowed(a.body, t, is_mut);
+                }
+            }
+            _ if is_mut => self.note_reborrow(x, t),
+            _ => {}
+        }
+    }
+
+    /// Pattern p was matched against place x: a binding that borrows it
+    /// mutably writes it.
+    pub fn note_pat(&mut self, x: Ref<Expr>, p: Ref<ast::Pat>) {
+        if !is_place_expr(x) {
+            return;
+        }
+        let mut found = false;
+        walk::inspect_pat(p, |v| {
+            if let Visit::Pat(q) = v {
+                if self.body.ref_bindings.contains_key(&q.id) {
+                    if let Some(l) = self.info.res.get_binding(q.id) {
+                        found = found || self.body.locals.get(&l.id).is_some_and(|t| t.is_mut);
+                    }
+                }
+            }
+            !found
+        });
+        if found {
+            self.note_write(x, true);
+            if self.guard_binding(x, 0) {
+                self.errorf(
+                    x.pos(),
+                    "cannot borrow as mutable a binding of the pattern in its guard".to_string(),
+                );
+            }
         }
     }
 
@@ -2740,7 +2969,8 @@ impl FnCtx {
     fn call_needs_mut(&mut self, t0: Ref<Type>) -> bool {
         let t = self.inf.shallow(t0);
         match t.kind {
-            K_CLOSURE => t.is_mut,
+            // (One that also moves out of them is called by value.)
+            K_CLOSURE => t.is_mut && t.int != 1,
             K_PARAM | K_OPAQUE | K_DYN => {
                 let mut fn_mut = false;
                 let mut fn_ = false;
@@ -2915,21 +3145,26 @@ impl FnCtx {
                 Stmt::Let(l) => {
                     self.cur_pos = l.pos;
                     let t = self.lower_or_infer(l.ty);
+                    self.note_written(l.pat.id, l.ty, t);
                     if let Some(init) = l.init {
                         let it = self.check(init, t);
                         if self.inf.shallow(it).kind == K_NEVER {
                             diverges = true;
                         }
                     }
-                    match l.els {
-                        Some(e) => {
-                            let et = self.check_block(e, None);
-                            if self.inf.shallow(et).kind != K_NEVER {
-                                self.errorf(e.block().lbrace, "the else block of let-else must diverge (return, break, continue or panic)".to_string());
-                            }
-                            self.check_pat(l.pat, t, true);
+                    let refutable = l.els.is_some();
+                    if let Some(e) = l.els {
+                        let et = self.check_block(e, None);
+                        if self.inf.shallow(et).kind != K_NEVER {
+                            self.errorf(e.block().lbrace, "the else block of let-else must diverge (return, break, continue or panic)".to_string());
                         }
-                        None => self.check_pat(l.pat, t, false),
+                    }
+                    match l.init {
+                        Some(init) => self.check_pat_of(l.pat, init, t, refutable),
+                        None => self.check_pat(l.pat, t, refutable),
+                    }
+                    if let Some(init) = l.init {
+                        self.note_pat(init, l.pat);
                     }
                 }
                 Stmt::Expr { x: e, semi } => {
@@ -3043,88 +3278,170 @@ impl FnCtx {
         }
     }
 
-    /// Checks that `derefs` autoderef steps from `base` are all mutable
-    /// (`&mut`, `*mut`, or `DerefMut`). Returns `(ok, via_mut_indirection, why)`.
-    fn check_derefs_mut(&mut self, base: Ref<Expr>, derefs: i32) -> (bool, bool, String) {
+    /// What place P must allow for the place derefs autoderef steps from it
+    /// to be mutated (need: what that one must allow), or why it cannot be.
+    fn derefs_need(&mut self, base: Ref<Expr>, derefs: i32, need: Need) -> Result<Need, String> {
         let Some(mut cur) = self.type_of(base) else {
-            return (true, true, String::new());
+            return Ok(NEED_NONE);
         };
-        let mut via_mut_ind = false;
-        let mut i = 0;
-        while i < derefs {
+        let mut steps: Vec<Ref<Type>> = Vec::new();
+        while (steps.len() as i32) < derefs {
             let c = self.inf.shallow(cur);
-            match c.kind {
-                K_REF => {
-                    if !c.is_mut {
-                        return (false, false, "data behind a & reference".to_string());
-                    }
-                    via_mut_ind = true;
-                    cur = c.el();
-                }
-                K_PTR => {
-                    if !c.is_mut {
-                        return (false, false, "data behind a *const pointer".to_string());
-                    }
-                    via_mut_ind = true;
-                    cur = c.el();
-                }
-                K_INFER | K_ERROR | K_NEVER => {
-                    return (true, via_mut_ind, String::new());
-                }
+            steps.push(c);
+            cur = match c.kind {
+                K_REF | K_PTR => c.el(),
+                K_INFER | K_ERROR | K_NEVER => return Ok(NEED_NONE),
                 _ => match self.overloaded_deref_mut(c) {
-                    Some(next) => cur = next,
-                    None => {
-                        return (
-                            false,
-                            false,
-                            "data behind a Deref reference (no DerefMut)".to_string(),
-                        );
-                    }
+                    Some(next) => next,
+                    None => break,
                 },
-            }
-            i += 1;
+            };
         }
-        (true, via_mut_ind, String::new())
+        let mut n = need;
+        for t in steps.iter().rev() {
+            n = self.deref_need(*t, n)?;
+        }
+        Ok(n)
+    }
+
+    // What a pointer of type t must allow for what it points to to allow
+    // need.
+    fn deref_need(&mut self, t: Ref<Type>, need: Need) -> Result<Need, String> {
+        if need == NEED_NONE {
+            return Ok(need);
+        }
+        match t.kind {
+            K_REF if t.is_mut => Ok(NEED_UNIQUE),
+            K_REF => Err("data behind a & reference".to_string()),
+            K_PTR if t.is_mut => Ok(NEED_NONE),
+            K_PTR => Err("data behind a *const pointer".to_string()),
+            K_ADT | K_PARAM | K_DYN | K_OPAQUE => {
+                if self.overloaded_deref_mut(t).is_none() {
+                    return Err("data behind a Deref reference (no DerefMut)".to_string());
+                }
+                // (A Box's content is a part of it.)
+                if t.kind == K_ADT && self.lang_name(t.d()) == "Box" {
+                    return Ok(need);
+                }
+                Ok(NEED_MUT)
+            }
+            _ => Ok(NEED_NONE),
+        }
     }
 
     /// Reports an error unless x (after derefs dereferences) is a place that
     /// may be mutated or mutably borrowed.
     pub fn check_mut_place(&mut self, x: Ref<Expr>, derefs: i32, what: &str, pos: Pos) {
-        self.note_write(x);
-        if derefs > 0 {
-            let (ok, via_mut_ind, why) = self.check_derefs_mut(x, derefs);
-            if !ok {
+        self.note_write(x, true);
+        if self.guard_binding(x, derefs) {
+            self.errorf(
+                pos,
+                format!("cannot {} a binding of the pattern in its guard", what),
+            );
+            return;
+        }
+        let need = match self.derefs_need(x, derefs, NEED_MUT) {
+            Ok(n) => n,
+            Err(why) => {
                 self.errorf(pos, format!("cannot {} {}", what, why));
                 return;
             }
-            if via_mut_ind {
-                return;
-            }
+        };
+        if self.is_value_path(x) {
+            return;
         }
-        // A unit struct or variant, or a constant, is a value: borrowing it
-        // borrows a temporary (OsRng.fill_bytes(..), &mut CONST).
-        if let ExprKind::Path(p) = &x.kind {
-            if let Some(r) = self.info.res.get_path(p.id) {
-                if r.kind == resolve::RES_DEF || r.kind == resolve::RES_SELF_TY {
-                    let k = r.def.map_or(resolve::DEF_STRUCT, |d| d.kind);
-                    if k == resolve::DEF_STRUCT
-                        || k == resolve::DEF_VARIANT
-                        || k == resolve::DEF_CONST
-                        || k == resolve::DEF_ASSOC_CONST
-                    {
-                        return;
-                    }
-                }
-            }
-        }
-        let (ok, why) = self.is_mut_place(x);
-        if !ok {
+        if let Err(why) = self.place_allows(x, need) {
             self.errorf(pos, format!("cannot {} {}", what, why));
         }
     }
 
+    // Whether x, dereferenced derefs times, is (part of) a binding of the
+    // pattern of the guard being checked, which sees it through a shared
+    // reference, as Rust's: not what a raw pointer in it points to.
+    fn guard_binding(&mut self, x: Ref<Expr>, derefs: i32) -> bool {
+        if self.guard_binds.len() == 0 {
+            return false;
+        }
+        let mut e = x;
+        let mut n = derefs;
+        loop {
+            if n > 0 {
+                let Some(t) = self.type_of(e) else {
+                    return false;
+                };
+                for s in self.autoderef(t, false).iter().take(n as usize) {
+                    if self.inf.shallow(*s).kind == K_PTR {
+                        return false;
+                    }
+                }
+            }
+            n = 0;
+            match &e.kind {
+                ExprKind::Paren { x: inner, .. } => e = *inner,
+                ExprKind::Field { x: base, .. } | ExprKind::Index { x: base, .. } => {
+                    e = *base;
+                    n = self.body.adjust.get(&e.id).map_or(0, |a| a.derefs);
+                }
+                ExprKind::Unary { op, x: inner, .. } if *op == token::STAR => {
+                    e = *inner;
+                    n = 1;
+                }
+                ExprKind::Path(p) => {
+                    return match self.info.res.get_path(p.id) {
+                        Some(r) if r.kind == resolve::RES_LOCAL => {
+                            self.guard_binds.contains(&r.local.unwrap().id)
+                        }
+                        _ => false,
+                    };
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    // Whether x is a unit struct or variant, or a constant: a value, that
+    // borrowing borrows a temporary of (OsRng.fill_bytes(..), &mut CONST).
+    fn is_value_path(&self, x: Ref<Expr>) -> bool {
+        let ExprKind::Path(p) = &x.kind else {
+            return false;
+        };
+        let Some(r) = self.info.res.get_path(p.id) else {
+            return false;
+        };
+        if r.kind != resolve::RES_DEF && r.kind != resolve::RES_SELF_TY {
+            return false;
+        }
+        let k = r.def.map_or(resolve::DEF_STRUCT, |d| d.kind);
+        k == resolve::DEF_STRUCT
+            || k == resolve::DEF_VARIANT
+            || k == resolve::DEF_CONST
+            || k == resolve::DEF_ASSOC_CONST
+    }
+
+    /// Checks that x, after derefs dereferences, allows need.
+    pub fn check_need(&mut self, x: Ref<Expr>, derefs: i32, need: Need, pos: Pos) {
+        if need == NEED_NONE || self.is_value_path(x) {
+            return;
+        }
+        self.note_write(x, true);
+        let r = match self.derefs_need(x, derefs, need) {
+            Ok(n) => self.place_allows(x, n),
+            Err(why) => Err(why),
+        };
+        if let Err(why) = r {
+            self.errorf(pos, format!("cannot borrow as mutable {}", why));
+        }
+    }
+
     fn check_assignable(&mut self, x: Ref<Expr>, pos: Pos) {
-        self.note_write(x);
+        self.note_write(x, false);
+        if self.guard_binding(x, 0) {
+            self.errorf(
+                pos,
+                "cannot assign to a binding of the pattern in its guard".to_string(),
+            );
+            return;
+        }
         if !is_place_expr(x) {
             self.errorf(x.pos(), "invalid left-hand side of assignment".to_string());
             return;
@@ -3134,8 +3451,7 @@ impl FnCtx {
         if self.local_part(x) {
             return;
         }
-        let (ok, why) = self.is_mut_place(x);
-        if !ok {
+        if let Err(why) = self.place_allows(x, NEED_MUT) {
             self.errorf(pos, format!("cannot assign to {}", why));
         }
     }
@@ -3157,19 +3473,25 @@ impl FnCtx {
                 }
                 self.local_part(*inner)
             }
-            ExprKind::Path(p) => self
-                .info
-                .res
-                .get_path(p.id)
-                .is_some_and(|r| r.kind == resolve::RES_LOCAL),
+            // (Not one a closure captures: that is set already.)
+            ExprKind::Path(p) => self.info.res.get_path(p.id).is_some_and(|r| {
+                r.kind == resolve::RES_LOCAL
+                    && self
+                        .closures
+                        .last()
+                        .is_none_or(|c| c.0 == r.local.unwrap().fn_node.id())
+            }),
             _ => false,
         }
     }
 
-    /// Reports whether x denotes a mutable place, and why not.
-    fn is_mut_place(&mut self, x: Ref<Expr>) -> (bool, String) {
+    /// Whether place x allows need, and why not.
+    fn place_allows(&mut self, x: Ref<Expr>, need: Need) -> Result<(), String> {
+        if need == NEED_NONE {
+            return Ok(());
+        }
         match &x.kind {
-            ExprKind::Paren { x: inner, .. } => return self.is_mut_place(*inner),
+            ExprKind::Paren { x: inner, .. } => self.place_allows(*inner, need),
             ExprKind::Path(p) => {
                 let res = match self.info.res.get_path(p.id) {
                     Some(r) => r,
@@ -3178,84 +3500,62 @@ impl FnCtx {
                 match res.kind {
                     resolve::RES_LOCAL => {
                         let l = res.local.unwrap();
-                        if l.is_mut {
-                            return (true, String::new());
+                        if l.is_mut || need == NEED_UNIQUE {
+                            return Ok(());
                         }
-                        return (
-                            false,
+                        return Err(
                             format!("immutable variable {} (declare it with let mut)", l.name),
                         );
                     }
                     resolve::RES_DEF if res.def.unwrap().kind == resolve::DEF_STATIC => {
                         let d = res.def.unwrap();
                         if self.c.const_info(d).is_mut {
-                            return (true, String::new());
+                            return Ok(());
                         }
-                        return (false, format!("immutable static {}", d.name));
+                        return Err(format!("immutable static {}", d.name));
                     }
                     resolve::RES_DEF if res.def.unwrap().kind == resolve::DEF_EXTERN_STATIC => {
-                        return (true, String::new());
+                        return Ok(());
                     }
                     _ => {}
                 }
-                return (false, "this expression".to_string());
+                // (A constant's value is a new one each time.)
+                if need == NEED_UNIQUE {
+                    return Ok(());
+                }
+                Err("this expression".to_string())
             }
             ExprKind::Field { x: base, .. } | ExprKind::Index { x: base, .. } => {
                 // Through references / DerefMut, every deref step must be mutable.
-                let derefs = self.body.adjust.get(&base.id).map_or(0, |a| a.derefs);
-                if derefs > 0 {
-                    let (ok, via_mut_ind, why) = self.check_derefs_mut(*base, derefs);
-                    if !ok {
-                        return (false, why);
-                    }
-                    if via_mut_ind {
-                        return (true, String::new());
-                    }
-                    return self.is_mut_place(*base);
+                let mut derefs = self.body.adjust.get(&base.id).map_or(0, |a| a.derefs);
+                let bt = self.type_of(*base);
+                if derefs == 0 && bt.is_some_and(|t| t.kind == K_REF || t.kind == K_PTR) {
+                    derefs = 1;
                 }
-                if let Some(t) = self.type_of(*base) {
-                    if t.kind == K_REF {
-                        if !t.is_mut {
-                            return (false, "data behind a & reference".to_string());
-                        }
-                        return (true, String::new());
-                    }
-                    if t.kind == K_PTR {
-                        return (t.is_mut, "data behind a *const pointer".to_string());
+                // (An overloaded index borrows the collection &mut.)
+                let mut need = need;
+                if let (ExprKind::Index { .. }, Some(t)) = (&x.kind, bt) {
+                    let steps = self.autoderef(t, false);
+                    let on = steps
+                        .get(derefs as usize)
+                        .map(|s| self.inf.shallow(*s).kind);
+                    if on != Some(K_ARRAY) && on != Some(K_SLICE) {
+                        need = NEED_MUT;
                     }
                 }
-                return self.is_mut_place(*base);
+                let need = self.derefs_need(*base, derefs, need)?;
+                self.place_allows(*base, need)
             }
-            ExprKind::Unary { op, x: inner, .. } => {
-                if *op == token::STAR {
-                    let Some(t) = self.type_of(*inner) else {
-                        return (true, String::new());
-                    };
-                    match t.kind {
-                        K_REF if !t.is_mut => {
-                            return (false, "data behind a & reference".to_string());
-                        }
-                        K_PTR if !t.is_mut => {
-                            return (false, "data behind a *const pointer".to_string());
-                        }
-                        K_ADT | K_PARAM | K_DYN | K_OPAQUE => {
-                            if self.overloaded_deref_mut(t).is_none() {
-                                return (
-                                    false,
-                                    "data behind a Deref reference (no DerefMut)".to_string(),
-                                );
-                            }
-                            return self.is_mut_place(*inner);
-                        }
-                        _ => {}
-                    }
-                    return (true, String::new());
-                }
+            ExprKind::Unary { op, x: inner, .. } if *op == token::STAR => {
+                let Some(t) = self.type_of(*inner) else {
+                    return Ok(());
+                };
+                let need = self.deref_need(t, need)?;
+                self.place_allows(*inner, need)
             }
-            _ => {}
+            // Temporaries can be mutated.
+            _ => Ok(()),
         }
-        // Temporaries can be mutated.
-        (true, String::new())
     }
 }
 

@@ -13,18 +13,20 @@ Guiding principle: **semantics match Rust.** Ownership, borrowing, lifetimes, `D
 - **Source files**: UTF-8, `.fr` extension.
 - **Comments**: `//`, `/* */` (nestable); doc comments `///` (preceding an item) and `//!` (at the top of a crate or module).
   - Line directives (as in Go): `//line path:line:col` at the start of a line sets the file, line, and column for the next line (`//line path:line` leaves the column unchanged). Subsequent diagnostics, panics, and `#[track_caller]` locations use the remapped position. Intended for generated code (such as doctests).
+- A first line starting with `#!` (not `#![`), as in `#!/usr/bin/env -S fero run`, is skipped.
 - **Identifiers**: `[A-Za-z_][A-Za-z0-9_]*` (Unicode identifiers are not yet supported); raw identifiers like `r#match`.
 - **Keywords** (matching Rust 2021, including `async`, `await`, `dyn`):
   `as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while`
 - **Reserved words** (unused for now, reserved for future use):
   `abstract become box do final macro override priv try typeof unsized virtual yield` (`union`, as in Rust, is only contextual at the start of a `union` item and may be used as an identifier elsewhere, e.g. `HashSet::union`).
 - **Integer literals**: `42`, `1_000_000`, `0xff`, `0o17`, `0b1010`; optional type suffix such as `10u8`, `3i64`, `7usize`.
-- **Float literals**: `1.5`, `2e10`, `1.0e-3f32`.
+- **Float literals**: `1.5`, `1.`, `2e10`, `1.0e-3f32`.
 - **Characters**: `'a'`, `'\n'`, `'\u{1F600}'`, of type `char` (Unicode scalar value).
 - **Bytes**: `b'a'`, of type `u8`.
 - **Strings**: `"hello\n"`, with **no interpolation**, of type `&'static str`.
   - Raw strings: `r"C:\path"`, `r#"contains "quotes""#`.
-  - Byte strings: `b"abc"`, of type `&'static [u8; 3]` (same as Rust).
+  - Byte strings: `b"abc"`, of type `&'static [u8; 3]` (same as Rust); as a pattern one also matches a `&[u8]`.
+  - A `\` at the end of a line leaves out the line break and the white space the next line starts with.
 - **Escape sequences**: `\n \r \t \\ \0 \' \" \x7f \u{...}`. As in Rust, `\x` is at most `\x7f` and `\u{...}` (1 to 6 hex digits, `_` allowed after the first) a Unicode scalar value in strings and chars; byte literals and byte strings must be ASCII, take `\x00` to `\xff` and no `\u{...}`.
 - **Lifetimes and labels**: `'a`, `'static`, `'_` (lifetimes, see 1.3); `'outer:` (loop labels). Both share the same syntax and are distinguished by position (same as Rust).
 
@@ -32,7 +34,7 @@ Guiding principle: **semantics match Rust.** Ownership, borrowing, lifetimes, `D
 
 | Type | Description |
 |---|---|
-| `i8 i16 i32 i64 isize i128` / `u8 u16 u32 u64 usize u128` | Integers; literals are supported up to `u64::MAX`, with larger values constructed via expressions (e.g. `u128::MAX`, `1 << 100`) |
+| `i8 i16 i32 i64 isize i128` / `u8 u16 u32 u64 usize u128` | Integers; literals of up to 128 bits |
 | `f32 f64` | IEEE 754 floating-point |
 | `bool` | `true` / `false` |
 | `char` | 4-byte Unicode scalar value |
@@ -43,7 +45,7 @@ Guiding principle: **semantics match Rust.** Ownership, borrowing, lifetimes, `D
 - Unsuffixed integer literals default to `i32`, and unsuffixed float literals default to `f64`, as in Rust.
 - **Integer overflow**: Wraps using two's complement by default (like Go and Rust release builds). `checked_*`, `saturating_*`, `overflowing_*`, and `wrapping_*` methods provide explicit semantics. Pass `-d overflow` when debugging to enable overflow panic checks. Division by zero and `MIN / -1` always panic.
 - **Single build mode** (like Go): There is no debug/release split and no `cfg(debug_assertions)`; `debug_assert!` is always active, just like `assert!`. Binaries always include DWARF debug info; `fero build -s` strips it (like Go's `-ldflags=-s`).
-- **Type conversions**: Only explicit `as` casts are allowed; there are no implicit numeric conversions.
+- **Type conversions**: Only explicit `as` casts are allowed; there are no implicit numeric conversions. `as` to a reference, `Box` or function pointer is the coercion to it (`&a as &[u8]`, `x as Box<dyn Tr>`). A thin raw pointer does not cast to one of a slice, `str` or trait object: coerce a reference, then cast (`&*p as &dyn Tr as *const dyn Tr`).
 
 ## 1.3 Ownership, Borrowing, and Lifetimes (Same as Rust)
 
@@ -88,7 +90,7 @@ let d: &dyn Display = &pt;              // trait object: (data pointer, vtable)
 - Bounds: `T: 'a` (all references inside `T` live at least as long as `'a`), `'a: 'b`; implied bounds (`&'a T` implies `T: 'a`).
 - Variance (covariant, contravariant, invariant) is derived from type structure, as in Rust (`&'a T` is covariant over `'a` and `T`, `&'a mut T` is invariant over `T`, `Cell<T>` is invariant over `T`, function parameters are contravariant).
 - Higher-ranked trait bounds: `for<'a> Fn(&'a T) -> &'a U` (the default meaning of elided reference lifetimes in closure signatures).
-- Trait object and `impl Trait` lifetimes: `Box<dyn Trait>` defaults to `+ 'static`, `&'a dyn Trait` defaults to `+ 'a`; return-position `impl Trait` captures all in-scope lifetime parameters (matching Rust 2024).
+- Trait object and `impl Trait` lifetimes: `Box<dyn Trait>` defaults to `+ 'static`, `&'a dyn Trait` defaults to `+ 'a`; return-position `impl Trait` captures all in-scope lifetime parameters (matching Rust 2024; a `use<..>` bound, which would name them, is not supported).
 
 **Heap Allocation and Sharing**
 - `Box<T>`: sole ownership of a heap-allocated value; supports `Box<dyn Trait>`, `Box<[T]>`, `Box<str>`.
@@ -105,6 +107,7 @@ let d: &dyn Display = &pt;              // trait object: (data pointer, vtable)
 - **Nullability**: there is no `null`. `Option<&T>` and `Option<Box<T>>` represent `None` as a null pointer with no extra size overhead (niche optimization); likewise `Option<NonZeroU32>` (and the other `NonZero*` types) represents `None` as zero, the size of the integer. Enum layouts follow rustc's niche filling: the other variants of an enum are stored as invalid values of a `bool`, `char`, enum tag, reference, function pointer, `NonZero*`, `Box`/`Rc`/`Arc` pointer, `Vec` capacity (past `isize::MAX`) or `Duration` nanoseconds in its largest variant, with the same sizes and encodings as rustc (`Option<bool>` and `Option<Option<bool>>` are 1 byte, `Option<char>` is 4, `Cow<str>` and `Result<Vec<u8>, u32>` are 24).
 - **Field order**: the fields of a struct, tuple, closure or enum variant without `#[repr(C)]` or `#[repr(<int>)]` are laid out in rustc's order, not declaration order: by alignment, larger niches first (an enum variant's fields after its tag: less aligned first), so sizes and offsets match rustc's. A last field that may be unsized (a `?Sized` parameter, a slice, `str`, `dyn`, or a struct ending in one) stays last. Code that reads a struct through a pointer to another type (a common header, type-erased callbacks) must use `#[repr(C)]`.
 - `union` (same as Rust): for FFI; reading a field requires `unsafe`.
+- No type is `2^61` bytes long or longer: a program that needs the layout of one is rejected.
 
 ## 1.4 Items
 
@@ -159,9 +162,11 @@ extern "C" {
 extern "C" fn callback(x: i32) -> i32 { x }
 ```
 
-- **Visibility**: Same as Rust — `pub`, `pub(crate)`, `pub(super)`; private (visible to the current module and its descendants) by default.
+- **Visibility**: Same as Rust — `pub`, `pub(crate)`, `pub(super)`, `pub(self)`, `pub(in path)` (`path` starts with `crate`, `self` or `super` and names a module around the item); private (visible to the current module and its descendants) by default.
 - Initializers of `const` and `static` are evaluated at compile time, and more of the language may run there than in Rust: besides literals, `const fn` calls and references to other constants or statics, an initializer may call any function and allocate (`static WORDS: Vec<&str> = words();`, `static MAP: HashMap<String, i64> = HashMap::new();`, a `Box::new`); the values it builds are placed in the image (docs/staticdata.md). A `const` or `static` whose initializer does what cannot run at compile time (I/O, the clock, printing) is computed once at program start instead, before `main`, in crate dependency order, and only if it is used. `const fn` is accepted, as in Rust, and every Rust program's constants keep their meaning. Globals to be initialized on first access use `LazyLock`; set once at runtime, `OnceLock`.
 - Inline const blocks `const { ... }` are expressions (and, at the start of a statement, block statements, as in Rust); they may use generic parameters but not the enclosing function's locals (`attempt to use a non-constant value in a constant`), and like named constants they may be array repeat operands (`[const { Vec::new() }; N]`). Any other repeat operand is `Copy` when the length is not 0 or 1 (same as Rust: `[String::new(); 3]` is an error).
+- **Limits**: 4000 levels of nesting in the syntax (each operator of a chain, `a + b + c`, and each `else if` is one), 128 of a trait bound that needs others, 256 of macros. Past one, the program is rejected.
+- **Constants in types** (array lengths, discriminants, const generic arguments, range patterns) are evaluated while types are checked, in the types they are declared with: overflow, division by zero and a value that does not fit are errors. They may use literals, constants, arithmetic, casts, `if`, and calls of `const fn`s of integers, `bool`s and `char`s made of `let`, assignments, `if`, `while`, `loop`, `return` and such calls (at most 100,000 steps). Not evaluated there, unlike in Rust: generic functions (`size_of::<T>()`), methods, `match`, and arrays, structs or tuples inside a `const fn`.
 - `static` types must implement `Sync`. Reading, writing, or taking a reference to `static mut` requires `unsafe`, and the programmer is responsible for preventing data races (same as Rust; prefer atomics or `Mutex`).
 - Each use of a `const` evaluates to a fresh value; a `static` has a single fixed memory address.
 
@@ -201,7 +206,11 @@ impl Drop for TempFile {                    // destructor
 - Inherent impls (`impl Point`) may only be defined in the crate that defines the type.
 - Trait impls follow Rust's orphan rules (RFC 2451): either the trait is local to the current crate, or in the ordered list of the self type followed by the trait's type arguments, at least one local type appears (a local struct/enum, a local type wrapped in `&`/`&mut`/`Box`, or `dyn LocalTrait`) with no uncovered type parameter preceding the first local type.
 - **No overlapping impls**; specialization is not supported. (std still behaves as Rust's std does where that specializes: `Fuse` keeps a spent `FusedIterator`, `Zip` prints a bare `Zip` over random-access iterators, and `by_ref()` and the adapters fold through the inner iterator's own `try_fold`; std does this with the intrinsics `is_fused_iterator` and `is_trusted_random_access` and a hidden `Iterator` method.)
-- **`Drop`**: Cannot be called directly as `x.drop()` (use `std::mem::drop(x)`). A type implementing `Drop` cannot implement `Copy`. A `Drop` impl on a generic type cannot add bounds beyond those on the type definition itself (same as Rust).
+- The items of a type's inherent impls have different names where the impls overlap: `impl S<i32> { fn f() {} }` and `impl<T> S<T> { fn f() {} }` conflict, `impl S<i32>` and `impl S<u8>` do not.
+- **Bounds are checked where a type is named**: `struct O<T: Copy>(T)` cannot be made, or written in a signature or field, as `O<String>`. An associated type's bounds hold for the type an impl gives, a trait's default and a trait object's binding (`dyn Tr<A = String>`).
+- A struct or enum uses each lifetime and type parameter in a field: `struct Ptr<'a, T> { p: *const u8 }` also holds a `PhantomData<&'a T>`. A field whose type needs `T: 'static` needs the declaration to say it; other outlives bounds are inferred (`struct R<'a, T>(&'a T)`), as in Rust.
+- An impl's method may not ask more of its callers than the trait's: neither trait bounds nor lifetime bounds (`T: 'static`).
+- **`Drop`**: Cannot be called directly as `x.drop()` (use `std::mem::drop(x)`). A type implementing `Drop` cannot implement `Copy`. A `Drop` impl on a generic type cannot add bounds beyond those on the type definition itself (same as Rust), nor be for some lifetimes only (`impl Drop for S<'static>`); the latter also goes for `Copy`, where Rust accepts the impl and rejects the copies it does not cover.
 - **Auto traits** (same as Rust): `Send` (ownership can transfer across threads), `Sync` (`&T` can be shared across threads), and `Unpin` (can be moved out of `Pin`) are automatically derived from a type's fields. Raw pointers, `Rc`, `Cell`, etc. opt out of the corresponding auto traits. Manual opt-in uses `unsafe impl Send for T {}`; negative impls (`impl !Send for T {}`) are restricted to `std`.
 - **`Copy` and `Clone`**: `Copy` is a marker trait (requiring `Clone`) that may only be implemented for types whose fields are all `Copy`.
 - **Trait objects**: `dyn Trait` requires the trait to be dyn-compatible (same as Rust): methods must not have their own type parameters, must take a dispatchable receiver (`self`, `&self`, `&mut self`, `Box<Self>`, `Rc<Self>`, `Arc<Self>`, `Pin` of one; not `&Arc<Self>`), must not return `impl Trait` (nor be `async`) and must not mention `Self` elsewhere but in its associated types (`Self::Item`) — unless bounded by `where Self: Sized` (in which case the method is not callable through `dyn Trait`); the trait must have no associated consts, and neither it nor a supertrait may require `Self: Sized` (`Clone`, `Default`) or use `Self` as a supertrait's type argument (`PartialEq`). Associated types a supertrait bound fixes (`trait T: Iterator<Item = u8>`) need not be given again (`dyn T`).
@@ -227,7 +236,7 @@ let n = <T as Figure>::SIDES;               // fully qualified path
 
 - Generic function bodies are **type-checked once at their definition site** and may only use methods and operators provided by their trait bounds; errors are reported where the generic is defined.
 - Supported: trait bounds, lifetime parameters and bounds, `where` clauses, `+` combined bounds, `?Sized`, default methods, associated types and associated constants, blanket impls, `impl Trait` (argument position, return position, and trait method returns), generic methods, default type parameters, const generics (`struct Matrix<const R: usize, const C: usize>` with integer, `bool`, or `char` parameters; generic const expressions such as `[T; N + 1]` are not yet supported), and higher-ranked bounds `for<'a>`.
-- Planned for later: generic associated types (GATs). Specialization is not planned.
+- **Generic associated types** (same as Rust): `type Item<'a> where Self: 'a;`, also with type parameters, bounds and defaults. Specialization is not planned.
 - **Closures and `Fn` traits** (same as Rust): `Fn`, `FnMut`, and `FnOnce`. Closures that only read captured bindings implement `Fn`; closures that mutate captured bindings implement `FnMut`; closures that move out of captured bindings only implement `FnOnce`. Erase concrete closure types with `&dyn Fn(A) -> B` or `Box<dyn FnMut(A) -> B>`. Function pointers `fn(A) -> B` hold non-capturing functions and closures.
 - Full monomorphization: separate code is generated for each distinct set of concrete type arguments (same as Rust; see [mono.md](../mono.md)). Lifetimes are erased before monomorphization.
 
@@ -288,7 +297,7 @@ let b = unsafe { *raw_ptr };
 
 - **Closure capture** (matching Rust 2021): captures individual disjoint paths (`a.b.c` rather than all of `a`) according to usage — shared borrow for reads, exclusive borrow for mutations, by value for moves. A `move` closure captures everything by value (copying `Copy` types). Closures sent across threads generally use `move` (`thread::spawn` requires `F: 'static + Send`).
 - `?` works on `Result<T, E>` and `Option<T>`, converting errors via the `From` trait (same as Rust).
-- Operator overloading uses traits in `std::ops` (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, their `*Assign` counterparts, `Index`, and `IndexMut`) and `std::cmp` (`PartialEq`, `PartialOrd`). Binary operator traits take operands by value (same as Rust), so non-`Copy` operands are moved.
+- Operator overloading uses traits in `std::ops` (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Not`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, their `*Assign` counterparts, `Index`, and `IndexMut`) and `std::cmp` (`PartialEq`, `PartialOrd`). Binary operator traits take operands by value (same as Rust), so non-`Copy` operands are moved. Numbers and `bool` also take shared references as operands (`&a + &b`, `total += x` with `x: &i32`, `-&x`, `!&x`), as in Rust.
 - `==` compares by value (via `PartialEq`); compare addresses with `std::ptr::eq(a, b)`.
 - **`Deref` / `DerefMut`** (same as Rust): method resolution follows the `Deref` chain automatically, and deref coercions apply (`&String` coerces to `&str`; `&Vec<T>` and `&Box<[T]>` coerce to `&[T]`). Unsizing coercions are Rust's too: `&[T; N]` to `&[T]`, `Box<[T; N]>` to `Box<[T]>`, `&T`/`Box<T>` to `&dyn Trait`/`Box<dyn Trait>`, also for an argument whose type the expected result gives (`Some(&[1, 2, 3])` as an `Option<&[u8]>`).
 - There are no `++`/`--` operators and no ternary operator.
@@ -339,6 +348,8 @@ match name { "admin" => ..., _ => ... }     // string literal pattern
 
 - `match` must be exhaustive; the compiler performs exhaustiveness checking and emits an `unreachable pattern` warning for arms already covered by earlier arms (non-fatal, same as Rust). As in Rust, variants that cannot hold a value (a field of type `!`, an empty enum such as `Infallible`, or a struct, tuple or array containing one) need no arm when the value is not behind a reference: `let Ok(v) = r;` is irrefutable for `r: Result<T, Infallible>`, and an arm for such a variant is still allowed. Guarded arms do not count toward coverage; an or-pattern only warns if all of its alternatives are unreachable. Warnings inside `std` are suppressed; cached builds still replay warnings.
 - **Binding modes** (matching Rust 2021): matching by value moves or copies matched parts (making moved parts unavailable in the original value); matching a reference automatically turns bindings into `&` or `&mut` references (match ergonomics); `ref` and `ref mut` borrow explicitly.
+- A pattern is tested whole before anything it binds is moved. With `a | b if guard`, the guard is run for each alternative that matches, until it is true. A pattern may name a constant, an associated one too (`i32::MAX`, `Flag::A`), and compares with its value; `T::MAX` of a type parameter is not allowed.
+- A constant in a pattern compares as `derive(PartialEq)` does, so every struct or enum in its type derives it (same as Rust).
 - Patterns may be used in `let`, function parameters, `if let`, `while let`, `let-else`, and `for`.
 - `matches!(expr, pat)` and `matches!(expr, pat if guard)` are available in the prelude.
 
@@ -347,7 +358,7 @@ match name { "admin" => ..., _ => ... }     // string literal pattern
 ```text
 myapp/
   fero.toml              # [package] name = "myapp"; [dependencies] ... (required)
-  fero.lock              # resolved commits for git dependencies (written by fero)
+  fero.lock              # resolved versions and git commits (written by fero)
   target/                # build output (fero build writes to target/myapp)
   src/
     main.fr              # binary crate root for myapp
@@ -373,9 +384,10 @@ pub use crate::parser::Ast;                 // re-export
 ```
 
 - **A crate is the compilation unit**, as well as the boundary for orphan rules and `pub(crate)`. Crates cannot have cyclic dependencies, while modules within a crate may reference one another freely.
-- File lookup matches Rust: `mod foo;` loads `foo.fr` or `foo/mod.fr`.
+- File lookup matches Rust: `mod foo;` loads `foo.fr` or `foo/mod.fr`. Unlike in Rust, a file is one module: a second `mod` naming the same file (with `#[path]`) is an error.
+- An import of a module by `crate`, `self` or `super` alone needs a name: `use crate as root;`, `use super::{self as up};` (`use crate;` is an error, as in Rust).
 - Paths start with `crate::`, `self::`, `super::`, an external crate name, or `std::`. Leading `::name::...` (matching Rust 2018) resolves from the root of crate `name` (a dependency, `std`, or the current crate) without being shadowed by local modules or imports; derive macro output must reference external crates this way (see [derive.md](../derive.md)).
-- **Conditional compilation**: `#[cfg(target_os = "windows")]` applies to items and `mod` declarations; `#![cfg(...)]` at the top of a file applies to the entire module. Supported predicates: `target_os`, `target_arch`, `test` (`feature = "..."` currently always evaluates to false; because there is only one build mode, `debug_assertions` does not exist — see 1.2).
+- **Conditional compilation**: `#[cfg(target_os = "windows")]` applies to items and `mod` declarations; `#![cfg(...)]` at the top of a file applies to the entire module. Supported predicates: `target_os`, `target_arch`, `target_family`, `target_pointer_width` (`"64"`), `target_endian` (`"little"`), `unix`, `windows`, `test`, `feature = "..."` (the features enabled for the package, see [packages.md](../packages.md)), `true` and `false`, combined with `all(...)`, `any(...)` and `not(...)` (there is no `cfg_attr`; because there is only one build mode, `debug_assertions` does not exist — see 1.2).
 - **Dependencies** are declared under `[dependencies]` in `fero.toml` (Cargo syntax) as either a local path or a git repository tag/revision (omitting both `tag` and `rev` tracks the default branch):
 
   ```toml
@@ -388,11 +400,11 @@ pub use crate::parser::Ast;                 // re-export
   - Dependencies are compiled from source alongside the program (as in Go); there are no precompiled binary libraries.
   - Multiple versions of the same repository may coexist in one build (as in Cargo): each is a distinct crate with distinct types; diagnostics disambiguate additional versions as `bar@v1.3.0`.
   - Resolved git commits are recorded in `fero.lock` at the project (or workspace) root and should be committed to version control so moving tags do not alter builds; `fero update` re-resolves all tags.
-  - Dependencies may specify `{ workspace = true }` to inherit from `[workspace.dependencies]` (see below). Registry version strings (`foo = "1.0"`) are not supported.
+  - Dependencies may specify `{ workspace = true }` to inherit from `[workspace.dependencies]` (see below). A string (`foo = "1.0"`, or `{ version = "1.0" }`) is a version requirement of a crate in the registry.
   - `[dev-dependencies]` (same syntax as Cargo) are available only to tests — unit tests (`#[test]`, `#[cfg(test)]`), integration tests under `tests/`, doctests, and benchmarks. `fero build` and `fero run` neither read nor fetch them, and non-test code cannot import them. A dev-dependency may depend back on the current package (for test-helper crates), in which case unit tests compile a separate copy of the package while the dev-dependency uses the regular build.
   - `fero build` and `fero test` automatically fetch missing git dependencies (requiring `git` on `PATH`), caching checkouts under `<cache>/pkg/` (or `FERO_PKG`) shared across all projects. The language server uses only already-fetched checkouts.
 - **Packages** (Cargo layout):
-  - A package is a directory containing `fero.toml` with a required `[package] name` (letters, digits, `_`, `-`, not starting with a digit; `-` becomes `_` in code). `fero` searches upward from the current (or specified) directory for the nearest `fero.toml`.
+  - A package is a directory containing `fero.toml` with a required `[package] name` (letters, digits, `_`, `-`, not starting with a digit or `-`; `-` becomes `_` in code). `fero` searches upward from the current (or specified) directory for the nearest `fero.toml`.
   - `[package]` also supports `version`, `description`, `authors` (array of strings), `license`, `repository`, and `homepage`. Code reads them via `std::build::package_name()`, `package_version()`, `package_description()`, `package_authors()` (joined with `", "`), `package_license()`, `package_repository()`, and `package_homepage()`, reflecting the calling crate's package (like Cargo's `CARGO_PKG_*`). External build variables are passed via `fero build --var name=value` (also supported by `run` and `test`) and read with `std::build::var("name") -> Option<&str>` (literal key, like Go's `-ldflags -X`). These are compile-time constants; changing metadata or `--var` values recompiles the crates that reference them.
   - Standalone `.fr` files do not require `fero.toml` and can be built, run, or tested directly with `fero build x.fr`, `fero run x.fr`, or `fero test x.fr`, though they cannot declare dependencies.
   - A package may contain one library (`src/lib.fr`) and any number of binaries (Cargo auto-discovery): `src/main.fr` produces a binary named after the package, and `src/bin/<name>.fr` or `src/bin/<name>/main.fr` produces binary `<name>`. Each library and binary is a separate crate; when a library exists, every binary in the package depends on it under the package name (`-` replaced by `_`). Other packages depending on this package link against its library; binary-only packages cannot be dependencies.
@@ -428,7 +440,7 @@ pub use crate::parser::Ast;                 // re-export
   - All files in a crate are parsed in parallel.
   - Item signatures are collected first, then function bodies are type-checked in parallel.
   - Backend code generation runs in parallel per function.
-  - Per-function incremental caching within a crate is planned.
+  - Within a crate, unchanged functions keep their compiled code (docs/crates.md, Function-Level Reuse).
 
 ## 1.11 Concurrency and Async
 
@@ -465,7 +477,11 @@ thread::scope(|s| {                         // scoped threads may borrow local v
 **Async** (matching Rust's `async`/`.await`):
 
 ```fero
-use std::{future::Future, task, time::Duration, net::TcpListener};
+use std::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task,
+};
 
 async fn handle(mut s: TcpStream) -> std::io::Result<()> {
     let mut buf = [0u8; 1024];
@@ -585,7 +601,8 @@ There are no separate `core` and `alloc` crates — only a single `std` crate co
 1. **Mirror Rust `std`**: Module paths, type names, trait names, method names, parameter orders, return types, and lifetimes match Rust (e.g. `Option::ok_or`, `Vec::extend_from_slice`, `str::split_whitespace`, `HashMap::entry`, `Mutex::lock`). APIs documented in Rust `std` work the same way in Fero.
 2. **Module-scoped declarative macros (`macro_rules!`)**:
    - Fero supports `macro_rules!` with the same module scoping and visibility modifiers as functions (`macro_rules!`, `pub macro_rules!`, `pub(crate) macro_rules!`, `pub(super) macro_rules!`), imported and re-exported with ordinary `use` / `pub use` (without Rust's `#[macro_export]` crate-root hoisting).
-   - Expansion follows Rust: mixed-site hygiene (local variables and labels a template introduces are distinct from the caller's, and a template sees the locals in scope where its macro is defined; items, fields, methods and paths resolve at the call site), an `expr` or negative `literal` fragment is spliced as one operand (in invisible delimiters), and `stringify!` prints tokens with rustc's spacing.
+   - Expansion follows Rust: mixed-site hygiene (local variables and labels a template introduces are distinct from the caller's, and a template sees the locals in scope where its macro is defined; items, fields, methods and paths resolve at the call site), an `expr` or negative `literal` fragment is spliced as one operand (in invisible delimiters), and `stringify!` prints tokens with rustc's spacing. This holds across crates: `$crate` is the crate that defines the macro, whatever the caller calls it and even if it reaches the macro through another crate.
+   - Fragments are Rust's (`pat_param` and `expr_2021` too). What is wrong with a macro's own patterns and templates (an unknown fragment, a name bound twice, a repetition that matches nothing, `$()*`) is an error at its definition, called or not. A fragment's follow set is not checked, and where rustc reports a local ambiguity (`$($a:ident)* $b:ident`) Fero takes the split that matches.
    - Standard library macros match Rust (internal helpers like `io::_print`, `io::_eprint`, `panic::_panic_fmt`, and `macros::_quote` are marked `#[doc(hidden)]`):
      - `std::fmt::{format_args!, format!, write!, writeln!}` (plus `fmt::format(Arguments) -> String`)
      - `std::io::{print!, println!, eprint!, eprintln!}`
@@ -622,9 +639,11 @@ There are no separate `core` and `alloc` crates — only a single `std` crate co
 | `#[intrinsic]` | Declares a compiler-implemented function (bodyless); internal to `std` |
 | `#[deprecated]`, `#[allow(...)]`, `#[warn(...)]`, `#[deny(...)]`, `#[must_use]` | Diagnostics and lints |
 
+Attributes go on items (also those in a function's body), struct fields and enum variants. Unlike in Rust, statements, expressions, match arms and parameters take none; for conditional code in a body, put `#[cfg(...)]` on two versions of a function or constant (there is no `cfg!`). `#[non_exhaustive]` is accepted but not enforced: other crates can still build and match such a type in full.
+
 ## 1.16 `unsafe` and FFI
 
-- `unsafe fn`, `unsafe { }`, `unsafe impl`, and `unsafe trait` match Rust; calling unsafe operations inside an `unsafe fn` still requires an explicit `unsafe { }` block (matching Rust 2024).
+- `unsafe fn`, `unsafe { }`, `unsafe impl`, and `unsafe trait` match Rust; unsafe operations inside an `unsafe fn` belong in an explicit `unsafe { }` block too (without one the lint `unsafe_op_in_unsafe_fn` warns, matching Rust 2024).
 - Unsafe operations: dereferencing raw pointers, calling `unsafe fn`, reading/writing `static mut`, reading `union` fields, and implementing `unsafe trait`.
 - Raw pointers `*const T` / `*mut T` expose Rust's methods (`add`, `offset`, `read`, `write`, `copy_to`, `as_ref`, etc.), along with `std::ptr` and `std::mem` (`MaybeUninit`, `ManuallyDrop`, `transmute`, `size_of`, `align_of`).
 - `extern "C"` functions follow the platform C ABI. Valid FFI parameter types are primitives, raw pointers, `#[repr(C)]` structs and unions, `Option<&T>`, and `Option<extern "C" fn>`.
@@ -646,7 +665,8 @@ Core semantics (ownership, borrowing, lifetimes, traits, generics, `async`, `uns
 | Linking | Static libraries, object files, dynamic libraries | Dynamic libraries only, built-in linker (1.16) |
 | `std` | No executor; sync networking | Minimal `std` with built-in async executor and async I/O (1.11); higher-level libraries live in official crates on the Fero Registry (1.14) |
 | Crates | `core`, `alloc`, `std` | Single `std` crate |
-| Language features | GATs, specialization (unstable) | GATs planned; no specialization |
+| Language features | Specialization (unstable) | No specialization |
+| Syntax not supported | | Attributes on statements, expressions, match arms, parameters and generic parameters, and `#![...]` in a function (1.15); `cfg_attr`, `cfg!`; labeled blocks (`'a: { ... break 'a x }`); `if let` guards; bounds on associated types in place (`Iterator<Item: Copy>`); `use<...>` captures; `c"..."` literals; `&raw const x` / `&raw mut x` (write `&x as *const T`); `safe fn` in `unsafe extern` blocks; `dbg!`, `concat!`, `line!`, `file!`, `column!`, `module_path!` |
 
 ## 1.18 Complete Example
 

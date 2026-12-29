@@ -7,7 +7,7 @@ use crate::{
     arena::{Mut, Ref, alloc},
     resolve::{self, Def},
     syntax::source::{File, Pos},
-    types::{body::*, collect::*, infer::*, lower::*, solve::*, variance::*, *},
+    types::{body::*, collect::*, infer::*, lower::*, outlives::*, solve::*, variance::*, *},
 };
 
 impl Collector {
@@ -170,6 +170,7 @@ impl Collector {
 
     // Checks that an impl method's lifetime signature and outlives bounds are
     // at least as general as the trait method's (impl_sig <: trait_sig).
+    #[allow(too_many_arguments)]
     fn check_impl_method_lifetimes(
         &mut self,
         item: Mut<Def>,
@@ -199,6 +200,9 @@ impl Collector {
                 }
                 r += 1;
             }
+            for i in r..rtr.args.len().min(r + ti.generics.params.len()) {
+                reg_map.insert(ti.generics.params[i - r].def.id, rtr.args[i]);
+            }
         }
         let rself = ii.rself_ty.unwrap_or(ii.self_ty);
         // Assign each impl-method lifetime parameter a negative variable ID
@@ -217,6 +221,7 @@ impl Collector {
         // Relate parameters contravariantly (trait param <: impl param).
         if let (Some(ds_self), Some(is_self)) = (drs.self_ty, irs.self_ty) {
             let ws = subst(self.ctx(), ds_self, &reg_map, Some(rself));
+            let is_self = self.with_assoc_values(is_self, ii);
             self.sig_relate_regions(ws, is_self, COVARIANT, &impl_lt_var, &mut edges, 0);
         }
         let nparams = if drs.params.len() < irs.params.len() {
@@ -224,14 +229,21 @@ impl Collector {
         } else {
             irs.params.len()
         };
+        // The trait method's parameter types: the caller proves what they imply.
+        let mut implied: Vec<Ref<Type>> = vec![rself];
         for i in 0..nparams {
             let wp = subst(self.ctx(), drs.params[i], &reg_map, Some(rself));
-            self.sig_relate_regions(wp, irs.params[i], COVARIANT, &impl_lt_var, &mut edges, 0);
+            let wp = self.with_assoc_values(wp, ii);
+            let ip = self.with_assoc_values(irs.params[i], ii);
+            implied.push(wp);
+            self.sig_relate_regions(wp, ip, COVARIANT, &impl_lt_var, &mut edges, 0);
         }
         // Relate return type covariantly (impl ret <: trait ret).
         if !trait_opaque {
             let wr = subst(self.ctx(), drs.ret, &reg_map, Some(rself));
-            self.sig_relate_regions(irs.ret, wr, COVARIANT, &impl_lt_var, &mut edges, 0);
+            let wr = self.with_assoc_values(wr, ii);
+            let ir = self.with_assoc_values(irs.ret, ii);
+            self.sig_relate_regions(ir, wr, COVARIANT, &impl_lt_var, &mut edges, 0);
         }
         // Add the impl method's own outlives bounds as required constraints.
         for o in is.generics.outlives.iter() {
@@ -242,6 +254,46 @@ impl Collector {
                 ) {
                     edges.push((a, b));
                 }
+            }
+        }
+        // Its bounds on types (T: 'static), of the trait's method too or
+        // implied. (T outlives a lifetime of the method that need outlive
+        // nothing: the call.)
+        let mut facts: Vec<Outlive> = Vec::new();
+        for (x, r) in self.type_bounds(is.generics).iter() {
+            if facts.len() == 0 {
+                self.declared_outlives(ii.generics, &mut facts);
+                let mut theirs = Vec::new();
+                self.declared_outlives(ds.generics, &mut theirs);
+                for (a, b) in theirs.iter() {
+                    let b = subst(self.ctx(), *b, &reg_map, Some(rself));
+                    let mut parts = Vec::new();
+                    outlive_parts(subst(self.ctx(), *a, &reg_map, Some(rself)), &mut parts);
+                    for p in parts.iter() {
+                        facts.push((*p, b));
+                    }
+                }
+                for t in implied.iter() {
+                    self.implied_outlives(*t, &mut facts);
+                }
+            }
+            let ok = match sig_region_node(*r, &impl_lt_var) {
+                Some(v) if v < 0 => sig_reach(v, &edges).iter().all(|n| {
+                    *n < 0
+                        || facts.iter().any(|(_, b)| {
+                            sig_region_node(*b, &impl_lt_var) == Some(*n)
+                                && outlives_known(*x, *b, &facts)
+                        })
+                }),
+                _ => outlives_known(*x, *r, &facts),
+            };
+            if !ok {
+                self.errorf(
+                    item.file,
+                    item.pos,
+                    format!("impl method {} has stricter trait bound `{}: {}` than trait {}", item.name, x, r, trait_name),
+                );
+                return;
             }
         }
         if edges.len() == 0 {
@@ -301,6 +353,33 @@ impl Collector {
                 }
             }
         }
+    }
+
+    // t with the associated types impl ii gives (Self::I) in their place,
+    // with regions.
+    fn with_assoc_values(&mut self, t: Ref<Type>, ii: Mut<ImplInfo>) -> Ref<Type> {
+        let Some(itr) = ii.trait_ref else {
+            return t;
+        };
+        if !mentions(t, K_PROJ, false) {
+            return t;
+        }
+        let mut c = Mut::from_mut(self);
+        fold_type(self.ctx(), t, |x| {
+            if x.kind != K_PROJ || x.args.len() > 0 || x.tr().trait_def().id != itr.trait_def().id {
+                return None;
+            }
+            let tr = erase_trait_ref(x.tr());
+            if !same_opt(tr.self_ty, itr.self_ty) || !same_list(&tr.args, &itr.args) {
+                return None;
+            }
+            // (A constant too: the length in [u8; Self::N].)
+            let item = *ii.items.get(&x.d().name)?;
+            if item.kind != resolve::DEF_ASSOC_TYPE {
+                return None;
+            }
+            c.assoc_type(item).rvalue
+        })
     }
 
     fn sig_relate_regions(
@@ -590,6 +669,7 @@ impl Collector {
                     }
                 }
                 fc.solve_pending(true);
+                self.check_all_lifetimes(ii, "Copy");
             }
             "Drop" => {
                 if st.kind != K_ADT {
@@ -638,6 +718,7 @@ impl Collector {
                         self.errorf(d.file, d.pos, format!("Drop impls cannot add bounds: {}: {} is not a bound of {}", mine.self_ty.unwrap(), trait_ref_string(mine), st.d().name));
                     }
                 }
+                self.check_all_lifetimes(ii, "Drop");
             }
             _ => {}
         }
@@ -648,7 +729,7 @@ impl Collector {
         self.info.has_drop_impl(adt)
     }
 
-    fn lang_name_def(&self, name: &str) -> Option<Mut<Def>> {
+    pub fn lang_name_def(&self, name: &str) -> Option<Mut<Def>> {
         self.info.lang_def(name)
     }
 
@@ -720,6 +801,41 @@ impl Collector {
         }
     }
 
+    /// Reports the names that two inherent impls which could apply to the
+    /// same type both define.
+    pub fn check_inherent_overlap(&mut self) {
+        let impls = match self.info.impls_of.get(&INHERENT) {
+            Some(v) => v.clone(),
+            None => return,
+        };
+        let mut by_adt: HashMap<u32, Vec<Mut<ImplInfo>>> = HashMap::new();
+        for ii in impls.iter() {
+            if ii.def.krate.lazy() || ii.self_ty.kind != K_ADT {
+                continue;
+            }
+            let others = by_adt.entry(ii.self_ty.d().id).or_insert_with(Vec::new);
+            for o in others.iter() {
+                let Some(d) = ii
+                    .items
+                    .iter()
+                    .filter(|(name, _)| o.items.contains_key(*name))
+                    .map(|(_, d)| *d)
+                    .min_by_key(|d| d.pos)
+                else {
+                    continue;
+                };
+                if self.impls_overlap(*o, *ii) {
+                    self.errorf(
+                        d.file,
+                        d.pos,
+                        format!("{} is defined twice for {}: another impl of {} has it", d.name, ii.self_ty, o.self_ty),
+                    );
+                }
+            }
+            others.push(*ii);
+        }
+    }
+
     fn check_overlap_pair(&mut self, a: Mut<ImplInfo>, b: Mut<ImplInfo>) {
         // (Two of std's are as std is whatever the program: as
         // its bodies, checked with -d checkstd.)
@@ -743,10 +859,29 @@ impl Collector {
         let mut fc = self.scratch_ctx(b.def);
         let (ma, _) = fc.instantiate(a.generics);
         let (mb, _) = fc.instantiate(b.generics);
-        let ta = subst_trait_ref(self.ctx(), a.trait_ref.unwrap(), &ma, None);
-        let tb = subst_trait_ref(self.ctx(), b.trait_ref.unwrap(), &mb, None);
-        if !fc.match_trait_ref(ta, tb) {
-            return false;
+        // The trait refs again, if types in them are associated types.
+        let mut again = None;
+        if let (Some(ra), Some(rb)) = (a.trait_ref, b.trait_ref) {
+            let mut ta = subst_trait_ref(self.ctx(), ra, &ma, None);
+            let mut tb = subst_trait_ref(self.ctx(), rb, &mb, None);
+            let proj = |t: Ref<TraitRef>| {
+                t.self_ty.is_some_and(has_proj) || t.args.iter().any(|x| has_proj(*x))
+            };
+            if proj(ta) || proj(tb) {
+                again = Some((ta, tb));
+                ta = fc.norm_trait_ref(ta);
+                tb = fc.norm_trait_ref(tb);
+            }
+            if !fc.match_trait_ref(ta, tb) {
+                return false;
+            }
+        } else {
+            let sa = subst(self.ctx(), a.self_ty, &ma, None);
+            let sb = subst(self.ctx(), b.self_ty, &mb, None);
+            let (sa, sb) = (fc.norm_sig(sa), fc.norm_sig(sb));
+            if !fc.inf.try_unify(sa, sb) {
+                return false;
+            }
         }
         // Both impls' where clauses must be satisfiable for a real overlap.
         let mut nested: Vec<Ref<TraitRef>> = Vec::new();
@@ -761,7 +896,14 @@ impl Collector {
                 return false;
             }
         }
-        true
+        // (An associated type of an impl's parameter may be known now.)
+        match again {
+            Some((ta, tb)) => {
+                let (na, nb) = (fc.norm_trait_ref(ta), fc.norm_trait_ref(tb));
+                fc.match_trait_ref(na, nb)
+            }
+            None => true,
+        }
     }
 
     /// Whether a trait method can be called through dyn: it takes &self or
@@ -813,8 +955,8 @@ impl Collector {
     }
 
     // Whether a method with receiver type st may be called through dyn:
-    // &Self, &mut Self, Pin<P> of one and Box<Self>; a dyn value's is a
-    // pointer and its vtable, the method gets the pointer.
+    // &Self, &mut Self, Box, Rc or Arc<Self> and Pin of one; a dyn value's
+    // is a pointer and its vtable, the method gets the pointer.
     fn dyn_receiver(&mut self, st: Ref<Type>) -> bool {
         if st.kind == K_REF {
             return true;
@@ -826,7 +968,10 @@ impl Collector {
         if n == "Pin" {
             return self.dyn_receiver(st.args[0]);
         }
-        n == "Box" && st.args[0].kind == K_PARAM && st.args[0].is_self
+        let d = st.d();
+        (n == "Box" || d.krate.is_std && (d.name == "Rc" || d.name == "Arc"))
+            && st.args[0].kind == K_PARAM
+            && st.args[0].is_self
     }
 
     /// Why trait t cannot be a dyn type's, as Rust's dyn compatibility

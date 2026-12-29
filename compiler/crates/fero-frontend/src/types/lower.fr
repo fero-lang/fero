@@ -66,6 +66,9 @@ pub const RM_ERROR: u8 = 4;
 /// One not written is bound by the innermost binder (the parameters of a
 /// fn pointer type or of Fn(...)).
 pub const RM_BOUND: u8 = 5;
+/// A type written in a body, for the borrow checker: what is not written (a
+/// lifetime, an object lifetime) is region_hole, a `_` the error type.
+pub const RM_HOLE: u8 = 6;
 
 /// A for<'a, ...> level: a fn pointer type and a trait reference of a
 /// bound or predicate are one each (de Bruijn, as rustc's).
@@ -258,11 +261,9 @@ pub fn subst(
         }
         K_OPAQUE => {
             let bs = subst_bounds(ctx, &t.bounds, m, self_ty);
-            if t.args.len() == 0 {
-                return ctx.opaque(t.d(), t.index, bs);
-            }
             let args = subst_list(ctx, &t.args, m, self_ty);
-            ctx.opaque_args(t.d(), t.index, bs, args)
+            let r = subst_opt(ctx, t.ret, m, self_ty);
+            ctx.opaque_full(t.d(), t.index, bs, args, r)
         }
         _ => t,
     }
@@ -458,6 +459,17 @@ pub fn mentions_self(t: Ref<Type>) -> bool {
     mentions(t, K_PARAM, true)
 }
 
+/// Whether t mentions a struct or enum with type arguments.
+pub fn has_args(t: Ref<Type>) -> bool {
+    match t.kind {
+        K_ADT => t.args.len() > 0,
+        K_REF | K_PTR | K_SLICE | K_ARRAY => has_args(t.el()),
+        K_TUPLE => t.elems.iter().any(|e| has_args(*e)),
+        K_FN | K_PROJ | K_DYN | K_OPAQUE | K_CLOSURE => true,
+        _ => false,
+    }
+}
+
 /// Whether t (or a type nested in it) has kind k (and, for K_PARAM with
 /// self_only, is Self). Called very often: no closure, no allocation.
 pub fn mentions(t: Ref<Type>, k: Kind, self_only: bool) -> bool {
@@ -626,16 +638,8 @@ impl Collector {
                 if let Some(l) = self.assoc_const_len(*len, e.self_ty, &preds) {
                     return self.ctx().array_n(el, l);
                 }
-                let (n, ok) = self.eval_const(e.file, *len);
+                let (n, ok) = self.eval_len(e.file, *len);
                 if !ok {
-                    return self.ctx().err;
-                }
-                if n < 0 {
-                    self.errorf(
-                        e.file,
-                        len.pos(),
-                        "array length cannot be negative".to_string(),
-                    );
                     return self.ctx().err;
                 }
                 self.ctx().array(el, n)
@@ -684,16 +688,15 @@ impl Collector {
             TypeKind::Impl { .. } => self.lower_impl_trait(e, t),
             TypeKind::Never(_) => self.ctx().never,
             TypeKind::Const(x) => {
-                if let Some(d) = self.const_param_expr(*x) {
-                    return self.ctx().param(d);
-                }
-                let (n, ok) = self.eval_const(e.file, *x);
-                if !ok {
-                    return self.ctx().err;
-                }
-                self.ctx().const_val(n)
+                self.errorf(
+                    e.file,
+                    x.pos(),
+                    "expected a type, found a constant".to_string(),
+                );
+                self.ctx().err
             }
             TypeKind::MacroCall(_) => self.ctx().err,
+            TypeKind::Infer(_) if e.regions == RM_HOLE => self.ctx().err,
             TypeKind::Infer(pos) => {
                 if let Some(mut inf) = e.holes {
                     return inf.fresh();
@@ -756,6 +759,7 @@ impl Collector {
             } else {
                 match outer {
                     Some(r) => Some(r),
+                    None if e.regions == RM_HOLE => Some(self.ctx().region_hole()),
                     None => Some(self.ctx().region_static()),
                 }
             };
@@ -871,6 +875,7 @@ impl Collector {
                 }
             },
             RM_STATIC => Some(self.ctx().region_static()),
+            RM_HOLE => Some(self.ctx().region_hole()),
             _ => {
                 if underscore {
                     self.errorf(e.file, pos, "'_ cannot be used here".to_string());
@@ -941,6 +946,11 @@ impl Collector {
             self.sealed("param_owner");
             self.param_owner.insert(def.id, e.gen);
             for b in bounds.iter() {
+                if let ast::Bound::Lifetime(l) = b.r() {
+                    if let Some(r) = self.lower_region(e, Some(*l), l.pos) {
+                        e.gen.outlives.push(alloc(Outlives { ty: p.ty, bound: r }));
+                    }
+                }
                 let ast::Bound::Trait {
                     binder,
                     maybe: false,
@@ -970,17 +980,23 @@ impl Collector {
         }
         if let Some(mut list) = e.impl_ret {
             let mut bs = Vec::new();
+            let mut region: Option<Ref<Type>> = None;
             for b in bounds.iter() {
-                let ast::Bound::Trait {
-                    binder,
-                    maybe: false,
-                    path,
-                } = b.r() else {
-                    continue;
-                };
-                let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
-                if let Some(tr) = self.lower_trait_ref(e.bind(names), *path, None) {
-                    bs.push(tr);
+                match b.r() {
+                    ast::Bound::Trait {
+                        binder,
+                        maybe: false,
+                        path,
+                    } => {
+                        let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
+                        if let Some(tr) = self.lower_trait_ref(e.bind(names), *path, None) {
+                            bs.push(tr);
+                        }
+                    }
+                    ast::Bound::Lifetime(l) if region.is_none() => {
+                        region = self.lower_region(e, Some(*l), l.pos);
+                    }
+                    _ => {}
                 }
             }
             let fd = e.fn_def.unwrap();
@@ -998,7 +1014,9 @@ impl Collector {
             for p in e.gen.all().iter() {
                 args.push(p.ty);
             }
-            let o = self.ctx().opaque_args(fd, list.len() as i32, bs, args);
+            let o = self
+                .ctx()
+                .opaque_full(fd, list.len() as i32, bs, args, region);
             list.push(o);
             return o;
         }
@@ -1383,8 +1401,11 @@ impl Collector {
             // (impl Trait is allowed nested in them where it is allowed
             // at all, as Rust's: Vec<impl Display> as a parameter or a
             // return type.)
-            for a in ga.args.iter() {
-                given.push(self.lower_type(e, *a));
+            for (i, a) in ga.args.iter().enumerate() {
+                given.push(match params.get(i) {
+                    Some(p) => self.lower_generic_arg(e, *p, *a),
+                    None => self.lower_type(e, *a),
+                });
             }
             if d.kind != resolve::DEF_TRAIT && ga.bindings.len() > 0 {
                 self.errorf(
@@ -1426,6 +1447,63 @@ impl Collector {
             i += 1;
         }
         out
+    }
+
+    /// Lowers argument a for generic parameter p: a type for a type, for a
+    /// const parameter a value of its type (or a const parameter of it).
+    pub fn lower_generic_arg(&mut self, e: Env, p: Mut<TypeParam>, a: Ref<ast::Type>) -> Ref<Type> {
+        let is_const = crate::resolve::body::is_const_param(Some(p.def));
+        let value = match &a.kind {
+            TypeKind::Const(x) => Some(*x),
+            // (A constant's name: read as a type's.)
+            TypeKind::Path(q) => match self.info.res.get_path(q.id) {
+                Some(r)
+                    if r.kind == resolve::RES_DEF
+                        && r.rest.len() == 0
+                        && (r.def.unwrap().kind == resolve::DEF_CONST
+                            || crate::resolve::body::is_const_param(r.def)) =>
+                {
+                    Some(ast::expr(ast::ExprKind::Path(*q)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let msg = match value {
+            Some(x) if is_const => {
+                let want = self.const_param_type(p.def);
+                match self.const_param_expr(x) {
+                    Some(d) => {
+                        let t = self.const_param_type(d);
+                        if same(t, want) {
+                            return self.ctx().param(d);
+                        }
+                        format!("mismatched types: expected {}, found {}", want, t)
+                    }
+                    None => {
+                        let (n, ok) = self.eval_const(e.file, x, want);
+                        return if ok {
+                            self.ctx().const_val(n)
+                        } else {
+                            self.ctx().err
+                        };
+                    }
+                }
+            }
+            Some(_) => {
+                format!("expected a type for the parameter {}, found a constant", p.def.name)
+            }
+            None => {
+                let t = self.lower_type(e, a);
+                let ok = t.kind == K_ERROR || t.kind == K_INFER || t.kind == K_PROJ;
+                if !is_const || ok {
+                    return t;
+                }
+                format!("expected a constant for the parameter {}, found type {}", p.def.name, t)
+            }
+        };
+        self.errorf(e.file, a.pos(), msg);
+        self.ctx().err
     }
 
     // The region arguments for an item with nl lifetime parameters: those

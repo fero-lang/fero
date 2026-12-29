@@ -1,0 +1,294 @@
+//! Calls of const fns in the constants types need (array lengths,
+//! discriminants, patterns), before any body is checked: functions of
+//! integers, bools and chars made of let, assignments, if, while, loop,
+//! return and calls. The rest is not known here (types/consteval.fr).
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    resolve::{self, Local, Node},
+    syntax::{
+        ast::{self, Expr, ExprKind, Item, PatKind, Stmt},
+        source::{File, Pos},
+        token,
+    },
+    types::{collect::Collector, consteval::*, expr::assign_base, *},
+};
+
+/// The loops' turns and calls one constant may take.
+const MAX_STEPS: u32 = 100_000;
+
+/// The calls that may be under way at once.
+const MAX_CALLS: u32 = 128;
+
+/// A call under way.
+pub struct Frame {
+    // By local id.
+    locals: HashMap<u32, Value>,
+    depth: u32,
+    steps: u32,
+}
+
+// v, written at pos, as a value of type t.
+fn typed(v: Value, t: Ref<Type>, pos: Pos) -> Result<Value, Fail> {
+    match v.ty {
+        Some(x) if same(x, t) => Ok(v),
+        Some(x) => Err(Fail::At(
+            pos,
+            format!("mismatched types: expected {}, found {}", t, x),
+        )),
+        None if t.kind == K_INT => fit(
+            Some(t),
+            Some(v.v),
+            pos,
+            format!("literal out of range for {}", t).as_str(),
+        ),
+        None => Err(Fail::Unknown),
+    }
+}
+
+impl Collector {
+    pub(crate) fn eval_local(
+        &mut self,
+        l: Mut<Local>,
+        want: Option<Ref<Type>>,
+        pos: Pos,
+    ) -> Result<Value, Fail> {
+        let Some(v) = self.const_frame.and_then(|f| f.locals.get(&l.id).copied()) else {
+            return Err(Fail::Unknown);
+        };
+        // (let mut n = 0: of the type it is used as.)
+        match want {
+            Some(t) if v.ty.is_none() => typed(v, t, pos),
+            _ => Ok(v),
+        }
+    }
+
+    pub(crate) fn eval_block(
+        &mut self,
+        file: Option<Ref<File>>,
+        b: Mut<ast::Block>,
+        want: Option<Ref<Type>>,
+    ) -> Result<Value, Fail> {
+        if b.stmts.len() > 0 && self.const_frame.is_none() {
+            return Err(Fail::Unknown);
+        }
+        for s in b.stmts.iter() {
+            match s.r() {
+                Stmt::Let(l) => {
+                    let (Some(init), None) = (l.init, l.els) else {
+                        return Err(Fail::Unknown);
+                    };
+                    let t = match l.ty {
+                        Some(t) => Some(self.cast_type(t).ok_or(Fail::Unknown)?),
+                        None => None,
+                    };
+                    let mut v = self.eval(file, init, t)?;
+                    if let Some(t) = t {
+                        v = typed(v, t, init.pos())?;
+                    }
+                    self.set_local(l.pat, v)?;
+                }
+                Stmt::Expr { x, .. } => {
+                    self.eval(file, *x, None)?;
+                }
+                Stmt::Item(_) | Stmt::Empty(_) => {}
+            }
+        }
+        match b.tail {
+            Some(t) => self.eval(file, t, want),
+            None => known(self.info.ctx.unit, 0),
+        }
+    }
+
+    // Binds pattern p, a name or _, to v.
+    fn set_local(&mut self, p: Ref<ast::Pat>, v: Value) -> Result<(), Fail> {
+        match &p.kind {
+            PatKind::Wild(_) => Ok(()),
+            PatKind::Ident {
+                by_ref: false,
+                sub: None,
+                ..
+            } => {
+                let l = self.info.res.get_binding(p.id).ok_or(Fail::Unknown)?;
+                let mut f = self.const_frame.ok_or(Fail::Unknown)?;
+                f.locals.insert(l.id, v);
+                Ok(())
+            }
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    fn eval_step(&mut self, pos: Pos) -> Result<(), Fail> {
+        if let Some(mut f) = self.const_frame {
+            f.steps += 1;
+            if f.steps > MAX_STEPS {
+                return Err(Fail::At(pos, "it takes too many steps".to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// What a body has beyond an expression of values: assignments, loops,
+    /// return, break and continue (without labels).
+    pub(crate) fn eval_flow(
+        &mut self,
+        file: Option<Ref<File>>,
+        x: Ref<Expr>,
+        want: Option<Ref<Type>>,
+    ) -> Result<Value, Fail> {
+        let unit = Value {
+            ty: Some(self.info.ctx.unit),
+            v: 0,
+        };
+        match &x.kind {
+            ExprKind::Assign {
+                op,
+                op_pos,
+                x: to,
+                y,
+            } => {
+                let ExprKind::Path(p) = &to.kind else {
+                    return Err(Fail::Unknown);
+                };
+                let l = self.info.res.get_path(p.id).and_then(|r| r.local);
+                let l = l.ok_or(Fail::Unknown)?;
+                let mut old = self.eval_local(l, None, to.pos())?;
+                let shift = *op == token::SHL_EQ || *op == token::SHR_EQ;
+                let mut v = self.eval(file, *y, if shift { None } else { old.ty })?;
+                if !shift {
+                    match (old.ty, v.ty) {
+                        (Some(t), _) => v = typed(v, t, y.pos())?,
+                        (None, Some(t)) => old = typed(old, t, to.pos())?,
+                        _ => {}
+                    }
+                }
+                if *op != token::EQ {
+                    v = self.compute(assign_base(*op), *op_pos, old, v)?;
+                }
+                let mut f = self.const_frame.ok_or(Fail::Unknown)?;
+                f.locals.insert(l.id, v);
+                Ok(unit)
+            }
+            ExprKind::While {
+                label: None,
+                cond,
+                body,
+                ..
+            } => loop {
+                self.eval_step(x.pos())?;
+                let c = self.eval(file, *cond, Some(self.info.ctx.bool_))?;
+                if !c.ty.is_some_and(|t| t.kind == K_BOOL) {
+                    return Err(Fail::Unknown);
+                }
+                if c.v == 0 {
+                    return Ok(unit);
+                }
+                match self.eval(file, *body, None) {
+                    Ok(_) | Err(Fail::Continue) => {}
+                    Err(Fail::Break(_)) => return Ok(unit),
+                    Err(e) => return Err(e),
+                }
+            },
+            ExprKind::Loop {
+                label: None, body, ..
+            } => loop {
+                self.eval_step(x.pos())?;
+                match self.eval(file, *body, None) {
+                    Ok(_) | Err(Fail::Continue) => {}
+                    Err(Fail::Break(v)) => return Ok(v),
+                    Err(e) => return Err(e),
+                }
+            },
+            ExprKind::Break {
+                label: None, value, ..
+            } => match value {
+                Some(v) => Err(Fail::Break(self.eval(file, *v, want)?)),
+                None => Err(Fail::Break(unit)),
+            },
+            ExprKind::Continue { label: None, .. } => Err(Fail::Continue),
+            ExprKind::Return { value: Some(v), .. } => {
+                Err(Fail::Return(self.eval(file, *v, None)?))
+            }
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    /// The value of call x of a const fn. A failure in it is reported at x.
+    pub(crate) fn eval_call(
+        &mut self,
+        file: Option<Ref<File>>,
+        x: Ref<Expr>,
+        fun: Ref<Expr>,
+        args: &Vec<Ref<Expr>>,
+    ) -> Result<Value, Fail> {
+        let ExprKind::Path(p) = &fun.kind else {
+            return Err(Fail::Unknown);
+        };
+        let Some(res) = self.info.res.get_path(p.id) else {
+            return Err(Fail::Unknown);
+        };
+        if res.kind != resolve::RES_DEF || res.rest.len() > 0 {
+            return Err(Fail::Unknown);
+        }
+        let d = res.def.unwrap();
+        if d.kind != resolve::DEF_FN {
+            return Err(Fail::Unknown);
+        }
+        resolve::ensure_loaded(self.info.res, d);
+        let Node::Item(Item::Fn(n)) = d.node else {
+            return Err(Fail::Unknown);
+        };
+        let (Some(body), Some(ret)) = (n.body, n.result) else {
+            return Err(Fail::Unknown);
+        };
+        if n.elided || n.is_async || n.generics.params.len() > 0 || n.params.len() != args.len() {
+            return Err(Fail::Unknown);
+        }
+        let rt = self.cast_type(ret).ok_or(Fail::Unknown)?;
+        if !n.is_const {
+            return Err(Fail::At(
+                x.pos(),
+                format!("{} is not a const fn: a constant cannot call it", d.name),
+            ));
+        }
+        let mut vals = Vec::new();
+        for i in 0..args.len() {
+            let t = n.params[i].ty.and_then(|t| self.cast_type(t));
+            let t = t.ok_or(Fail::Unknown)?;
+            let v = self.eval(file, args[i], Some(t))?;
+            vals.push(typed(v, t, args[i].pos())?);
+        }
+        let old = self.const_frame;
+        let f = alloc_mut(Frame {
+            locals: HashMap::new(),
+            depth: old.map_or(1, |o| o.depth + 1),
+            steps: old.map_or(1, |o| o.steps + 1),
+        });
+        if f.depth > MAX_CALLS || f.steps > MAX_STEPS {
+            return Err(Fail::At(x.pos(), "it takes too many steps".to_string()));
+        }
+        self.const_frame = Some(f);
+        let mut r = Ok(());
+        for i in 0..args.len() {
+            r = r.and_then(|_| self.set_local(n.params[i].pat, vals[i]));
+        }
+        let r = r.and_then(|_| self.eval(d.file, body, Some(rt)));
+        self.const_frame = old;
+        if let Some(mut o) = old {
+            o.steps = f.steps;
+        }
+        match r {
+            Ok(v) | Err(Fail::Return(v)) => typed(v, rt, x.pos()),
+            // (Of calls in calls, the first is named.)
+            Err(Fail::At(_, m)) if old.is_some() => Err(Fail::At(x.pos(), m)),
+            Err(Fail::At(_, m)) => Err(Fail::At(
+                x.pos(),
+                format!("the call of {} has no value: {}", d.name, m),
+            )),
+            Err(Fail::Reported) => Err(Fail::Reported),
+            Err(_) => Err(Fail::Unknown),
+        }
+    }
+}

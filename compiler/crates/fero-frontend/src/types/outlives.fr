@@ -1,0 +1,329 @@
+//! What declarations say of lifetimes beyond their signatures: the
+//! outlives bounds a type implies (&'a T: T: 'a), and the checks of impls
+//! and struct declarations that need them. (Bodies: crate::mir::nll.)
+
+use std::collections::HashMap;
+
+use crate::{
+    resolve,
+    types::{collect::*, lower::*, *},
+};
+
+/// x: r, x a type parameter or a region, r a region.
+pub type Outlive = (Ref<Type>, Ref<Type>);
+
+/// The type parameters and regions that must outlive a region for t to
+/// outlive it (not those of an associated type or a fn pointer, which may
+/// outlive it otherwise).
+pub fn outlive_parts(t: Ref<Type>, out: &mut Vec<Ref<Type>>) {
+    match t.kind {
+        K_PARAM | K_REGION => out.push(t),
+        K_REF => {
+            if let Some(r) = t.ret {
+                out.push(r);
+            }
+            outlive_parts(t.el(), out);
+        }
+        K_PTR | K_SLICE | K_ARRAY => outlive_parts(t.el(), out),
+        K_TUPLE => {
+            for e in t.elems.iter() {
+                outlive_parts(*e, out);
+            }
+        }
+        K_ADT => {
+            for a in t.args.iter() {
+                outlive_parts(*a, out);
+            }
+        }
+        K_DYN => {
+            if let Some(r) = t.ret {
+                out.push(r);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_static(r: Ref<Type>) -> bool {
+    r.kind == K_REGION && r.int == R_STATIC
+}
+
+// Whether a and b are the same parameter or region.
+fn same_var(a: Ref<Type>, b: Ref<Type>) -> bool {
+    same(a, b)
+        || a.kind == b.kind
+            && a.int == b.int
+            && a.is_self == b.is_self
+            && match (a.def, b.def) {
+                (Some(x), Some(y)) => x.id == y.id,
+                _ => false,
+            }
+}
+
+/// Whether known (and what it gives of regions) says x: r.
+pub fn outlives_known(x: Ref<Type>, r: Ref<Type>, known: &Vec<Outlive>) -> bool {
+    let mut seen: Vec<Ref<Type>> = vec![x];
+    let mut i = 0;
+    while i < seen.len() {
+        let y = seen[i];
+        i += 1;
+        if same_var(y, r) || is_static(y) {
+            return true;
+        }
+        for (a, b) in known.iter() {
+            if same_var(*a, y) && !seen.iter().any(|s| same_var(*s, *b)) {
+                seen.push(*b);
+            }
+        }
+    }
+    false
+}
+
+impl Collector {
+    /// The bounds g (and its parents) declares, T: 'static by a trait too.
+    pub fn declared_outlives(&mut self, g: Mut<Generics>, out: &mut Vec<Outlive>) {
+        let mut next = Some(g);
+        while let Some(g) = next {
+            for o in g.outlives.iter() {
+                let mut parts = Vec::new();
+                outlive_parts(o.ty, &mut parts);
+                for p in parts.iter() {
+                    out.push((*p, o.bound));
+                }
+            }
+            next = g.parent;
+        }
+        let st = self.ctx().region_static();
+        for p in g.all_preds().iter() {
+            let Some(s) = p.trait_ref.self_ty else {
+                continue;
+            };
+            if s.kind == K_PARAM
+                && self
+                    .supertraits(p.trait_ref)
+                    .iter()
+                    .any(|t| t.trait_def().is_trait_static())
+            {
+                out.push((s, st));
+            }
+        }
+    }
+
+    /// The bounds of g itself on type parameters (T: 'a), its own or a
+    /// parent's.
+    pub fn type_bounds(&mut self, g: Mut<Generics>) -> Vec<Outlive> {
+        let mut out = Vec::new();
+        for o in g.outlives.iter() {
+            let mut parts = Vec::new();
+            outlive_parts(o.ty, &mut parts);
+            for p in parts.iter() {
+                if o.ty.kind != K_REGION {
+                    out.push((*p, o.bound));
+                }
+            }
+        }
+        out
+    }
+
+    /// The bounds that t being well formed implies (as Rust's implied
+    /// bounds): &'a T's T: 'a, those of the structs and enums in it.
+    pub fn implied_outlives(&mut self, t: Ref<Type>, out: &mut Vec<Outlive>) {
+        self.implied_into(t, &mut HashMap::new(), out);
+    }
+
+    fn implied_into(
+        &mut self,
+        t: Ref<Type>,
+        done: &mut HashMap<u32, Vec<Outlive>>,
+        out: &mut Vec<Outlive>,
+    ) {
+        let mut found: Vec<Ref<Type>> = Vec::new();
+        visit(t, |x| {
+            if x.kind == K_REF && x.ret.is_some() || x.kind == K_ADT && x.args.len() > 0 {
+                found.push(x);
+            }
+        });
+        for x in found.iter() {
+            if x.kind == K_REF {
+                let mut parts = Vec::new();
+                outlive_parts(x.el(), &mut parts);
+                for p in parts.iter() {
+                    out.push((*p, x.ret.unwrap()));
+                }
+                continue;
+            }
+            for (a, b) in self.adt_outlives(x.d(), done).iter() {
+                let m = self.region_map(x.d(), &x.args);
+                let r = subst(self.ctx(), *b, &m, None);
+                let mut parts = Vec::new();
+                outlive_parts(subst(self.ctx(), *a, &m, None), &mut parts);
+                for p in parts.iter() {
+                    out.push((*p, r));
+                }
+            }
+        }
+    }
+
+    // args (the regions first) as what the parameters of struct or enum d
+    // are.
+    fn region_map(&mut self, d: Mut<Def>, args: &Vec<Ref<Type>>) -> ParamMap {
+        let g = self.adt(d).generics;
+        let n = args.iter().filter(|a| a.kind == K_REGION).count();
+        let mut m = param_map(Some(g), &args[n..].to_vec());
+        for i in 0..n.min(g.lifetimes.len()) {
+            m.insert(g.lifetimes[i].id, args[i]);
+        }
+        m
+    }
+
+    // The bounds of struct or enum d: those it declares, and those its
+    // fields' types imply (Rust infers them: struct R<'a, T>(&'a T)).
+    fn adt_outlives(&mut self, d: Mut<Def>, done: &mut HashMap<u32, Vec<Outlive>>) -> Vec<Outlive> {
+        if let Some(v) = done.get(&d.id) {
+            return v.clone();
+        }
+        // (Of a type that holds itself: what is known without it.)
+        done.insert(d.id, Vec::new());
+        let ai = self.adt(d);
+        let mut out = Vec::new();
+        self.declared_outlives(ai.generics, &mut out);
+        if ai.generics.lifetimes.len() > 0 {
+            for f in ai.fields.iter() {
+                self.implied_into(f.rty.unwrap_or(f.ty), done, &mut out);
+            }
+            for v in ai.variants.iter() {
+                for f in v.fields.iter() {
+                    self.implied_into(f.rty.unwrap_or(f.ty), done, &mut out);
+                }
+            }
+        }
+        done.insert(d.id, out.clone());
+        out
+    }
+
+    /// Impl ii of Drop or Copy (what) is for every lifetime its type has:
+    /// not for S<'static>, nor under a bound (T: 'static) the type does not
+    /// have. (The compiler runs destructors and copies whatever the
+    /// lifetimes are.)
+    pub fn check_all_lifetimes(&mut self, ii: Mut<ImplInfo>, what: &str) {
+        let Some(st) = ii.rself_ty else {
+            return;
+        };
+        if st.kind != K_ADT {
+            return;
+        }
+        let name = st.d().name.clone();
+        let mut seen: Vec<Ref<Type>> = Vec::new();
+        for a in st.args.iter() {
+            if a.kind != K_REGION {
+                continue;
+            }
+            if a.int != R_PARAM || seen.iter().any(|s| same_var(*s, *a)) {
+                self.errorf(
+                    ii.def.file,
+                    ii.def.pos,
+                    format!("{} must be implemented for {} with any lifetimes, not only for {}", what, name, st),
+                );
+                return;
+            }
+            seen.push(*a);
+        }
+        let mut need = Vec::new();
+        for o in ii.generics.outlives.iter() {
+            let mut parts = Vec::new();
+            outlive_parts(o.ty, &mut parts);
+            for p in parts.iter() {
+                need.push((*p, o.bound));
+            }
+        }
+        if need.len() == 0 {
+            return;
+        }
+        let mut known = Vec::new();
+        self.implied_outlives(st, &mut known);
+        for (x, r) in need.iter() {
+            if !outlives_known(*x, *r, &known) {
+                self.errorf(
+                    ii.def.file,
+                    ii.def.pos,
+                    format!("{} impls cannot add bounds: {}: {} is not a bound of {}", what, x, r, name),
+                );
+            }
+        }
+    }
+
+    /// Struct or enum d uses its lifetime and type parameters: nothing else
+    /// says how a value of S<T> relates to T (its variance).
+    pub fn check_params_used(&mut self, d: Mut<Def>) {
+        let ai = self.adt(d);
+        let g = ai.generics;
+        if g.lifetimes.len() + g.params.len() == 0 || self.lang_name(d) == "PhantomData" {
+            return;
+        }
+        let variants = ai.variants.iter().flat_map(|v| v.fields.iter());
+        if ai
+            .fields
+            .iter()
+            .chain(variants)
+            .any(|f| mentions(f.ty, K_ERROR, false))
+        {
+            return;
+        }
+        let n = g.lifetimes.len();
+        for i in 0..n + g.params.len() {
+            let (p, sigil) = if i < n {
+                (g.lifetimes[i], "'")
+            } else {
+                (g.params[i - n].def, "")
+            };
+            if variance::param_variance(self.info, d.id, i) == variance::BIVARIANT
+                && !resolve::body::is_const_param(Some(p))
+            {
+                self.errorf(
+                    p.file.or(d.file),
+                    p.pos,
+                    format!("parameter {}{} is never used: remove it or hold a std::marker::PhantomData of it", sigil, p.name),
+                );
+            }
+        }
+    }
+
+    /// The fields of struct or enum d are of types whose 'static bounds its
+    /// own parameters meet: struct W<T>(S<T>) with S<T: 'static> does not.
+    /// (Other lifetimes' bounds are inferred: adt_outlives.)
+    pub fn check_static_fields(&mut self, d: Mut<Def>) {
+        let ai = self.adt(d);
+        let mut fields: Vec<Mut<Field>> = ai.fields.clone();
+        for v in ai.variants.iter() {
+            fields.append(&mut v.fields.clone());
+        }
+        let mut done = HashMap::new();
+        let mut known: Option<Vec<Outlive>> = None;
+        for f in fields.iter() {
+            let t = f.rty.unwrap_or(f.ty);
+            if !has_args(t) {
+                continue;
+            }
+            let mut need = Vec::new();
+            self.implied_into(t, &mut done, &mut need);
+            for (x, r) in need.iter() {
+                if !is_static(*r) || is_static(*x) {
+                    continue;
+                }
+                if known.is_none() {
+                    let mut k = Vec::new();
+                    self.declared_outlives(ai.generics, &mut k);
+                    known = Some(k);
+                }
+                if !outlives_known(*x, *r, known.as_ref().unwrap()) {
+                    self.errorf(
+                        d.file,
+                        f.pos,
+                        format!("the type of field {} needs {}: 'static, which {} does not declare", f.name, x, d.name),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}

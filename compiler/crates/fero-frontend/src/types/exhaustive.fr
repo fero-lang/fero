@@ -119,7 +119,7 @@ fn is_or(d: Mut<DPat>) -> bool {
 }
 
 /// Decodes a char literal like 'a' or '\n'.
-fn char_value(lit: &str) -> (i128, bool) {
+pub fn char_value(lit: &str) -> (i128, bool) {
     let mut s = lit;
     if s.starts_with('\'') {
         s = &s[1..];
@@ -167,7 +167,7 @@ const SURROGATE_HI: i128 = 0xDFFF;
 const U128_BIAS: u128 = 1u128 << 127;
 
 /// The width in bits of an integer kind (isize/usize as 64 bits).
-fn int_bits(k: IntKind) -> u32 {
+pub fn int_bits(k: IntKind) -> u32 {
     match k {
         I8 | U8 => 8,
         I16 | U16 => 16,
@@ -460,14 +460,17 @@ impl FnCtx {
                 out.fields = self.wild_fields(d);
                 return out;
             }
-            resolve::DEF_CONST => {
+            resolve::DEF_CONST | resolve::DEF_ASSOC_CONST => {
                 let (v, ok) = self.c.const_value(d);
                 if ok && domain(t).2 {
-                    let v = enc(t, v as i128 as u128);
+                    let v = enc(t, v as u128);
                     let mut out = dpat(C_RANGE, Some(t));
                     out.lo = v;
                     out.hi = v;
                     return out;
+                }
+                if let Some(c) = self.simple_const(d, t) {
+                    return c;
                 }
             }
             _ => {}
@@ -475,6 +478,47 @@ impl FnCtx {
         let mut out = dpat(C_OPAQUE, Some(t));
         out.lit = d.name.clone();
         out
+    }
+
+    // A constant written as a unit variant, a bool, or another such
+    // constant: the pattern its value is, as Rust sees constants in
+    // patterns.
+    fn simple_const(&mut self, d: Mut<Def>, t: Ref<Type>) -> Option<Mut<DPat>> {
+        let mut d = d;
+        for _ in 0..8 {
+            resolve::ensure_loaded(self.info.res, d);
+            let resolve::Node::Item(ast::Item::Const(n)) = &d.node else {
+                return None;
+            };
+            let mut x = n.value?;
+            while let ExprKind::Paren { x: inner, .. } = &x.r().kind {
+                x = *inner;
+            }
+            match &x.r().kind {
+                ExprKind::Lit { kind, .. } if *kind == LitKind::Bool && t.kind == K_BOOL => {
+                    return Some(self.lit_pat(x, t));
+                }
+                ExprKind::Path(p) => {
+                    let res = self.info.res.get_path(p.id)?;
+                    if res.kind != resolve::RES_DEF || res.rest.len() > 0 {
+                        return None;
+                    }
+                    let v = res.def?;
+                    match v.kind {
+                        resolve::DEF_VARIANT => {
+                            if t.kind != K_ADT || v.parent.map(|p| p.id) != Some(t.d().id) {
+                                return None;
+                            }
+                            return Some(self.const_pat(&res, t));
+                        }
+                        resolve::DEF_CONST => d = v,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn variant_index(&mut self, d: Mut<Def>) -> i32 {
@@ -514,9 +558,21 @@ impl FnCtx {
                     let (v, k) = self.pat_value(*x, t);
                     h = v;
                     ok = ok && k;
-                    if !*inclusive {
-                        h = h.wrapping_sub(1);
-                    }
+                }
+                // (h, exclusive, may be the type's least value: ..0u8.)
+                if ok && (l > h || l == h && hi.is_some() && !*inclusive) {
+                    let than = if *inclusive {
+                        "less than or equal to"
+                    } else {
+                        "less than"
+                    };
+                    self.errorf(
+                        p.pos(),
+                        format!("empty range pattern: its lower bound must be {} its upper", than),
+                    );
+                    ok = false;
+                } else if hi.is_some() && !*inclusive {
+                    h = h.wrapping_sub(1);
                 }
                 if !ok {
                     // (Its bounds as written are its identity.)
@@ -558,6 +614,18 @@ impl FnCtx {
                         return d;
                     }
                 }
+                // An associated constant, or a variant through Self or an
+                // alias: what type checking found it to be.
+                if let Some(cl) = self.body.callees.get(&path.id).map(|c| *c) {
+                    let k = cl.def.kind;
+                    if k == resolve::DEF_VARIANT
+                        || k == resolve::DEF_STRUCT
+                        || k == resolve::DEF_ASSOC_CONST
+                            && cl.def.parent.is_some_and(|p| p.kind == resolve::DEF_IMPL)
+                    {
+                        return self.const_pat(&resolve::res_def(cl.def), t);
+                    }
+                }
                 let mut d = dpat(C_OPAQUE, Some(t));
                 d.lit = print::path(*path);
                 return d;
@@ -567,11 +635,12 @@ impl FnCtx {
                     Some(r) => r,
                     None => resolve::res_err(),
                 };
-                let types = self.ctor_field_types(&res, t);
+                let variant = self.named_variant(&res, t);
+                let types = self.ctor_field_types(variant, t);
                 let fields = self.positional(elems, &types);
-                if res.kind == resolve::RES_DEF && res.def.unwrap().kind == resolve::DEF_VARIANT {
+                if let Some(vd) = variant {
                     let mut d = dpat(C_VARIANT, Some(t));
-                    d.index = self.variant_index(res.def.unwrap());
+                    d.index = self.variant_index(vd);
                     d.fields = fields;
                     return d;
                 }
@@ -586,16 +655,7 @@ impl FnCtx {
                     Some(r) => r,
                     None => resolve::res_err(),
                 };
-                let mut variant: Option<Mut<Def>> = None;
-                if res.kind == resolve::RES_DEF && res.def.unwrap().kind == resolve::DEF_VARIANT {
-                    variant = res.def;
-                } else if res.rest.len() == 1 && t.kind == K_ADT {
-                    for v in self.c.adt(t.d()).variants.iter() {
-                        if v.def.name == res.rest[0].name.value {
-                            variant = Some(v.def);
-                        }
-                    }
-                }
+                let variant = self.named_variant(&res, t);
                 let fields = self.adt_fields(t, variant);
                 let mut out = wilds(fields.len());
                 for fp in fps.iter() {
@@ -634,15 +694,6 @@ impl FnCtx {
                         rest = i as i32;
                     }
                 }
-                if t.kind == K_ARRAY {
-                    let mut types = Vec::new();
-                    for _ in 0..t.len {
-                        types.push(t.el());
-                    }
-                    let mut d = dpat(C_SINGLE, Some(t));
-                    d.fields = self.positional(elems, &types);
-                    return d;
-                }
                 let mut fields = Vec::new();
                 for el in elems.iter() {
                     if !is_rest(*el) {
@@ -661,6 +712,23 @@ impl FnCtx {
             _ => {}
         }
         wild()
+    }
+
+    // The variant of t the path res of a pattern names, if it is one's (also
+    // through Self or an alias).
+    fn named_variant(&mut self, res: &Res, t: Ref<Type>) -> Option<Mut<Def>> {
+        if res.kind == resolve::RES_DEF && res.def.unwrap().kind == resolve::DEF_VARIANT {
+            return res.def;
+        }
+        if res.rest.len() != 1 || t.kind != K_ADT {
+            return None;
+        }
+        let ai = self.c.adt(t.d());
+        let v = ai
+            .variants
+            .iter()
+            .find(|v| v.def.name == res.rest[0].name.value)?;
+        Some(v.def)
     }
 
     /// Maps tuple-like subpatterns (with an optional ..) to fields.
@@ -726,14 +794,10 @@ impl FnCtx {
         self.inf.resolve(n)
     }
 
-    fn ctor_field_types(&mut self, res: &Res, t: Ref<Type>) -> Vec<Ref<Type>> {
+    fn ctor_field_types(&mut self, variant: Option<Mut<Def>>, t: Ref<Type>) -> Vec<Ref<Type>> {
         let mut out = Vec::new();
         if t.kind != K_ADT {
             return out;
-        }
-        let mut variant: Option<Mut<Def>> = None;
-        if res.kind == resolve::RES_DEF && res.def.unwrap().kind == resolve::DEF_VARIANT {
-            variant = res.def;
         }
         for f in self.adt_fields(t, variant).iter() {
             out.push(self.field_type(t, *f));
@@ -803,7 +867,7 @@ impl FnCtx {
                     && res.rest.len() == 0
                 {
                     let (v, ok) = self.c.const_value(res.def.unwrap());
-                    return (v as i128 as u128, ok);
+                    return (v as u128, ok);
                 }
                 if res.kind == resolve::RES_PRIM && res.rest.len() == 1 {
                     let pt = self.c.prim(res.prim.as_str());
@@ -925,12 +989,6 @@ impl FnCtx {
                     out.push(t.el());
                     return out;
                 }
-                K_ARRAY => {
-                    for _ in 0..t.len {
-                        out.push(t.el());
-                    }
-                    return out;
-                }
                 K_ADT => {
                     for f in self.adt_fields(t, None).iter() {
                         out.push(self.field_type(t, *f));
@@ -981,8 +1039,25 @@ impl FnCtx {
             // (Not known to be a value: some value may be there, as Rust
             // takes a reference's or an arm's.)
             K_NEVER => return (out, known),
-            K_TUPLE | K_REF | K_ARRAY => {
+            K_TUPLE | K_REF => {
                 out.push(ctor(C_SINGLE));
+                return (out, true);
+            }
+            // (One, with a field for each element some pattern looks at.)
+            K_ARRAY => {
+                let (mut pre, mut post) = (0, 0);
+                for h in heads.iter() {
+                    if h.kind == C_SLICE && h.var_len {
+                        pre = pre.max(h.pre);
+                        post = post.max(h.n - h.pre);
+                    } else if h.kind == C_SLICE {
+                        pre = pre.max(h.n);
+                    }
+                }
+                let mut c = ctor(C_SLICE);
+                c.n = (pre as i64 + post as i64).min(t.len.max(0)) as i32;
+                c.var_len = (c.n as i64) < t.len;
+                out.push(c);
                 return (out, true);
             }
             K_ADT => {
@@ -1062,6 +1137,7 @@ impl FnCtx {
         (out, false)
     }
 
+    #[allow(too_many_arguments)]
     fn specialize(
         &mut self,
         rows: &Vec<Vec<Mut<DPat>>>,

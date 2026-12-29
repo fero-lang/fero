@@ -125,6 +125,9 @@ pub struct Info {
     /// computed right before `check_bodies` (stored into `ferolib5`).
     pub fe_sig_hash: String,
     pub fe_bodies: Vec<(String, u64)>,
+    /// The top crate's files (display paths) with the hash of the lines
+    /// their code outside `fe_bodies` is at.
+    pub fe_files: Vec<(String, u64)>,
     /// Unchanged non-inline top-crate functions (`def.id -> sym`) that skipped
     /// `typeck`, `borrowck`, `mir: build`, `mir: mono`, and backend codegen.
     pub fe_skipped: HashMap<u32, String>,
@@ -149,6 +152,8 @@ pub struct FrontendIncInput<'a> {
     pub prev_sig_hash: Option<&'a str>,
     pub prev_has_warnings: bool,
     pub prev_fe_bodies: Option<&'a HashMap<String, u64>>,
+    pub prev_fe_files: Option<&'a Vec<(String, u64)>>,
+    pub prev_fe_deps: Option<&'a HashMap<String, Vec<u32>>>,
     pub prev_funcs: Option<&'a HashMap<String, (u64, u64, u32, String, bool)>>,
 }
 
@@ -307,7 +312,7 @@ pub struct Collector {
     /// An impl's self type with regions.
     pub impl_rself: Mut<HashMap<u32, Ref<Type>>>,
     pub busy: Mut<HashMap<u32, bool>>,
-    pub consts: Mut<HashMap<u32, i64>>,
+    pub consts: Mut<HashMap<u32, i128>>,
     pub lang_of: Mut<HashMap<u32, String>>,
     /// The generics declaring each type parameter (by parameter def id).
     pub param_owner: Mut<HashMap<u32, Mut<Generics>>>,
@@ -325,6 +330,8 @@ pub struct Collector {
     pub(crate) new_hidden: Vec<(u32, Ref<Type>)>,
     // Constant evaluations under way (info.clock held while above 0).
     pub(crate) const_depth: i32,
+    /// The const fn call being evaluated.
+    pub(crate) const_frame: Option<Mut<crate::types::constfn::Frame>>,
     /// Errors reported, quiet or not (a selection that reported one is not
     /// cached).
     pub attempts: usize,
@@ -355,6 +362,7 @@ impl Collector {
             new_bodies: Vec::new(),
             new_hidden: Vec::new(),
             const_depth: 0,
+            const_frame: None,
             attempts: 0,
         })
     }
@@ -520,6 +528,7 @@ pub fn collect_with_inc(
         preloaded_drop_dangle: HashMap::new(),
         fe_sig_hash: String::new(),
         fe_bodies: Vec::new(),
+        fe_files: Vec::new(),
         fe_skipped: HashMap::new(),
         fe_skipped_lines: HashMap::new(),
         fe_dirty: Vec::new(),
@@ -547,6 +556,7 @@ pub fn collect_with_inc(
         new_bodies: Vec::new(),
         new_hidden: Vec::new(),
         const_depth: 0,
+        const_frame: None,
         attempts: 0,
     });
     info.c = Some(c);
@@ -622,7 +632,6 @@ pub fn collect_with_inc(
                 if check {
                     c.check_adt(*d);
                 }
-                c.check_derives(*d);
             }
             resolve::DEF_IMPL => {
                 if check {
@@ -648,11 +657,25 @@ pub fn collect_with_inc(
             continue;
         }
         let check = !(info.lazy_std && d.krate.lazy());
-        if check && d.kind == resolve::DEF_STRUCT {
-            c.check_union_fields(*d);
+        if check {
+            c.check_wf(*d);
+            if d.kind == resolve::DEF_STRUCT || d.kind == resolve::DEF_ENUM {
+                c.check_static_fields(*d);
+            }
+            if d.kind == resolve::DEF_STRUCT {
+                c.check_union_fields(*d);
+            }
+        }
+    }
+    for d in defs.iter() {
+        if (d.kind == resolve::DEF_STRUCT || d.kind == resolve::DEF_ENUM)
+            && !(info.lazy_std && (d.krate.lazy() || d.krate.preloaded_types))
+        {
+            c.check_params_used(*d);
         }
     }
     c.check_overlap();
+    c.check_inherent_overlap();
     let unit = info.ctx.unit;
     c.inherent_impls(unit);
     if let Some(fin) = fe_inc {
@@ -1006,7 +1029,7 @@ impl Collector {
                     if d.kind == resolve::DEF_FN || is_assoc(d) || d.kind == resolve::DEF_IMPL {
                         self.errorf(d.file, gp.name.pos, "default type parameters are only allowed on structs, enums, type aliases and traits".to_string());
                     }
-                    let lowered = self.lower_type(e, dt);
+                    let lowered = self.lower_generic_arg(e, g.params[i], dt);
                     g.params[i].default = Some(lowered);
                 }
             }
@@ -1146,33 +1169,35 @@ impl Collector {
     }
 
     /// tr and, recursively, each supertrait with parameters substituted
-    /// (each trait once, in preorder).
+    /// (each trait once for its arguments, in preorder).
     pub fn supertraits(&mut self, tr: Ref<TraitRef>) -> Vec<Ref<TraitRef>> {
-        let mut seen: HashMap<u32, bool> = HashMap::new();
         let mut out = Vec::new();
-        self.walk_supers(tr, &mut seen, &mut out);
+        self.walk_supers(tr, &mut Vec::new(), &mut out);
         out
     }
 
-    fn walk_supers(
-        &mut self,
-        t: Ref<TraitRef>,
-        seen: &mut HashMap<u32, bool>,
-        out: &mut Vec<Ref<TraitRef>>,
-    ) {
-        if seen.contains_key(&t.trait_def().id) {
+    fn walk_supers(&mut self, t: Ref<TraitRef>, path: &mut Vec<u32>, out: &mut Vec<Ref<TraitRef>>) {
+        // (path: the traits t is a supertrait of. One that is its own is an
+        // error reported elsewhere.)
+        let id = t.trait_def().id;
+        if path.contains(&id)
+            || out
+                .iter()
+                .any(|o| o.trait_def().id == id && same_list(&o.args, &t.args))
+        {
             return;
         }
-        seen.insert(t.trait_def().id, true);
         out.push(t);
         let Some(ti) = self.trait_info(t.trait_def()) else {
             return;
         };
         let m = param_map(Some(ti.generics), &t.args);
+        path.push(id);
         for sup in ti.supers.iter() {
             let s = subst_trait_ref(self.ctx(), *sup, &m, t.self_ty);
-            self.walk_supers(s, seen, out);
+            self.walk_supers(s, path, out);
         }
+        path.pop();
     }
 
     /// The supertrait reference of tr naming trait def.
@@ -1253,6 +1278,14 @@ impl Collector {
         self.info.adts.insert(d.id, ai);
         let mut e = self.env_for(d);
         e.impl_note = "field types";
+        let mut own: Vec<Ref<Type>> = Vec::new();
+        for l in g.lifetimes.iter() {
+            own.push(self.ctx().region_param(*l));
+        }
+        for p in g.params.iter() {
+            own.push(p.ty);
+        }
+        e.self_ty = Some(self.ctx().adt(d, own));
         match d.node {
             Node::Item(Item::Struct(n)) => {
                 ai.kind = n.kind;
@@ -1264,8 +1297,13 @@ impl Collector {
                 }
             }
             Node::Item(Item::Enum(n)) => {
-                let mut next = 0i64;
-                let mut seen: HashMap<i64, String> = HashMap::new();
+                let mut next = 0i128;
+                let mut seen: HashMap<i128, String> = HashMap::new();
+                let dt = self.ctx().int(if repr.int >= 0 {
+                    repr.int as IntKind
+                } else {
+                    ISIZE
+                });
                 for v in n.variants.iter() {
                     let vd = self.info.res.get_def_of(v.id).unwrap();
                     let mut fields = self.lower_fields(e, d, &v.fields);
@@ -1279,12 +1317,16 @@ impl Collector {
                         discr: 0,
                     });
                     if let Some(dx) = v.discriminant {
-                        let (val, ok) = self.eval_const(d.file, dx);
+                        let (val, ok) = self.eval_const(d.file, dx, dt);
                         if ok {
-                            next = val;
+                            next = if int_signed(dt.int) {
+                                val as i128
+                            } else {
+                                val as u64 as i128
+                            };
                         }
                     }
-                    vi.discr = next;
+                    vi.discr = next as i64;
                     if let Some(other) = seen.get(&next) {
                         self.errorf(
                             d.file,
@@ -1292,35 +1334,24 @@ impl Collector {
                             format!("discriminant value {} is already used by variant {}", next, other),
                         );
                     }
+                    // (The value after the greatest, too: 255 of a u8. Of 64
+                    // bits at most.)
+                    let (lo, hi) = crate::types::consteval::int_range(dt);
+                    let hi = hi.min(if lo < 0 {
+                        i64::MAX as i128
+                    } else {
+                        u64::MAX as i128
+                    });
+                    if next > hi {
+                        self.errorf(
+                            d.file,
+                            v.name.pos,
+                            format!("discriminant value {} does not fit in #[repr({})]", next, int_name(dt.int)),
+                        );
+                    }
                     seen.insert(next, v.name.value.clone());
                     next += 1;
                     ai.variants.push(vi);
-                }
-                if ai.repr.int >= 0 {
-                    let ik = ai.repr.int as IntKind;
-                    let (lo, hi): (i64, i64) = match ik {
-                        I8 => (-128, 127),
-                        U8 => (0, 255),
-                        I16 => (-32768, 32767),
-                        U16 => (0, 65535),
-                        I32 => (-2147483648, 2147483647),
-                        U32 => (0, 4294967295),
-                        _ => (i64::MIN, i64::MAX),
-                    };
-                    for v in ai.variants.iter() {
-                        let bad = if ik == U64 || ik == USIZE || ik == U128 {
-                            v.discr < 0
-                        } else {
-                            v.discr < lo || v.discr > hi
-                        };
-                        if bad {
-                            self.errorf(
-                                d.file,
-                                v.def.pos,
-                                format!("discriminant value {} does not fit in #[repr({})]", v.discr, int_name(ik)),
-                            );
-                        }
-                    }
                 }
                 if ai.repr.transparent && ai.variants.len() != 1 {
                     self.errorf(
@@ -1575,6 +1606,13 @@ impl Collector {
                     restricted: adt.krate.root,
                 };
             }
+            ast::Vis::In(p) => {
+                if let Some(mm) = m {
+                    return Visibility {
+                        restricted: resolve::load::module_around(mm, p).ok(),
+                    };
+                }
+            }
             ast::Vis::Super => {
                 if let Some(mm) = m {
                     if let Some(pp) = mm.parent {
@@ -1611,8 +1649,15 @@ impl Collector {
         e.impl_note = "supertraits";
         let se = e.with_regions(RM_ERROR);
         for s in n.supers.iter() {
-            let Some(sp) = s.required() else { continue };
-            if let Some(tr) = self.lower_trait_ref(se, sp, e.self_ty) {
+            let ast::Bound::Trait {
+                binder,
+                maybe: false,
+                path,
+            } = s.r() else {
+                continue;
+            };
+            let names: Vec<String> = binder.iter().map(|b| b.value.clone()).collect();
+            if let Some(tr) = self.lower_trait_ref(se.bind(names), *path, e.self_ty) {
                 if tr.trait_def().id == d.id {
                     self.errorf(
                         d.file,
@@ -1877,7 +1922,7 @@ impl Collector {
         // fn's, query::trait_hidden.)
         if in_trait
             && fs.opaques.len() > 0
-            && (fs.opaques.len() > 1 || !same(fs.ret, fs.opaques[0]))
+            && (fs.opaques.len() > 1 || !same(fs.ret, erased(fs.opaques[0])))
         {
             self.errorf(
                 d.file,

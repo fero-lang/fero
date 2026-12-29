@@ -10,7 +10,13 @@ use crate::{
         ast::{self, Expr, ExprKind, Item, Pat},
         source::{File, Pos},
     },
-    types::{collect::*, infer::*, lower::*, solve::Obligation, *},
+    types::{
+        collect::*,
+        infer::*,
+        lower::*,
+        solve::{Obligation, SelStatus},
+        *,
+    },
 };
 
 /// The type-checking results of one function, constant or static body.
@@ -29,7 +35,20 @@ pub struct BodyInfo {
     /// matched a reference (match ergonomics).
     pub ref_bindings: HashMap<u32, bool>,
     /// Whether a template string is a String or Arguments.
+    /// Places of a &mut type (expressions, by id) used where a reference is
+    /// expected: reborrowed (mutably: true), not moved.
+    pub reborrows: HashMap<u32, bool>,
+    /// The locals (by id) borrowed mutably somewhere, or changed in a
+    /// closure: what holds the borrow may change them.
+    pub lent: HashMap<u32, bool>,
     pub templates: HashMap<u32, Ref<Type>>,
+    /// The types written in the body that name a lifetime or have a binder
+    /// (RM_HOLE), by the id of what they are of: a let's or closure
+    /// parameter's pattern, a cast, a closure (its result).
+    pub written: HashMap<u32, Ref<Type>>,
+    /// The same of a path's or method call's generic arguments, by its
+    /// expression: each parameter's (by def id).
+    pub written_args: HashMap<u32, Vec<(u32, Ref<Type>)>>,
     /// Unsafe operations occurring directly inside an `unsafe fn` outside an
     /// explicit `unsafe { ... }` block (for the `unsafe_op_in_unsafe_fn` lint).
     pub unsafe_ops_in_unsafe_fn: Vec<(Pos, String)>,
@@ -92,6 +111,14 @@ pub struct LoopCtx {
     pub has_break: bool,
 }
 
+/// What a place must allow (types/expr.fr's place_allows): nothing, to be
+/// reached by one path only (to write through a &mut in it), or to be
+/// written itself.
+pub type Need = u8;
+pub const NEED_NONE: Need = 0;
+pub const NEED_UNIQUE: Need = 1;
+pub const NEED_MUT: Need = 2;
+
 /// Type-checks one body.
 pub struct FnCtx {
     pub c: Mut<Collector>,
@@ -107,6 +134,9 @@ pub struct FnCtx {
     /// The return type of the innermost function or closure.
     pub ret: Option<Ref<Type>>,
     pub loops: Vec<Mut<LoopCtx>>,
+    /// The generic arguments written of the path or method call at hand
+    /// (BodyInfo.written_args, once it has its callee).
+    pub args_written: Vec<(u32, Ref<Type>)>,
     pub pending: Vec<Mut<Obligation>>,
     /// The type parameter each inference variable stands for (by variable).
     pub var_origin: Vec<Option<Mut<TypeParam>>>,
@@ -121,8 +151,15 @@ pub struct FnCtx {
     pub assign_lhs_id: u32,
     /// True while checking a pattern inside an immutable `&pat` reference pattern.
     pub pat_shared: bool,
+    /// Whether the pattern being checked is inside a &mut pattern.
+    pub pat_through: bool,
+    /// What the place matched must allow for the pattern's bindings.
+    pub pat_need: Need,
     /// Non-zero alignment cap while checking a pattern inside a `#[repr(packed)]` struct.
     pub pat_packed: i64,
+    /// The bindings of the match arms whose guards are being checked (by
+    /// id): a guard only reads them.
+    pub guard_binds: Vec<u32>,
     pub in_const: bool,
     /// Opaque return types (by id) -> hidden-type variables.
     pub opaques: HashMap<u32, Ref<Type>>,
@@ -144,9 +181,21 @@ pub struct FnCtx {
     /// By closure expression: whether it captures a variable (then it is
     /// not a fn value, as in Rust).
     pub closure_caps: HashMap<u32, bool>,
+    /// The keys in the closures' types (closure_key), and whose they are.
+    pub closure_keys: HashMap<i32, u32>,
     /// Active (trait_def.id, self_ty.id) auto-trait goals being proved
     /// coinductively (Send, Sync, Unpin on recursive ADTs through Box/Vec/etc.).
     pub auto_stack: HashMap<(u32, u32), bool>,
+    /// The selections made in the outermost one under way (select_memo):
+    /// the impl chosen, or why there is none; how many are under way.
+    pub(crate) memo: HashMap<(u64, u64), (Option<Mut<ImplInfo>>, SelStatus)>,
+    pub(crate) memo_level: i32,
+    /// Whether the outermost selection hit the depth limit.
+    pub(crate) too_deep: bool,
+    /// The types of projections (associated type, sel_key) that pending
+    /// bounds say more of, and their keys in the order found.
+    pub(crate) projs: HashMap<(u32, u64, u64), Ref<Type>>,
+    pub(crate) proj_log: Vec<(u32, u64, u64)>,
 }
 
 fn new_body(d: Mut<Def>) -> Mut<BodyInfo> {
@@ -159,7 +208,11 @@ fn new_body(d: Mut<Def>) -> Mut<BodyInfo> {
         adjust: HashMap::new(),
         pats: HashMap::new(),
         ref_bindings: HashMap::new(),
+        reborrows: HashMap::new(),
+        lent: HashMap::new(),
         templates: HashMap::new(),
+        written: HashMap::new(),
+        written_args: HashMap::new(),
         unsafe_ops_in_unsafe_fn: Vec::new(),
         type_order: Vec::new(),
         local_order: Vec::new(),
@@ -192,7 +245,10 @@ pub fn bare_ctx(c: Mut<Collector>, owner: Mut<Def>, file: Option<Ref<File>>) -> 
         unsafe_paths: Vec::new(),
         assign_lhs_id: 0,
         pat_shared: false,
+        pat_through: false,
+        pat_need: NEED_NONE,
         pat_packed: 0,
+        guard_binds: Vec::new(),
         in_const: false,
         opaques: HashMap::new(),
         opaque_order: Vec::new(),
@@ -202,8 +258,24 @@ pub fn bare_ctx(c: Mut<Collector>, owner: Mut<Def>, file: Option<Ref<File>>) -> 
         closures: Vec::new(),
         in_async: Vec::new(),
         closure_caps: HashMap::new(),
+        closure_keys: HashMap::new(),
         auto_stack: HashMap::new(),
+        memo: HashMap::new(),
+        memo_level: 0,
+        too_deep: false,
+        projs: HashMap::new(),
+        proj_log: Vec::new(),
+        args_written: Vec::new(),
     })
+}
+
+// Whether t has a region but holes: one written, or a binder's.
+fn names_region(t: Ref<Type>) -> bool {
+    let mut found = false;
+    crate::mir::nll::each_region(t, 0, &mut |r, _| {
+        found = found || r.int != R_VAR;
+    });
+    found
 }
 
 /// A point to undo inference to (FnCtx::snap): the variables bound since
@@ -213,6 +285,7 @@ pub fn bare_ctx(c: Mut<Collector>, owner: Mut<Def>, file: Option<Ref<File>>) -> 
 pub struct Snap {
     n: usize,
     pending: Vec<Mut<Obligation>>,
+    projs: usize,
 }
 
 impl FnCtx {
@@ -220,12 +293,17 @@ impl FnCtx {
         Snap {
             n: self.inf.snapshot(),
             pending: self.pending.clone(),
+            projs: self.proj_log.len(),
         }
     }
 
     pub fn undo(&mut self, s: Snap) {
         self.inf.rollback(s.n);
         self.pending = s.pending;
+        while self.proj_log.len() > s.projs {
+            let k = self.proj_log.pop().unwrap();
+            self.projs.remove(&k);
+        }
     }
 
     pub fn errorf(&mut self, pos: Pos, msg: String) {
@@ -303,12 +381,12 @@ impl Collector {
 
     /// Checks the bodies of todo (see check_bodies).
     pub fn check_defs(&mut self, list: Vec<Mut<Def>>) {
-        let mut want = jobserver::limit();
+        let mut want = jobserver::Jobserver::limit();
         if want > list.len() / 16 {
             want = list.len() / 16;
         }
         let _tokens = if want > 1 {
-            jobserver::acquire_up_to(want - 1)
+            jobserver::Jobserver::acquire_up_to(want - 1)
         } else {
             jobserver::Tokens::empty()
         };
@@ -329,7 +407,7 @@ impl Collector {
         let mut hs = Vec::new();
         for _ in 0..nw {
             let w = self.worker();
-            hs.push(std::thread::spawn(move || {
+            hs.push(crate::util::spawn(move || {
                 let _sg = unsafe { crate::arena::enter_worker_scope(scope) };
                 check_some(w, todo, next)
             }));
@@ -847,6 +925,52 @@ impl FnCtx {
             self.body.callee_order.push(x);
         }
         self.body.callees.insert(x.id, cl);
+        if self.args_written.len() > 0 {
+            let ts = std::mem::replace(&mut self.args_written, Vec::new());
+            self.body.written_args.insert(x.id, ts);
+        }
+    }
+
+    /// Notes that t, lowered to lt, is the type written of what id is
+    /// (BodyInfo.written).
+    pub fn note_written(&mut self, id: u32, t: Option<Ref<ast::Type>>, lt: Ref<Type>) {
+        if let Some(t) = t {
+            if let Some(w) = self.written_type(t, lt) {
+                self.body.written.insert(id, w);
+            }
+        }
+    }
+
+    /// t, lowered to lt without regions, with those written; None if none
+    /// are.
+    pub fn written_type(&mut self, t: Ref<ast::Type>, lt: Ref<Type>) -> Option<Ref<Type>> {
+        if !self.may_have_regions(lt) {
+            return None;
+        }
+        let mut e = self.env.unwrap().no_impl("function bodies");
+        if e.trait_owner.is_none() && e.self_ty.is_some() {
+            let owner = self.owner.parent.unwrap();
+            e.self_ty = self.c.impl_rself_type(owner);
+        }
+        e.regions = RM_HOLE;
+        self.c.quiet += 1;
+        let w = self.c.lower_type(e, t);
+        self.c.quiet -= 1;
+        if names_region(w) { Some(w) } else { None }
+    }
+
+    // Whether a type without regions is one whose regions are left out.
+    fn may_have_regions(&mut self, t: Ref<Type>) -> bool {
+        match t.kind {
+            K_REF | K_DYN | K_FN => true,
+            K_PTR | K_SLICE | K_ARRAY => self.may_have_regions(t.el()),
+            K_TUPLE => t.elems.iter().any(|x| self.may_have_regions(*x)),
+            K_ADT => {
+                t.args.iter().any(|x| self.may_have_regions(*x))
+                    || self.c.adt(t.d()).generics.lifetimes.len() > 0
+            }
+            _ => false,
+        }
     }
 
     /// Lowers a type written inside the body (let annotations, casts,
@@ -856,6 +980,7 @@ impl FnCtx {
         let mut e = self.env.unwrap().no_impl("function bodies");
         e.holes = Some(self.inf);
         let lt = self.c.lower_type(e, t);
+        self.require_wf(lt, t.pos());
         self.normalize(lt)
     }
 
