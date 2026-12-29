@@ -62,6 +62,8 @@ pub struct Program {
     /// Incremental codegen fingerprints keyed by `f.id`:
     /// `(sym, h1, h2, start_line, display_file)`.
     pub inc_hashes: HashMap<u32, (String, u64, u64, u32, String)>,
+    /// The files of the functions each may have inlined (display paths).
+    pub inc_inl_files: HashMap<u32, Vec<String>>,
     /// Functions in `conc` that hit the previous `ferolib5` cache and skipped
     /// `mir: opt`: `f.id -> (sym, prev_start_line, prev_file)`.
     pub inc_hits: HashMap<u32, (String, u32, String)>,
@@ -195,6 +197,7 @@ pub fn new_program(info: Mut<Info>, ext: Option<Mut<Ext>>) -> Mut<Program> {
         instances: HashMap::new(),
         inst_meta: HashMap::new(),
         inc_hashes: HashMap::new(),
+        inc_inl_files: HashMap::new(),
         inc_hits: HashMap::new(),
         inlinable_syms: HashMap::new(),
         inst_depth: HashMap::new(),
@@ -849,13 +852,12 @@ impl Program {
                             finish_checked(w, f, &cs);
                             built[idx] = Some((f, cs));
                         }
-                        None => match w.build(ast_defs[j]) {
-                            Some(f) => {
+                        None => {
+                            if let Some(f) = w.build(ast_defs[j]) {
                                 let cs = std::mem::replace(&mut w.closures, Vec::new());
                                 built[idx] = Some((f, cs));
                             }
-                            None => {}
-                        },
+                        }
                     }
                 });
                 if par {
@@ -947,6 +949,7 @@ impl Program {
             instances: HashMap::new(),
             inst_meta: HashMap::new(),
             inc_hashes: HashMap::new(),
+            inc_inl_files: HashMap::new(),
             inc_hits: HashMap::new(),
             inlinable_syms: HashMap::new(),
             inst_depth: HashMap::new(),
@@ -1393,18 +1396,19 @@ pub struct Builder {
     pub ldepth: u32,
     /// The closure being lowered (none for the item body).
     pub closure_node: Option<Ref<Expr>>,
-    /// The places of the bindings of the or-pattern being lowered.
-    pub or_bound: Option<HashMap<u32, Place>>,
+    /// Per or-pattern with bindings that was tested (test_pat), the local
+    /// that says which alternative matched (bind_pat).
+    pub or_sel: HashMap<u32, Place>,
     pub drops: Vec<DropScope>,
     /// Temporaries made now live as long as the innermost block.
     pub extend: bool,
     /// The source position of what is being built (Func::stmt_pos).
     pub pos: Pos,
-    /// Matching a match arm with a guard: its bindings by value are the
-    /// places matched (read, not moved, by the guard; bound after it).
-    pub guard_alias: Option<HashMap<u32, Place>>,
-    /// Testing a pattern without declaring or binding its variables (select).
-    pub pat_test_only: bool,
+    /// In a match arm's guard, what its pattern's bindings are: the places
+    /// matched, only read by the guard (bound for real after it).
+    pub guard_alias: HashMap<u32, Place>,
+    /// The pattern of an arm with a guard being tested.
+    pub guard_test: pat::GuardPat,
     /// A closure body: what it captures (paths of the enclosing function's
     /// locals) and its environment's local (crate::mir::ownclosure).
     pub cap_paths: Vec<crate::mir::ownclosure::CapPath>,
@@ -1416,6 +1420,8 @@ pub struct Builder {
     /// temporaries live as long as the block (let x = &temp(), let x =
     /// S { r: &temp() }: Rust's temporary lifetime extension).
     pub extend_refs: Vec<u32>,
+    /// The expression whose value value_temp is to promote.
+    pub promoted_base: Option<u32>,
     /// The drop scope extended temporaries go in: the let's block's.
     pub extend_scope: usize,
 }
@@ -1434,14 +1440,15 @@ fn new_builder(p: Mut<Program>, body: Mut<BodyInfo>) -> Builder {
         loops: Vec::new(),
         ldepth: 0,
         closure_node: None,
-        or_bound: None,
+        or_sel: HashMap::new(),
         drops: Vec::new(),
         extend: false,
         extend_refs: Vec::new(),
+        promoted_base: None,
         extend_scope: 0,
         pos: 0,
-        guard_alias: None,
-        pat_test_only: false,
+        guard_alias: HashMap::new(),
+        guard_test: pat::GuardPat::default(),
         cap_paths: Vec::new(),
         cap_env: None,
         async_cx: None,
@@ -1737,6 +1744,28 @@ impl Builder {
         self.fn_.stmt_pos[cur].push(self.pos);
     }
 
+    /// Notes the type written of what syntax node id is, at p
+    /// (Func.written).
+    pub fn note_written(&mut self, id: u32, p: &Place, exact: bool, pos: Pos) {
+        if let Some(t) = self.body.written.get(&id) {
+            self.fn_.written.push(Written {
+                place: p.clone(),
+                ty: *t,
+                exact,
+                pos,
+            });
+        }
+    }
+
+    // The callee f of path or method call x, its generic arguments written
+    // noted (Func.written_args).
+    pub fn with_args(&mut self, x: u32, f: Operand) -> Operand {
+        if let Some(ts) = self.body.written_args.get(&x) {
+            self.fn_.written_args.push((f.constant().id, ts.clone()));
+        }
+        f
+    }
+
     pub fn assign(&mut self, p: Place, rv: Rvalue) {
         self.emit(Stmt::Assign { place: p, rv });
     }
@@ -1807,10 +1836,8 @@ impl Builder {
 
     /// The place of a resolver local.
     pub fn local_place_of(&mut self, l: Mut<RLocal>) -> Place {
-        if let Some(m) = &self.guard_alias {
-            if let Some(p) = m.get(&l.id) {
-                return p.clone();
-            }
+        if let Some(p) = self.guard_alias.get(&l.id) {
+            return p.clone();
         }
         if self.cap_env.is_some() {
             if let Some(p) = self.capture_place(l.id, &Vec::new()) {
@@ -1827,6 +1854,15 @@ impl Builder {
     /// The checked type of an expression.
     pub fn type_of(&self, x: Ref<Expr>) -> Ref<Type> {
         if let Some(t) = self.body.types.get(&x.id) {
+            // (A block or the like of a &mut coerced to a &: its value, made
+            // where its tail is, is the &.)
+            if t.kind == types::K_REF
+                && t.is_mut
+                && self.body.reborrows.get(&x.id) == Some(&false)
+                && !crate::mir::expr::is_place_expr(x)
+            {
+                return self.info.ctx.m().reference(false, t.el());
+            }
             return *t;
         }
         if let ExprKind::Paren { x: inner, .. } = &x.kind {

@@ -102,10 +102,28 @@ fn check_program_inner(mut info: Mut<Info>, cache: bool) -> (Vec<Mut<Func>>, Vec
     for _ in 0..nw {
         sinks.push(crate::diag::Sink::new());
     }
-    if check_funcs.len() > 0 {
+    if check_funcs.len() > 0 || !info.fe_sig_matched {
         crate::types::variance::ensure_cached(info);
         let variances = info.variances_cache.as_ref().unwrap();
         let nll_tables = crate::mir::nll::build_tables(info);
+        if !info.fe_sig_matched {
+            let mut impls: Vec<Mut<types::ImplInfo>> = Vec::new();
+            for d in defs.iter() {
+                if d.kind == resolve::DEF_IMPL
+                    && !(info.lazy_std && d.krate.lazy())
+                    && !info.fe_skipped.contains_key(&d.id)
+                {
+                    if let Some(ii) = info.impls.get(&d.id) {
+                        impls.push(*ii);
+                    }
+                }
+            }
+            ctx.enter_threads();
+            crate::util::par_for_w(impls.len(), 8, |w, k| {
+                crate::mir::nll::check_impl(info, impls[k], variances, &nll_tables, sinks[w]);
+            });
+            ctx.leave_threads();
+        }
         // Each closure's environment (by its expression's id): its value is
         // that, for region inference.
         let mut envs: std::collections::HashMap<u32, Vec<Ref<Type>>> =
@@ -123,6 +141,21 @@ fn check_program_inner(mut info: Mut<Info>, cache: bool) -> (Vec<Mut<Func>>, Vec
             let mut ks: Vec<u32> = Vec::new();
             for l in f.locals.iter() {
                 closure_keys(l.ty, &mut ks);
+            }
+            // (One made as a fn pointer is in no local's type.)
+            for b in f.blocks.iter() {
+                for s in b.stmts.iter() {
+                    if let Stmt::Assign {
+                        rv:
+                            Rvalue::Aggregate {
+                                closure: Some(c), ..
+                            },
+                        ..
+                    } = s
+                    {
+                        ks.push(c.closure_id);
+                    }
+                }
             }
             if f.closure {
                 ks.retain(|k| *k != f.closure_id);
@@ -355,7 +388,8 @@ fn mark_moves_of(info: Mut<Info>, f: Mut<Func>) {
         }
         // A temporary the builder copies a &mut place into (an argument,
         // a.f passed on) reborrows it, as Rust's coercion of the place: the
-        // place stays usable.
+        // place stays usable. So does a & made of one (a &mut read through
+        // a & is a &).
         for si in 0..stmts.len() {
             let mut repl: Option<Stmt> = None;
             if let Stmt::Assign {
@@ -363,15 +397,15 @@ fn mark_moves_of(info: Mut<Info>, f: Mut<Func>) {
                 rv: Rvalue::Use(Operand::Move(p)),
             } = &stmts[si]
             {
-                let temp = place.proj.len() == 0 && f.locals[place.local].name.len() == 0;
-                let named = p.proj.len() > 0 || f.locals[p.local].name.len() > 0;
-                if temp && named && p.proj.len() > 0 {
-                    if let Some(t) = place_type(info, f, p) {
-                        if t.kind == types::K_REF && t.is_mut {
+                if let Some(t) = place_type(info, f, p) {
+                    if t.kind == types::K_REF && t.is_mut {
+                        let is_mut = place_type(info, f, place).is_none_or(|d| d.is_mut);
+                        let temp = place.proj.len() == 0 && f.locals[place.local].name.len() == 0;
+                        if !is_mut || temp && p.proj.len() > 0 {
                             repl = Some(Stmt::Assign {
                                 place: place.clone(),
                                 rv: Rvalue::Ref {
-                                    is_mut: true,
+                                    is_mut,
                                     place: p.deref(),
                                     kind: BK_PLAIN,
                                 },
@@ -473,6 +507,26 @@ fn reborrow_args(info: Mut<Info>, mut f: Mut<Func>) {
     }
 }
 
+// Whether p is reached through a shared reference (and no raw pointer after
+// it: what one points to is not the reference's).
+pub fn behind_shared(info: Mut<Info>, f: Mut<Func>, p: &Place) -> bool {
+    let mut shared = false;
+    for i in 0..p.proj.len() {
+        if p.proj[i].kind == P_DEREF {
+            let base = Place {
+                local: p.local,
+                proj: p.proj[..i].to_vec(),
+            };
+            match place_type(info, f, &base) {
+                Some(t) if t.kind == types::K_PTR => shared = false,
+                Some(t) if t.kind == types::K_REF && !t.is_mut => shared = true,
+                _ => {}
+            }
+        }
+    }
+    shared
+}
+
 // The parameter types (self first) of the function item fn_op calls, as
 // declared (none if it is not a function item).
 fn declared_params(info: Mut<Info>, fn_op: &Operand) -> Vec<Ref<Type>> {
@@ -557,22 +611,20 @@ fn move_ops(
 // is not (&mut F is FnMut, as Rust's impls say).
 fn callee_op(info: Mut<Info>, f: Mut<Func>, owner: Option<Mut<Def>>, o: &Operand) -> Operand {
     if let Operand::Copy(p) = o {
-        if let Some(t) = place_type(info, f, p) {
-            if t.kind == types::K_CLOSURE && !t.is_self && t.int != 1 && t.int != 5 {
-                return o.clone();
-            }
-            if t.kind == types::K_REF {
-                return o.clone();
-            }
-            if t.kind == types::K_PARAM && called_by_ref(info, owner, t) {
-                return o.clone();
-            }
-            if t.kind == types::K_OPAQUE && opaque_called_by_ref(info, t) {
-                return o.clone();
-            }
+        if place_type(info, f, p).is_some_and(|t| borrowed_callee(info, owner, t)) {
+            return o.clone();
         }
     }
     move_op(info, f, owner, o)
+}
+
+/// Whether a function value of type t is borrowed by a call of it in owner,
+/// not moved.
+pub fn borrowed_callee(info: Mut<Info>, owner: Option<Mut<Def>>, t: Ref<Type>) -> bool {
+    t.kind == types::K_CLOSURE && !t.is_self && t.int != 1 && t.int != 5
+        || t.kind == types::K_REF
+        || t.kind == types::K_PARAM && called_by_ref(info, owner, t)
+        || t.kind == types::K_OPAQUE && opaque_called_by_ref(info, t)
 }
 
 // Whether impl Trait type t is bound by Fn or FnMut (or a trait they are
@@ -645,6 +697,10 @@ pub fn place_type(info: Mut<Info>, f: Mut<Func>, p: &Place) -> Option<Ref<Type>>
                     return None;
                 }
                 t = t.elems[pr.field];
+            } else if k == types::K_ARRAY {
+                t = t.el();
+            } else if k == types::K_ADT && pr.field == BOX_VALUE {
+                t = t.args[0];
             } else if k == types::K_ADT {
                 let ai = info.get_adt(t.d())?;
                 let fields = if variant >= 0 {

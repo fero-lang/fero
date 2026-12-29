@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 
 use crate::{
-    arena::{Mut, Ref, alloc},
+    arena::{Mut, Ref},
     mir::{build::*, expr::*, *},
     resolve::{self, Def},
     syntax::{
-        ast::{self, Expr, LetStmt, MatchArm, Pat, PatKind},
+        ast::{Expr, ExprKind, LetStmt, LitKind, MatchArm, Pat, PatKind},
         source::Pos,
         walk::{self, Visit},
     },
@@ -32,43 +32,88 @@ fn is_rest_pat(p: Ref<Pat>) -> bool {
     }
 }
 
+/// The pattern a match arm with a guard tests: how its guard sees its
+/// bindings, and what a failing guard tries next (Builder::guard_pat).
+#[derive(Default)]
+pub struct GuardPat {
+    // Set while such a pattern is tested.
+    on: bool,
+    // The guard may do something: run once for each alternative that
+    // matches, as Rust runs it, though the bindings are the same.
+    effects: bool,
+    // In an or-pattern (its alternatives' bindings: refs).
+    in_or: bool,
+    // The temporaries the guard reads bindings through that are not the
+    // place they match itself: assigned as the pattern matches.
+    refs: HashMap<u32, Place>,
+    // Where to go for the next way the part tested so far can match.
+    retry: Option<usize>,
+}
+
+/// A part of what a pattern matches (Builder::pat_leaves): its pattern, its
+/// place and the types of what the steps to it are of.
+pub type Leaf = (Ref<Pat>, Place, Vec<Ref<Type>>);
+
 impl Builder {
     /// Matches an irrefutable pattern against the value at sp.
     pub fn bind_pattern(&mut self, p: Ref<Pat>, sp: Place) {
+        if !self.has_tests(p) {
+            self.declare_binds(p);
+            self.bind_pat(p, sp);
+            return;
+        }
         let fail = self.new_block();
-        self.test_pat(p, sp, fail);
+        self.match_pat(p, sp, fail);
         let saved = self.cur;
         self.cur = fail as i64;
         self.terminate(Term::Unreachable);
         self.cur = saved;
     }
 
-    pub fn let_stmt(&mut self, st: Ref<LetStmt>) {
-        let Some(init) = st.init else {
-            let mut binds: Vec<Mut<resolve::Local>> = Vec::new();
-            let res = self.info.res;
-            walk::inspect_pat(st.pat, |v| {
-                if let Visit::Pat(p) = v {
-                    if let PatKind::Ident { .. } = &p.kind {
-                        if let Some(l) = res.get_binding(p.id) {
-                            binds.push(l);
-                        }
+    /// Matches pattern p against the value at sp: tested whole, then its
+    /// variables declared and bound, as Rust's (a binding moved out before
+    /// a later part fails to match would leave the value partly moved).
+    /// Jumps to fail if it does not match.
+    pub fn match_pat(&mut self, p: Ref<Pat>, sp: Place, fail: usize) {
+        if let PatKind::Or(alts) = &p.r().kind {
+            if self.binds(p) {
+                // (Each alternative bound where it matched.)
+                self.declare_binds(p);
+                let success = self.new_block();
+                for i in 0..alts.len() {
+                    let last = i + 1 == alts.len();
+                    let next = if last { fail } else { self.new_block() };
+                    self.test_pat(alts[i], sp.clone(), next);
+                    self.bind_pat(alts[i], sp.clone());
+                    self.terminate(Term::Goto(success));
+                    if !last {
+                        self.cur = next as i64;
                     }
                 }
-                true
-            });
-            for l in binds.iter() {
-                let lt = self.body.locals[&l.id];
-                self.declare(*l, lt);
+                self.cur = success as i64;
+                return;
+            }
+        }
+        self.test_pat(p, sp.clone(), fail);
+        self.declare_binds(p);
+        self.bind_pat(p, sp);
+    }
+
+    pub fn let_stmt(&mut self, st: Ref<LetStmt>) {
+        let Some(init) = st.init else {
+            self.declare_binds(st.pat);
+            if let Some(l) = self.info.res.get_binding(st.pat.id) {
+                let p = local_place(self.locals[&l.id]);
+                self.note_written(st.pat.id, &p, true, self.pos);
             }
             return;
         };
         if let Some(els) = st.els {
-            let mv = self.pat_moves(st.pat);
             let rm = self.pat_ref_mut(st.pat);
-            let sp = self.scrutinee_place(init, mv, rm);
+            let sp = self.place_or_temp_mut(init, rm);
+            self.note_written(st.pat.id, &sp, false, init.pos());
             let else_blk = self.new_block();
-            self.test_pat(st.pat, sp, else_blk);
+            self.match_pat(st.pat, sp, else_blk);
             let saved = self.cur;
             self.cur = else_blk as i64;
             let never = self.ctx().never;
@@ -86,6 +131,7 @@ impl Builder {
                     let lt = self.body.locals[&l.id];
                     let dst = self.declare(l, lt);
                     let dl = dst.local;
+                    self.note_written(st.pat.id, &dst, true, init.pos());
                     self.expr_into(init, dst);
                     // (Dropped before the temporaries its value extended.)
                     self.rescope_local(dl);
@@ -93,33 +139,32 @@ impl Builder {
                 }
             }
         }
+        if self.let_captured(st.pat, init) {
+            return;
+        }
         // A place is matched where it is, as Rust's: what the pattern does
         // not bind stays in it. If the pattern binds by reference (including
         // slice `rest @ ..`), extend the scrutinee temporary to the enclosing
         // block's scope.
-        let mv = self.pat_moves(st.pat);
         let rm = self.pat_ref_mut(st.pat);
         let old_ext = self.extend;
         if self.pat_has_ref(st.pat) {
             self.extend = true;
         }
-        let sp = self.scrutinee_place(init, mv, rm);
+        let sp = self.place_or_temp_mut(init, rm);
         self.extend = old_ext;
+        self.note_written(st.pat.id, &sp, false, init.pos());
         self.bind_pattern(st.pat, sp);
     }
 
     pub fn match_expr(&mut self, scrut: Ref<Expr>, arms: &Vec<Ref<MatchArm>>, dest: Place) {
-        let mut moves = false;
         let mut ref_mut = false;
         for a in arms.iter() {
-            if self.pat_moves(a.pat) {
-                moves = true;
-            }
             if self.pat_ref_mut(a.pat) {
                 ref_mut = true;
             }
         }
-        let sp = self.scrutinee_place(scrut, moves, ref_mut);
+        let sp = self.place_or_temp_mut(scrut, ref_mut);
         let join = self.new_block();
         for arm in arms.iter() {
             if self.cur < 0 {
@@ -129,16 +174,8 @@ impl Builder {
             // (An arm's scope: its bindings, its guard's and body's
             // temporaries.)
             self.push_scope(true);
-            // The pattern is tested whole, its bindings aliases of the place,
-            // then bound for real, as Rust's: a binding moved out before a
-            // later part fails to match would leave the value partly moved
-            // for the next arm.
-            let guarded = arm.guard.is_some() || binds(arm.pat);
-            if guarded {
-                self.guard_alias = Some(HashMap::new());
-            }
-            self.test_pat(arm.pat, sp.clone(), next);
             if let Some(g) = arm.guard {
+                let retry = self.guard_pat(arm.pat, sp.clone(), next, effects(g));
                 // Emit a fake shared borrow of the scrutinee across the guard
                 // so the guard cannot mutate the scrutinee after the pattern
                 // has already been tested (preventing UB on fallthrough).
@@ -157,17 +194,17 @@ impl Builder {
                 // Keep the fake borrow live until the guard finishes.
                 let fb_keep = self.temp(fbt);
                 self.assign(fb_keep, Rvalue::Use(copy(fb)));
-                self.guard_alias = None;
-                let body = self.new_block();
-                self.switch_bool(c, next, body);
-                self.cur = body as i64;
-                if guarded {
-                    // The guard held: bind for real (it matched: no tests).
-                    self.bind_pattern(arm.pat, sp.clone());
+                for l in self.pat_locals(arm.pat).iter() {
+                    self.guard_alias.remove(&l.id);
                 }
-            } else if guarded {
-                self.guard_alias = None;
-                self.bind_pattern(arm.pat, sp.clone());
+                let body = self.new_block();
+                self.switch_bool(c, retry, body);
+                self.cur = body as i64;
+                // The guard held: bind for real (it matched: no tests).
+                self.declare_binds(arm.pat);
+                self.bind_pat(arm.pat, sp.clone());
+            } else {
+                self.match_pat(arm.pat, sp.clone(), next);
             }
             self.expr_into(arm.body, dest.clone());
             let ls = self.pop_scope_keep();
@@ -198,9 +235,125 @@ impl Builder {
         });
     }
 
-    /// Emits code that checks whether the value at sp matches p, binding its
-    /// variables, and jumps to fail if not. The current block continues on
-    /// success.
+    // Tests the pattern of an arm with a guard and lets the guard see its
+    // bindings (guard_alias, until the caller takes them out): shared
+    // borrows of what they match, as Rust's; bound for real once the guard
+    // held. Returns where to go if it does not: to the next way an
+    // or-pattern in it can match, at last to fail. (The alternatives are
+    // tried in turn from one copy of the guard, not one for each.)
+    fn guard_pat(&mut self, p: Ref<Pat>, sp: Place, fail: usize, effects: bool) -> usize {
+        let saved = std::mem::replace(
+            &mut self.guard_test,
+            GuardPat {
+                on: true,
+                effects,
+                ..GuardPat::default()
+            },
+        );
+        self.test_pat(p, sp, fail);
+        let done = std::mem::replace(&mut self.guard_test, saved);
+        done.retry.unwrap_or(fail)
+    }
+
+    // The variables p binds, each once, in the order it first names them.
+    fn pat_locals(&self, p: Ref<Pat>) -> Vec<Mut<resolve::Local>> {
+        let mut out: Vec<Mut<resolve::Local>> = Vec::new();
+        let res = self.info.res;
+        walk::inspect_pat(p, |v| {
+            if let Visit::Pat(q) = v {
+                if let PatKind::Ident { .. } = &q.kind {
+                    if res.get_pat_const(q.id).is_none() {
+                        if let Some(l) = res.get_binding(q.id) {
+                            if !out.iter().any(|o| o.id == l.id) {
+                                out.push(l);
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        });
+        out
+    }
+
+    // Whether pattern p binds a variable.
+    fn binds(&self, p: Ref<Pat>) -> bool {
+        let mut found = false;
+        walk::inspect_pat(p, |v| {
+            if let Visit::Pat(q) = v {
+                if let PatKind::Ident { .. } = &q.kind {
+                    found = found || self.info.res.get_pat_const(q.id).is_none();
+                }
+            }
+            !found
+        });
+        found
+    }
+
+    // Whether pattern p binds a variable to a mutable borrow of what it
+    // matches.
+    pub(crate) fn borrows_mut(&self, p: Ref<Pat>) -> bool {
+        let mut found = false;
+        walk::inspect_pat(p, |v| {
+            if let Visit::Pat(q) = v {
+                if self.body.ref_bindings.contains_key(&q.id) {
+                    if let Some(l) = self.info.res.get_binding(q.id) {
+                        found = found || self.body.locals[&l.id].is_mut;
+                    }
+                }
+            }
+            !found
+        });
+        found
+    }
+
+    // Makes the locals of the variables p binds.
+    fn declare_binds(&mut self, p: Ref<Pat>) {
+        for l in self.pat_locals(p).iter() {
+            let lt = self.body.locals[&l.id];
+            self.declare(*l, lt);
+        }
+    }
+
+    // Whether matching p tests anything: not if it cannot fail.
+    fn has_tests(&self, p: Ref<Pat>) -> bool {
+        let mut found = false;
+        walk::inspect_pat(p, |v| {
+            if let Visit::Pat(q) = v {
+                if match &q.kind {
+                    PatKind::Wild(_)
+                    | PatKind::Rest(_)
+                    | PatKind::Ref { .. }
+                    | PatKind::Tuple { .. } => false,
+                    PatKind::Ident { .. } => self.info.res.get_pat_const(q.id).is_some(),
+                    PatKind::Slice { .. } => self.peeled(q).kind != types::K_ARRAY,
+                    PatKind::TupleStruct { .. } | PatKind::Struct { .. } => {
+                        let t = self.peeled(q);
+                        t.kind != types::K_ADT || self.info.adt_of(t.d()).variants.len() > 1
+                    }
+                    _ => true,
+                } {
+                    found = true;
+                }
+            }
+            !found
+        });
+        found
+    }
+
+    // The type pattern p matches, through references (match ergonomics).
+    fn peeled(&self, p: Ref<Pat>) -> Ref<Type> {
+        let mut t = self.body.pats[&p.id];
+        while t.kind == types::K_REF {
+            t = t.el();
+        }
+        t
+    }
+
+    /// Emits code that checks whether the value at sp matches p and jumps to
+    /// fail if not. The current block continues on success. Binds nothing
+    /// (bind_pat); which alternative of an or-pattern with bindings matched
+    /// is kept in a local (or_sel).
     pub fn test_pat(&mut self, p: Ref<Pat>, sp0: Place, fail: usize) {
         if self.cur < 0 {
             return;
@@ -211,48 +364,14 @@ impl Builder {
             PatKind::Wild(_) | PatKind::Rest(_) => return,
             PatKind::Ident { sub, .. } => {
                 if let Some(res) = self.info.res.get_pat_const(p.id) {
-                    let def = res.def.unwrap();
-                    while t.kind == types::K_REF {
-                        sp = sp.deref();
-                        t = t.el();
-                    }
-                    self.const_test(def, sp, t, fail, p.pos());
+                    self.const_test(res.def.unwrap(), None, sp, t, fail, p.pos());
                     return;
                 }
                 if let Some(s) = sub {
                     self.test_pat(*s, sp.clone(), fail);
                 }
-                if self.pat_test_only {
-                    return;
-                }
-                let Some(l) = self.info.res.get_binding(p.id) else {
-                    return;
-                };
-                let lt = self.body.locals[&l.id];
-                let bound = self.or_bound.as_ref().and_then(|m| m.get(&l.id).cloned());
-                // (While a guard runs a binding by value is the place it
-                // matches: read, not moved; bound after the guard.)
-                if !self.body.ref_bindings.contains_key(&p.id) {
-                    if let Some(m) = &mut self.guard_alias {
-                        m.insert(l.id, sp);
-                        return;
-                    }
-                }
-                let dst = match bound {
-                    Some(d) => d,
-                    None => self.declare(l, lt),
-                };
-                if self.body.ref_bindings.contains_key(&p.id) {
-                    self.assign(
-                        dst,
-                        Rvalue::Ref {
-                            is_mut: lt.kind == types::K_REF && lt.is_mut,
-                            place: sp,
-                            kind: BK_PLAIN,
-                        },
-                    );
-                } else {
-                    self.assign(dst, Rvalue::Use(copy(sp)));
+                if self.guard_test.on {
+                    self.guard_binding(p, sp);
                 }
                 return;
             }
@@ -261,55 +380,7 @@ impl Builder {
                 return;
             }
             PatKind::Or(alts) => {
-                // Every alternative binds the same variables: declare them
-                // once, before branching, and let each
-                // alternative assign them.
-                let outer = self.or_bound.is_some() || self.pat_test_only;
-                if !outer {
-                    let mut binds: Vec<Mut<resolve::Local>> = Vec::new();
-                    let res = self.info.res;
-                    walk::inspect_pat(p, |v| {
-                        if let Visit::Pat(ip) = v {
-                            if let PatKind::Ident { .. } = &ip.kind {
-                                if res.get_pat_const(ip.id).is_none() {
-                                    if let Some(l) = res.get_binding(ip.id) {
-                                        binds.push(l);
-                                    }
-                                }
-                            }
-                        }
-                        true
-                    });
-                    let mut m: HashMap<u32, Place> = HashMap::new();
-                    for l in binds.iter() {
-                        if !m.contains_key(&l.id) {
-                            let lt = self.body.locals[&l.id];
-                            let pl = self.declare(*l, lt);
-                            m.insert(l.id, pl);
-                        }
-                    }
-                    self.or_bound = Some(m);
-                }
-                let success = self.new_block();
-                for i in 0..alts.len() {
-                    let next = if i < alts.len() - 1 {
-                        self.new_block()
-                    } else {
-                        fail
-                    };
-                    self.test_pat(alts[i], sp.clone(), next);
-                    if self.cur >= 0 {
-                        self.terminate(Term::Goto(success));
-                    }
-                    self.cur = next as i64;
-                    if next == fail {
-                        break;
-                    }
-                }
-                self.cur = success as i64;
-                if !outer {
-                    self.or_bound = None;
-                }
+                self.test_or(p, alts, sp, fail);
                 return;
             }
             PatKind::Lit(x) => {
@@ -336,11 +407,33 @@ impl Builder {
                 } else {
                     let f = self.p.lang_fn("str_eq").unwrap();
                     let mut args = Vec::new();
-                    args.push(copy(sp));
-                    args.push(lit);
+                    args.push(self.as_slice(copy(sp), lt));
+                    args.push(self.as_slice(lit, lt));
                     self.call(self.fn_const(f, Vec::new()), args, ok.clone(), p.pos());
                 }
                 self.branch(ok, fail);
+                return;
+            }
+            PatKind::Path(path) => {
+                // (A constant's type may itself be a reference: const_test
+                // looks through the ones that are not.)
+                let res = self.info.res.get_path(path.id).unwrap();
+                let mut def = if res.rest.len() == 0 { res.def } else { None };
+                let mut cl: Option<Mut<types::body::Callee>> = None;
+                if def.is_none() {
+                    // A variant through Self or an alias, or an associated
+                    // constant: what type checking found.
+                    cl = self.body.callees.get(&path.id).copied();
+                    def = cl.map(|c| c.def);
+                }
+                let Some(d) = def else {
+                    panic!(
+                        "internal error: unresolved pattern {} in {}",
+                        crate::syntax::print::path(*path),
+                        self.fn_.name
+                    )
+                };
+                self.const_test(d, cl, sp, t, fail, p.pos());
                 return;
             }
             _ => {}
@@ -389,72 +482,467 @@ impl Builder {
                     self.branch(ok, fail);
                 }
             }
-            PatKind::Path(path) => {
-                let res = self.info.res.get_path(path.id).unwrap();
-                let mut def = res.def;
-                if res.rest.len() == 1 && t.kind == types::K_ADT {
-                    def = self.variant_by_name(t, res.rest[0].name.value.as_str());
+            PatKind::Slice { elems, .. } => {
+                if t.kind != types::K_ARRAY {
+                    self.slice_len_test(elems, sp.clone(), fail);
                 }
-                if let Some(d) = def {
-                    self.const_test(d, sp, t, fail, p.pos());
+                let mut work = false;
+                for e in elems.iter() {
+                    work = work || self.guard_test.on && self.binds(*e) || self.has_tests(*e);
                 }
-            }
-            PatKind::TupleStruct { path, elems } => {
-                let res = self.info.res.get_path(path.id).unwrap();
-                let mut def = res.def;
-                if res.rest.len() == 1 && t.kind == types::K_ADT {
-                    def = self.variant_by_name(t, res.rest[0].name.value.as_str());
-                }
-                let mut fp = sp.clone();
-                let mut n = 0;
-                let is_variant = def.is_some_and(|d| d.kind == resolve::DEF_VARIANT);
-                if is_variant {
-                    let vi = variant_index(self.info, def.unwrap());
-                    self.discr_test(sp.clone(), t, vi, fail);
-                    fp = sp.downcast(vi);
-                    n = self.info.adt_of(t.d()).variants[vi].fields.len();
-                } else if t.kind == types::K_ADT {
-                    n = self.info.adt_of(t.d()).fields.len();
-                }
-                self.positional(elems, fp, n, fail);
-            }
-            PatKind::Struct {
-                path, fields: fps, ..
-            } => {
-                let res = self.info.res.get_path(path.id).unwrap();
-                let mut def = res.def;
-                if res.rest.len() == 1 && t.kind == types::K_ADT {
-                    def = self.variant_by_name(t, res.rest[0].name.value.as_str());
-                }
-                if t.kind != types::K_ADT {
+                if !work {
                     return;
                 }
-                let ai = self.info.adt_of(t.d());
-                let mut fp = sp.clone();
-                let is_variant = def.is_some_and(|d| d.kind == resolve::DEF_VARIANT);
-                let fields: &[Mut<types::Field>] = if is_variant {
-                    let vi = variant_index(self.info, def.unwrap());
-                    self.discr_test(sp.clone(), t, vi, fail);
-                    fp = sp.downcast(vi);
-                    ai.r().variants[vi].r().fields.as_slice()
-                } else {
-                    ai.r().fields.as_slice()
+                let places = self.slice_places(elems, &sp, t);
+                for i in 0..elems.len() {
+                    if !is_rest_pat(elems[i]) {
+                        self.test_pat(elems[i], places[i].clone(), fail);
+                    } else if self.guard_test.on && self.binds(elems[i]) {
+                        self.guard_rest(elems[i], &sp, t, elems, i);
+                    }
+                }
+            }
+            _ => {
+                let (variant, parts) = self.pat_parts(p, &sp, t);
+                if let Some(vi) = variant {
+                    self.discr_test(sp, t, vi, fail);
+                }
+                for (q, qp) in parts.iter() {
+                    self.test_pat(*q, qp.clone(), fail);
+                }
+            }
+        }
+    }
+
+    // Tests an or-pattern's alternatives in order. With bindings the one
+    // that matched is remembered (or_sel). In an arm with a guard, the
+    // guard failing tries the next alternative (then the ones of the
+    // or-patterns before it: guard_test.retry), unless none could match
+    // once this one did.
+    fn test_or(&mut self, p: Ref<Pat>, alts: &Vec<Ref<Pat>>, sp: Place, fail: usize) {
+        let on = self.guard_test.on;
+        let has_binds = self.binds(p);
+        let choice = on && (has_binds || self.guard_test.effects) && !self.disjoint(alts);
+        let sel = if has_binds || on && self.guard_test.effects {
+            let usize_ = self.ctx().usize_();
+            Some(self.temp(usize_))
+        } else {
+            None
+        };
+        if on && has_binds && !self.guard_test.in_or {
+            self.guard_slots(p);
+        }
+        let was_in_or = std::mem::replace(&mut self.guard_test.in_or, true);
+        let before = self.guard_test.retry.take();
+        let none_left = before.unwrap_or(fail);
+        let success = self.new_block();
+        let mut retries: Vec<usize> = Vec::new();
+        let mut inner = false;
+        for i in 0..alts.len() {
+            let last = i + 1 == alts.len();
+            let next = if last { none_left } else { self.new_block() };
+            self.test_pat(alts[i], sp.clone(), next);
+            let r = self.guard_test.retry.take();
+            inner = inner || r.is_some();
+            retries.push(r.unwrap_or(next));
+            if let Some(s) = &sel {
+                self.assign(s.clone(), Rvalue::Use(self.sel_const(i)));
+            }
+            self.terminate(Term::Goto(success));
+            if !last {
+                self.cur = next as i64;
+            }
+        }
+        self.guard_test.in_or = was_in_or;
+        self.guard_test.retry = before;
+        if choice || inner {
+            let retry = self.new_block();
+            self.cur = retry as i64;
+            self.sel_switch(sel.clone().unwrap(), &retries);
+            self.guard_test.retry = Some(retry);
+        }
+        if let Some(s) = sel {
+            self.or_sel.insert(p.id, s);
+        }
+        self.cur = success as i64;
+    }
+
+    fn sel_const(&self, i: usize) -> Operand {
+        int_const(C_INT, i as i64, self.ctx().usize_())
+    }
+
+    // Jumps to the target of the alternative sel says.
+    fn sel_switch(&mut self, sel: Place, targets: &Vec<usize>) {
+        let usize_ = self.ctx().usize_();
+        let n = targets.len() - 1;
+        self.terminate(Term::Switch {
+            x: copy(sel),
+            ty: usize_,
+            vals: (0..n).map(|i| i as i64).collect(),
+            targets: targets[..n].to_vec(),
+            els: targets[n],
+        });
+    }
+
+    // Whether no value matches two of an or-pattern's alternatives, as far
+    // as their outermost parts tell: different literals, different variants.
+    fn disjoint(&self, alts: &Vec<Ref<Pat>>) -> bool {
+        let mut seen: Vec<String> = Vec::new();
+        for a in alts.iter() {
+            let key = match &a.kind {
+                PatKind::Lit(x) => match &x.kind {
+                    // (Numbers: 1 and 0x1 are one value.)
+                    ExprKind::Lit { kind, value, .. } => match kind {
+                        LitKind::Int => {
+                            let (hi, lo, ok) = types::consteval::parse_int_bits128(value.as_str());
+                            if !ok {
+                                return false;
+                            }
+                            format!("{}:{}", hi, lo)
+                        }
+                        LitKind::Bool | LitKind::Str => value.clone(),
+                        LitKind::Char => format!("{}", char_lit(value.as_str())),
+                        _ => return false,
+                    },
+                    _ => return false,
+                },
+                PatKind::Ident { .. } => match self.info.res.get_pat_const(a.id) {
+                    Some(r) if r.def.unwrap().kind == resolve::DEF_VARIANT => {
+                        r.def.unwrap().name.clone()
+                    }
+                    _ => return false,
+                },
+                PatKind::Path(path)
+                | PatKind::TupleStruct { path, .. }
+                | PatKind::Struct { path, .. } => {
+                    let d = self.info.res.get_path(path.id).and_then(|r| r.def);
+                    match d {
+                        Some(d) if d.kind == resolve::DEF_VARIANT => d.name.clone(),
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            };
+            if seen.contains(&key) {
+                return false;
+            }
+            seen.push(key);
+        }
+        true
+    }
+
+    // --- What a guard sees ----------------------------------------------------
+
+    // Lets the guard see the variable binding p matched at sp: by value, the
+    // place itself; in an or-pattern through a reference, one for all its
+    // alternatives; by reference, a reference made for the guard, itself
+    // shared if it is a &mut (nothing may change what was matched).
+    fn guard_binding(&mut self, p: Ref<Pat>, sp: Place) {
+        let Some(l) = self.info.res.get_binding(p.id) else {
+            return;
+        };
+        let by_ref = self.body.ref_bindings.contains_key(&p.id);
+        if !by_ref && !self.guard_test.in_or {
+            self.guard_alias.insert(l.id, sp);
+            return;
+        }
+        if !self.guard_test.refs.contains_key(&l.id) {
+            self.guard_slot(l, by_ref);
+        }
+        let lt = self.body.locals[&l.id];
+        let t = if by_ref { lt.el() } else { lt };
+        let rt = self.ctx().reference(false, t);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut: false,
+                place: sp,
+                kind: BK_PLAIN,
+            },
+        );
+        self.guard_see(l, r);
+    }
+
+    // Sets what the guard sees l through (guard_slot) from r, a shared
+    // reference to what l matched: a &mut binding's reference is made of it
+    // (the guard gets at it behind a shared reference: it is no other
+    // borrow of what the pattern borrows, and nothing is written through
+    // it).
+    fn guard_see(&mut self, l: Mut<resolve::Local>, r: Place) {
+        let slot = self.guard_test.refs[&l.id].clone();
+        let t = self.fn_.locals[slot.local].ty;
+        if !t.is_mut {
+            self.assign(slot, Rvalue::Use(copy(r)));
+            return;
+        }
+        let from = self.fn_.locals[r.local].ty;
+        let pt = self.ctx().ptr(true, t.el());
+        let q = self.temp(pt);
+        self.assign(
+            q.clone(),
+            Rvalue::Cast {
+                kind: CAST_PTR,
+                x: copy(r),
+                from,
+                to: pt,
+            },
+        );
+        self.assign(
+            slot.clone(),
+            Rvalue::Ref {
+                is_mut: true,
+                place: q.deref(),
+                kind: BK_PLAIN,
+            },
+        );
+        self.assign(
+            local_place(self.guard_alias[&l.id].local),
+            Rvalue::Ref {
+                is_mut: false,
+                place: slot,
+                kind: BK_PLAIN,
+            },
+        );
+    }
+
+    // The temporary the guard sees l through: assigned by each alternative.
+    fn guard_slot(&mut self, l: Mut<resolve::Local>, by_ref: bool) {
+        let lt = self.body.locals[&l.id];
+        let t = if by_ref {
+            lt
+        } else {
+            self.ctx().reference(false, lt)
+        };
+        let r = self.temp(t);
+        self.guard_test.refs.insert(l.id, r.clone());
+        let seen = if !by_ref {
+            r.deref()
+        } else if lt.is_mut {
+            let rt = self.ctx().reference(false, lt);
+            self.temp(rt).deref()
+        } else {
+            r
+        };
+        self.guard_alias.insert(l.id, seen);
+    }
+
+    fn guard_slots(&mut self, p: Ref<Pat>) {
+        let mut ids: Vec<u32> = Vec::new();
+        walk::inspect_pat(p, |v| {
+            if let Visit::Pat(q) = v {
+                if let PatKind::Ident { .. } = &q.kind {
+                    ids.push(q.id);
+                }
+            }
+            true
+        });
+        for id in ids.iter() {
+            if let Some(l) = self.info.res.get_binding(*id) {
+                if !self.guard_test.refs.contains_key(&l.id) {
+                    self.guard_slot(l, self.body.ref_bindings.contains_key(id));
+                }
+            }
+        }
+    }
+
+    // The guard sees `name @ ..`, element i of slice pattern elems.
+    fn guard_rest(
+        &mut self,
+        p: Ref<Pat>,
+        sp: &Place,
+        t: Ref<Type>,
+        elems: &Vec<Ref<Pat>>,
+        i: usize,
+    ) {
+        let Some(l) = self.info.res.get_binding(p.id) else {
+            return;
+        };
+        if !self.guard_test.refs.contains_key(&l.id) {
+            self.guard_slot(l, self.body.ref_bindings.contains_key(&p.id));
+        }
+        let r = self.rest_ref(sp, t, elems.len() - 1, i, false);
+        self.guard_see(l, r);
+    }
+
+    // --- Binding --------------------------------------------------------------
+
+    // Binds the variables of pattern p (declare_binds made their locals) to
+    // the value at sp, which it matches: test_pat said so, or it cannot
+    // fail.
+    fn bind_pat(&mut self, p: Ref<Pat>, sp: Place) {
+        if self.cur < 0 || !self.binds(p) {
+            return;
+        }
+        // (What a binding moves or borrows it does at the binding. That of a
+        // whole parameter, before the body, has no position: nll blames what
+        // the body does for a lifetime error, not it.)
+        let old_pos = self.pos;
+        if old_pos != 0 || !matches!(&p.r().kind, PatKind::Ident { sub: None, .. }) {
+            self.pos = p.pos();
+        }
+        self.bind_part(p, sp);
+        self.pos = old_pos;
+    }
+
+    fn bind_part(&mut self, p: Ref<Pat>, sp0: Place) {
+        let mut sp = sp0;
+        let mut t = self.body.pats[&p.id];
+        match &p.r().kind {
+            PatKind::Ident { sub, .. } => {
+                if self.info.res.get_pat_const(p.id).is_some() {
+                    return;
+                }
+                if let Some(s) = sub {
+                    self.bind_pat(*s, sp.clone());
+                }
+                let Some(l) = self.info.res.get_binding(p.id) else {
+                    return;
                 };
+                let dst = local_place(self.locals[&l.id]);
+                if self.body.ref_bindings.contains_key(&p.id) {
+                    let lt = self.body.locals[&l.id];
+                    self.assign(
+                        dst,
+                        Rvalue::Ref {
+                            is_mut: lt.kind == types::K_REF && lt.is_mut,
+                            place: sp,
+                            kind: BK_PLAIN,
+                        },
+                    );
+                } else {
+                    self.assign(dst, Rvalue::Use(copy(sp)));
+                }
+                return;
+            }
+            PatKind::Ref { pat, .. } => {
+                self.bind_pat(*pat, sp.deref());
+                return;
+            }
+            PatKind::Or(alts) => {
+                let sel = self.or_sel[&p.id].clone();
+                let mut blks: Vec<usize> = Vec::new();
+                for _ in alts.iter() {
+                    blks.push(self.new_block());
+                }
+                self.sel_switch(sel, &blks);
+                let join = self.new_block();
+                for i in 0..alts.len() {
+                    self.cur = blks[i] as i64;
+                    self.bind_pat(alts[i], sp.clone());
+                    self.terminate(Term::Goto(join));
+                }
+                self.cur = join as i64;
+                return;
+            }
+            _ => {}
+        }
+        while t.kind == types::K_REF {
+            sp = sp.deref();
+            t = t.el();
+        }
+        if let PatKind::Slice { elems, .. } = &p.r().kind {
+            let array = t.kind == types::K_ARRAY && t.len >= 0;
+            let places = self.slice_places(elems, &sp, t);
+            for i in 0..elems.len() {
+                if !is_rest_pat(elems[i]) {
+                    self.bind_pat(elems[i], places[i].clone());
+                } else if array && self.moves(elems) {
+                    let n = t.len as usize + 1 - elems.len();
+                    self.bind_rest_elems(elems[i], &sp, t, i, n);
+                } else {
+                    self.bind_rest(elems[i], &sp, t, elems.len() - 1, i);
+                }
+            }
+            return;
+        }
+        let (_, parts) = self.pat_parts(p, &sp, t);
+        for (q, qp) in parts.iter() {
+            self.bind_pat(*q, qp.clone());
+        }
+    }
+
+    /// Pattern p, matched at sp, taken apart through tuples and structs: what
+    /// is matched in it (nothing at a _), tys the types of what sp's steps
+    /// are of.
+    pub fn pat_leaves(&mut self, p: Ref<Pat>, sp: Place, tys: Vec<Ref<Type>>, out: &mut Vec<Leaf>) {
+        let apart = match &p.r().kind {
+            PatKind::Wild(_) => return,
+            PatKind::Tuple { .. } | PatKind::TupleStruct { .. } | PatKind::Struct { .. } => {
+                let t = self.body.pats[&p.id];
+                t.kind == types::K_TUPLE
+                    || t.kind == types::K_ADT && {
+                        let ai = self.info.adt_of(t.d());
+                        !ai.is_enum && !ai.is_union
+                    }
+            }
+            _ => false,
+        };
+        if !apart {
+            out.push((p, sp, tys));
+            return;
+        }
+        let t = self.body.pats[&p.id];
+        for q in self.pat_parts(p, &sp, t).1.iter() {
+            let mut ts = tys.clone();
+            ts.push(t);
+            self.pat_leaves(q.0, q.1.clone(), ts, out);
+        }
+    }
+
+    // The parts of a tuple, struct or variant pattern p matched at sp (of
+    // type t): each subpattern with its place; the variant, if p is one's.
+    fn pat_parts(
+        &mut self,
+        p: Ref<Pat>,
+        sp: &Place,
+        t: Ref<Type>,
+    ) -> (Option<usize>, Vec<(Ref<Pat>, Place)>) {
+        let mut out: Vec<(Ref<Pat>, Place)> = Vec::new();
+        let path = match &p.r().kind {
+            PatKind::Tuple { elems, .. } => {
+                positional(elems, sp, t.elems.len(), &mut out);
+                return (None, out);
+            }
+            PatKind::TupleStruct { path, .. } | PatKind::Struct { path, .. } => *path,
+            _ => return (None, out),
+        };
+        if t.kind != types::K_ADT {
+            return (None, out);
+        }
+        let res = self.info.res.get_path(path.id).unwrap();
+        let mut def = res.def;
+        if res.rest.len() == 1 {
+            def = self.variant_by_name(t, res.rest[0].name.value.as_str());
+        } else if def.is_none() {
+            def = self.body.callees.get(&path.id).map(|c| c.def);
+        }
+        let ai = self.info.adt_of(t.d());
+        let mut variant: Option<usize> = None;
+        let mut fp = sp.clone();
+        let mut fields: &[Mut<types::Field>] = ai.r().fields.as_slice();
+        if let Some(d) = def {
+            if d.kind == resolve::DEF_VARIANT {
+                let vi = variant_index(self.info, d);
+                variant = Some(vi);
+                fp = sp.downcast(vi);
+                fields = ai.r().variants[vi].r().fields.as_slice();
+            }
+        }
+        match &p.r().kind {
+            PatKind::TupleStruct { elems, .. } => positional(elems, &fp, fields.len(), &mut out),
+            PatKind::Struct { fields: fps, .. } => {
                 for f in fps.iter() {
                     for i in 0..fields.len() {
                         if fields[i].name == f.name.value {
-                            self.test_pat(f.pat, fp.field(i), fail);
+                            out.push((f.pat, fp.field(i)));
                         }
                     }
                 }
             }
-            PatKind::Tuple { elems, .. } => {
-                let n = t.elems.len();
-                self.positional(elems, sp, n, fail);
-            }
-            PatKind::Slice { elems, .. } => self.slice_pat(elems, sp, t, fail),
             _ => {}
         }
+        (variant, out)
     }
 
     fn variant_by_name(&self, t: Ref<Type>, name: &str) -> Option<Mut<Def>> {
@@ -496,8 +984,59 @@ impl Builder {
         self.cur = next as i64;
     }
 
-    /// Compares the value at sp with a unit struct/variant or constant.
-    fn const_test(&mut self, def: Mut<Def>, sp: Place, t: Ref<Type>, fail: usize, pos: Pos) {
+    // x of type t, a &[T; N] made a &[T] (any other as it is).
+    fn as_slice(&mut self, x: Operand, t: Ref<Type>) -> Operand {
+        if t.kind != types::K_REF || t.el().kind != types::K_ARRAY {
+            return x;
+        }
+        let s = self.ctx().slice(t.el().el());
+        let to = self.ctx().reference(false, s);
+        let out = self.temp(to);
+        self.assign(
+            out.clone(),
+            Rvalue::Unsize {
+                x,
+                len: t.el().len,
+                to,
+            },
+        );
+        copy(out)
+    }
+
+    // Compares the value at sp (of type t0) with a unit struct, a variant or
+    // a constant (cl: how the pattern's path names it, for an associated
+    // one).
+    fn const_test(
+        &mut self,
+        def: Mut<Def>,
+        cl: Option<Mut<types::body::Callee>>,
+        sp0: Place,
+        t0: Ref<Type>,
+        fail: usize,
+        pos: Pos,
+    ) {
+        let mut sp = sp0;
+        let mut t = t0;
+        // (Through the references the constant's own type does not have.)
+        let mut depth = 0;
+        if let Some(ci) = self.info.consts.get(&def.id) {
+            let mut ct = ci.ty;
+            while ct.kind == types::K_REF {
+                ct = ct.el();
+                depth += 1;
+            }
+        }
+        let mut have = 0;
+        let mut x = t;
+        while x.kind == types::K_REF {
+            x = x.el();
+            have += 1;
+        }
+        while have > depth {
+            sp = sp.deref();
+            t = t.el();
+            have -= 1;
+        }
         if def.kind == resolve::DEF_STRUCT {
             return;
         }
@@ -507,20 +1046,21 @@ impl Builder {
             return;
         }
         let v = self.temp(t);
-        if def.kind == resolve::DEF_CONST || def.kind == resolve::DEF_STATIC {
-            let sp2 = self.static_place(def);
-            self.assign(v.clone(), Rvalue::Use(copy(sp2)));
-        } else {
-            let r = alloc(FnRef {
-                def: Some(def),
-                args: Vec::new(),
-                self_ty: None,
-                closure: None,
-                ctor: false,
-                inst: None,
-            });
-            self.call(fn_op(r, None), Vec::new(), v.clone(), pos);
-        }
+        let val = match cl {
+            Some(c) if def.kind == resolve::DEF_ASSOC_CONST => {
+                self.assoc_const(def, &c.args, c.self_ty, t)
+            }
+            _ if def.kind == resolve::DEF_CONST || def.kind == resolve::DEF_STATIC => {
+                copy(self.static_place(def))
+            }
+            _ => {
+                panic!(
+                "internal error: pattern names {} in {}",
+                def.name, self.fn_.name
+            )
+            }
+        };
+        self.assign(v.clone(), Rvalue::Use(val));
         let b = self.ctx().bool_;
         let ok = self.temp(b);
         if is_prim(t) {
@@ -549,182 +1089,142 @@ impl Builder {
         self.branch(ok, fail);
     }
 
-    /// Matches tuple-like subpatterns (with an optional ..) against the n
-    /// fields of the place.
-    fn positional(&mut self, elems: &Vec<Ref<Pat>>, sp: Place, n: usize, fail: usize) {
-        let mut rest: i64 = -1;
-        let mut i = 0;
-        while i < elems.len() {
-            if is_plain_rest(elems[i]) {
-                rest = i as i64;
-            }
-            i += 1;
-        }
-        if rest < 0 {
-            i = 0;
-            while i < elems.len() {
-                self.test_pat(elems[i], sp.field(i), fail);
-                i += 1;
-            }
-            return;
-        }
-        let r = rest as usize;
-        i = 0;
-        while i < r {
-            self.test_pat(elems[i], sp.field(i), fail);
-            i += 1;
-        }
-        let after = elems.len() - r - 1;
-        i = 0;
-        while i < after {
-            self.test_pat(elems[r + 1 + i], sp.field(n - after + i), fail);
-            i += 1;
-        }
-    }
-
-    fn slice_pat(&mut self, elems: &Vec<Ref<Pat>>, sp: Place, t: Ref<Type>, fail: usize) {
+    // Checks the length of the slice at sp against slice pattern elems.
+    fn slice_len_test(&mut self, elems: &Vec<Ref<Pat>>, sp: Place, fail: usize) {
         let usize_ = self.ctx().usize_();
-        let mut rest: i64 = -1;
+        let b = self.ctx().bool_;
+        let mut op = EQ;
         let mut nfixed = 0;
-        let mut i = 0;
-        while i < elems.len() {
-            if is_rest_pat(elems[i]) {
-                rest = i as i64;
+        for e in elems.iter() {
+            if is_rest_pat(*e) {
+                op = GE;
             } else {
                 nfixed += 1;
             }
-            i += 1;
-        }
-        if t.kind == types::K_ARRAY && self.splits_array(elems) {
-            let es = self.split_array(sp, t);
-            let r = if rest >= 0 {
-                rest as usize
-            } else {
-                elems.len()
-            };
-            for i in 0..r {
-                self.test_pat(elems[i], es[i].clone(), fail);
-            }
-            let after = elems.len() - r - if rest >= 0 { 1 } else { 0 };
-            for i in 0..after {
-                self.test_pat(
-                    elems[elems.len() - after + i],
-                    es[es.len() - after + i].clone(),
-                    fail,
-                );
-            }
-            return;
         }
         let n = self.temp(usize_);
-        self.assign(n.clone(), Rvalue::Len(sp.clone()));
-        if t.kind == types::K_SLICE {
-            let b = self.ctx().bool_;
-            let ok = self.temp(b);
-            let op = if rest >= 0 { GE } else { EQ };
-            self.assign(
-                ok.clone(),
-                Rvalue::Bin {
-                    op,
-                    x: copy(n.clone()),
-                    y: int_const(C_INT, nfixed as i64, usize_),
-                    ty: usize_,
-                    pos: 0,
-                    checked: false,
-                },
-            );
-            self.branch(ok, fail);
-        }
-        if rest < 0 {
-            i = 0;
-            while i < elems.len() {
-                let ip = self.slice_index(sp.clone(), n.clone(), i as i64, false);
-                self.test_pat(elems[i], ip, fail);
-                i += 1;
-            }
-            return;
-        }
-        let r = rest as usize;
-        i = 0;
-        while i < r {
-            let ip = self.slice_index(sp.clone(), n.clone(), i as i64, false);
-            self.test_pat(elems[i], ip, fail);
-            i += 1;
-        }
-        self.bind_rest(elems[r], sp.clone(), n.clone(), t, r, nfixed);
-        let after = elems.len() - r - 1;
-        i = 0;
-        while i < after {
-            let ip = self.slice_index(sp.clone(), n.clone(), (after - i) as i64, true);
-            self.test_pat(elems[r + 1 + i], ip, fail);
-            i += 1;
-        }
+        self.assign(n.clone(), Rvalue::Len(sp));
+        let ok = self.temp(b);
+        self.assign(
+            ok.clone(),
+            Rvalue::Bin {
+                op,
+                x: copy(n),
+                y: int_const(C_INT, nfixed as i64, usize_),
+                ty: usize_,
+                pos: 0,
+                checked: false,
+            },
+        );
+        self.branch(ok, fail);
     }
 
-    // `name @ ..` in a slice pattern: name is the elements between the
-    // fixed ones, a slice from element r of length n - nfixed.
-    fn bind_rest(
-        &mut self,
-        p: Ref<Pat>,
-        sp: Place,
-        n: Place,
-        t: Ref<Type>,
-        r: usize,
-        nfixed: usize,
-    ) {
-        if self.pat_test_only {
-            return;
+    // Whether elements of a slice pattern bind by value something to move.
+    fn moves(&mut self, elems: &Vec<Ref<Pat>>) -> bool {
+        elems.iter().any(|e| self.pat_moves(*e))
+    }
+
+    // The place each element of slice pattern elems matches in the array or
+    // slice at sp, of type t (that of a `..`, or of an element nothing is asked of:
+    // sp, not to be used).
+    fn slice_places(&mut self, elems: &Vec<Ref<Pat>>, sp: &Place, t: Ref<Type>) -> Vec<Place> {
+        let mut out: Vec<Place> = Vec::with_capacity(elems.len());
+        let mut n: Option<Place> = None;
+        let nfixed = elems.iter().filter(|e| !is_rest_pat(**e)).count();
+        let mut rest = false;
+        for i in 0..elems.len() {
+            if is_rest_pat(elems[i]) {
+                rest = true;
+                out.push(sp.clone());
+            } else if let PatKind::Wild(_) = &elems[i].kind {
+                out.push(sp.clone());
+            } else if t.kind == types::K_ARRAY && t.len >= 0 {
+                let k = if rest {
+                    t.len as usize - (elems.len() - i)
+                } else {
+                    i
+                };
+                out.push(sp.field(ARRAY_ELEM + k));
+            } else if rest {
+                if n.is_none() {
+                    let usize_ = self.ctx().usize_();
+                    let l = self.temp(usize_);
+                    self.assign(l.clone(), Rvalue::Len(sp.clone()));
+                    n = Some(l);
+                }
+                let end = n.clone().unwrap();
+                out.push(self.slice_index(sp.clone(), end, nfixed, elems.len() - i, true));
+            } else {
+                out.push(self.slice_index(sp.clone(), sp.clone(), nfixed, i, false));
+            }
         }
-        let l = match &p.r().kind {
-            PatKind::Ident { .. } => match self.info.res.get_binding(p.id) {
-                Some(l) => l,
-                None => return,
+        out
+    }
+
+    // A reference to the array or slice at sp, of type t, as a slice.
+    fn slice_ref(&mut self, sp: &Place, t: Ref<Type>, is_mut: bool) -> Place {
+        let sl = self.ctx().slice(t.el());
+        let st = self.ctx().reference(is_mut, sl);
+        let rt = self.ctx().reference(is_mut, t);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut,
+                place: sp.clone(),
+                kind: BK_PLAIN,
             },
-            _ => return,
-        };
-        let lt = self.body.locals[&l.id];
-        let bound = self.or_bound.as_ref().and_then(|m| m.get(&l.id).cloned());
-        let dst = match bound {
-            Some(pl) => pl,
-            None => self.declare(l, lt),
-        };
+        );
+        if t.kind != types::K_ARRAY {
+            return r;
+        }
+        let s = self.temp(st);
+        self.assign(
+            s.clone(),
+            Rvalue::Unsize {
+                x: copy(r),
+                to: st,
+                len: t.len,
+            },
+        );
+        s
+    }
+
+    // Calls slice pattern helper std::rt::name for elements of type el.
+    fn rest_fn(
+        &mut self,
+        name: &str,
+        targs: Vec<Ref<Type>>,
+        args: Vec<Operand>,
+        out: Ref<Type>,
+    ) -> Place {
+        let f = self.p.std_fn(&["rt", name]);
+        let r = self.temp(out);
+        self.call(
+            fn_op(fn_ref(f, targs, None), None),
+            args,
+            r.clone(),
+            self.pos,
+        );
+        r
+    }
+
+    // A reference to what a `..` matches in the array or slice at sp, of
+    // type t: its elements but nfixed fixed ones, from element r on. An
+    // array's is one to an array.
+    fn rest_ref(
+        &mut self,
+        sp: &Place,
+        t: Ref<Type>,
+        nfixed: usize,
+        r: usize,
+        is_mut: bool,
+    ) -> Place {
         let el = t.el();
         let usize_ = self.ctx().usize_();
-        let is_mut = lt.kind == types::K_REF && lt.is_mut;
-        let sl = self.ctx().slice(el);
-        let ft = self.ctx().reference(is_mut, sl);
-        let src_slice = if t.kind == types::K_ARRAY {
-            let art = self.ctx().reference(is_mut, t);
-            let ar = self.temp(art);
-            self.assign(
-                ar.clone(),
-                Rvalue::Ref {
-                    is_mut,
-                    place: sp,
-                    kind: BK_PLAIN,
-                },
-            );
-            let sr = self.temp(ft);
-            self.assign(
-                sr.clone(),
-                Rvalue::Unsize {
-                    x: copy(ar),
-                    to: ft,
-                    len: t.len,
-                },
-            );
-            sr
-        } else {
-            let sr = self.temp(ft);
-            self.assign(
-                sr.clone(),
-                Rvalue::Ref {
-                    is_mut,
-                    place: sp,
-                    kind: BK_PLAIN,
-                },
-            );
-            sr
-        };
+        let n = self.temp(usize_);
+        self.assign(n.clone(), Rvalue::Len(sp.clone()));
+        let s = self.slice_ref(sp, t, is_mut);
         let len = self.temp(usize_);
         self.assign(
             len.clone(),
@@ -737,122 +1237,121 @@ impl Builder {
                 checked: false,
             },
         );
-        let f = self
-            .p
-            .std_fn(&["rt", if is_mut { "subslice_mut" } else { "subslice" }]);
-        let mut targs = Vec::new();
-        targs.push(el);
-        let mut args = Vec::new();
-        args.push(copy(src_slice));
-        args.push(int_const(C_INT, r as i64, usize_));
-        args.push(copy(len));
-        if lt.kind == types::K_REF {
-            self.call(fn_op(fn_ref(f, targs, None), None), args, dst, p.pos());
+        let st = self.fn_.locals[s.local].ty;
+        let st = self.ctx().reference(
+            is_mut,
+            if st.el().kind == types::K_SLICE {
+                st.el()
+            } else {
+                t
+            },
+        );
+        let out = self.rest_fn(
+            if is_mut { "subslice_mut" } else { "subslice" },
+            vec![el],
+            vec![
+                copy(s),
+                int_const(C_INT, r as i64, usize_),
+                copy(len),
+            ],
+            st,
+        );
+        self.rest_array(out, t, nfixed, is_mut)
+    }
+
+    // The rest s (a slice reference) of an array of type t but for nfixed
+    // elements, as a reference to an array.
+    fn rest_array(&mut self, s: Place, t: Ref<Type>, nfixed: usize, is_mut: bool) -> Place {
+        if t.kind != types::K_ARRAY || t.len < 0 {
+            return s;
+        }
+        let n = t.len - nfixed as i64;
+        let k = self.ctx().const_val(n);
+        let at = self.ctx().array(t.el(), n);
+        let rt = self.ctx().reference(is_mut, at);
+        self.rest_fn(
+            if is_mut { "subarray_mut" } else { "subarray" },
+            vec![t.el(), k],
+            vec![copy(s)],
+            rt,
+        )
+    }
+
+    // Binds l, a `name @ ..`, to what r refers to.
+    fn bind_rest_ref(&mut self, l: Mut<resolve::Local>, r: Place) {
+        let dst = local_place(self.locals[&l.id]);
+        let lt = self.body.locals[&l.id];
+        let rv = if lt.kind != types::K_REF {
+            Rvalue::Use(copy(r.deref()))
+        } else if lt.is_mut {
+            Rvalue::Use(copy(r))
         } else {
-            // A by-value binding of an array's rest: the copy of the slice's
-            // elements (as many as the binding's array has).
-            let tmp = self.temp(ft);
-            self.call(
-                fn_op(fn_ref(f, targs, None), None),
-                args,
-                tmp.clone(),
-                p.pos(),
-            );
-            self.assign(dst, Rvalue::Use(copy(tmp.deref())));
-        }
-    }
-
-    /// Whether an array pattern binding these elements moves some out:
-    /// then the array is split (split_array), as Rust moves out of an
-    /// array's elements by their constant index. Not while bindings only
-    /// alias the place (a guard's test) or in an or-pattern (another
-    /// alternative would split it again), nor with a `name @ ..` (a slice
-    /// of the array).
-    fn splits_array(&mut self, elems: &Vec<Ref<Pat>>) -> bool {
-        if self.pat_test_only || self.guard_alias.is_some() || self.or_bound.is_some() {
-            return false;
-        }
-        let mut moves = false;
-        for e in elems.iter() {
-            if is_rest_pat(*e) {
-                if !is_plain_rest(*e) {
-                    return false;
-                }
-            } else if self.pat_moves(*e) {
-                moves = true;
+            Rvalue::Ref {
+                is_mut: false,
+                place: r.deref(),
+                kind: BK_PLAIN,
             }
-        }
-        moves
+        };
+        self.assign(dst, rv);
     }
 
-    /// Moves the elements of array sp (of type t) out into temporaries,
-    /// returned in order, and forgets the array: each element is then a
-    /// place of its own, which a pattern may move out of. What it does not
-    /// move is dropped with the temporaries, element 0 first as the
-    /// array's would be (or with the array's local, rescope_after).
-    fn split_array(&mut self, sp: Place, t: Ref<Type>) -> Vec<Place> {
+    // Binds `name @ ..` (p; nothing for a plain ..) of a slice pattern.
+    fn bind_rest(&mut self, p: Ref<Pat>, sp: &Place, t: Ref<Type>, nfixed: usize, r: usize) {
+        let Some(l) = self.info.res.get_binding(p.id) else {
+            return;
+        };
+        let is_mut = self.borrows_mut(p);
+        let a = self.rest_ref(sp, t, nfixed, r, is_mut);
+        self.bind_rest_ref(l, a);
+    }
+
+    // Binds `name @ ..` (p) of a pattern of array sp (of type t) that moves
+    // elements out: its n elements from element r on.
+    fn bind_rest_elems(&mut self, p: Ref<Pat>, sp: &Place, t: Ref<Type>, r: usize, n: usize) {
+        let Some(l) = self.info.res.get_binding(p.id) else {
+            return;
+        };
+        let lt = self.body.locals[&l.id];
         let el = t.el();
-        let n = t.len as usize;
-        let usize_ = self.ctx().usize_();
-        let rt = self.ctx().reference(false, el);
-        let pt = self.ctx().ptr(false, el);
-        let read = self.p.std_fn(&["ptr", "read"]);
-        let mut out: Vec<Place> = Vec::new();
-        for _ in 0..n {
-            out.push(local_place(0));
+        let mut ops: Vec<Operand> = Vec::with_capacity(n);
+        if !self.body.ref_bindings.contains_key(&p.id) {
+            for i in r..r + n {
+                ops.push(copy(sp.field(ARRAY_ELEM + i)));
+            }
+            let dst = local_place(self.locals[&l.id]);
+            self.assign(dst, aggregate(AGG_ARRAY, lt, 0, ops));
+            return;
         }
-        // (Made last first: temporaries are dropped last made first.)
-        let mut i = n;
-        while i > 0 {
-            i -= 1;
-            let idx = self.temp(usize_);
-            self.assign(idx.clone(), Rvalue::Use(int_const(C_INT, i as i64, usize_)));
-            let r = self.temp(rt);
+        // (Those only borrowed: a reference to each, made one to them all.)
+        let rt = self.ctx().reference(lt.is_mut, el);
+        for i in r..r + n {
+            let e = self.temp(rt);
             self.assign(
-                r.clone(),
+                e.clone(),
                 Rvalue::Ref {
-                    is_mut: false,
-                    place: sp.index(idx.local),
+                    is_mut: lt.is_mut,
+                    place: sp.field(ARRAY_ELEM + i),
                     kind: BK_PLAIN,
                 },
             );
-            let p = self.temp(pt);
-            self.assign(
-                p.clone(),
-                Rvalue::Cast {
-                    kind: CAST_PTR,
-                    x: copy(r),
-                    from: rt,
-                    to: pt,
-                },
-            );
-            let e = self.temp(el);
-            let mut targs = Vec::new();
-            targs.push(el);
-            let mut args = Vec::new();
-            args.push(copy(p));
-            self.call(self.fn_const(read, targs), args, e.clone(), 0);
-            out[i] = e;
+            ops.push(copy(e));
         }
-        let forget = self.p.std_fn(&["mem", "forget"]);
-        let unit = self.ctx().unit;
-        let d = self.temp(unit);
-        let mut targs = Vec::new();
-        targs.push(t);
-        let mut args = Vec::new();
-        args.push(copy(sp.clone()));
-        self.call(self.fn_const(forget, targs), args, d, 0);
-        // The array a local holds: what is left of it is dropped where the
-        // local is.
-        if sp.proj.len() == 0 {
-            for e in out.iter() {
-                self.rescope_after(e.local, sp.local);
-            }
-        }
-        out
+        let refs_t = self.ctx().array(rt, n as i64);
+        let refs = self.temp(refs_t);
+        self.assign(refs.clone(), aggregate(AGG_ARRAY, refs_t, 0, ops));
+        let k = self.ctx().const_val(n as i64);
+        let out = self.rest_fn(
+            if lt.is_mut { "join_mut" } else { "join" },
+            vec![el, k],
+            vec![copy(refs)],
+            lt,
+        );
+        self.assign(local_place(self.locals[&l.id]), Rvalue::Use(copy(out)));
     }
 
-    fn slice_index(&mut self, sp: Place, n: Place, i: i64, from_end: bool) -> Place {
+    // The at-th element of slice sp (of n elements, min at least): from the
+    // start, or from the end (the last is 1).
+    fn slice_index(&mut self, sp: Place, n: Place, min: usize, at: usize, from_end: bool) -> Place {
         let usize_ = self.ctx().usize_();
         let idx = self.temp(usize_);
         if from_end {
@@ -861,29 +1360,57 @@ impl Builder {
                 Rvalue::Bin {
                     op: SUB,
                     x: copy(n),
-                    y: int_const(C_INT, i, usize_),
+                    y: int_const(C_INT, at as i64, usize_),
                     ty: usize_,
                     pos: 0,
                     checked: false,
                 },
             );
         } else {
-            self.assign(idx.clone(), Rvalue::Use(int_const(C_INT, i, usize_)));
+            self.assign(
+                idx.clone(),
+                Rvalue::Use(int_const(C_INT, at as i64, usize_)),
+            );
         }
-        sp.index(idx.local)
+        sp.pattern_index(idx.local, at, from_end, min)
     }
 }
 
-// Whether pattern p binds a name.
-fn binds(p: Ref<Pat>) -> bool {
-    let mut found = false;
-    walk::inspect_pat(p, |v| {
-        if let Visit::Pat(q) = v {
-            if let PatKind::Ident { .. } = &q.kind {
-                found = true;
-            }
+// Maps tuple-like subpatterns (with an optional ..) to the n fields of the
+// place.
+fn positional(elems: &Vec<Ref<Pat>>, sp: &Place, n: usize, out: &mut Vec<(Ref<Pat>, Place)>) {
+    let mut rest = false;
+    for i in 0..elems.len() {
+        if is_plain_rest(elems[i]) {
+            rest = true;
+            continue;
         }
-        true
+        // (After the .., counted from the end.)
+        let f = if rest { n + i - elems.len() } else { i };
+        out.push((elems[i], sp.field(f)));
+    }
+}
+
+/// Whether evaluating x may do anything but give a value.
+pub fn effects(x: Ref<Expr>) -> bool {
+    let mut found = false;
+    walk::inspect_expr(x, |v| {
+        if let Visit::Expr(e) = v {
+            found = found
+                || match &e.kind {
+                    ExprKind::Lit { .. }
+                    | ExprKind::Path(_)
+                    | ExprKind::Paren { .. }
+                    | ExprKind::Unary { .. }
+                    | ExprKind::Ref { .. }
+                    | ExprKind::Binary { .. }
+                    | ExprKind::Cast { .. }
+                    | ExprKind::Tuple { .. }
+                    | ExprKind::Field { .. } => false,
+                    _ => true,
+                };
+        }
+        !found
     });
     found
 }

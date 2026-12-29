@@ -4,7 +4,8 @@
 //! struct literals and constructors of them, & of them) of a type that
 //! needs no drop and has no interior mutability, borrows a static holding
 //! e's value, not a temporary: the reference is 'static (`let r: &'static
-//! [u8] = &[];`, `fn f() -> &'static i32 { &5 }`). The value is a body of
+//! [u8] = &[];`, `fn f() -> &'static i32 { &5 }`). So does a borrow of a
+//! field or an array element of one (`&[5, 6][i]`), and `&mut []`. The value is a body of
 //! its own (Func::promoted), the static's initializer, which
 //! crate::staticdata makes data; the borrow is a C_STATIC constant naming
 //! it, as an associated constant's is.
@@ -25,14 +26,63 @@ impl Builder {
     /// Whether &x (shared) borrows a promoted constant.
     pub fn promotable_ref(&mut self, x: Ref<Expr>) -> bool {
         let t = self.type_of(x);
-        if !crate::mir::inline::concrete(t) || self.info.needs_drop(None, t) {
+        crate::mir::inline::concrete(t) && self.promotable(x) && self.inert(x)
+    }
+
+    /// The constant expression x is a field or array element of, if &x
+    /// (shared) borrows a part of a promoted one.
+    pub fn promotable_base(&mut self, x: Ref<Expr>) -> Option<Ref<Expr>> {
+        let mut b = x;
+        loop {
+            let inner = match &b.r().kind {
+                ExprKind::Paren { x: inner, .. } | ExprKind::Field { x: inner, .. } => *inner,
+                ExprKind::Index { x: inner, .. } if self.type_of(*inner).kind == types::K_ARRAY => {
+                    *inner
+                }
+                _ => break,
+            };
+            if self
+                .body
+                .adjust
+                .get(&inner.id)
+                .is_some_and(|a| a.derefs > 0)
+            {
+                return None;
+            }
+            b = inner;
+        }
+        if b.id == x.id || self.names_place(b) || !self.promotable_ref(b) {
+            return None;
+        }
+        Some(b)
+    }
+
+    // Whether the value of x (promotable) has nothing to drop and no
+    // interior mutability: by its type, or as None of an Option<String>.
+    fn inert(&mut self, x: Ref<Expr>) -> bool {
+        let t = self.type_of(x);
+        if !self.info.needs_drop(None, t) && !type_has_cell(self.info, t) {
+            return true;
+        }
+        if t.kind == types::K_ADT && self.info.has_drop_impl(t.d()) {
             return false;
         }
-        let mut seen: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
-        if has_cell(self.info, t, &mut seen) {
-            return false;
+        match &x.r().kind {
+            ExprKind::Paren { x: inner, .. } | ExprKind::ArrayRepeat { value: inner, .. } => {
+                self.inert(*inner)
+            }
+            ExprKind::Tuple { elems, .. } | ExprKind::Array { elems, .. } => {
+                elems.iter().all(|e| self.inert(*e))
+            }
+            ExprKind::Call { args, .. } => args.iter().all(|a| self.inert(*a)),
+            ExprKind::StructLit { fields, .. } => fields.iter().all(|f| self.inert(f.value)),
+            ExprKind::Path(_) => self
+                .body
+                .callees
+                .get(&x.id)
+                .is_some_and(|cl| cl.def.kind == resolve::DEF_VARIANT),
+            _ => false,
         }
-        self.promotable(x)
     }
 
     // Whether x is a constant expression (see the module's comment).
@@ -94,7 +144,7 @@ impl Builder {
             }
             ExprKind::Ref {
                 is_mut, x: inner, ..
-            } => !*is_mut && self.promotable(*inner),
+            } => !*is_mut && self.promotable(*inner) && self.inert(*inner),
             ExprKind::Path(p) => {
                 // A constant, or a unit struct or variant.
                 if let Some(cl) = self.body.callees.get(&x.id) {
@@ -132,6 +182,27 @@ impl Builder {
         self.promoted_end(child, t, dest);
     }
 
+    /// The empty array expression x borrows into dest: a static that has no
+    /// value of the element type, which may be generic (aligned as any).
+    pub fn promote_empty(&mut self, x: Ref<Expr>, dest: Place) {
+        let el = self.ctx().ints[types::U128 as usize];
+        let t = self.ctx().array(el, 0);
+        let mut child = self.promoted_body(t, x.pos());
+        child.assign(local_place(0), aggregate(AGG_ARRAY, t, 0, Vec::new()));
+        let from = self.ctx().reference(false, t);
+        let r = self.temp(from);
+        self.promoted_end(child, t, r.clone());
+        self.assign(
+            dest,
+            Rvalue::Cast {
+                kind: CAST_PTR,
+                x: copy(r),
+                from,
+                to: self.type_of(x),
+            },
+        );
+    }
+
     /// The builder of a promoted constant's body, of type t: its value made
     /// in local_place(0) (then promoted_end).
     pub fn promoted_body(&mut self, t: Ref<Type>, pos: Pos) -> Builder {
@@ -150,14 +221,15 @@ impl Builder {
             loops: Vec::new(),
             ldepth: 0,
             closure_node: None,
-            or_bound: None,
+            or_sel: std::collections::HashMap::new(),
             drops: Vec::new(),
             extend: false,
             extend_refs: Vec::new(),
+            promoted_base: None,
             extend_scope: 0,
             pos,
-            guard_alias: None,
-            pat_test_only: false,
+            guard_alias: std::collections::HashMap::new(),
+            guard_test: pat::GuardPat::default(),
             cap_paths: Vec::new(),
             cap_env: None,
             async_cx: None,

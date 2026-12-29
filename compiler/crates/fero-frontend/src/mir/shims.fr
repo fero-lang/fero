@@ -267,7 +267,7 @@ impl Sb {
                     }
                     self.assign(ret, aggregate(AGG_CLOSURE, self_ty, 0, ops));
                 } else if self_ty.kind == types::K_TUPLE || self_ty.kind == types::K_ARRAY {
-                    self.fieldwise_clone(self_ty, a1.deref(), ret);
+                    self.clone_into(self_ty, a1.deref(), ret);
                 } else {
                     self.assign(ret, Rvalue::Use(copy(a1.deref())));
                 }
@@ -281,8 +281,17 @@ impl Sb {
             // FnMut::call_mut, FnOnce::call_once, for dyn Fn: the call with
             // the tuple's elements as the arguments.
             "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce" => {
-                let by_val = method == "call_once" || method == "async_call_once";
-                let callee = if by_val { a1.clone() } else { a1.deref() };
+                let moved = method == "call_moved";
+                let by_val = moved || method == "call_once" || method == "async_call_once";
+                let callee = if moved {
+                    let v = self.local(self_ty);
+                    self.assign(v.clone(), Rvalue::Use(copy(a1.deref())));
+                    v
+                } else if by_val {
+                    a1.clone()
+                } else {
+                    a1.deref()
+                };
                 let tt = params[1];
                 let mut ops = Vec::new();
                 for i in 0..tt.elems.len() {
@@ -393,12 +402,17 @@ impl Sb {
             }
             _ if t.ends_with("Assign") => {
                 let base = &t[0..t.len() - 6];
+                let y = if params[1].kind == types::K_REF {
+                    a2.deref()
+                } else {
+                    a2
+                };
                 self.assign(
                     a1.deref(),
                     Rvalue::Bin {
                         op: op_of(base),
                         x: copy(a1.deref()),
-                        y: copy(a2),
+                        y: copy(y),
                         ty: self_ty,
                         pos: 0,
                         checked: crate::dflags::on("overflow"),
@@ -412,12 +426,17 @@ impl Sb {
                     "Not" => NOT,
                     _ => NEG,
                 };
+                let (x, ty) = if self_ty.kind == types::K_REF {
+                    (a1.deref(), self_ty.el())
+                } else {
+                    (a1, self_ty)
+                };
                 self.assign(
                     ret,
                     Rvalue::Un {
                         op,
-                        x: copy(a1),
-                        ty: self_ty,
+                        x: copy(x),
+                        ty,
                         pos: 0,
                         checked: op == NEG && crate::dflags::on("overflow"),
                     },
@@ -434,8 +453,9 @@ impl Sb {
             }
             "Step" if method == "steps_between" => {
                 // (end - start) as usize, as 64-bit words (start < end: the
-                // caller's).
-                let u = self.ctx.int(types::U64);
+                // caller's); of 128-bit integers, usize::MAX when it is more.
+                let wide = self.lay.of(self_ty).size == 16;
+                let u = self.ctx.int(if wide { types::U128 } else { types::U64 });
                 let us = self.ctx.usize_();
                 let x = self.local(u);
                 let y = self.local(u);
@@ -469,12 +489,21 @@ impl Sb {
                         checked: false,
                     },
                 );
+                let (n, from) = if wide {
+                    let u64_ = self.ctx.int(types::U64);
+                    let n = self.local(u64_);
+                    let f = self.std_fn(&["rt", "int128", "amount"]);
+                    self.call(f, None, Vec::new(), vec1(copy(d)), n.clone());
+                    (n, u64_)
+                } else {
+                    (d, u)
+                };
                 self.assign(
                     ret,
                     Rvalue::Cast {
                         kind: CAST_NUMERIC,
-                        x: copy(d),
-                        from: u,
+                        x: copy(n),
+                        from,
                         to: us,
                     },
                 );
@@ -522,8 +551,7 @@ impl Sb {
             .resolve_method(m, t, &Vec::new())
             .is_some_and(|r| r.builtin.len() == 0 && !r.def.is_same(m));
         // The parts, for the landing pads: a panic in Drop::drop or in a
-        // part's glue leaves the parts after it to drop (structs and
-        // tuples).
+        // part's glue leaves the parts after it to drop.
         let mut parts: Vec<(Place, Ref<Type>)> = Vec::new();
         if t.kind == types::K_TUPLE {
             for i in 0..t.elems.len() {
@@ -574,6 +602,25 @@ impl Sb {
                 };
                 let i = self.local(us);
                 self.assign(i.clone(), Rvalue::Use(int_const(C_INT, 0, us)));
+                if info.drop_may_unwind(None, t.el()) {
+                    // (The elements after one whose drop unwinds are dropped
+                    // then.)
+                    let pt = self.ctx.ptr(true, t.el());
+                    let first = self.local(pt);
+                    self.assign(
+                        first.clone(),
+                        Rvalue::Ref {
+                            is_mut: true,
+                            place: p.index(i.local),
+                            kind: BK_PLAIN,
+                        },
+                    );
+                    let u = self.local(self.ctx.unit);
+                    let d = self.std_fn(&["rt", "lang", "drop_elems"]);
+                    let args = vec![Operand::Move(first), n];
+                    self.call(d, None, vec1(t.el()), args, u);
+                    return;
+                }
                 let head = self.block();
                 let body = self.block();
                 let done = self.block();
@@ -679,8 +726,12 @@ impl Sb {
                     self.cur = *b;
                     let fts = self.lay.field_types(t, *v as i64);
                     let vp = p.downcast(*v);
+                    let mut parts: Vec<(Place, Ref<Type>)> = Vec::new();
                     for i in 0..fts.len() {
-                        self.drop_part(fts[i], vp.field(i));
+                        parts.push((vp.field(i), fts[i]));
+                    }
+                    for i in 0..fts.len() {
+                        self.drop_part_unwinding(fts[i], vp.field(i), &parts[i + 1..].to_vec());
                     }
                     self.term(Term::Goto(done));
                 }
@@ -721,21 +772,21 @@ impl Sb {
         self.call(d, None, vec1(t), vec1(Operand::Move(r)), u);
     }
 
-    fn elem_place(&mut self, t: Ref<Type>, p: Place, i: usize) -> Place {
-        if t.kind == types::K_TUPLE {
-            return p.field(i);
-        }
-        let us = self.ctx.usize_();
-        let idx = self.local(us);
-        self.assign(idx.clone(), Rvalue::Use(int_const(C_INT, i as i64, us)));
-        p.index(idx.local)
-    }
-
     /// Clones the value at p (of type t) into dest.
     fn clone_into(&mut self, t: Ref<Type>, p: Place, dest: Place) {
         if is_scalar_type(t) || t.kind == types::K_REF && !t.is_mut {
             self.assign(dest, Rvalue::Use(copy(p)));
-        } else if t.kind == types::K_TUPLE || t.kind == types::K_ARRAY {
+        } else if t.kind == types::K_ARRAY {
+            if self.p.info.m().is_copy(None, t) {
+                self.assign(dest, Rvalue::Use(copy(p)));
+                return;
+            }
+            let from = self.as_slice(t, p);
+            let to = self.first_elem(t, dest);
+            let f = self.std_fn(&["rt", "lang", "clone_elems"]);
+            let u = self.local(self.ctx.unit);
+            self.call(f, None, vec1(t.el()), vec2(from, to), u);
+        } else if t.kind == types::K_TUPLE {
             self.fieldwise_clone(t, p, dest);
         } else {
             let m = self.trait_item("Clone", "clone");
@@ -745,20 +796,31 @@ impl Sb {
     }
 
     fn fieldwise_clone(&mut self, t: Ref<Type>, p: Place, dest: Place) {
-        let es = elems(t);
         let mut ops = Vec::new();
-        for i in 0..es.len() {
-            let tmp = self.local(es[i]);
-            let ep = self.elem_place(t, p.clone(), i);
-            self.clone_into(es[i], ep, tmp.clone());
+        for i in 0..t.elems.len() {
+            let tmp = self.local(t.elems[i]);
+            self.clone_into(t.elems[i], p.field(i), tmp.clone());
             ops.push(copy(tmp));
         }
-        let kind = if t.kind == types::K_ARRAY {
-            AGG_ARRAY
-        } else {
-            AGG_TUPLE
-        };
-        self.assign(dest, aggregate(kind, t, 0, ops));
+        self.assign(dest, aggregate(AGG_TUPLE, t, 0, ops));
+    }
+
+    // A pointer to the first element of the array (of type t) at p.
+    fn first_elem(&mut self, t: Ref<Type>, p: Place) -> Operand {
+        let us = self.ctx.usize_();
+        let i = self.local(us);
+        self.assign(i.clone(), Rvalue::Use(int_const(C_INT, 0, us)));
+        let pt = self.ctx.ptr(true, t.el());
+        let r = self.local(pt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut: true,
+                place: p.index(i.local),
+                kind: BK_PLAIN,
+            },
+        );
+        copy(r)
     }
 
     fn default_val(&mut self, t: Ref<Type>, dest: Place) {
@@ -769,6 +831,13 @@ impl Sb {
             }
             _ if is_scalar_type(t) => {
                 self.assign(dest, Rvalue::Use(zero_const(t)));
+            }
+            types::K_ARRAY if t.len > 32 => {
+                let to = self.first_elem(t, dest);
+                let n = int_const(C_INT, t.len, self.ctx.usize_());
+                let f = self.std_fn(&["rt", "lang", "default_elems"]);
+                let u = self.local(self.ctx.unit);
+                self.call(f, None, vec1(t.el()), vec2(to, n), u);
             }
             types::K_TUPLE | types::K_ARRAY => {
                 let es = elems(t);
@@ -1146,10 +1215,12 @@ impl Sb {
                 let m = self.hasher_method(name);
                 self.call(m, Some(hasher), Vec::new(), vec2(state, x), unit);
             }
-            types::K_PTR => {
-                let size = self.lay.of(t).size;
-                let u8_ = self.ctx.int(types::U8);
-                let pt = self.ctx.ptr(false, u8_);
+            types::K_PTR | types::K_FN => {
+                // Its address, then what else it has (a length, a vtable),
+                // each as a usize.
+                let us = self.ctx.usize_();
+                let words = self.lay.of(t).size / self.lay.of(us).size;
+                let pt = self.ctx.ptr(false, us);
                 let ptr = self.local(pt);
                 let rt = self.ctx.reference(false, t);
                 let rp = self.r(p, t);
@@ -1162,20 +1233,23 @@ impl Sb {
                         to: pt,
                     },
                 );
-                let su = self.ctx.slice(u8_);
-                let sut = self.ctx.reference(false, su);
-                let sl = self.local(sut);
-                let f = self.std_fn(&["rt", "slice_from_raw"]);
-                let us = self.ctx.usize_();
-                self.call(
-                    f,
-                    None,
-                    vec1(u8_),
-                    vec2(copy(ptr), int_const(C_INT, size, us)),
-                    sl.clone(),
-                );
-                let w = self.hasher_write();
-                self.call(w, Some(hasher), Vec::new(), vec2(state, copy(sl)), unit);
+                let m = self.hasher_method("write_usize");
+                for i in 0..words {
+                    let at = self.local(pt);
+                    self.assign(
+                        at.clone(),
+                        Rvalue::Bin {
+                            op: OFFSET,
+                            x: copy(ptr.clone()),
+                            y: int_const(C_INT, i as i64, us),
+                            ty: pt,
+                            pos: 0,
+                            checked: false,
+                        },
+                    );
+                    let args = vec2(state.clone(), copy(at.deref()));
+                    self.call(m, Some(hasher), Vec::new(), args, unit.clone());
+                }
             }
             types::K_STR => {
                 let f = self.std_fn(&["rt", "lang", "str_hash"]);
@@ -1201,10 +1275,6 @@ impl Sb {
                 self.call(m, Some(t), vec1(hasher), vec2(x, state), unit);
             }
         }
-    }
-
-    fn hasher_write(&self) -> Mut<Def> {
-        self.hasher_method("write")
     }
 
     fn hasher_method(&self, name: &str) -> Mut<Def> {

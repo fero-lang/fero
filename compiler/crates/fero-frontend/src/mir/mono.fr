@@ -231,6 +231,7 @@ pub fn monomorphize(mut p: Mut<Program>, funcs: &Vec<Mut<Func>>) -> Vec<Mut<Func
                 if f.unwinds.len() == 0 {
                     f.unwinds = crate::mir::movecheck::plan_unwinds(p.info, f);
                 }
+                lower_parts(p.info, f);
             });
             ctx.leave_threads();
         }
@@ -424,11 +425,16 @@ impl Mono {
         self.own_fn_trait_calls(f, depth);
         self.dyn_receivers(f);
         self.known_closures(f, depth);
+        if let Some(e) = self.lay.size_error() {
+            if let Some(mut col) = self.p.info.c {
+                col.errorf(f.file, f.def.map_or(0, |d| d.pos), e);
+            }
+        }
     }
 
     // Calls of a value whose type, substituted, is neither a function's nor
     // a closure's but implements the Fn traits (an F: FnOnce() that is an
-    // AssertUnwindSafe<G>): as Rust's, a call of FnOnce::call_once(f,
+    // AssertUnwindSafe<G> or a &G): as Rust's, a call of FnOnce::call_once(f,
     // (args..)) when the call moves f, else Fn::call(&f, (args..)), or
     // FnMut::call_mut(&mut f, (args..)) if it is not Fn.
     fn own_fn_trait_calls(&mut self, mut f: Mut<Func>, depth: usize) {
@@ -449,7 +455,7 @@ impl Mono {
             let Some(t) = self.place_type(f, &fp) else {
                 continue;
             };
-            if t.kind != crate::types::K_ADT {
+            if t.kind != crate::types::K_ADT && t.kind != crate::types::K_REF {
                 continue;
             }
             let mut ctx = self.p.info.ctx;
@@ -597,13 +603,14 @@ impl Mono {
         }
         // (The drops of the closures moved into their calls: own_drops'.)
         if dropped {
+            self.own_unwinds(f, depth);
             self.own_drops(f, depth);
         }
     }
 
-    // A call through dyn whose receiver is a Pin or a Box of the dyn
-    // pointer (Pin<&mut Self>, Box<Self>: types::coherence's dyn_receiver)
-    // passes the pointer inside (its data the method's receiver, its vtable
+    // A call through dyn whose receiver holds the dyn pointer (Pin<&mut
+    // Self>, Box<Self>, Rc<Self>: types::coherence's dyn_receiver) passes
+    // the pointer inside (its data the method's receiver, its vtable
     // the method's), as the code generator passes a &dyn.
     fn dyn_receivers(&mut self, f: Mut<Func>) {
         let mut info = self.p.info;
@@ -1048,7 +1055,8 @@ impl Mono {
         let norm = info.normalize(None, revealed);
         let st = info.reveal_all(norm);
         self.ensure_closure_envs(st);
-        if !has_closure(st) || info.implements(st, td) {
+        // (The type behind an impl Trait need not have a closure in it.)
+        if !has_closure(st) && !concrete(st) || info.implements(st, td) {
             return;
         }
         let (file, at) = f.file_pos(pos);
@@ -1191,7 +1199,13 @@ impl Mono {
                         }
                     }
                 };
-                let op = self.drop_glue_op(d, t, depth);
+                let op = match box_of(&u.drops[k].place) {
+                    Some(b) => {
+                        u.drops[k].place = b;
+                        self.free_box(t, depth)
+                    }
+                    None => self.drop_glue_op(d, t, depth),
+                };
                 u.drops[k].glue = Some(op);
                 k += 1;
             }
@@ -1214,6 +1228,14 @@ impl Mono {
         let v = self.p.info.m().needs_drop(None, t);
         self.needs_drop_local.insert(t.id, v);
         v
+    }
+
+    // The function freeing the memory of a box (of type t) whose value was
+    // moved: std's, called with a pointer to the box as drop glue is.
+    fn free_box(&mut self, t: Ref<Type>, depth: usize) -> Operand {
+        let d = self.p.std_fn(&["boxed", "free"]);
+        let op = fn_op(fn_ref(d, vec![t.args[0]], None), None);
+        self.op(&op, depth).unwrap_or(op)
     }
 
     fn drop_glue_op(&mut self, d: Mut<Def>, t: Ref<Type>, depth: usize) -> Operand {
@@ -1251,6 +1273,7 @@ impl Mono {
         let mut bi = 0;
         while bi < f.blocks.len() {
             let mut b = f.blocks[bi];
+            self.own_overwrite(f, bi);
             if self.own_intrinsic(f, bi) {
                 bi += 1;
                 continue;
@@ -1275,13 +1298,14 @@ impl Mono {
                 bi += 1;
                 continue;
             }
+            let boxed = box_of(&place);
             let pos = f.term_pos_of(bi);
             let r = f.add_local(ctx.ptr(true, t), "", b.depth);
             b.stmts.push(Stmt::Assign {
                 place: local_place(r),
                 rv: Rvalue::Ref {
                     is_mut: true,
-                    place,
+                    place: boxed.clone().unwrap_or(place),
                     kind: BK_PLAIN,
                 },
             });
@@ -1294,7 +1318,11 @@ impl Mono {
                 bi += 1;
                 continue;
             };
-            let op = self.drop_glue_op(d, t, depth);
+            let op = if boxed.is_some() {
+                self.free_box(t, depth)
+            } else {
+                self.drop_glue_op(d, t, depth)
+            };
             b.term = Term::Call {
                 fn_op: op,
                 args: {
@@ -1308,6 +1336,64 @@ impl Mono {
             };
             bi += 1;
         }
+    }
+
+    // A call ending block bi of f to std::rt::lang::overwrite::<T> becomes
+    // the drop and the assignment it stands for (movecheck::elaborate) if
+    // T's drop does not unwind.
+    fn own_overwrite(&mut self, mut f: Mut<Func>, bi: usize) {
+        let mut b = f.blocks[bi];
+        let Term::Call {
+            fn_op,
+            args,
+            target,
+            pos,
+            ..
+        } = &b.term
+        else {
+            return;
+        };
+        if fn_op.is_place() {
+            return;
+        }
+        let Some(r) = fn_op.constant().fn_ref else {
+            return;
+        };
+        if !r
+            .def
+            .is_some_and(|d| d.krate.is_std && d.name == "overwrite")
+            || r.args.len() != 1
+            || !concrete(r.args[0])
+            || self.p.info.m().drop_may_unwind(None, r.args[0])
+        {
+            return;
+        }
+        let (ptr, v, target, pos) = (args[0].clone(), args[1].clone(), *target, *pos);
+        // The place, not the pointer to it just made.
+        let place = match b.stmts.last() {
+            Some(Stmt::Assign {
+                place: r,
+                rv: Rvalue::Ref { place: p, .. },
+            }) if ptr.is_place() && same_place(r, ptr.place()) => {
+                let p = p.clone();
+                b.stmts.pop();
+                f.stmt_pos[bi].truncate(b.stmts.len());
+                p
+            }
+            _ => ptr.place().deref(),
+        };
+        let set = Stmt::Assign {
+            place: place.clone(),
+            rv: Rvalue::Use(v),
+        };
+        let nb = f.add_block(vec![set], Term::Goto(target as usize), b.depth);
+        f.stmt_pos[nb] = vec![pos];
+        f.term_pos[nb] = pos;
+        b.term = Term::Drop {
+            place,
+            target: nb,
+            unwind: None,
+        };
     }
 
     // A call ending block bi of f to the intrinsics ptr_read, ptr_write or
@@ -1582,6 +1668,9 @@ impl Mono {
                 }
                 t = t.el();
                 variant = -1;
+            } else if pr.kind == P_FIELD && pr.field == BOX_MEMORY {
+                // (Its glue's type parameter: box_memory.)
+                return Some(t);
             } else if pr.kind == P_FIELD {
                 if k == crate::types::K_TUPLE {
                     if pr.field >= t.elems.len() {
@@ -1594,6 +1683,8 @@ impl Mono {
                         return None;
                     }
                     t = fs[pr.field];
+                } else if k == crate::types::K_ARRAY {
+                    t = t.el();
                 } else if k == crate::types::K_CLOSURE {
                     // (A closure's fields: its environment's.)
                     let e = self.p.info.m().closure_env(t)?;
@@ -1923,12 +2014,14 @@ impl Mono {
             if nf.unwinds.len() == 0 {
                 nf.unwinds = crate::mir::movecheck::plan_unwinds(p_info, nf);
             }
+            lower_parts(p_info, nf);
             for cf in made_i.iter() {
                 let mut cf = *cf;
                 own_split_checks(cf);
                 if cf.unwinds.len() == 0 {
                     cf.unwinds = crate::mir::movecheck::plan_unwinds(p_info, cf);
                 }
+                lower_parts(p_info, cf);
             }
             made_all[idx] = made_i;
         });
@@ -2023,17 +2116,8 @@ impl Mono {
     }
 }
 
-/// The dyn-callable methods of a dyn type's traits, in vtable order.
-pub fn dyn_methods(info: Mut<Info>, dyn_ty: Ref<Type>) -> Vec<Mut<Def>> {
-    let mut out = Vec::new();
-    for (m, _) in dyn_methods_args(info, dyn_ty).iter() {
-        out.push(*m);
-    }
-    out
-}
-
-/// dyn_methods with each one's trait's arguments (dyn Fn(i32)'s call:
-/// (i32,)).
+/// The dyn-callable methods of a dyn type's traits, in vtable order, with
+/// each one's trait's arguments (dyn Fn(i32)'s call: (i32,)).
 pub fn dyn_methods_args(mut info: Mut<Info>, dyn_ty: Ref<Type>) -> Vec<(Mut<Def>, Vec<Ref<Type>>)> {
     let mut out = Vec::new();
     for b in dyn_ty.bounds.iter() {
@@ -2203,6 +2287,19 @@ fn own_closure_call(
             );
             f.term_pos[db] = tp;
             tgt = db as i64;
+            // (And dropped first if the call unwinds.)
+            let drop = UnwindDrop {
+                place: fp.clone(),
+                flag: None,
+                glue: None,
+            };
+            match f.unwinds.iter().position(|u| u.block == bi) {
+                Some(i) => f.unwinds[i].drops.insert(0, drop),
+                None => f.unwinds.push(alloc_mut(Unwind {
+                    block: bi,
+                    drops: vec![drop],
+                })),
+            }
             dropped = true;
         }
         b.term = Term::Call {
@@ -2215,6 +2312,119 @@ fn own_closure_call(
         return dropped;
     }
     false
+}
+
+// Whether p goes through what a box owns (BOX_VALUE) or an element of an
+// array by its number (ARRAY_ELEM).
+fn through_part(p: &Place) -> bool {
+    p.proj
+        .iter()
+        .any(|x| x.kind == P_FIELD && x.field >= ARRAY_ELEM && x.field != BOX_MEMORY)
+}
+
+// Looks for a place through_part.
+struct FindParts {
+    found: bool,
+}
+
+impl visit::Visitor for FindParts {
+    fn place(&mut self, p: &Place, _how: visit::Access) {
+        if through_part(p) {
+            self.found = true;
+        }
+    }
+}
+
+struct LowerParts {
+    f: Mut<Func>,
+    // The locals holding the elements' numbers.
+    at: Vec<(usize, usize)>,
+    usize_: Ref<Type>,
+}
+
+impl visit::Rewriter for LowerParts {
+    fn place(&mut self, p: &Place) -> Place {
+        if !through_part(p) {
+            return p.clone();
+        }
+        let mut out = local_place(p.local);
+        for x in p.proj.iter() {
+            out = if x.kind != P_FIELD || x.field < ARRAY_ELEM || x.field == BOX_MEMORY {
+                out.with(x.clone())
+            } else if x.field == BOX_VALUE {
+                out.field(0).deref()
+            } else {
+                let i = x.field - ARRAY_ELEM;
+                let l = match self.at.iter().find(|e| e.0 == i) {
+                    Some(e) => e.1,
+                    None => {
+                        let l = self.f.add_local(self.usize_, "", 0);
+                        self.at.push((i, l));
+                        l
+                    }
+                };
+                out.index(l)
+            };
+        }
+        out
+    }
+}
+
+// The parts of boxes and arrays moves are told of as fields (BOX_VALUE,
+// ARRAY_ELEM) become what they are, *b.0 and a[i]: their moves are settled
+// (movecheck::elaborate, plan_unwinds). (In the landing pads, which the
+// code generator places at an offset, an array's stay fields.)
+fn lower_parts(info: Mut<Info>, mut f: Mut<Func>) {
+    for u in f.unwinds.iter_mut() {
+        for d in u.drops.iter_mut() {
+            let mut out = local_place(d.place.local);
+            for x in d.place.proj.iter() {
+                out = if x.kind == P_FIELD && x.field == BOX_VALUE {
+                    out.field(0).deref()
+                } else {
+                    out.with(x.clone())
+                };
+            }
+            d.place = out;
+        }
+    }
+    let mut fp = FindParts { found: false };
+    visit::walk_func(&mut fp, f);
+    if !fp.found {
+        return;
+    }
+    let usize_ = info.ctx.usize_();
+    let mut rw = LowerParts {
+        f,
+        at: Vec::new(),
+        usize_,
+    };
+    for b in f.blocks.iter_mut() {
+        for i in 0..b.stmts.len() {
+            b.stmts[i] = visit::rewrite_stmt(&mut rw, &b.stmts[i]);
+        }
+        b.term = visit::rewrite_term(&mut rw, &b.term);
+    }
+    for (i, l) in rw.at.iter() {
+        let set = Stmt::Assign {
+            place: local_place(*l),
+            rv: Rvalue::Use(int_const(C_INT, *i as i64, usize_)),
+        };
+        f.blocks[0].stmts.insert(0, set);
+        f.stmt_pos[0].insert(0, 0);
+    }
+}
+
+// The box whose memory place p is (BOX_MEMORY).
+fn box_of(p: &Place) -> Option<Place> {
+    let last = p.proj.last()?;
+    if last.kind != P_FIELD || last.field != BOX_MEMORY {
+        return None;
+    }
+    Some(Place {
+        local: p.local,
+        proj: p.proj[..p.proj.len() - 1].to_vec(),
+    })
 }
 
 // Each statement that may panic (checked arithmetic) ends its block (the

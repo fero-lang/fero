@@ -113,6 +113,11 @@ pub struct Func {
     /// `Rvalue::Aggregate` (`AGG_STRUCT`/`AGG_ENUM`) whose template type
     /// contained a `K_CLOSURE` or `K_OPAQUE`.
     pub tmpl_aggs: Vec<(Ref<Type>, Ref<Type>)>,
+    /// The types written in the source of places, for the borrow checker.
+    pub written: Vec<Written>,
+    /// The generic arguments written of functions called
+    /// (BodyInfo.written_args), by the callee constant's id.
+    pub written_args: Vec<(u32, Vec<(u32, Ref<Type>)>)>,
     /// A closure of an instance (crate::mir::mono::instance): the
     /// instance's type arguments, then its Self if it has one, which the
     /// closure's symbol is described by too (two instances' closures can
@@ -251,6 +256,8 @@ pub fn new_func(
         tmpl_calls: Vec::new(),
         tmpl_dyns: Vec::new(),
         tmpl_aggs: Vec::new(),
+        written: Vec::new(),
+        written_args: Vec::new(),
         inst_of: Vec::new(),
         shim_for: None,
         arg_texts: Vec::new(),
@@ -320,14 +327,60 @@ pub const P_INDEX: ProjKind = 2;
 /// place as variant V (then fields of V)
 pub const P_DOWNCAST: ProjKind = 3;
 
+/// The P_FIELD of a Box that is the value it owns, *b: a part of it (moved
+/// out of, borrowed and assigned as a field is), until monomorphization
+/// makes it *b.0 (mono::lower_parts).
+pub const BOX_VALUE: usize = 0xffff_ffff;
+/// The P_FIELD of a Box that is its memory without the value: what is left
+/// to drop once *b was moved (crate::mir::movecheck).
+pub const BOX_MEMORY: usize = 0xffff_fffe;
+/// The P_FIELD of an array that is its element 0, the next one its element
+/// 1 and so on: elements a pattern names, each a part of the array, until
+/// monomorphization makes them array[i] (mono::lower_parts).
+pub const ARRAY_ELEM: usize = 0x8000_0000;
+
+/// A type written of a place (BodyInfo.written): the place's type, or
+/// (exact false) one its value is used as.
+#[derive(Clone)]
+pub struct Written {
+    pub place: Place,
+    pub ty: Ref<Type>,
+    pub exact: bool,
+    pub pos: Pos,
+}
+
 /// One projection step.
 #[derive(Clone, Copy)]
 pub struct Proj {
     pub kind: ProjKind,
+    /// The field (P_FIELD); of a P_INDEX a slice pattern makes, how many
+    /// elements there are at least (else 0): Place::pattern_index.
     pub field: usize,
     /// The local holding the index (P_INDEX).
     pub index: usize,
+    /// The variant (P_DOWNCAST); of a slice pattern's P_INDEX, which element
+    /// (Place::pattern_index).
     pub variant: usize,
+}
+
+impl Proj {
+    /// Which element a slice pattern's P_INDEX is (Place::pattern_index),
+    /// whether counted from the end, and how many there are at least.
+    pub fn pattern_element(&self) -> Option<(usize, bool, usize)> {
+        if self.kind != P_INDEX || self.field == 0 {
+            return None;
+        }
+        Some((self.variant / 2, self.variant % 2 == 1, self.field))
+    }
+}
+
+/// Whether a and b are written the same.
+pub fn same_place(a: &Place, b: &Place) -> bool {
+    a.local == b.local
+        && a.proj.len() == b.proj.len()
+        && a.proj.iter().zip(b.proj.iter()).all(|(x, y)| {
+            x.kind == y.kind && x.field == y.field && x.index == y.index && x.variant == y.variant
+        })
 }
 
 pub fn proj(kind: ProjKind) -> Proj {
@@ -391,6 +444,17 @@ impl Place {
         p.index = l;
         self.with(p)
     }
+    /// An element a slice pattern names, its index in local l: the at-th from
+    /// the start, or (from_end) from the end, the last being 1, of at least
+    /// min. The borrow checker tells such elements apart, as rustc's
+    /// ConstantIndex.
+    pub fn pattern_index(&self, l: usize, at: usize, from_end: bool, min: usize) -> Place {
+        let mut p = proj(P_INDEX);
+        p.index = l;
+        p.field = min;
+        p.variant = at * 2 + if from_end { 1 } else { 0 };
+        self.with(p)
+    }
     pub fn downcast(&self, v: usize) -> Place {
         let mut p = proj(P_DOWNCAST);
         p.variant = v;
@@ -449,6 +513,21 @@ pub fn cnst(kind: ConstKind, ty: Option<Ref<Type>>) -> Mut<Const> {
 pub fn int_const(kind: ConstKind, v: i64, ty: Ref<Type>) -> Operand {
     let mut c = cnst(kind, Some(ty));
     c.int = v;
+    const_op(c.as_ref())
+}
+
+/// The constant of a literal of float type t (rounded once, to t).
+pub fn float_const(value: &str, t: Ref<Type>) -> Operand {
+    let mut s = value.replace("_", "");
+    if s.ends_with("f64") || s.ends_with("f32") {
+        s = s[0..s.len() - 3].to_string();
+    }
+    let mut c = cnst(C_FLOAT, Some(t));
+    c.float = if t.f64 {
+        s.parse::<f64>().unwrap_or(0.0)
+    } else {
+        s.parse::<f32>().unwrap_or(0.0) as f64
+    };
     const_op(c.as_ref())
 }
 
@@ -616,6 +695,9 @@ pub const BK_TWO_PHASE: BorrowKind = 1;
 /// A shared borrow that only keeps a match's scrutinee from changing in
 /// its guards (rustc's fake borrow); no code.
 pub const BK_FAKE: BorrowKind = 2;
+/// A fake borrow of an indexing expression's base while the index is
+/// computed: only the place itself may not be assigned, what it holds may.
+pub const BK_SHALLOW: BorrowKind = 3;
 
 /// Computes a value.
 #[derive(Clone)]
@@ -864,6 +946,12 @@ pub fn place_string(p: &Place) -> String {
             P_DEREF => {
                 s = format!("(*{})", s);
             }
+            P_FIELD if pr.field == BOX_VALUE => {
+                s = format!("(*{})", s);
+            }
+            P_FIELD if pr.field >= ARRAY_ELEM => {
+                s = format!("{}[{}]", s, pr.field - ARRAY_ELEM);
+            }
             P_FIELD => {
                 s = format!("{}.{}", s, pr.field);
             }
@@ -951,7 +1039,7 @@ pub fn rv_string(rv: &Rvalue) -> String {
         } => {
             let k = match *kind {
                 BK_TWO_PHASE => "two-phase ",
-                BK_FAKE => "fake ",
+                BK_FAKE | BK_SHALLOW => "fake ",
                 _ => "",
             };
             if *is_mut {

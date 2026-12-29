@@ -9,8 +9,12 @@ use std::collections::HashMap;
 use crate::{
     arena::{Mut, Ref, alloc_mut},
     diag::Sink,
-    mir::{cfg::*, own::place_type, *},
-    resolve::Def,
+    mir::{
+        cfg::*,
+        own::{behind_shared, place_type},
+        *,
+    },
+    resolve::{self, Def},
     syntax::source::Pos,
     types::{self, Type, collect::Info},
 };
@@ -30,6 +34,8 @@ struct Checker {
     paths: Vec<MovePath>,
     by_key: HashMap<String, usize>,
     words: usize,
+    // Whether a path is in an enum's variant (State::flag is kept then).
+    variants: bool,
     // Where each path was moved (for the notes).
     moved_at: HashMap<usize, Vec<Pos>>,
     // Where each local was assigned as a whole (for the notes).
@@ -49,6 +55,9 @@ struct State {
     uninit: Vec<u64>,
     moved: Vec<u64>,
     init: Vec<u64>,
+    // By path, whether its drop flag may be true (set_flags); empty when no
+    // path is in an enum's variant (it is init then).
+    flag: Vec<u64>,
 }
 
 fn has(v: &Vec<u64>, i: usize) -> bool {
@@ -106,6 +115,7 @@ pub fn check(info: Mut<Info>, f: Mut<Func>, errs: Mut<Sink>) -> Vec<bool> {
         paths: Vec::new(),
         by_key: HashMap::new(),
         words: 0,
+        variants: false,
         moved_at: HashMap::new(),
         assigned_at: HashMap::new(),
         errs,
@@ -265,13 +275,84 @@ impl Checker {
         State {
             uninit: z.clone(),
             moved: z.clone(),
+            flag: if self.variants { z.clone() } else { Vec::new() },
             init: z,
         }
+    }
+
+    // Whether path x is in a variant of an enum at or under path i.
+    fn in_variant(&self, x: usize, i: usize) -> bool {
+        self.paths[x].place.proj[self.paths[i].place.proj.len()..]
+            .iter()
+            .any(|p: &Proj| p.kind == P_DOWNCAST)
+    }
+
+    // The enums path i is part of, outermost first.
+    fn enums_of(&self, i: usize) -> Vec<usize> {
+        let pp = &self.paths[i].place.proj;
+        let mut out: Vec<usize> = Vec::new();
+        let mut a = self.paths[i].parent;
+        while a >= 0 {
+            if pp[self.paths[a as usize].place.proj.len()].kind == P_DOWNCAST {
+                out.push(a as usize);
+            }
+            a = self.paths[a as usize].parent;
+        }
+        out.reverse();
+        out
+    }
+
+    // The paths in the variant of enum e (one of enums_of(i)) path i is in,
+    // but not in a variant of an enum in it.
+    fn variant_parts(&self, e: usize, i: usize) -> Vec<usize> {
+        let n = self.paths[e].place.proj.len();
+        let v = self.paths[i].place.proj[n].variant;
+        let mut t: Vec<usize> = Vec::new();
+        self.subtree(e, &mut t);
+        t.retain(|x| {
+            let xp = &self.paths[*x].place.proj;
+            xp.len() > n
+                && xp[n].kind == P_DOWNCAST
+                && xp[n].variant == v
+                && !xp[n + 1..].iter().any(|p: &Proj| p.kind == P_DOWNCAST)
+        });
+        t
+    }
+
+    // What setting the flags under path i to v (set_flags) makes of st.flag.
+    fn flag_tree(&self, st: &mut State, i: usize, v: bool) {
+        if !v {
+            for e in self.enums_of(i).iter() {
+                if has(&st.flag, *e) {
+                    for x in self.variant_parts(*e, i).iter() {
+                        set(&mut st.flag, *x);
+                    }
+                    clear(&mut st.flag, *e);
+                }
+            }
+        }
+        let mut t: Vec<usize> = Vec::new();
+        self.subtree(i, &mut t);
+        for x in t.iter() {
+            if v && !self.in_variant(*x, i) {
+                set(&mut st.flag, *x);
+            } else {
+                clear(&mut st.flag, *x);
+            }
+        }
+    }
+
+    // Whether the flag of path i may be true in st.
+    fn may_flag(&self, st: &State, i: usize) -> bool {
+        !self.variants || has(&st.flag, i)
     }
 
     // --- Transfer ------------------------------------------------------------
 
     fn uninit_tree(&self, st: &mut State, i: usize, moved: bool) {
+        if self.variants {
+            self.flag_tree(st, i, false);
+        }
         if self.paths[i].children.len() == 0 {
             set(&mut st.uninit, i);
             clear(&mut st.init, i);
@@ -296,6 +377,9 @@ impl Checker {
     }
 
     fn init_tree(&self, st: &mut State, i: usize) {
+        if self.variants {
+            self.flag_tree(st, i, true);
+        }
         if self.paths[i].children.len() == 0 {
             clear(&mut st.uninit, i);
             clear(&mut st.moved, i);
@@ -438,6 +522,10 @@ impl Checker {
     fn dataflow(&mut self) -> Vec<Option<State>> {
         let f = self.f;
         let nb = f.blocks.len();
+        self.variants = self
+            .paths
+            .iter()
+            .any(|p| p.place.proj.iter().any(|x: &Proj| x.kind == P_DOWNCAST));
         // The entry: every path uninitialized but the arguments'.
         let mut entry = self.new_state();
         for i in 0..self.paths.len() {
@@ -515,7 +603,8 @@ impl Checker {
                             let c1 = union(&mut old.uninit, &st.uninit);
                             let c2 = union(&mut old.moved, &st.moved);
                             let c3 = union(&mut old.init, &st.init);
-                            c1 || c2 || c3
+                            let c4 = union(&mut old.flag, &st.flag);
+                            c1 || c2 || c3 || c4
                         }
                     };
                     if changed {
@@ -546,9 +635,16 @@ impl Checker {
 
     fn check_rvalue(&mut self, st: &mut State, rv: &Rvalue, pos: Pos) {
         match rv {
-            Rvalue::Ref { place, kind, .. } => {
-                if *kind != BK_FAKE {
+            Rvalue::Ref {
+                place,
+                kind,
+                is_mut,
+            } => {
+                if *kind != BK_FAKE && *kind != BK_SHALLOW {
                     self.check_use(st, place, pos, "borrow");
+                    if *is_mut {
+                        self.check_shared(place, pos, "borrow", " as mutable");
+                    }
                 }
             }
             Rvalue::Discr(p) | Rvalue::Len(p) => self.check_use(st, p, pos, "use"),
@@ -698,7 +794,7 @@ impl Checker {
             }
             if pr.kind == P_FIELD {
                 if let Some(t) = bt {
-                    if t.kind == types::K_ADT && self.has_drop(t) {
+                    if t.kind == types::K_ADT && self.has_drop(t) && pr.field != BOX_VALUE {
                         self.errs.errorf(
                             self.f.file,
                             pos,
@@ -710,6 +806,20 @@ impl Checker {
             }
             base = base.with(pr.clone());
         }
+    }
+
+    // A write to p or a mutable borrow of it: not through a shared
+    // reference (one to a &mut, or to what holds it, included).
+    fn check_shared(&mut self, p: &Place, pos: Pos, what: &str, how: &str) {
+        if !p.proj.iter().any(|x| x.kind == P_DEREF) || !behind_shared(self.info, self.f, p) {
+            return;
+        }
+        let name = self.describe(p);
+        self.errs.errorf(
+            self.f.file,
+            pos,
+            format!("cannot {} {}{}, which is behind a shared reference", what, name, how),
+        );
     }
 
     fn has_drop(&mut self, t: Ref<Type>) -> bool {
@@ -734,6 +844,7 @@ impl Checker {
                 base = base.with(pr.clone());
             }
             self.check_use(st, &base, pos, "use");
+            self.check_shared(place, pos, "assign to", "");
             return;
         }
         let l = place.local;
@@ -762,6 +873,36 @@ impl Checker {
             return;
         }
         let root = self.local_path(l);
+        // x.a = v with x moved, not put back whole.
+        let mut x = self.paths[i].parent;
+        while x >= 0 {
+            let y = x as usize;
+            x = self.paths[y].parent;
+            if !has(&st.moved, y) || self.reported.contains_key(&l) {
+                continue;
+            }
+            self.reported.insert(l, true);
+            let mut notes: Vec<(Pos, String)> = Vec::new();
+            let mut m = y as i64;
+            while m >= 0 && notes.len() == 0 {
+                let ty = self.type_note(m as usize);
+                if let Some(ps) = self.moved_at.get(&(m as usize)) {
+                    for mp in ps.iter() {
+                        notes.push((*mp, format!("value moved here{}", ty)));
+                    }
+                }
+                m = self.paths[m as usize].parent;
+            }
+            let whole = self.paths[y].place.clone();
+            let name = self.describe(&whole);
+            self.errs.errorf_notes(
+                self.f.file,
+                pos,
+                format!("assign to part of moved value: {}", name),
+                notes,
+            );
+            return;
+        }
         // x.a = v with x not mut and holding a value.
         if !self.f.locals[l].mutable && has(&st.init, root) && !self.reported.contains_key(&l) {
             self.reported.insert(l, true);
@@ -774,24 +915,14 @@ impl Checker {
             );
             return;
         }
-        if has(&st.uninit, root) && !has(&st.moved, root) && !has(&st.init, root) {
-            let mut x = self.paths[i].parent;
-            let mut any_moved = false;
-            while x >= 0 {
-                if has(&st.moved, x as usize) {
-                    any_moved = true;
-                }
-                x = self.paths[x as usize].parent;
-            }
-            if !any_moved && !self.reported.contains_key(&l) {
-                self.reported.insert(l, true);
-                let name = self.describe(&local_place(l));
-                self.errs.errorf(
-                    self.f.file,
-                    pos,
-                    format!("partially assigned binding {} isn't fully initialized", name),
-                );
-            }
+        if has(&st.uninit, root) && !has(&st.init, root) && !self.reported.contains_key(&l) {
+            self.reported.insert(l, true);
+            let name = self.describe(&local_place(l));
+            self.errs.errorf(
+                self.f.file,
+                pos,
+                format!("partially assigned binding {} isn't fully initialized", name),
+            );
         }
     }
 
@@ -817,6 +948,14 @@ impl Checker {
             match pr.kind {
                 P_DEREF => {
                     s = format!("*{}", s);
+                    variant = -1;
+                }
+                P_FIELD if pr.field == BOX_VALUE => {
+                    s = format!("*{}", s);
+                    variant = -1;
+                }
+                P_FIELD if pr.field >= ARRAY_ELEM => {
+                    s = format!("{}[..]", s);
                     variant = -1;
                 }
                 P_FIELD => {
@@ -919,6 +1058,7 @@ pub fn elaborate(info: Mut<Info>, mut f: Mut<Func>) {
         paths: Vec::new(),
         by_key: HashMap::new(),
         words: 0,
+        variants: false,
         moved_at: HashMap::new(),
         assigned_at: HashMap::new(),
         errs: Sink::new(),
@@ -935,6 +1075,7 @@ pub fn elaborate(info: Mut<Info>, mut f: Mut<Func>) {
     // What each drop becomes, and the paths needing flags.
     let mut plans: HashMap<usize, Vec<DropOf>> = HashMap::new();
     let mut flagged: HashMap<usize, bool> = HashMap::new();
+    let mut overwrites: Vec<usize> = Vec::new();
     for b in 0..f.blocks.len() {
         let drop_place = match &f.blocks[b].term {
             Term::Drop { place, .. } => Some(place.clone()),
@@ -951,9 +1092,20 @@ pub fn elaborate(info: Mut<Info>, mut f: Mut<Func>) {
                 let (pi, indirect) = c.path_of(&place);
                 let mut out: Vec<DropOf> = Vec::new();
                 if indirect {
-                    out.push(DropOf { place, flag: None });
+                    out.push(DropOf {
+                        place: place.clone(),
+                        flag: None,
+                    });
                 } else {
                     c.plan(&place, pi, &st, &mut out);
+                }
+                if out.len() == 1
+                    && out[0].flag.is_none()
+                    && same_place(&out[0].place, &place)
+                    && c.overwritten(b, &place)
+                {
+                    overwrites.push(b);
+                    continue;
                 }
                 for d in out.iter() {
                     if let Some(x) = d.flag {
@@ -964,10 +1116,22 @@ pub fn elaborate(info: Mut<Info>, mut f: Mut<Func>) {
             }
         }
     }
+    for b in overwrites.iter() {
+        c.overwrite(*b);
+    }
     // The flags: a bool local a path.
     let bool_ = c.info.ctx.bool_;
     let mut flag_local: HashMap<usize, usize> = HashMap::new();
     let mut keys: Vec<usize> = flagged.keys().map(|k| *k).collect();
+    // (An enum's flag, which its parts' are set from.)
+    for x in keys.clone().iter() {
+        for e in c.enums_of(*x).iter() {
+            if !flagged.contains_key(e) {
+                flagged.insert(*e, true);
+                keys.push(*e);
+            }
+        }
+    }
     keys.sort();
     for x in keys.iter() {
         let l = f.add_local(bool_, "", 0);
@@ -1031,6 +1195,72 @@ pub fn elaborate(info: Mut<Info>, mut f: Mut<Func>) {
 }
 
 impl Checker {
+    // Whether the drop of place ending block b is an assignment's of a new
+    // value to it, and may unwind: the place has the new value then, too
+    // (Rust's drop and replace).
+    fn overwritten(&mut self, b: usize, place: &Place) -> bool {
+        let Term::Drop { target, .. } = &self.f.blocks[b].term else {
+            return false;
+        };
+        let assigned = match self.f.blocks[*target].stmts.first() {
+            Some(Stmt::Assign {
+                place: p,
+                rv: Rvalue::Use(_),
+            }) => same_place(p, place),
+            _ => false,
+        };
+        assigned
+            && place_type(self.info, self.f, place)
+                .is_some_and(|t| self.info.drop_may_unwind(self.owner, t))
+    }
+
+    // Makes the drop ending block b and the assignment after it one call,
+    // of std::rt::lang::overwrite (crate::mir::mono makes it a drop and an
+    // assignment again where T's drop turns out not to unwind).
+    fn overwrite(&mut self, b: usize) {
+        let mut f = self.f;
+        let mut ctx = self.info.ctx;
+        let (place, next) = match &f.blocks[b].term {
+            Term::Drop { place, target, .. } => (place.clone(), *target),
+            _ => return,
+        };
+        let pos = f.pos_of(next, 0);
+        let Stmt::Assign {
+            rv: Rvalue::Use(v), ..
+        } = f.blocks[next].stmts.remove(0) else {
+            return;
+        };
+        if f.stmt_pos[next].len() > 0 {
+            f.stmt_pos[next].remove(0);
+        }
+        let t = place_type(self.info, f, &place).unwrap();
+        let d = resolve::std_item(
+            &self.info.res.crates,
+            "rt::lang::overwrite",
+            resolve::VALUE_NS,
+        )
+        .expect("std has rt::lang::overwrite");
+        let depth = f.blocks[b].depth;
+        let r = f.add_local(ctx.ptr(true, t), "", depth);
+        let u = f.add_local(ctx.unit, "", depth);
+        f.blocks[b].stmts.push(Stmt::Assign {
+            place: local_place(r),
+            rv: Rvalue::Ref {
+                is_mut: true,
+                place,
+                kind: BK_PLAIN,
+            },
+        });
+        f.stmt_pos[b].push(pos);
+        f.blocks[b].term = Term::Call {
+            fn_op: fn_op(fn_ref(d, vec![t], None), None),
+            args: vec![Operand::Move(local_place(r)), v],
+            dest: local_place(u),
+            target: next as i64,
+            pos,
+        };
+    }
+
     // What dropping place (path pi) in state st takes (out).
     fn plan(&mut self, place: &Place, pi: usize, st: &State, out: &mut Vec<DropOf>) {
         if self.paths[pi].children.len() == 0 {
@@ -1080,7 +1310,24 @@ impl Checker {
             });
             return;
         }
-        // Some parts moved: a struct's or tuple's fields one by one.
+        // Some parts moved. Of a box, its value or parts of it: the rest of
+        // the value, then its memory.
+        if let Some(k) = self.box_value(place) {
+            let vp = place.field(BOX_VALUE);
+            self.plan(&vp, k, st, out);
+            let freed = place.field(BOX_MEMORY);
+            let (i, u) = self
+                .find_path(freed.local, &freed.proj)
+                .map_or((ri, ru), |m| (has(&st.init, m), has(&st.uninit, m)));
+            if i {
+                out.push(DropOf {
+                    place: freed,
+                    flag: if u { Some(pi) } else { None },
+                });
+            }
+            return;
+        }
+        // A struct's, tuple's or array's fields one by one.
         let ty = place_type(self.info, self.f, place);
         let fields = match ty {
             Some(x) => self.field_types(x),
@@ -1088,22 +1335,12 @@ impl Checker {
         };
         match fields {
             Some(fts) => {
-                let mut i = 0;
-                while i < fts.len() {
-                    if !self.info.needs_drop(self.owner, fts[i]) {
-                        i += 1;
-                        continue;
-                    }
-                    let fp = place.field(i);
-                    let mut key: Vec<Proj> = place.proj.clone();
-                    let mut pr = proj(P_FIELD);
-                    pr.field = i;
-                    key.push(pr);
-                    let kid = self.find_path(place.local, &key);
-                    match kid {
+                for i in self.drop_order(place, ty.unwrap(), fts.len()).iter() {
+                    let fp = place.field(*i);
+                    match self.find_path(fp.local, &fp.proj) {
                         Some(k) => self.plan(&fp, k, st, out),
                         None => {
-                            if self.info.needs_drop(self.owner, fts[i]) {
+                            if self.info.needs_drop(self.owner, fts[*i & !ARRAY_ELEM]) {
                                 out.push(DropOf {
                                     place: fp,
                                     flag: if ri && !ru { None } else { Some(pi) },
@@ -1111,42 +1348,123 @@ impl Checker {
                             }
                         }
                     }
-                    i += 1;
                 }
             }
             None => {
-                // (An enum part of which moved, Rust's open drop: all of it
-                // when it is all there, its own flag, which a move of any
-                // part clears; else the fields of the variant moved from,
-                // each by its flag, which that move set: set_flags.)
-                out.push(DropOf {
-                    place: place.clone(),
-                    flag: Some(pi),
-                });
-                let n = place.proj.len();
-                for x in t.iter() {
-                    let xp = self.paths[*x].place.clone();
-                    if xp.proj.len() == n + 2
-                        && xp.proj[n].kind == P_DOWNCAST
-                        && xp.proj[n + 1].kind == P_FIELD
-                        && self.variant_fields(place, xp.proj[n].variant) > 1
-                    {
-                        let needs = place_type(self.info, self.f, &xp)
-                            .map_or(true, |ft| self.info.needs_drop(self.owner, ft));
-                        if needs {
-                            out.push(DropOf {
-                                place: xp,
-                                flag: Some(*x),
-                            });
-                        }
-                    }
-                }
+                self.plan_flagged(place, pi, st, out);
             }
         }
     }
 
-    // The fields' types of a struct (with no Drop of its own) or tuple.
+    // The path of what the box at place owns, if something of it moved.
+    fn box_value(&self, place: &Place) -> Option<usize> {
+        self.find_path(place.local, &place.field(BOX_VALUE).proj)
+    }
+
+    // What dropping place (path pi: an enum, or in one's variant) takes when
+    // part of an enum moved, Rust's open drop, each part by its flag
+    // (set_flags): all of the enum when it is all there, else the fields of
+    // the variant moved from, in order, but the parts moved.
+    fn plan_flagged(&mut self, place: &Place, pi: usize, st: &State, out: &mut Vec<DropOf>) {
+        if self.paths[pi].children.len() > 0 {
+            if let Some(t) = place_type(self.info, self.f, place) {
+                if let Some(fts) = self.field_types(t) {
+                    let order = self.drop_order(place, t, fts.len());
+                    self.plan_fields(place, pi, &order, st, out);
+                    return;
+                }
+            }
+        }
+        if self.may_flag(st, pi) {
+            out.push(DropOf {
+                place: place.clone(),
+                flag: Some(pi),
+            });
+        }
+        let n = place.proj.len();
+        let mut variants: Vec<usize> = Vec::new();
+        for k in self.paths[pi].children.iter() {
+            let p = &self.paths[*k].place.proj[n];
+            if p.kind == P_DOWNCAST && !variants.contains(&p.variant) {
+                variants.push(p.variant);
+            }
+        }
+        variants.sort();
+        for v in variants.iter() {
+            let order: Vec<usize> = (0..self.variant_fields(place, *v)).collect();
+            self.plan_fields(&place.downcast(*v), pi, &order, st, out);
+        }
+    }
+
+    // plan_flagged for the fields at place (path pi's or its variant's).
+    fn plan_fields(
+        &mut self,
+        place: &Place,
+        pi: usize,
+        fields: &Vec<usize>,
+        st: &State,
+        out: &mut Vec<DropOf>,
+    ) {
+        for i in fields.iter() {
+            let fp = place.field(*i);
+            let needs = place_type(self.info, self.f, &fp)
+                .map_or(true, |t| self.info.needs_drop(self.owner, t));
+            if !needs {
+                continue;
+            }
+            match self.find_path(fp.local, &fp.proj) {
+                Some(k) => self.plan_flagged(&fp, k, st, out),
+                None => out.push(DropOf {
+                    place: fp,
+                    flag: Some(pi),
+                }),
+            }
+        }
+    }
+
+    // The n fields of place (of type t: field_types) in the order they are
+    // dropped when some moved: a struct's or tuple's first to last; an
+    // array's, as in Rust, last to first, but elements next to each other
+    // that no move names first to last.
+    fn drop_order(&mut self, place: &Place, t: Ref<Type>, n: usize) -> Vec<usize> {
+        if t.kind != types::K_ARRAY {
+            return (0..n).collect();
+        }
+        let mut out: Vec<usize> = Vec::with_capacity(n);
+        let mut end = n;
+        while end > 0 {
+            let mut i = end;
+            while i > 0 && !self.moves_part(place, i - 1) {
+                i -= 1;
+            }
+            out.extend((i..end).map(|x| ARRAY_ELEM + x));
+            if i > 0 {
+                i -= 1;
+                out.push(ARRAY_ELEM + i);
+            }
+            end = i;
+        }
+        out
+    }
+
+    // Whether element i of the array at place, or a part of it, is moved
+    // somewhere.
+    fn moves_part(&self, place: &Place, i: usize) -> bool {
+        let p = place.field(ARRAY_ELEM + i);
+        let Some(k) = self.find_path(p.local, &p.proj) else {
+            return false;
+        };
+        let mut t: Vec<usize> = Vec::new();
+        self.subtree(k, &mut t);
+        t.iter().any(|x| self.moved_at.contains_key(x))
+    }
+
+    // The fields' types of a struct (with no Drop of its own), a tuple or
+    // an array.
     fn field_types(&mut self, t: Ref<Type>) -> Option<Vec<Ref<Type>>> {
+        if t.kind == types::K_ARRAY && t.len >= 0 {
+            return Some((0..t.len).map(|_| t.el()).collect());
+        }
         if t.kind == types::K_TUPLE {
             return Some(t.elems.clone());
         }
@@ -1192,71 +1510,41 @@ impl Checker {
                 rv: Rvalue::Use(int_const(C_BOOL, if v { 1 } else { 0 }, bool_)),
             }
         };
-        // The flags under path i set to v; moved (false), the flags of the
-        // enums it is part of too (an enum part of which moved is not all
-        // there).
-        // (The flag of a field of an enum's variant says it is there to
-        // drop by itself: the enum is that variant and a part of it moved.
-        // Initialized whole, the enum's are false; a part moved, the
-        // variant's fields' are set if the enum was all there.)
+        // The flags under path i set to v; moved (false), the enums it is
+        // part of opened first, outermost first.
+        // (The flag of a path in an enum's variant says it is there to drop
+        // by itself: the enum is that variant and a part of it moved. When
+        // the enum is all there, only its own is set; as a part moves, it is
+        // cleared and those of the variant's other parts set.)
         let mut under = |c: &Checker, i: usize, v: bool, out: &mut Vec<Stmt>| {
-            let n0 = c.paths[i].place.proj.len();
+            if !v {
+                for e in c.enums_of(i).iter() {
+                    let Some(el) = flag_local.get(e).copied() else {
+                        continue;
+                    };
+                    for x in c.variant_parts(*e, i).iter() {
+                        if let Some(l) = flag_local.get(x) {
+                            out.push(Stmt::Assign {
+                                place: local_place(*l),
+                                rv: Rvalue::Bin {
+                                    op: BIT_OR,
+                                    x: copy(local_place(*l)),
+                                    y: copy(local_place(el)),
+                                    ty: bool_,
+                                    pos: 0,
+                                    checked: false,
+                                },
+                            });
+                        }
+                    }
+                    out.push(set_to(el, false));
+                }
+            }
             let mut t: Vec<usize> = Vec::new();
             c.subtree(i, &mut t);
             for x in t.iter() {
                 if let Some(l) = flag_local.get(x) {
-                    let xp = &c.paths[*x].place.proj;
-                    let mut in_variant = false;
-                    for k in n0..xp.len() {
-                        if xp[k].kind == P_DOWNCAST {
-                            in_variant = true;
-                        }
-                    }
-                    out.push(set_to(*l, v && !in_variant));
-                }
-            }
-            if !v {
-                let pp = c.paths[i].place.proj.clone();
-                let mut k = i;
-                while c.paths[k].parent >= 0 {
-                    let a = c.paths[k].parent as usize;
-                    let n = c.paths[a].place.proj.len();
-                    if n + 1 < pp.len() && pp[n].kind == P_DOWNCAST {
-                        let af = flag_local.get(&a).map(|l| *l);
-                        // The variant's fields: there by themselves now if
-                        // the enum was all there.
-                        for ch in c.paths[a].children.iter() {
-                            let cp = &c.paths[*ch].place.proj;
-                            if cp.len() == n + 2
-                                && cp[n].kind == P_DOWNCAST
-                                && cp[n].variant == pp[n].variant
-                            {
-                                if let (Some(cl), Some(al)) = (flag_local.get(ch), af) {
-                                    if cp[n + 1].field == pp[n + 1].field && pp.len() > n + 2 {
-                                        // (The field a deeper part of which
-                                        // moved: not dropped whole.)
-                                        out.push(set_to(*cl, false));
-                                    } else if cp[n + 1].field != pp[n + 1].field {
-                                        out.push(Stmt::Assign {
-                                            place: local_place(*cl),
-                                            rv: Rvalue::Bin {
-                                                op: BIT_OR,
-                                                x: copy(local_place(*cl)),
-                                                y: copy(local_place(al)),
-                                                ty: bool_,
-                                                pos: 0,
-                                                checked: false,
-                                            },
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(al) = af {
-                            out.push(set_to(al, false));
-                        }
-                    }
-                    k = a;
+                    out.push(set_to(*l, v && !c.in_variant(*x, i)));
                 }
             }
         };
@@ -1420,6 +1708,7 @@ pub fn plan_unwinds(mut info: Mut<Info>, mut f: Mut<Func>) -> Vec<Mut<Unwind>> {
         paths: Vec::new(),
         by_key: HashMap::new(),
         words: 0,
+        variants: false,
         moved_at: HashMap::new(),
         assigned_at: HashMap::new(),
         errs: Sink::new(),
@@ -1520,6 +1809,15 @@ pub fn plan_unwinds(mut info: Mut<Info>, mut f: Mut<Func>) -> Vec<Mut<Unwind>> {
     let bool_ = c.info.ctx.bool_;
     let mut flag_local: HashMap<usize, usize> = HashMap::new();
     let mut keys: Vec<usize> = flagged.keys().map(|k| *k).collect();
+    // (An enum's flag, which its parts' are set from.)
+    for x in keys.clone().iter() {
+        for e in c.enums_of(*x).iter() {
+            if !flagged.contains_key(e) {
+                flagged.insert(*e, true);
+                keys.push(*e);
+            }
+        }
+    }
     keys.sort();
     for x in keys.iter() {
         let l = f.add_local(bool_, "", 0);
