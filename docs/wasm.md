@@ -97,7 +97,7 @@ Each function's blocks are partitioned into segments. A dispatch loop (`loop` + 
 | `rand` | `crypto.getRandomValues` |
 | `chrono` `Local` timezone | JS `Date` timezone offset (`tz_offset` import) |
 | `env::args` / `env::var` | Empty in library modules (populated by the test harness under `fero test`) |
-| `fs`, `net`, `http` server, `tls`, `process::Command`, `io::stdin` | Compile cleanly so cross-platform crates need no `cfg` boilerplate; return `ErrorKind::Unsupported` at runtime (`stdin` reads EOF) |
+| `fs`, `net`, `http` server, `tls`, `process::Command`, `io::stdin` | Compile cleanly so cross-platform crates need no `cfg` boilerplate; return `ErrorKind::Unsupported` at runtime (`stdin` reads EOF); so does `io::pipe`. `std::os::fd` and `std::os::unix` are not there |
 | `http::Client` | Implemented over browser `fetch` (Section 8.1) |
 
 `lib/std/src/sys/js.fr` sits alongside `unix.fr` and `windows.fr` in `std::sys`.

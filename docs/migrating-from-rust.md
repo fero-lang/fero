@@ -153,10 +153,10 @@ Most errors during a Rust -> Fero migration fall into a small, predictable set:
 | `cargo:rerun-if-changed=...` / `OUT_DIR` in `build.rs` | `fero:rerun-if-changed=...` / `FERO_OUT_DIR` in `build.fr` | Include generated files via `#[path = "$OUT_DIR/gen.fr"] mod gen;` or `include_str("$OUT_DIR/...")` |
 | `#[derive(Serialize, Deserialize)]` without import | `use serde::{Serialize, Deserialize};` | Only the 9 built-in derives (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) are in the prelude |
 | Unsafe op directly inside `unsafe fn` | Wrap in an explicit `unsafe { ... }` block | A warning (`unsafe_op_in_unsafe_fn`), as in Rust 2024 |
-| `#[cfg(...)]` on a statement, expression or match arm; `cfg!(...)`, `cfg_attr` | `#[cfg(...)]` on two versions of a function or constant | Attributes only on items, fields and variants |
+| `#[cfg(...)]` on a statement, expression or match arm; `cfg_attr` | `cfg_select! { ... }`, `cfg!(...)`, or `#[cfg(...)]` on two versions of a function or constant | Attributes only on items, fields and variants |
 | `cfg(debug_assertions)` | Remove or gate on an explicit feature | Single build mode; `debug_assert!` is always enabled; integer overflow wraps by default (`-d overflow` checks it) |
 | `#[cfg(target_arch = "wasm32")]` (browser) | `#[cfg(target_os = "js")]` | Fero's browser target is `js-wasm32` (`std::js`) |
-| `std::os::unix::ffi::OsStrExt` / `std::os::fd` | Use `std::path::Path` / `str` or `extern "C"` as needed | See [std-diff.md](spec/std-diff.md#5-temporary-differences) |
+| `TcpStream::from(owned_fd)`, `stream.shutdown(Shutdown::Write)`, `stdin().lock()` | `TcpStream::try_from(owned_fd)?`, `stream.shutdown_std(Shutdown::Write)`, `stdin().lock().await` | See [std-diff.md](spec/std-diff.md#3-behavioral-differences-and-simplifications) |
 
 ---
 

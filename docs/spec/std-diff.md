@@ -6,7 +6,7 @@ Fero's standard library (`lib/std`) mirrors Rust's `std`: module paths, type nam
 
 | Rule | Rust | Fero | Rationale |
 |---|---|---|---|
-| Macros | `println!`, `panic!`, `assert_eq!`, `format!`, `format_args!`, `write!`, `vec!`, `matches!`, `include_str!`, `pin!`, `thread_local!` | Formatting, printing, assertions, panicking, `vec!`, `matches!`, `json!`, `quote!`, and `log*!` are provided as module-scoped `macro_rules!` (`format_args!` and `quote!` are `#[builtin_macro]`); `include_str(path)`, `include_bytes(path)`, and `std::pin::pin(v)` are direct compiler built-in functions with no wrapper macros; `thread_local!` is the attribute `#[thread_local] static X: T = init;` | Module-scoped macros; avoid trivial 1-to-1 wrapper macros |
+| Macros | `println!`, `panic!`, `assert_eq!`, `format!`, `format_args!`, `write!`, `vec!`, `matches!`, `include_str!`, `pin!`, `thread_local!`, `env!` | Formatting, printing, assertions, panicking, `dbg!`, `vec!`, `matches!`, `offset_of!`, `json!`, `quote!`, and `log*!` are provided as module-scoped `macro_rules!` (`format_args!`, `concat!`, `stringify!`, `line!`, `column!`, `file!`, `module_path!`, `cfg!`, `cfg_select!`, `compile_error!` and `quote!` are `#[builtin_macro]`); `env!` and `option_env!` are functions of `std::build` (Section 6); `include_str(path)`, `include_bytes(path)`, and `std::pin::pin(v)` are direct compiler built-in functions with no wrapper macros; `thread_local!` is the attribute `#[thread_local] static X: T = init;` | Module-scoped macros; avoid trivial 1-to-1 wrapper macros |
 | Crates | `core`, `alloc`, `std` | Single `std` crate; items from `core` and `alloc` live at the same paths under `std` | Simplicity |
 
 ## 2. Added APIs
@@ -34,20 +34,25 @@ Fero's standard library (`lib/std`) mirrors Rust's `std`: module paths, type nam
 | `thread::Builder::spawn` | Returns `Err` if OS thread creation fails | Same as Rust | — |
 | Blocking I/O | `std::process::Command`, `io::stdin`, and `std::net` are blocking | Async-only; synchronous `std::process` items are limited to `exit`, `abort`, `id`, and `ExitCode` (`Command`/`Child` are async); `std::fs`, stdout, and stderr remain synchronous, as in Rust | Network and process I/O are async-only |
 | `sync::atomic` memory ordering | Uses the passed `Ordering` | All operations execute with `SeqCst` (stronger than requested, observationally valid) | Correctness first |
+| `ffi::c_char` | `i8` or `u8`, by target | `u8` on every target | A C string's bytes are the same type everywhere |
+| Descriptors, handles and sockets into async types | `From<OwnedFd> for TcpStream` (`TcpListener`, `UdpSocket`, `ChildStdin`, ...) | `TryFrom<OwnedFd>`, `TryFrom<OwnedHandle>`, `TryFrom<OwnedSocket>`: it is made non-blocking and registered with the reactor, which can fail. The other way (`From<TcpStream> for OwnedFd`) it is made blocking again, as is a `ChildStdout` made a `Stdio` (`TryFrom`) | Async-only types |
+| `io::Stdin::lock`, `StdinLock` | Waits, blocking the thread | `lock()` is async (`stdin().lock().await`), and the lock reads with `AsyncRead` and `AsyncBufRead` | Stdin is async-only |
+| `TcpListener::incoming`, `TcpStream::shutdown(Shutdown)` | An `Iterator`; `shutdown` | `Incoming::next` is async; the method is `shutdown_std(Shutdown)`, as `shutdown` is `AsyncWriteExt`'s | Networking is async-only |
+| `backtrace::Backtrace` | Functions with files and lines | Functions only (`{:#}` adds addresses), without files and lines; the status is `Unsupported` on Windows and `js-wasm32` (see [traceback.md](../traceback.md)) | The runtime does not read the line tables |
+| `panic::{UnwindSafe, RefUnwindSafe}` | Auto traits | Implemented for every type | Simplicity |
 | Number of thread-local variables | Unlimited | One OS TLS key per `LocalKey`: up to ~512 on macOS, 128 on Windows (FLS) | Separate crate compilation without link-time TLS layout merging |
 | `panic = "abort"` | `[profile.*]` in `Cargo.toml` | `[profile]` in `fero.toml` | Single build mode |
 
 ## 4. Networking (`std::net`)
 
-Networking is async-only, with APIs modeled after common `tokio::net` types (`TcpListener`, `TcpStream`, `UdpSocket`, `lookup_host`, etc.) built on `std`'s async executor and reactor.
+Networking is async-only, so what only a blocking socket has (`set_nonblocking`, `set_read_timeout`, `connect_timeout`, ...) is not there: use `time::timeout`. The APIs are modeled after common `tokio::net` types (`TcpListener`, `TcpStream`, `UdpSocket`, `lookup_host`, etc.) built on `std`'s async executor and reactor.
 
 ## 5. Temporary Differences
 
 | Rust | Fero (current) | Rationale |
 |---|---|---|
-| Platform extensions `std::os` (`os::fd`, `os::unix::ffi::OsStrExt`, etc.) | `os::{unix,windows}::{fs,process}` are implemented; `os::fd` and `OsStrExt` are not yet provided | Not needed yet |
-| Stable items of Rust 1.100 | Not yet provided: `collections::LinkedList`, `collections::TryReserveError`, the `ExtractIf` iterators; `cell::LazyCell`; `ops::ControlFlow`; `convert::identity`; `mem::{discriminant, Discriminant, transmute_copy}`; `num::NonZero<T>` (the `NonZeroU8`, ... types are there); `hint::{unreachable_unchecked, assert_unchecked, cold_path}`; `ptr::{from_ref, from_mut, addr_eq, hash, replace, dangling, swap_nonoverlapping, without_provenance, with_exposed_provenance}`; `slice::{from_ref, from_mut}`, `array::{from_ref, from_mut}`; `str::{from_utf8_mut, Utf8Chunks}`; `io::{pipe, IoSlice, StdinLock}`; `net::{Shutdown, Incoming}`; `path::{absolute, Prefix}`; `fs::{set_times, TryLockError}`; `fmt::from_fn`; `backtrace`; the C types `ffi::{c_int, c_char, c_void, ...}`; the new `range` types | Not needed yet |
-| Macros | Not yet provided: `dbg!`, `assert_matches!`, `cfg_select!`, `compile_error!`, `concat!`, `file!`, `line!`, `column!`, `module_path!`, `mem::offset_of!`, `task::ready!`, `ptr::addr_of!` (nor the `&raw const` / `&raw mut` operators: use `&x.f as *const T`) | Not needed yet |
+| Platform extensions `std::os` | `os::fd`, `os::unix::{ffi, fs, io, process, thread}`, `os::windows::{ffi, fs, io, process}` and `os::macos::fs::FileTimesExt` are implemented. Not yet provided: `os::unix::net` (Unix domain sockets), `os::{macos, linux}::fs::MetadataExt`, `os::linux::net`, the `raw` and `prelude` modules | Not needed yet |
+| Stable items of Rust 1.100 | Not yet provided: collections and boxes with an allocator of their own (`alloc::{Allocator, Global, AllocError}`, `new_in` and the other `*_in` functions, `allocator`); `ptr::fn_addr_eq`; `ffi::VaList`; `panic::Location::file_as_c_str`. Items Rust has deprecated (`hash::SipHasher`, `str::trim_left`, `mem::uninitialized`, ...) are left out | Not needed yet |
 
 ## 6. Official Ecosystem Crates (Extracted from `std`)
 
