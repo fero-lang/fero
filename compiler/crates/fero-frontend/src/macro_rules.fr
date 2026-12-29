@@ -15,6 +15,10 @@ use crate::{
     },
 };
 
+mod builtins;
+
+use builtins::{call_tokens, makes_expr};
+
 const MAX_MACRO_DEPTH: usize = 256;
 
 // --- Token trees -------------------------------------------------------------
@@ -1386,22 +1390,38 @@ pub fn expand_item_macros(r: &mut Resolver) -> bool {
 
 const RECURSION: &str = "macro expansion recursion limit reached";
 
+// The most text left out between two tokens of a call (blanks, a comment)
+// that renumber keeps.
+const MAX_GAP: Pos = 1024;
+
 // Gives an expansion's tokens positions of their own, in order, keeping what
 // stringify! tells by: which tokens were next to each other, and which the
-// template made (of no length).
-fn renumber(toks: &mut Vec<Token>) {
+// template made (of no length). The spans of the text the call passed in
+// (Origin::spans): its tokens keep their distances.
+fn renumber(toks: &mut Vec<Token>) -> Vec<(Pos, Pos, Pos)> {
+    let mut spans: Vec<(Pos, Pos, Pos)> = Vec::new();
     let mut off: Pos = 1;
-    let mut last_end: Pos = 0;
+    // The end of the token before, one of the call's.
+    let mut last: Option<Pos> = None;
     for tk in toks.iter_mut() {
         let len = tk.end - tk.pos;
-        if len == 0 || tk.pos != last_end {
+        let gap = last.map_or(-1, |e| tk.pos - e);
+        if len > 0 && gap >= 0 && gap <= MAX_GAP {
+            off += gap;
+            let k = spans.len() - 1;
+            spans[k].1 = off + len;
+        } else {
             off += 1;
+            if len > 0 {
+                spans.push((off, off + len, tk.pos));
+            }
         }
-        last_end = if len > 0 { tk.end } else { 0 };
+        last = if len > 0 { Some(tk.end) } else { None };
         tk.pos = off;
         tk.end = off + len;
         off += len;
     }
+    spans
 }
 
 fn expand_module_items(
@@ -1425,18 +1445,19 @@ fn expand_module_items(
                 }
                 match lookup_macro(r, m, &locals, mci.call.path) {
                     LookupResult::Found(md, def_crate) => {
-                        match expand_call_tokens(file, md, def_crate.as_str(), mci.call) {
+                        match call_tokens(r, m, file, md, def_crate.as_str(), mci.call, "item") {
                             Ok(mut toks) => {
                                 *seq += 1;
                                 let gname = format!("{}[macro {}@{}#{}]", file.name, md.name.value, mci.call.path.pos(), *seq);
-                                renumber(&mut toks);
+                                let spans = renumber(&mut toks);
                                 let gfile = File::with_lines_origin(
                                     gname.as_str(),
                                     vec![0],
                                     alloc(Origin {
                                         file,
                                         at: mci.call.path.pos(),
-                                        spans: Vec::new(),
+                                        spans,
+                                        expansion: true,
                                         what: format!("macro {}!", md.name.value),
                                     }),
                                 );
@@ -1578,7 +1599,7 @@ fn expand_assoc_macros(
                         changed = true;
                         continue;
                     }
-                    match expand_call_tokens(file, md, def_crate.as_str(), mci.call) {
+                    match call_tokens(r, m, file, md, def_crate.as_str(), mci.call, "item") {
                         Ok(toks) => {
                             let (gen_items, errs) =
                                 parser::parse_tokens_items(file, &toks, mci.call.path.pos());
@@ -1676,6 +1697,41 @@ pub fn expand_generated(r: &mut Resolver, m: Mut<Module>, first: usize) {
         depth: 0,
     };
     exp.expand_items(m, first);
+}
+
+/// Expands the item macro calls of the modules in block module m (its own
+/// items' are out already); true if there were any.
+pub fn expand_child_items(
+    r: &mut Resolver,
+    m: Mut<Module>,
+    report_missing: bool,
+    seq: &mut u32,
+) -> bool {
+    let mut changed = false;
+    for ch in m.children.clone().iter() {
+        if !ch.is_enum && expand_module_items(r, *ch, report_missing, seq) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Expands the macro calls in the modules of block module m.
+pub fn expand_children(r: &mut Resolver, m: Mut<Module>) {
+    let mut seq = 10000u32;
+    while expand_child_items(r, m, false, &mut seq) {}
+    expand_child_items(r, m, true, &mut seq);
+    let mut exp = BodyExpander {
+        r,
+        locals: Vec::new(),
+        blocks: Vec::new(),
+        depth: 0,
+    };
+    for ch in m.children.clone().iter() {
+        if !ch.is_enum {
+            exp.expand_module(*ch);
+        }
+    }
 }
 
 struct BodyExpander<'a> {
@@ -2073,7 +2129,7 @@ impl<'a> BodyExpander<'a> {
                 }
                 match lookup_macro(self.r, m, &self.locals, mc.path) {
                     LookupResult::Found(md, def_crate) => {
-                        match expand_call_tokens(file, md, def_crate.as_str(), *mc) {
+                        match call_tokens(self.r, m, file, md, def_crate.as_str(), *mc, "type") {
                             Ok(toks) => {
                                 let (nt, errs) =
                                     parser::parse_tokens_type(file, &toks, mc.path.pos());
@@ -2331,7 +2387,19 @@ impl<'a> BodyExpander<'a> {
                 }
                 match lookup_macro(self.r, m, &self.locals, mc.path) {
                     LookupResult::Found(md, def_crate) => {
-                        match expand_call_tokens(file, md, def_crate.as_str(), *mc) {
+                        if makes_expr(md, def_crate.as_str()) {
+                            return match self.builtin_pat(m, file, md, *mc) {
+                                Ok(np) => np,
+                                Err(msg) => {
+                                    self.failed(file, mc.path.pos(), msg);
+                                    alloc(Pat {
+                                        id: new_id(),
+                                        kind: PatKind::Wild(mc.path.pos()),
+                                    })
+                                }
+                            };
+                        }
+                        match call_tokens(self.r, m, file, md, def_crate.as_str(), *mc, "pattern") {
                             Ok(toks) => {
                                 let (np, errs) =
                                     parser::parse_tokens_pat(file, &toks, mc.path.pos());
@@ -2661,7 +2729,7 @@ impl<'a> BodyExpander<'a> {
             }
             let toks = match lookup_macro(self.r, m, &self.locals, mci.call.path) {
                 LookupResult::Found(md, def_crate) => {
-                    expand_call_tokens(file, md, def_crate.as_str(), mci.call)
+                    call_tokens(self.r, m, file, md, def_crate.as_str(), mci.call, "item")
                 }
                 LookupResult::Error(msg) => Err(msg),
                 LookupResult::NotFound => Err(
@@ -2799,8 +2867,8 @@ impl<'a> BodyExpander<'a> {
         }
         match lookup_macro(self.r, m, &self.locals, mc.path) {
             LookupResult::Found(md, def_crate) => {
-                if is_builtin_macro(md, def_crate.as_str()) {
-                    match expand_builtin_macro(file, md, mc) {
+                if makes_expr(md, def_crate.as_str()) {
+                    match self.builtin(m, file, md, mc) {
                         Ok(nx) => {
                             self.depth += 1;
                             let ex = self.expand_expr(m, file, nx);
@@ -2810,13 +2878,11 @@ impl<'a> BodyExpander<'a> {
                                 None => return Some(ex),
                             }
                         }
-                        Err(msg) => {
-                            self.r.errorf(Some(file), mc.path.pos(), msg);
-                        }
+                        Err(msg) => self.failed(file, mc.path.pos(), msg),
                     }
                     return None;
                 }
-                match expand_call_tokens(file, md, def_crate.as_str(), mc) {
+                match call_tokens(self.r, m, file, md, def_crate.as_str(), mc, "statement") {
                     Ok(toks) => {
                         let (mut ss, tail, errs) =
                             parser::parse_tokens_stmts(file, &toks, mc.path.pos());
@@ -2868,8 +2934,8 @@ impl<'a> BodyExpander<'a> {
                 }
                 match lookup_macro(self.r, m, &self.locals, mc.path) {
                     LookupResult::Found(md, def_crate) => {
-                        if is_builtin_macro(md, def_crate.as_str()) {
-                            return match expand_builtin_macro(file, md, *mc) {
+                        if makes_expr(md, def_crate.as_str()) {
+                            return match self.builtin(m, file, md, *mc) {
                                 Ok(nx) => {
                                     self.depth += 1;
                                     let out = self.expand_expr(m, file, nx);
@@ -2877,7 +2943,7 @@ impl<'a> BodyExpander<'a> {
                                     out
                                 }
                                 Err(msg) => {
-                                    self.r.errorf(Some(file), mc.path.pos(), msg);
+                                    self.failed(file, mc.path.pos(), msg);
                                     alloc(Expr {
                                         id: new_id(),
                                         kind: ExprKind::Bad(mc.path.pos()),
@@ -2885,7 +2951,15 @@ impl<'a> BodyExpander<'a> {
                                 }
                             };
                         }
-                        match expand_call_tokens(file, md, def_crate.as_str(), *mc) {
+                        match call_tokens(
+                            self.r,
+                            m,
+                            file,
+                            md,
+                            def_crate.as_str(),
+                            *mc,
+                            "expression",
+                        ) {
                             Ok(toks) => {
                                 let (nx, errs) =
                                     parser::parse_tokens_expr(file, &toks, mc.path.pos());
@@ -2980,7 +3054,12 @@ impl<'a> BodyExpander<'a> {
                     })
                 }
             }
-            ExprKind::Ref { amp, is_mut, x: a } => {
+            ExprKind::Ref {
+                amp,
+                raw,
+                is_mut,
+                x: a,
+            } => {
                 let na = self.expand_expr(m, file, *a);
                 if na.is_same(*a) {
                     x
@@ -2989,6 +3068,7 @@ impl<'a> BodyExpander<'a> {
                         id: x.id,
                         kind: ExprKind::Ref {
                             amp: *amp,
+                            raw: *raw,
                             is_mut: *is_mut,
                             x: na,
                         },
@@ -3597,24 +3677,6 @@ impl<'a> BodyExpander<'a> {
 
 // --- Built-in macros (`format_args!`, `format_args_nl!`, `quote!`) -----------
 
-fn is_builtin_macro(md: Mut<MacroDef>, def_crate: &str) -> bool {
-    def_crate == "std" && crate::types::collect::has_attr(&md.base.attrs, "builtin_macro")
-}
-
-fn expand_builtin_macro(
-    file: Ref<File>,
-    md: Mut<MacroDef>,
-    mc: Ref<MacroCall>,
-) -> Result<Ref<Expr>, String> {
-    match md.name.value.as_str() {
-        "format_args" => expand_format_args(file, mc, false),
-        "format_args_nl" => expand_format_args(file, mc, true),
-        "quote" => expand_quote_macro(file, mc),
-        "stringify" => expand_stringify_macro(file, mc),
-        n => Err(format!("unknown builtin macro {}!", n)),
-    }
-}
-
 fn decode_str_literal(tk: Token) -> Result<String, String> {
     let text = tk.text;
     if tk.kind == RAW_STRING {
@@ -3789,6 +3851,7 @@ struct FmtArgTable {
     // The format string's syntax context: an implicit capture ({x}) is
     // resolved as if x were written there.
     fmt_ctx: u32,
+    captures: bool,
     args: Vec<Ref<Expr>>,
     pos_args: Vec<usize>,
     named_map: HashMap<String, usize>,
@@ -3825,6 +3888,11 @@ impl FmtArgTable {
         if let Some(idx) = self.implicit_map.get(&key) {
             return Ok(*idx);
         }
+        if !self.captures {
+            return Err(
+                format!("there is no argument named `{}` (a format string a macro makes cannot capture variables)", ident),
+            );
+        }
         // Implicitly capture local variable `ident` (Rust 2021+).
         let seg = alloc(PathSegment {
             name: alloc(Name {
@@ -3853,10 +3921,13 @@ impl FmtArgTable {
     }
 }
 
+// captures: whether {x} may name a local (not in a format string a macro
+// made).
 fn expand_format_args(
     file: Ref<File>,
     mc: Ref<MacroCall>,
     append_nl: bool,
+    captures: bool,
 ) -> Result<Ref<Expr>, String> {
     if mc.tokens.len() == 0 {
         return Err("requires at least a format string argument".to_string());
@@ -3873,6 +3944,7 @@ fn expand_format_args(
     let mut tab = FmtArgTable {
         fmt_pos: fmt_tok.pos,
         fmt_ctx: fmt_tok.ctx,
+        captures,
         args: Vec::new(),
         pos_args: Vec::new(),
         named_map: HashMap::new(),
@@ -4372,6 +4444,7 @@ fn expand_quote_macro(file: Ref<File>, mc: Ref<MacroCall>) -> Result<Ref<Expr>, 
             id: new_id(),
             kind: ExprKind::Ref {
                 amp: x.pos(),
+                raw: false,
                 is_mut: false,
                 x: *x,
             },
@@ -4406,6 +4479,7 @@ fn expand_quote_macro(file: Ref<File>, mc: Ref<MacroCall>) -> Result<Ref<Expr>, 
         id: new_id(),
         kind: ExprKind::Ref {
             amp: pos,
+            raw: false,
             is_mut: false,
             x: a,
         },
@@ -4414,6 +4488,7 @@ fn expand_quote_macro(file: Ref<File>, mc: Ref<MacroCall>) -> Result<Ref<Expr>, 
         id: new_id(),
         kind: ExprKind::Ref {
             amp: pos,
+            raw: false,
             is_mut: false,
             x: b,
         },
@@ -4549,17 +4624,4 @@ fn join_tokens(toks: &Vec<Token>) -> String {
         i += 1;
     }
     out
-}
-
-fn expand_stringify_macro(_file: Ref<File>, mc: Ref<MacroCall>) -> Result<Ref<Expr>, String> {
-    let text = stringify_tokens(&mc.tokens);
-    let pos = mc.path.pos();
-    Ok(alloc(Expr {
-        id: new_id(),
-        kind: ExprKind::Lit {
-            pos,
-            kind: LitKind::Str,
-            value: crate::util::quote(text.as_str()),
-        },
-    }))
 }

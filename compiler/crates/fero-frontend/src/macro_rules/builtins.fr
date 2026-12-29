@@ -1,0 +1,422 @@
+//! std's #[builtin_macro] macros, which the compiler expands itself (their
+//! rules in std are not read): the ones that make a literal (concat!,
+//! line!, cfg!, ...), compile_error! and cfg_select!. format_args! and
+//! quote! are the parent module's.
+//!
+//! concat!, compile_error! and format_args!'s format string expand the
+//! macros in their arguments first, as Rust's.
+
+use super::*;
+use crate::{syntax::lexer::unquote, types::consteval::parse_int_bits128};
+
+// What a failed expansion returns whose errors are reported.
+const REPORTED: &str = "";
+
+pub(super) fn is_builtin_macro(md: Mut<MacroDef>, def_crate: &str) -> bool {
+    def_crate == "std" && crate::types::collect::has_attr(&md.base.attrs, "builtin_macro")
+}
+
+/// Whether md is a built-in that makes an expression (cfg_select! makes
+/// whatever its place takes, as a macro_rules! macro).
+pub(super) fn makes_expr(md: Mut<MacroDef>, def_crate: &str) -> bool {
+    is_builtin_macro(md, def_crate) && md.name.value != "cfg_select"
+}
+
+/// The tokens a call of macro md in module m stands for, where place (an
+/// item, a type, ...) is expected.
+pub(super) fn call_tokens(
+    r: &mut Resolver,
+    m: Mut<Module>,
+    file: Ref<File>,
+    md: Mut<MacroDef>,
+    def_crate: &str,
+    mc: Ref<MacroCall>,
+    place: &str,
+) -> Result<Vec<Token>, String> {
+    if !is_builtin_macro(md, def_crate) {
+        return expand_call_tokens(file, md, def_crate, mc);
+    }
+    match md.name.value.as_str() {
+        "cfg_select" => select_arm(r, m, file, mc),
+        "compile_error" => {
+            let mut x = BodyExpander {
+                r,
+                locals: Vec::new(),
+                blocks: Vec::new(),
+                depth: 0,
+            };
+            Err(x.compile_error(m, file, mc))
+        }
+        n => Err(format!("non-{} macro in {} position: {}!", place, place, n)),
+    }
+}
+
+// The code of the first arm of a cfg_select! call whose predicate holds: of
+// `pred => { code }` or `pred => expression,` (pred: a cfg's, or _).
+fn select_arm(
+    r: &Resolver,
+    m: Mut<Module>,
+    file: Ref<File>,
+    mc: Ref<MacroCall>,
+) -> Result<Vec<Token>, String> {
+    let toks = &mc.tokens;
+    let mut found: Option<Vec<Token>> = None;
+    let mut i = 0;
+    while i < toks.len() {
+        let on = if toks[i].kind == UNDERSCORE {
+            i += 1;
+            true
+        } else {
+            let (on, n) = r
+                .cfg_predicate(m.krate, toks, i)
+                .map_err(|e| format!("malformed cfg predicate: {}", e))?;
+            i = n;
+            on
+        };
+        if toks.get(i).map(|t| t.kind) != Some(FAT_ARROW) {
+            return Err("cfg_select!: expected => after a predicate".to_string());
+        }
+        i += 1;
+        let rest = toks[i..].to_vec();
+        let (from, to, end) = if rest.first().is_some_and(|t| t.kind == L_BRACE) {
+            let n = group_len(&rest);
+            (1, n - 1, n)
+        } else {
+            match parser::parse_fragment_prefix(file, &rest, "expr") {
+                Some(n) if n > 0 => (0, n, n),
+                _ => {
+                    return Err(
+                        "cfg_select!: expected { ... } or an expression after =>".to_string()
+                    );
+                }
+            }
+        };
+        if on && found.is_none() {
+            found = Some(rest[from..to].to_vec());
+        }
+        i += end;
+        if i < toks.len() {
+            if toks[i].kind == COMMA {
+                i += 1;
+            } else if toks[i - 1].kind != R_BRACE {
+                return Err("cfg_select!: expected , after an arm's expression".to_string());
+            }
+        }
+    }
+    found.ok_or_else(|| "none of the predicates in this cfg_select! evaluated to true".to_string())
+}
+
+// The number of tokens of the group toks starts with.
+fn group_len(toks: &Vec<Token>) -> usize {
+    let mut depth = 0;
+    for i in 0..toks.len() {
+        let k = toks[i].kind;
+        if k == L_PAREN || k == L_BRACKET || k == L_BRACE {
+            depth += 1;
+        } else if k == R_PAREN || k == R_BRACKET || k == R_BRACE {
+            depth -= 1;
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+    }
+    toks.len()
+}
+
+fn lit(pos: Pos, kind: LitKind, value: String) -> Ref<Expr> {
+    alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Lit { pos, kind, value },
+    })
+}
+
+/// A string literal's source text, of value s.
+fn str_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+pub(super) fn str_lit(pos: Pos, s: &str) -> Ref<Expr> {
+    lit(pos, LitKind::Str, str_text(s))
+}
+
+// The value of string literal x.
+fn str_value(x: Ref<Expr>) -> Option<String> {
+    match &x.r().kind {
+        ExprKind::Lit {
+            kind: LitKind::Str,
+            value,
+            ..
+        } => String::from_utf8(unquote(value.as_str())).ok(),
+        _ => None,
+    }
+}
+
+// What concat! makes of argument x, or why it takes none such (rustc's
+// words).
+fn concat_text(x: Ref<Expr>) -> Result<String, &'static str> {
+    const EXPECTED: &str =
+        "expected a literal: concat! takes only literals (like \"foo\", -42 and 3.14)";
+    match &x.r().kind {
+        ExprKind::Lit { kind, value, .. } => {
+            let v = value.as_str();
+            match kind {
+                LitKind::Str => str_value(x).ok_or(EXPECTED),
+                LitKind::Char => {
+                    let b = crate::syntax::lexer::decode_escapes(&v[1..v.len() - 1]);
+                    String::from_utf8(b).map_err(|_| EXPECTED)
+                }
+                LitKind::Bool => Ok(value.clone()),
+                LitKind::Int if !is_float(v) => {
+                    let (hi, lo, ok) = parse_int_bits128(v);
+                    if !ok {
+                        return Err("integer literal is too large");
+                    }
+                    Ok(((hi as u128) << 64 | lo as u128).to_string())
+                }
+                LitKind::Int | LitKind::Float => {
+                    let v = v.trim_end_matches("f32").trim_end_matches("f64");
+                    Ok(v.replace("_", ""))
+                }
+                LitKind::Byte | LitKind::ByteStr => Err("cannot concatenate a byte string literal"),
+            }
+        }
+        ExprKind::Unary { op, x: n, .. } if *op == MINUS => match &n.r().kind {
+            ExprKind::Lit {
+                kind: LitKind::Int | LitKind::Float,
+                ..
+            } => Ok(format!("-{}", concat_text(*n)?)),
+            _ => Err(EXPECTED),
+        },
+        _ => Err(EXPECTED),
+    }
+}
+
+// Whether integer literal v is a float by its suffix (7f32; not 0x7f32).
+fn is_float(v: &str) -> bool {
+    !v.starts_with("0x") && (v.ends_with("f32") || v.ends_with("f64"))
+}
+
+// The path of module m as module_path! gives it (a block's module is the
+// one the block is in).
+fn module_path(m: Mut<Module>) -> String {
+    match m.parent {
+        None => m.path(),
+        Some(p) if m.anonymous => module_path(p),
+        Some(p) => format!("{}::{}", module_path(p), m.name),
+    }
+}
+
+impl<'a> BodyExpander<'a> {
+    /// The expression a call of built-in macro md stands for (its own macro
+    /// calls not expanded), or the error to report at the call.
+    pub(super) fn builtin(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        md: Mut<MacroDef>,
+        mc: Ref<MacroCall>,
+    ) -> Result<Ref<Expr>, String> {
+        let pos = mc.path.pos();
+        let name = md.name.value.as_str();
+        match name {
+            "format_args" | "format_args_nl" => {
+                let made = self.format_string(m, file, mc)?;
+                expand_format_args(
+                    file,
+                    made.unwrap_or(mc),
+                    name == "format_args_nl",
+                    made.is_none(),
+                )
+            }
+            "quote" => expand_quote_macro(file, mc),
+            "stringify" => Ok(str_lit(pos, stringify_tokens(&mc.tokens).as_str())),
+            "concat" => {
+                let mut out = String::new();
+                let mut ok = true;
+                for x in self.arguments(m, file, mc)?.iter() {
+                    match concat_text(*x) {
+                        Ok(s) => out.push_str(s.as_str()),
+                        Err(msg) => {
+                            // (Bad: reported.)
+                            if !matches!(&x.r().kind, ExprKind::Bad(_)) {
+                                self.r.errorf(Some(file), x.pos(), msg.to_string());
+                            }
+                            ok = false;
+                        }
+                    }
+                }
+                if !ok {
+                    return Err(REPORTED.to_string());
+                }
+                Ok(str_lit(pos, out.as_str()))
+            }
+            "line" | "column" | "file" | "module_path" => {
+                if mc.tokens.len() > 0 {
+                    return Err(format!("{}! takes no arguments", name));
+                }
+                if name == "module_path" {
+                    return Ok(str_lit(pos, module_path(m).as_str()));
+                }
+                // (The place of the outermost macro call this one comes
+                // from: where a template's tokens are.)
+                let at = file.char_position(pos);
+                if name == "file" {
+                    return Ok(str_lit(
+                        pos,
+                        crate::util::display_path(at.file.as_str()).as_str(),
+                    ));
+                }
+                self.r.info.note_line_use(file, pos);
+                let n = if name == "line" { at.line } else { at.col };
+                Ok(lit(pos, LitKind::Int, format!("{}u32", n)))
+            }
+            "cfg" => {
+                if mc.tokens.len() == 0 {
+                    return Err("cfg! requires a cfg predicate as an argument".to_string());
+                }
+                let (on, n) = self
+                    .r
+                    .cfg_predicate(m.krate, &mc.tokens, 0)
+                    .map_err(|e| format!("malformed cfg predicate: {}", e))?;
+                let left = &mc.tokens[n..];
+                if left.len() > 1 || left.len() == 1 && left[0].kind != COMMA {
+                    return Err("cfg! takes one cfg predicate".to_string());
+                }
+                Ok(lit(pos, LitKind::Bool, on.to_string()))
+            }
+            "compile_error" => Err(self.compile_error(m, file, mc)),
+            n => Err(format!("unknown builtin macro {}!", n)),
+        }
+    }
+
+    /// Reports a failed expansion's error at pos, unless it is already.
+    pub(super) fn failed(&mut self, file: Ref<File>, pos: Pos, msg: String) {
+        if msg != REPORTED {
+            self.r.errorf(Some(file), pos, msg);
+        }
+    }
+
+    /// The pattern a call of built-in macro md is: the literal it makes.
+    pub(super) fn builtin_pat(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        md: Mut<MacroDef>,
+        mc: Ref<MacroCall>,
+    ) -> Result<Ref<Pat>, String> {
+        let x = self.builtin(m, file, md, mc)?;
+        if !matches!(&x.r().kind, ExprKind::Lit { .. }) {
+            return Err(format!("non-pattern macro in pattern position: {}!", md.name.value));
+        }
+        Ok(alloc(Pat {
+            id: new_id(),
+            kind: PatKind::Lit(x),
+        }))
+    }
+
+    // The error a compile_error! call is.
+    fn compile_error(&mut self, m: Mut<Module>, file: Ref<File>, mc: Ref<MacroCall>) -> String {
+        let args = match self.arguments(m, file, mc) {
+            Ok(a) => a,
+            Err(msg) => return msg,
+        };
+        if args.len() != 1 {
+            return "compile_error! takes 1 argument".to_string();
+        }
+        if let ExprKind::Bad(_) = &args[0].r().kind {
+            return REPORTED.to_string();
+        }
+        str_value(args[0]).unwrap_or_else(|| "argument must be a string literal".to_string())
+    }
+
+    // The arguments of a call, expressions separated by commas, their macro
+    // calls expanded.
+    fn arguments(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        mc: Ref<MacroCall>,
+    ) -> Result<Vec<Ref<Expr>>, String> {
+        // (As an array's elements.)
+        let pos = mc.path.pos();
+        let mut toks: Vec<Token> = Vec::with_capacity(mc.tokens.len() + 2);
+        toks.push(delim_tok(L_BRACKET, 1, pos, pos));
+        toks.extend(mc.tokens.iter().copied());
+        toks.push(delim_tok(R_BRACKET, 1, pos, pos));
+        let (x, errs) = parser::parse_tokens_expr(file, &toks, pos);
+        for d in errs.diags.iter() {
+            // (The array's end, where the arguments' is meant.)
+            let msg = d.msg.replace("expected ']'", "expected ','");
+            self.r.errorf(Some(file), d.pos, msg);
+        }
+        if errs.len() > 0 {
+            return Err(REPORTED.to_string());
+        }
+        let ExprKind::Array { elems, .. } = &x.r().kind else {
+            return Err(
+                format!("{}! takes arguments separated by commas", crate::syntax::print::path(mc.path)),
+            );
+        };
+        Ok(elems.iter().map(|e| self.eager(m, file, *e)).collect())
+    }
+
+    // Expands x, an argument of a built-in macro, before the macro.
+    fn eager(&mut self, m: Mut<Module>, file: Ref<File>, x: Ref<Expr>) -> Ref<Expr> {
+        self.depth += 1;
+        let out = self.expand_expr(m, file, x);
+        self.depth -= 1;
+        out
+    }
+
+    // A format_args! call whose format string is a macro's (concat!(..)):
+    // the call with the literal it makes. None if it is a literal itself.
+    fn format_string(
+        &mut self,
+        m: Mut<Module>,
+        file: Ref<File>,
+        mc: Ref<MacroCall>,
+    ) -> Result<Option<Ref<MacroCall>>, String> {
+        let first = mc.tokens.iter().find(|t| t.kind != L_PAREN);
+        if first.is_none_or(|t| t.kind == STRING || t.kind == RAW_STRING) {
+            return Ok(None);
+        }
+        let Some(n) = parser::parse_fragment_prefix(file, &mc.tokens, "expr").filter(|n| *n > 0)
+        else {
+            return Ok(None);
+        };
+        let head = mc.tokens[..n].to_vec();
+        let (x, _) = parser::parse_tokens_expr(file, &head, mc.path.pos());
+        if !matches!(&x.r().kind, ExprKind::MacroCall(_)) {
+            return Ok(None);
+        }
+        let x = self.eager(m, file, x);
+        if let ExprKind::Bad(_) = &x.r().kind {
+            return Err(REPORTED.to_string());
+        }
+        let Some(s) = str_value(x) else {
+            return Ok(None);
+        };
+        let mut tokens = Vec::with_capacity(mc.tokens.len() - n + 1);
+        tokens.push(Token {
+            kind: STRING,
+            text: alloc_str(str_text(s.as_str())),
+            ..head[0]
+        });
+        tokens.extend(mc.tokens[n..].iter().copied());
+        Ok(Some(alloc(MacroCall {
+            path: mc.path,
+            bang: mc.bang,
+            delim: mc.delim,
+            tokens,
+        })))
+    }
+}
