@@ -1,0 +1,262 @@
+//! The bounds that depend on what a closure, an async block or an impl
+//! Trait has in it (Send, Sync, Unpin, Clone and Copy): taken to hold while
+//! bodies are checked (types::collect::Info::auto_bounds), decided here once
+//! every body is built, in the body each is of, whether it is used or not.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    arena::{Mut, Ref},
+    diag::Sink,
+    mir::{
+        build::{Program, new_program},
+        mono::holds_type,
+    },
+    resolve::{DEF_TRAIT, Def},
+    syntax::{ast::ExprKind, source::Pos},
+    types::{
+        K_ADT, K_CLOSURE, K_OPAQUE, K_REF, K_TUPLE, Type,
+        body::Callee,
+        collect::{AutoBound, Info},
+        is_coroutine,
+        lower::ParamMap,
+    },
+};
+
+/// Reports the bounds noted that do not hold.
+pub fn check(mut info: Mut<Info>, sink: Mut<Sink>) {
+    let list = std::mem::replace(&mut info.auto_bounds, Vec::new());
+    if list.len() == 0 {
+        return;
+    }
+    // (Its async blocks are transformed: only then is it known what lives
+    // across their awaits.)
+    let mut p = new_program(info, None);
+    p.lower_own = true;
+    let mut built: HashSet<u32> = HashSet::new();
+    let mut told: HashSet<(u32, u32, Pos)> = HashSet::new();
+    for b in list.iter() {
+        if info.lazy_std && b.owner.krate.lazy() {
+            continue;
+        }
+        let st = b.tr.self_ty.unwrap();
+        build_envs(p, st, &mut built);
+        if !info.proves(b.owner, st, b.tr.trait_def()) {
+            report(info, *b, &mut told, sink);
+        }
+    }
+}
+
+/// Reports those known not to hold without any body built.
+pub fn check_known(mut info: Mut<Info>, sink: Mut<Sink>) {
+    let list = std::mem::replace(&mut info.auto_bounds, Vec::new());
+    let mut told: HashSet<(u32, u32, Pos)> = HashSet::new();
+    for b in list.iter() {
+        if b.fails && !(info.lazy_std && b.owner.krate.lazy()) {
+            report(info, *b, &mut told, sink);
+        }
+    }
+}
+
+fn report(
+    mut info: Mut<Info>,
+    b: AutoBound,
+    told: &mut HashSet<(u32, u32, Pos)>,
+    mut sink: Mut<Sink>,
+) {
+    let td = b.tr.trait_def();
+    if !told.insert((b.owner.id, td.id, b.pos)) {
+        return;
+    }
+    let st = info.reveal_all(b.tr.self_ty.unwrap());
+    let n = info.lang_name(td);
+    let msg = describe(info, Some(b.owner), st, td, n.as_str());
+    let at = arg_pos(info, b, st).unwrap_or(b.pos);
+    sink.errorf(b.owner.file, at, msg);
+}
+
+// Where to report b, about a value of type st: the argument that has it, of
+// the call that has the bound, or a method call's name if its receiver has.
+// (Several calls start at one place: a().b().)
+fn arg_pos(mut info: Mut<Info>, b: AutoBound, st: Ref<Type>) -> Option<Pos> {
+    let body = *info.bodies.get(&b.owner.id)?;
+    for x in body.r().type_order.iter() {
+        if x.pos() != b.pos {
+            continue;
+        }
+        // (A method call's argument 0 is its receiver.)
+        let (id, at, args, first) = match &x.kind {
+            ExprKind::Call { fun, args, .. } => (fun.id, fun.pos(), args, 0),
+            ExprKind::MethodCall { name, args, .. } => (x.id, name.pos, args, 1),
+            _ => continue,
+        };
+        let Some(c) = body.r().callees.get(&id).copied() else {
+            continue;
+        };
+        if !bounds(info, c, st) {
+            continue;
+        }
+        for (k, a) in args.iter().enumerate() {
+            let t = body.r().types.get(&a.id).copied();
+            if t.is_some_and(|t| holds_type(info.reveal_all(t), st)) {
+                return crate::mir::expr::call_arg_pos(b.owner.file, at, first + k);
+            }
+        }
+        return Some(at);
+    }
+    None
+}
+
+// Whether callee c has a bound on a type with st in it.
+fn bounds(mut info: Mut<Info>, c: Mut<Callee>, st: Ref<Type>) -> bool {
+    let of_trait = c.def.parent.is_some_and(|p| p.kind == DEF_TRAIT);
+    if of_trait
+        && c.self_ty
+            .is_some_and(|t| holds_type(info.reveal_all(t), st))
+    {
+        return true;
+    }
+    let g = info.generics_of(c.def);
+    let mut m: ParamMap = HashMap::new();
+    for (p, a) in g.all().iter().zip(c.args.iter()) {
+        m.insert(p.def.id, *a);
+    }
+    g.all_preds().iter().any(|p| {
+        info.lang_name(p.trait_ref.trait_def()) != "Sized"
+            && p.trait_ref.self_ty.is_some_and(|t| {
+                let t = crate::types::lower::subst(info.ctx, t, &m, c.self_ty);
+                holds_type(info.reveal_all(t), st)
+            })
+    })
+}
+
+// Builds the bodies of the closures and async blocks a value of type t may
+// have in it: what they capture, and hold across an await, is known then.
+fn build_envs(mut p: Mut<Program>, t: Ref<Type>, built: &mut HashSet<u32>) {
+    if !built.insert(t.id) {
+        return;
+    }
+    let mut info = p.info;
+    if t.kind == K_CLOSURE && !t.is_self {
+        if is_coroutine(t) || info.closure_env(t).is_none() {
+            let _ = p.func(t.d());
+        }
+        if let Some(e) = info.closure_env(t) {
+            build_envs(p, e, built);
+        }
+    } else if t.kind == K_OPAQUE {
+        if let Some(h) = info.hidden_of(t) {
+            build_envs(p, h, built);
+        }
+    }
+    if let Some(e) = t.elem {
+        build_envs(p, e, built);
+    }
+    for a in t.args.iter() {
+        build_envs(p, *a, built);
+    }
+    for e in t.elems.iter() {
+        build_envs(p, *e, built);
+    }
+}
+
+/// The error for a type that has not trait td, named n: with the part of it
+/// to blame. The where clauses of owner count.
+pub fn describe(
+    info: Mut<Info>,
+    owner: Option<Mut<Def>>,
+    st: Ref<Type>,
+    td: Mut<Def>,
+    n: &str,
+) -> String {
+    let future = st.kind == K_CLOSURE && is_coroutine(st);
+    let (subject, verb) = if future {
+        ("future".to_string(), "holds")
+    } else if st.kind == K_CLOSURE {
+        ("closure".to_string(), "captures")
+    } else {
+        (format!("{}", st), "holds")
+    };
+    let what = match n {
+        "Send" => "cannot be sent between threads safely",
+        "Sync" => "cannot be shared between threads safely",
+        "Unpin" => "cannot be unpinned",
+        "Copy" => "cannot be copied",
+        _ => "cannot be cloned",
+    };
+    if n == "Unpin" && future {
+        return format!("{} {}", subject, what);
+    }
+    let mut seen: HashSet<u32> = HashSet::new();
+    match culprit(info, owner, st, td, n != "Clone" && n != "Copy", &mut seen) {
+        Some(c) if c.id != st.id => {
+            let cname = if c.kind == K_CLOSURE && is_coroutine(c) {
+                "future".to_string()
+            } else {
+                format!("{}", c)
+            };
+            format!("{} {}: it {} a {}, which is not {}", subject, what, verb, cname, n)
+        }
+        _ => format!("{} {}", subject, what),
+    }
+}
+
+// The innermost part of t (through what closures and async blocks hold, and
+// structure) that does not have trait td: what to name in the error.
+fn culprit(
+    mut info: Mut<Info>,
+    owner: Option<Mut<Def>>,
+    t: Ref<Type>,
+    td: Mut<Def>,
+    is_auto: bool,
+    seen: &mut HashSet<u32>,
+) -> Option<Ref<Type>> {
+    if !seen.insert(t.id) {
+        return None;
+    }
+    let holds = match owner {
+        Some(o) => info.proves(o, t, td),
+        None => info.implements(t, td),
+    };
+    if holds {
+        return None;
+    }
+    let mut parts: Vec<Ref<Type>> = Vec::new();
+    if t.kind == K_CLOSURE && !t.is_self {
+        if let Some(e) = info.closure_env(t) {
+            parts = e.elems.clone();
+        }
+    } else if t.kind == K_TUPLE {
+        parts = t.elems.clone();
+    } else if t.kind == K_OPAQUE {
+        if let Some(h) = info.hidden_of(t) {
+            parts.push(h);
+        }
+    } else if is_auto && t.kind == K_REF {
+        parts.push(t.el());
+    } else if is_auto && t.kind == K_ADT && !written(info, t, td) {
+        let mut lay = crate::layout::new_computer(info);
+        let ai = info.adt_of(t.d());
+        if !ai.is_enum {
+            parts = lay.field_types(t, -1);
+        } else {
+            for v in 0..ai.variants.len() {
+                parts.append(&mut lay.field_types(t, v as i64));
+            }
+        }
+    }
+    for x in parts.iter() {
+        if let Some(c) = culprit(info, owner, *x, td, is_auto, seen) {
+            return Some(c);
+        }
+    }
+    Some(t)
+}
+
+// Whether ADT t has a written impl (or negative one) of auto trait td: its
+// parts say nothing then.
+fn written(info: Mut<Info>, t: Ref<Type>, td: Mut<Def>) -> bool {
+    info.impls_of_trait(td.id)
+        .iter()
+        .any(|ii| ii.self_ty.kind == K_ADT && ii.self_ty.d().id == t.d().id)
+}

@@ -160,7 +160,7 @@ pub fn func_sym(p: Mut<Program>, mut canon: Mut<Canon>, f: Mut<Func>) -> String 
 pub fn func_origin(f: Mut<Func>) -> (u32, String) {
     match f.file {
         Some(ff) => {
-            let df = crate::util::display_path(ff.name.as_str());
+            let df = crate::util::display_path(ff.code_name());
             let sl = match f.def.or(f.owner) {
                 _ if ff.remapped() => 0,
                 Some(d) if d.file.is_some_and(|of| of.is_same(ff)) => ff.line_of(d.pos),
@@ -190,7 +190,7 @@ fn hash_file_pos(b: &mut Vec<u8>, f: Mut<Func>, start_line: u32, file: Ref<File>
         push_u32(b, col);
     } else {
         push_u8(b, 2);
-        push_str(b, crate::util::display_path(file.name.as_str()).as_str());
+        push_str(b, crate::util::display_path(file.code_name()).as_str());
         push_u32(b, line);
         push_u32(b, col);
     }
@@ -1339,17 +1339,25 @@ fn fe_body_includes(info: Mut<Info>, body: Ref<crate::syntax::ast::Expr>) -> boo
     found
 }
 
-fn fe_body_has_env_or_pos_macro(slice: &str) -> bool {
-    slice.contains("line!")
-        || slice.contains("column!")
-        || slice.contains("file!")
-        || slice.contains("include_str")
-        || slice.contains("include_bytes")
-        || slice.contains("include!")
-        || slice.contains("env!")
-        || slice.contains("option_env!")
-        || slice.contains("module_path!")
-        || slice.contains("concat!")
+/// The lines and columns of the uses of line! and column! in file at the
+/// offsets inside takes, a macro's uses of them at its call.
+fn fe_line_uses(
+    info: Mut<Info>,
+    file: Ref<File>,
+    inside: impl Fn(usize) -> bool,
+) -> Vec<(i32, i32)> {
+    let Some(at) = info.res.line_uses.get(&file.name) else {
+        return Vec::new();
+    };
+    let mut at: Vec<Pos> = at.iter().copied().filter(|p| inside(*p as usize)).collect();
+    at.sort();
+    at.dedup();
+    at.iter()
+        .map(|p| {
+            let p = file.char_position(*p);
+            (p.line as i32, p.col as i32)
+        })
+        .collect()
 }
 
 fn fnv1a_64_pair(tag: &str, bytes: &[u8]) -> u64 {
@@ -1452,7 +1460,7 @@ fn collect_eligible_fns(
                     continue;
                 };
                 let body_str = &src[lo..hi];
-                if fe_body_has_env_or_pos_macro(body_str) || fe_body_includes(info, body) {
+                if fe_body_includes(info, body) {
                     continue;
                 }
                 let sym = symbols::symbol("_fero_", d.name.as_str(), symbols::def_id(d).as_str());
@@ -1461,6 +1469,10 @@ fn collect_eligible_fns(
                 let mut body_hash = fnv1a_64_pair(rel_path, body_str.as_bytes());
                 body_hash = (body_hash ^ 0xfeu64).wrapping_mul(0x100000001b3);
                 body_hash = (body_hash ^ lbrace_rel).wrapping_mul(0x100000001b3);
+                for (line, col) in fe_line_uses(info, file, |p| p >= lo && p < hi) {
+                    let v = (line as u64) << 32 | col as u64;
+                    body_hash = (body_hash ^ v).wrapping_mul(0x100000001b3);
+                }
                 holes.push((lo, hi));
                 out.push(EligibleFn {
                     def: d,
@@ -1476,11 +1488,12 @@ fn collect_eligible_fns(
     }
 }
 
-/// Hashes the file's tokens outside holes into buf, without their lines:
-/// the hash of those is the result.
+/// Hashes the file's tokens outside holes into buf, without their places:
+/// the hash of their lines and columns is the result.
 fn hash_non_hole_tokens(buf: &mut Vec<u8>, file: Ref<File>, holes: &Vec<(usize, usize)>) -> u64 {
     let mut lines: u64 = 0xcbf29ce484222325;
     let mut line = 1u64;
+    let mut col = 0u64;
     let mut line_at = 0usize;
     let src: &'static str = file.r().src.as_str();
     let errs = crate::syntax::source::Errors::new(file);
@@ -1512,12 +1525,23 @@ fn hash_non_hole_tokens(buf: &mut Vec<u8>, file: Ref<File>, holes: &Vec<(usize, 
         for c in src.as_bytes()[line_at..t_off].iter() {
             if *c == b'\n' {
                 line += 1;
+                col = 0;
+            } else {
+                col += 1;
             }
         }
         line_at = t_off;
-        lines = (lines ^ line).wrapping_mul(0x100000001b3);
+        lines = (lines ^ (line << 32 | col)).wrapping_mul(0x100000001b3);
     }
     lines
+}
+
+fn push_line_uses(b: &mut Vec<u8>, at: &Vec<(i32, i32)>) {
+    push_u32(b, at.len() as u32);
+    for (line, col) in at.iter() {
+        push_u32(b, *line as u32);
+        push_u32(b, *col as u32);
+    }
 }
 
 /// The key in the stored `fe_bodies` of a function a static's initializer
@@ -1591,6 +1615,7 @@ pub fn plan_frontend_inc(mut info: Mut<Info>, fin: &crate::types::collect::Front
         if sf.file.origin.is_some() || sf.file.has_directives() {
             push_u8(&mut fb, 1);
             push_str(&mut fb, sf.file.src.as_str());
+            push_line_uses(&mut fb, &fe_line_uses(info, sf.file, |_| true));
             per_file_sig[pi] = fb;
             return;
         }
@@ -1618,6 +1643,9 @@ pub fn plan_frontend_inc(mut info: Mut<Info>, fin: &crate::types::collect::Front
             }
         }
         per_file_lines[pi].1 = hash_non_hole_tokens(&mut fb, sf.file, &clean_holes);
+        // (Those of a constant, say, whose value any function may have.)
+        let outside = |p: usize| !clean_holes.iter().any(|(lo, hi)| p >= *lo && p < *hi);
+        push_line_uses(&mut fb, &fe_line_uses(info, sf.file, outside));
         per_file_sig[pi] = fb;
         per_file_el[pi] = el;
     });

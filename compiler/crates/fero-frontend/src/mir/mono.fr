@@ -404,7 +404,8 @@ impl Mono {
                     // iterator adapter's next) must be monomorphized here;
                     // the code generator's, built after, would not be.)
                     let t = self.p.info.m().reveal_all(t);
-                    if concrete(t) {
+                    // (A dyn as one of a supertrait: no new vtable.)
+                    if concrete(t) && t.kind != crate::types::K_DYN {
                         self.vtable(t, pointee(to), depth);
                     }
                 }
@@ -739,6 +740,10 @@ impl Mono {
                         let rev_st0 = info.reveal_all(*st_raw);
                         let norm_st = info.normalize(None, rev_st0);
                         let conc_st = info.reveal_all(norm_st);
+                        if conc_st.kind == crate::types::K_DYN && dyn_upcasts(info, conc_st, dyn_ty)
+                        {
+                            continue;
+                        }
                         if concrete(conc_st) && crate::layout::is_fat(conc_st) {
                             let (file, at) = f.file_pos(spos);
                             if let Some(mut col) = info.c {
@@ -1066,43 +1071,7 @@ impl Mono {
             return;
         }
         self.p.auto_errs.insert(key, true);
-        let (subject, verb) = if st.kind == crate::types::K_CLOSURE {
-            if crate::types::is_coroutine(st) {
-                ("future".to_string(), "holds")
-            } else {
-                ("closure".to_string(), "captures")
-            }
-        } else {
-            (format!("{}", st), "holds")
-        };
-        let is_auto = n != "Clone";
-        let why =
-            if n == "Unpin" && st.kind == crate::types::K_CLOSURE && crate::types::is_coroutine(st)
-            {
-                String::new()
-            } else {
-                match auto_culprit(info, st, td, is_auto) {
-                    Some(c) if c.id != st.id => {
-                        let cname =
-                            if c.kind == crate::types::K_CLOSURE && crate::types::is_coroutine(c) {
-                                "future".to_string()
-                            } else {
-                                format!("{}", c)
-                            };
-                        format!(": it {} a {}, which is not {}", verb, cname, n.as_str())
-                    }
-                    _ => String::new(),
-                }
-            };
-        let what = if n == "Send" {
-            "cannot be sent between threads safely"
-        } else if n == "Sync" {
-            "cannot be shared between threads safely"
-        } else if n == "Unpin" {
-            "cannot be unpinned"
-        } else {
-            "cannot be cloned"
-        };
+        let what = crate::mir::autobound::describe(info, None, st, td, n.as_str());
         // (At the argument holding it, as Rust's.)
         let mut arg_at = at;
         if let Some(args) = cargs {
@@ -1119,7 +1088,7 @@ impl Mono {
             }
         }
         if let Some(mut col) = info.c {
-            col.errorf(file, arg_at, format!("{} {}{}", subject, what, why));
+            col.errorf(file, arg_at, what);
         }
     }
 
@@ -1426,13 +1395,18 @@ impl Mono {
             && name != "forget"
             && name != "uninit"
             && name != "type_name"
+            && name != "field_offset"
             && name != "transmute"
             && name != "is_fused_iterator"
             && name != "is_trusted_random_access"
+            && name != "discriminant_value"
         {
             return false;
         }
         let pos = f.term_pos_of(bi);
+        if name == "discriminant_value" {
+            return self.own_discriminant(f, bi, pos, &args[0], dest, target as usize);
+        }
         let mut stmts: Vec<Stmt> = Vec::new();
         // Whether T implements FusedIterator or std's TrustedRandomAccess: a
         // constant, what std uses where Rust's specializes on them (Fuse
@@ -1470,6 +1444,25 @@ impl Mono {
             stmts.push(Stmt::Assign {
                 place: dest.clone(),
                 rv: Rvalue::Use(const_op(c.as_ref())),
+            });
+        }
+        // field_offset::<(T, U)>("1.0"): the offset of T's field 1 and that of
+        // U's field 0, added (mem::offset_of!).
+        if name == "field_offset" {
+            let r = fn_op.constant().fn_ref.unwrap();
+            if r.args.len() != 1 || args[0].is_place() {
+                return false;
+            }
+            let path = String::from_utf8_lossy(&args[0].constant().bytes).to_string();
+            let mut n = 0i64;
+            for (t, i) in r.args[0].elems.iter().zip(path.split('.')) {
+                let i: usize = i.parse().unwrap();
+                n += self.lay.of(*t).fields[i];
+            }
+            let usize_ = self.p.info.ctx.int(crate::types::USIZE);
+            stmts.push(Stmt::Assign {
+                place: dest.clone(),
+                rv: Rvalue::Use(int_const(C_INT, n, usize_)),
             });
         }
         // std::mem::transmute::<Src, Dst>(x): x's bytes read as a Dst
@@ -1533,6 +1526,7 @@ impl Mono {
         if name != "forget"
             && name != "uninit"
             && name != "type_name"
+            && name != "field_offset"
             && name != "transmute"
             && name != "is_fused_iterator"
             && name != "is_trusted_random_access"
@@ -1571,6 +1565,94 @@ impl Mono {
             f.stmt_pos[bi].push(pos);
         }
         b.term = Term::Goto(target as usize);
+        true
+    }
+
+    // std::mem::discriminant's: the declared value of the variant the enum
+    // at reference r has (0 of a type not an enum) as an i64, in the call
+    // that ends block bi.
+    fn own_discriminant(
+        &mut self,
+        mut f: Mut<Func>,
+        bi: usize,
+        pos: Pos,
+        r: &Operand,
+        dest: Place,
+        target: usize,
+    ) -> bool {
+        let Some(rt) = self.op_type(f, r) else {
+            return false;
+        };
+        let mut b = f.blocks[bi];
+        let ctx = self.p.info.ctx;
+        let i64_ = ctx.int(crate::types::I64);
+        let t = rt.el();
+        // (By variant; none if each is its index.)
+        let mut values: Vec<i64> = Vec::new();
+        let mut is_enum = false;
+        if t.kind == crate::types::K_ADT {
+            let ai = self.p.info.adt_of(t.d());
+            is_enum = ai.is_enum && ai.variants.len() > 0;
+            if (0..ai.variants.len()).any(|i| ai.variants[i].discr != i as i64) {
+                values = ai.variants.iter().map(|v| v.discr).collect();
+            }
+        }
+        let mut stmts: Vec<Stmt> = Vec::new();
+        let mut term = Term::Goto(target);
+        if !is_enum {
+            stmts.push(Stmt::Assign {
+                place: dest,
+                rv: Rvalue::Use(int_const(C_INT, 0, i64_)),
+            });
+        } else {
+            let p = f.add_local(rt, "", b.depth);
+            stmts.push(Stmt::Assign {
+                place: local_place(p),
+                rv: Rvalue::Use(r.clone()),
+            });
+            let isize_ = ctx.int(crate::types::ISIZE);
+            let d = f.add_local(isize_, "", b.depth);
+            stmts.push(Stmt::Assign {
+                place: local_place(d),
+                rv: Rvalue::Discr(local_place(p).deref()),
+            });
+            if values.len() == 0 {
+                stmts.push(Stmt::Assign {
+                    place: dest,
+                    rv: Rvalue::Cast {
+                        kind: CAST_NUMERIC,
+                        x: copy(local_place(d)),
+                        from: isize_,
+                        to: i64_,
+                    },
+                });
+            } else {
+                let mut arms: Vec<usize> = Vec::new();
+                for v in values.iter() {
+                    let set = Stmt::Assign {
+                        place: dest.clone(),
+                        rv: Rvalue::Use(int_const(C_INT, *v, i64_)),
+                    };
+                    arms.push(f.add_block(vec![set], Term::Goto(target), b.depth));
+                }
+                let els = arms.pop().unwrap();
+                term = Term::Switch {
+                    x: copy(local_place(d)),
+                    ty: isize_,
+                    vals: (0..arms.len()).map(|i| i as i64).collect(),
+                    targets: arms,
+                    els,
+                };
+            }
+        }
+        for s in stmts.iter() {
+            while f.stmt_pos[bi].len() < b.stmts.len() {
+                f.stmt_pos[bi].push(pos);
+            }
+            b.stmts.push(s.clone());
+            f.stmt_pos[bi].push(pos);
+        }
+        b.term = term;
         true
     }
 
@@ -2138,6 +2220,78 @@ pub fn dyn_methods_args(mut info: Mut<Info>, dyn_ty: Ref<Type>) -> Vec<(Mut<Def>
     out
 }
 
+// The trait of dyn type t that is no auto trait, Self being t.
+fn dyn_principal(t: Ref<Type>) -> Option<Ref<crate::types::TraitRef>> {
+    let b = t.bounds.iter().find(|b| !is_auto(b.trait_def()))?;
+    Some(alloc(crate::types::TraitRef {
+        tdef: b.tdef,
+        self_ty: Some(t),
+        args: b.args.clone(),
+        bindings: Vec::new(),
+    }))
+}
+
+/// Whether d is Send, Sync or Unpin.
+pub fn is_auto(d: Mut<Def>) -> bool {
+    d.krate.is_std && matches!(d.name.as_str(), "Send" | "Sync" | "Unpin")
+}
+
+/// The supertraits of dyn type t's trait whose vtables a vtable for t
+/// points to, after its methods, in this order: what t is made into
+/// another dyn type with (dyn_upcast). Not those without methods, whose
+/// vtable t's own is as good as.
+pub fn dyn_supers(mut info: Mut<Info>, t: Ref<Type>) -> Vec<Ref<crate::types::TraitRef>> {
+    let mut out = Vec::new();
+    let Some(tr) = dyn_principal(t) else {
+        return out;
+    };
+    for s in info.supertraits(tr)[1..].iter() {
+        let mut methods = false;
+        for u in info.supertraits(*s).iter() {
+            for m in info.trait_methods(u.trait_def()).iter() {
+                methods = methods || info.dyn_callable(*m);
+            }
+        }
+        if methods {
+            out.push(*s);
+        }
+    }
+    out
+}
+
+/// The word of a vtable for dyn type from that points to the one for dyn
+/// type to, a supertrait of from's trait (None: the same vtable serves).
+pub fn dyn_upcast(info: Mut<Info>, from: Ref<Type>, to: Ref<Type>) -> Option<usize> {
+    let w = dyn_principal(to)?;
+    if dyn_principal(from)?.trait_def().id == w.trait_def().id {
+        return None;
+    }
+    let same = |a: &Ref<Type>, b: &Ref<Type>| {
+        let mut info = info;
+        let a = info.normalize(None, *a);
+        let b = info.normalize(None, *b);
+        crate::types::same(info.reveal_all(a), info.reveal_all(b))
+    };
+    let i = dyn_supers(info, from).iter().position(|s| {
+        s.trait_def().id == w.trait_def().id
+            && s.args.len() == w.args.len()
+            && (0..s.args.len()).all(|k| same(&s.args[k], &w.args[k]))
+    })?;
+    Some(3 + dyn_methods_args(info, from).len() + i)
+}
+
+// Whether dyn type from becomes dyn type to: its trait or a supertrait
+// of it (or auto traits alone).
+fn dyn_upcasts(mut info: Mut<Info>, from: Ref<Type>, to: Ref<Type>) -> bool {
+    match (dyn_principal(from), dyn_principal(to)) {
+        (Some(f), Some(t)) => {
+            let id = t.trait_def().id;
+            info.supertraits(f).iter().any(|s| s.trait_def().id == id)
+        }
+        (_, t) => t.is_none(),
+    }
+}
+
 // std::rt::native's function named name.
 fn native_def_path(p: Mut<Program>, path: &str) -> Option<Mut<Def>> {
     resolve::std_item(&p.info.res.crates, path, resolve::VALUE_NS)
@@ -2505,15 +2659,35 @@ fn closure_in(reified: &HashMap<u32, Vec<Mut<Func>>>, f: Mut<Func>, id: u32) -> 
                         return Some(found);
                     }
                 }
+                // (One in a promoted constant: &[&|x| x + 1].)
+                if let Some(pf) = promoted_of(rv) {
+                    if let Some(found) = closure_in(reified, pf, id) {
+                        return Some(found);
+                    }
+                }
             }
         }
     }
     None
 }
 
+// The body of the promoted constant rv is a reference to.
+fn promoted_of(rv: &Rvalue) -> Option<Mut<Func>> {
+    let Rvalue::Use(o) = rv else {
+        return None;
+    };
+    if o.is_place() || o.constant().kind != C_STATIC {
+        return None;
+    }
+    o.constant().fn_ref?.inst.filter(|f| f.promoted)
+}
+
 // Whether t has a closure's or async block's own type in it (or may have:
 // Whether t mentions a closure, async block, or opaque `impl Trait` type.
 pub(crate) fn has_closure(t: Ref<Type>) -> bool {
+    if !t.has_kind(&[crate::types::K_CLOSURE, crate::types::K_OPAQUE]) {
+        return false;
+    }
     if t.kind == crate::types::K_CLOSURE && !t.is_self || t.kind == crate::types::K_OPAQUE {
         return true;
     }
@@ -2532,7 +2706,7 @@ pub(crate) fn has_closure(t: Ref<Type>) -> bool {
 }
 
 // Whether t is u or has it in it.
-fn holds_type(t: Ref<Type>, u: Ref<Type>) -> bool {
+pub(crate) fn holds_type(t: Ref<Type>, u: Ref<Type>) -> bool {
     if t.id == u.id {
         return true;
     }
@@ -2546,6 +2720,9 @@ fn holds_type(t: Ref<Type>, u: Ref<Type>) -> bool {
 
 // Whether t has the own type of a closure or async block made in host.
 fn has_closure_of(t: Ref<Type>, host: Mut<Def>) -> bool {
+    if !t.has_kind(&[crate::types::K_CLOSURE]) {
+        return false;
+    }
     if t.kind == crate::types::K_CLOSURE && !t.is_self && t.d().id == host.id {
         return true;
     }
@@ -2558,69 +2735,6 @@ fn has_closure_of(t: Ref<Type>, host: Mut<Def>) -> bool {
         || t.elems.iter().any(|a| has_closure_of(*a, host))
 }
 
-// Whether ADT t has a written impl (or negative one) of auto trait td: its
-// parts say nothing then.
-fn auto_written(info: Mut<Info>, t: Ref<Type>, td: Mut<Def>) -> bool {
-    for ii in info.impls_of_trait(td.id).iter() {
-        let st = ii.self_ty;
-        if st.kind == crate::types::K_ADT && st.d().id == t.d().id {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_deferred_bound(n: &str) -> bool {
     n == "Send" || n == "Sync" || n == "Unpin" || n == "Clone"
-}
-
-// The innermost part of t (through what closures and async blocks hold, and
-// structure) that does not have trait td: what to name in the error.
-fn auto_culprit(
-    mut info: Mut<Info>,
-    t: Ref<Type>,
-    td: Mut<Def>,
-    is_auto: bool,
-) -> Option<Ref<Type>> {
-    if info.implements(t, td) {
-        return None;
-    }
-    let mut parts: Vec<Ref<Type>> = Vec::new();
-    if t.kind == crate::types::K_CLOSURE && !t.is_self {
-        if let Some(e) = info.closure_env(t) {
-            for x in e.elems.iter() {
-                parts.push(*x);
-            }
-        }
-    } else if t.kind == crate::types::K_TUPLE {
-        for x in t.elems.iter() {
-            parts.push(*x);
-        }
-    } else if t.kind == crate::types::K_OPAQUE {
-        if let Some(h) = info.hidden_of(t) {
-            parts.push(h);
-        }
-    } else if is_auto && t.kind == crate::types::K_REF {
-        parts.push(t.el());
-    } else if is_auto && t.kind == crate::types::K_ADT && !auto_written(info, t, td) {
-        let mut lay = crate::layout::new_computer(info);
-        let ai = info.adt_of(t.d());
-        if !ai.is_enum {
-            for ft in lay.field_types(t, -1).iter() {
-                parts.push(*ft);
-            }
-        } else {
-            for v in 0..ai.variants.len() {
-                for ft in lay.field_types(t, v as i64).iter() {
-                    parts.push(*ft);
-                }
-            }
-        }
-    }
-    for x in parts.iter() {
-        if let Some(c) = auto_culprit(info, *x, td, is_auto) {
-            return Some(c);
-        }
-    }
-    Some(t)
 }

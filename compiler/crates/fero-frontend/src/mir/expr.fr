@@ -115,9 +115,6 @@ pub fn is_place_expr(x: Ref<Expr>) -> bool {
     }
 }
 
-// Serializes constant evaluation from MIR's threads (known_int_const).
-static CONST_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 impl Builder {
     // Whether x is a place expression: a path only if it names a local, a
     // static or a constant (which lives in its static); a unit struct or
@@ -618,12 +615,7 @@ impl Builder {
             return None;
         }
         let mut c = self.info.c?;
-        // (MIR is built on several threads; the evaluation's state is
-        // shared.)
-        let (v, ok) = {
-            let _g = CONST_MU.lock().unwrap();
-            c.const_value(d)
-        };
+        let (v, ok) = c.const_value(d);
         // (A value past i64::MAX: its bits.)
         if ok { Some(v as i64) } else { None }
     }
@@ -1125,6 +1117,12 @@ impl Builder {
                 op_pos,
                 x: inner,
             } => self.unary(x, *op, *op_pos, *inner, dest),
+            ExprKind::Ref {
+                raw: true,
+                is_mut,
+                x: inner,
+                ..
+            } => self.raw_ref(x, *is_mut, *inner, dest),
             ExprKind::Ref { x: inner, .. } if matches!(&inner.r().kind, ExprKind::Array { elems, .. } if elems.len() == 0) =>
             {
                 // (&[] and &mut [], of any type.)
@@ -1371,7 +1369,9 @@ impl Builder {
             || op == token::LE
             || op == token::GT
             || op == token::GE;
-        let prim = is_prim(lt) || lt.kind == types::K_PTR;
+        // (Not 1 == W(1), of an impl PartialEq<W> for i32.)
+        let prim = (is_prim(lt) || lt.kind == types::K_PTR)
+            && (rt.kind == lt.kind || rt.kind == types::K_NEVER);
         if is_cmp && (is_unsized(lt) || is_unsized(rt) || !prim) {
             // An unsized or non-primitive side is compared through a reference
             // to its place (Rust's autoref): a == b borrows them.
@@ -1626,6 +1626,31 @@ impl Builder {
         self.call(self.trait_fn(m, lt, targs), args, d, pos);
     }
 
+    // &raw const inner, &raw mut inner: a reference made a pointer at once.
+    fn raw_ref(&mut self, x: Ref<Expr>, is_mut: bool, inner: Ref<Expr>, dest: Place) {
+        let to = self.type_of(x);
+        let from = self.ctx().reference(is_mut, to.el());
+        let place = self.place(inner, is_mut);
+        let r = self.temp(from);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut,
+                place,
+                kind: BK_RAW,
+            },
+        );
+        self.assign(
+            dest,
+            Rvalue::Cast {
+                kind: CAST_PTR,
+                x: copy(r),
+                from,
+                to,
+            },
+        );
+    }
+
     fn cast(&mut self, x: Ref<Expr>, inner: Ref<Expr>, dest: Place) {
         let from = self.type_of(inner);
         let to = self.type_of(x);
@@ -1661,6 +1686,33 @@ impl Builder {
         } else {
             CAST_NUMERIC
         };
+        if (kind == CAST_PTR_INT || kind == CAST_FN_PTR) && to.kind == types::K_INT {
+            // (An address as an integer of another size: that of a usize.)
+            let us = self.ctx().usize_();
+            let word = matches!(to.int, types::USIZE | types::ISIZE | types::U64 | types::I64);
+            if !word {
+                let addr = self.temp(us);
+                self.assign(
+                    addr.clone(),
+                    Rvalue::Cast {
+                        kind,
+                        x: v,
+                        from,
+                        to: us,
+                    },
+                );
+                self.assign(
+                    dest,
+                    Rvalue::Cast {
+                        kind: CAST_NUMERIC,
+                        x: copy(addr),
+                        from: us,
+                        to,
+                    },
+                );
+                return;
+            }
+        }
         self.assign(
             dest,
             Rvalue::Cast {
@@ -1695,6 +1747,30 @@ impl Builder {
             .unwrap_or_default()
     }
 
+    // intrinsics::offset_of(x) into dest: field_offset with what x's fields
+    // are of and their numbers.
+    fn offset_of(&mut self, x: Ref<Expr>, dest: Place, pos: Pos) {
+        let mut of: Vec<Ref<Type>> = Vec::new();
+        let mut path: Vec<String> = Vec::new();
+        let mut at = x;
+        while let ExprKind::Field { x: base, .. } = &at.r().kind {
+            of.push(self.type_of(*base));
+            path.push(self.body.fields[&at.id].to_string());
+            at = *base;
+        }
+        let tys = self.ctx().tuple(of);
+        let str_ = self.ctx().str_;
+        let mut c = cnst(C_STR, Some(self.ctx().reference(false, str_)));
+        c.bytes = path.join(".").as_bytes().to_vec();
+        let f = self.p.std_fn(&["intrinsics", "field_offset"]);
+        self.call(
+            self.fn_const(f, vec![tys]),
+            vec![const_op(c.as_ref())],
+            dest,
+            pos,
+        );
+    }
+
     fn call_expr(
         &mut self,
         x: Ref<Expr>,
@@ -1716,6 +1792,10 @@ impl Builder {
                     let mut c = cnst(if text { C_STR } else { C_BYTES }, Some(self.type_of(x)));
                     c.bytes = self.included(call_args, text);
                     self.assign(dest, Rvalue::Use(const_op(c.as_ref())));
+                    return;
+                }
+                if crate::include::is_std_intrinsic(cl.def, "offset_of") {
+                    self.offset_of(call_args[0], dest, pos);
                     return;
                 }
                 if cl.def.kind == resolve::DEF_STRUCT || cl.def.kind == resolve::DEF_VARIANT {
@@ -1918,7 +1998,7 @@ impl Builder {
         }
         let mut how = "";
         let mut args_ty: Option<Ref<Type>> = None;
-        for b in t.bounds.iter() {
+        for b in self.info.all_bounds(t).iter() {
             let bn = self.info.lang_name(b.trait_def());
             if (bn == "Fn" || bn == "FnMut" && how != "Fn") && b.args.len() == 1 {
                 how = if bn == "Fn" { "Fn" } else { "FnMut" };
@@ -2004,9 +2084,7 @@ impl Builder {
                     }
                 }
             } else {
-                for b in t.bounds.iter() {
-                    bounds.push(*b);
-                }
+                bounds = self.info.all_bounds(t);
             }
             for b in bounds.iter() {
                 let bn = self.info.lang_name(b.trait_def());
@@ -2086,7 +2164,7 @@ impl Builder {
     fn dyn_fn_type(&mut self, d: Ref<Type>) -> Ref<Type> {
         let mut ps: Vec<Ref<Type>> = Vec::new();
         let mut ret = self.ctx().unit;
-        for b in d.bounds.iter() {
+        for b in self.info.all_bounds(d).iter() {
             let td = b.trait_def();
             let n = td.name.as_str();
             if (n == "Fn" || n == "FnMut" || n == "FnOnce")
@@ -3117,79 +3195,176 @@ impl Builder {
         self.terminate(Term::Goto(ls.brk));
     }
 
-    /// Lowers x?: Ok(v)/Some(v) continue with v; Err(e) returns
-    /// Err(From::from(e)); None returns None.
+    /// Lowers x?: Ok(v)/Some(v)/Continue(v) continue with v; Err(e) returns
+    /// Err(From::from(e)); None returns None, Break(b) Break(b). A Poll of a
+    /// Result (or of an Option of one) goes on as the Poll of its value.
     fn try_expr(&mut self, inner: Ref<Expr>, question: Pos, dest: Place) {
         let t = self.type_of(inner);
         let v = self.place_or_temp(inner);
-        let is_option = t.d().id == self.info.lang_def("Option").unwrap().id;
+        if self.info.lang_name(t.d()) == "Poll" {
+            self.try_poll(t, v, question, dest);
+            return;
+        }
+        self.try_carrier(t, v.clone(), question);
+        let go = self.go_variant(t);
+        self.assign(dest, Rvalue::Use(copy(v.downcast(go).field(0))));
+    }
+
+    // The variant of Option, Result or ControlFlow type t that goes on: Some,
+    // Ok or Continue.
+    fn go_variant(&mut self, t: Ref<Type>) -> usize {
         let ai = self.info.adt_of(t.d());
-        let mut ok_idx = 0;
-        let mut err_idx = 1;
         for i in 0..ai.variants.len() {
-            match ai.variants[i].def.name.as_str() {
-                "Ok" | "Some" => ok_idx = i,
-                "Err" | "None" => err_idx = i,
-                _ => {}
+            if matches!(ai.variants[i].def.name.as_str(), "Ok" | "Some" | "Continue") {
+                return i;
             }
         }
+        0
+    }
+
+    // Branches on the variant of v, one of two: to the block returned if it
+    // is variant yes, going on here if it is the other one.
+    fn branch_variant(&mut self, v: Place, yes: usize) -> usize {
         let isize_ = self.ctx().int(types::ISIZE);
         let d = self.temp(isize_);
-        self.assign(d.clone(), Rvalue::Discr(v.clone()));
-        let ok_blk = self.new_block();
-        let err_blk = self.new_block();
-        let mut vals = Vec::new();
-        vals.push(ok_idx as i64);
-        let mut targets = Vec::new();
-        targets.push(ok_blk);
+        self.assign(d.clone(), Rvalue::Discr(v));
+        let yes_blk = self.new_block();
+        let no_blk = self.new_block();
         self.terminate(Term::Switch {
             x: copy(d),
             ty: isize_,
-            vals,
-            targets,
-            els: err_blk,
+            vals: vec![yes as i64],
+            targets: vec![yes_blk],
+            els: no_blk,
         });
-        self.cur = err_blk as i64;
+        self.cur = no_blk as i64;
+        yes_blk
+    }
+
+    // Returns what v, an Option, Result or ControlFlow of type t, stops with;
+    // goes on in the block where it does not.
+    fn try_carrier(&mut self, t: Ref<Type>, v: Place, question: Pos) {
+        let go = self.go_variant(t);
+        let stop = 1 - go;
+        let go_blk = self.branch_variant(v.clone(), go);
         let ret_ty = self.fn_.locals[0].ty;
-        if is_option {
-            self.assign(
-                local_place(0),
-                aggregate(AGG_ADT, ret_ty, err_idx, Vec::new()),
-            );
-        } else {
-            let err_val = copy(v.downcast(err_idx).field(0));
-            let from_ty = t.args[1];
-            let to_ty = ret_ty.args[1];
-            let mut conv = err_val.clone();
-            if !types::same(from_ty, to_ty) {
-                let tmp = self.temp(to_ty);
-                let from = self.info.trait_item("From", "from").unwrap();
-                let mut targs = Vec::new();
-                targs.push(from_ty);
-                let mut args = Vec::new();
-                args.push(err_val);
-                self.call(
-                    self.trait_fn(from, to_ty, targs),
-                    args,
-                    tmp.clone(),
-                    question,
-                );
-                conv = copy(tmp);
+        match self.info.lang_name(t.d()).as_str() {
+            "Option" => {
+                self.assign(local_place(0), aggregate(AGG_ADT, ret_ty, stop, Vec::new()));
             }
-            let mut ret_err = 1;
-            let rai = self.info.adt_of(ret_ty.d());
-            for j in 0..rai.variants.len() {
-                if rai.variants[j].def.name == "Err" {
-                    ret_err = j;
-                }
+            "ControlFlow" => {
+                let b = copy(v.downcast(stop).field(0));
+                self.assign(local_place(0), aggregate(AGG_ADT, ret_ty, stop, vec![b]));
             }
-            let mut ops = Vec::new();
-            ops.push(conv);
-            self.assign(local_place(0), aggregate(AGG_ADT, ret_ty, ret_err, ops));
+            _ => self.return_err(copy(v.downcast(stop).field(0)), t.args[1], question),
         }
         self.return_();
-        self.cur = ok_blk as i64;
-        self.assign(dest, Rvalue::Use(copy(v.downcast(ok_idx).field(0))));
+        self.cur = go_blk as i64;
+    }
+
+    // Puts Err(From::from(err)), err of type from_ty, in the return place: in
+    // Poll::Ready, or Poll::Ready(Some(_)), if the function returns a Poll.
+    fn return_err(&mut self, err: Operand, from_ty: Ref<Type>, question: Pos) {
+        // (The types from the return type to the Result's.)
+        let mut types_ = vec![self.fn_.locals[0].ty];
+        while self.info.lang_name(types_[types_.len() - 1].d()) != "Result" {
+            let t = types_[types_.len() - 1];
+            types_.push(t.args[0]);
+        }
+        let res_ty = types_.pop().unwrap();
+        let to_ty = res_ty.args[1];
+        let mut x = err;
+        if !types::same(from_ty, to_ty) {
+            let tmp = self.temp(to_ty);
+            let from = self.info.trait_item("From", "from").unwrap();
+            self.call(
+                self.trait_fn(from, to_ty, vec![from_ty]),
+                vec![x],
+                tmp.clone(),
+                question,
+            );
+            x = copy(tmp);
+        }
+        let mut variant = 1 - self.go_variant(res_ty);
+        let mut t = res_ty;
+        while let Some(outer) = types_.pop() {
+            let tmp = self.temp(t);
+            self.assign(tmp.clone(), aggregate(AGG_ADT, t, variant, vec![x]));
+            x = copy(tmp);
+            variant = if self.info.lang_name(outer.d()) == "Poll" {
+                self.poll_ready(outer)
+            } else {
+                self.go_variant(outer)
+            };
+            t = outer;
+        }
+        self.assign(local_place(0), aggregate(AGG_ADT, t, variant, vec![x]));
+    }
+
+    // Poll::Ready's index in Poll type t.
+    fn poll_ready(&mut self, t: Ref<Type>) -> usize {
+        let ai = self.info.adt_of(t.d());
+        if ai.variants[0].def.name == "Ready" {
+            0
+        } else {
+            1
+        }
+    }
+
+    // try_expr of v, a Poll<Result<T, E>> or Poll<Option<Result<T, E>>>: dest
+    // is a Poll<T> or Poll<Option<T>>.
+    fn try_poll(&mut self, t: Ref<Type>, v: Place, question: Pos, dest: Place) {
+        let done = self.new_block();
+        let ready = self.poll_ready(t);
+        let mut inner = t.args[0];
+        let option = self.info.lang_name(inner.d()) == "Option";
+        // The type of dest, and of the Option in it.
+        let mut val_ty = if option {
+            inner.args[0].args[0]
+        } else {
+            inner.args[0]
+        };
+        if option {
+            val_ty = self.ctx().adt(inner.d(), vec![val_ty]);
+        }
+        let dest_ty = self.ctx().adt(t.d(), vec![val_ty]);
+        let ready_blk = self.branch_variant(v.clone(), ready);
+        self.assign(
+            dest.clone(),
+            aggregate(AGG_ADT, dest_ty, 1 - ready, Vec::new()),
+        );
+        self.terminate(Term::Goto(done));
+        self.cur = ready_blk as i64;
+        let mut p = v.downcast(ready).field(0);
+        let mut some = 0;
+        if option {
+            some = self.go_variant(inner);
+            let some_blk = self.branch_variant(p.clone(), some);
+            let none = self.temp(val_ty);
+            self.assign(
+                none.clone(),
+                aggregate(AGG_ADT, val_ty, 1 - some, Vec::new()),
+            );
+            self.assign(
+                dest.clone(),
+                aggregate(AGG_ADT, dest_ty, ready, vec![copy(none)]),
+            );
+            self.terminate(Term::Goto(done));
+            self.cur = some_blk as i64;
+            p = p.downcast(some).field(0);
+            inner = inner.args[0];
+        }
+        self.try_carrier(inner, p.clone(), question);
+        let go = self.go_variant(inner);
+        let mut x = copy(p.downcast(go).field(0));
+        if option {
+            let tmp = self.temp(val_ty);
+            self.assign(tmp.clone(), aggregate(AGG_ADT, val_ty, some, vec![x]));
+            x = copy(tmp);
+        }
+        self.assign(dest, aggregate(AGG_ADT, dest_ty, ready, vec![x]));
+        self.terminate(Term::Goto(done));
+        self.cur = done as i64;
     }
 }
 
