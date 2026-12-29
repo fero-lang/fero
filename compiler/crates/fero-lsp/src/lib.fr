@@ -3,9 +3,9 @@
 //! references, rename, hover, symbols, completion, signature help, inlay
 //! hints, folding and semantic tokens.
 
-pub use fero_base::{arena, env, util};
+pub use fero_base::{arena, doctext, env, util};
 pub use fero_fmt as fmt;
-pub use fero_frontend::{feroh, resolve, types};
+pub use fero_frontend::{feroh, layout, resolve, types};
 pub use fero_lint as lint;
 pub use fero_pkg::{cache, manifest};
 pub use fero_syntax::{diag, syntax};
@@ -15,6 +15,9 @@ mod complete;
 mod features;
 mod index;
 mod json;
+mod rename;
+#[cfg(test)]
+mod tests;
 
 use std::{
     collections::HashMap,
@@ -22,8 +25,8 @@ use std::{
 };
 
 use crate::{
-    analysis::{Analysis, Doc},
-    arena::{Mut, Ref},
+    analysis::{Analyzed, Doc},
+    arena::{Mut, Ref, WorkerScopeGuard, free_box},
     diag::Error,
     json::{Json, arr, int, obj, str},
     resolve::{Config, CrateSpec},
@@ -46,13 +49,19 @@ pub struct Server {
     /// Open documents by URI.
     pub docs: HashMap<String, Mut<Doc>>,
     /// The latest analysis of each crate, by its root.
-    pub analyses: HashMap<String, Mut<Analysis>>,
+    pub analyses: HashMap<String, Analyzed>,
+    /// The arena of the analysis the current request reads, entered.
+    pub entered: Option<WorkerScopeGuard>,
     /// Crates whose documents changed since they were analyzed.
     pub dirty: HashMap<String, bool>,
     /// The analyzed crates, least recently analyzed first.
     pub order: Vec<String>,
+    /// The URIs each crate's analysis published diagnostics for.
+    pub published: HashMap<String, Vec<String>>,
     pub root: String,
     pub shutdown: bool,
+    /// Whether the client takes a request to watch files.
+    pub can_watch: bool,
 }
 
 pub fn lsp_command(hooks: &Hooks, args: &Vec<String>) -> i32 {
@@ -61,15 +70,7 @@ pub fn lsp_command(hooks: &Hooks, args: &Vec<String>) -> i32 {
     std::thread::spawn(move || {
         read_loop(tx);
     });
-    let mut s = Server {
-        hooks: *hooks,
-        docs: HashMap::new(),
-        analyses: HashMap::new(),
-        dirty: HashMap::new(),
-        order: Vec::new(),
-        root: String::new(),
-        shutdown: false,
-    };
+    let mut s = Server::new(hooks);
     loop {
         let Ok(first) = rx.recv() else {
             return 1;
@@ -230,6 +231,21 @@ fn reply_error(id: &Json, code: i64, msg: &str) {
 }
 
 impl Server {
+    fn new(hooks: &Hooks) -> Server {
+        Server {
+            hooks: *hooks,
+            docs: HashMap::new(),
+            analyses: HashMap::new(),
+            entered: None,
+            dirty: HashMap::new(),
+            order: Vec::new(),
+            published: HashMap::new(),
+            root: String::new(),
+            shutdown: false,
+            can_watch: false,
+        }
+    }
+
     // Handles a message; Some(exit code) when the server should stop.
     fn handle(&mut self, msg: &Json) -> Option<i32> {
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -245,6 +261,7 @@ impl Server {
                     return Some(if self.shutdown { 0 } else { 1 });
                 }
                 let r = std::panic::catch_unwind(|| self.request(method, &params));
+                self.entered = None;
                 match r {
                     Ok(Ok(v)) => reply(&idc, v),
                     Ok(Err((code, m))) => reply_error(&idc, code, m.as_str()),
@@ -275,6 +292,15 @@ impl Server {
                         self.root = analysis::uri_to_path(s);
                     }
                 }
+                self.can_watch = p
+                    .at(&[
+                        "capabilities",
+                        "workspace",
+                        "didChangeWatchedFiles",
+                        "dynamicRegistration",
+                    ])
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 Ok(obj()
                     .set("capabilities", capabilities())
                     .set("serverInfo", obj().set("name", str("fero lsp"))))
@@ -351,8 +377,8 @@ impl Server {
                     let v = self.docs.get(&uri).map_or(0, |d| d.version);
                     self.open(uri.as_str(), ts, v);
                 } else if let Some(d) = self.docs.get(&uri) {
-                    let k = d.krate.clone();
-                    self.dirty.insert(k, true);
+                    let d = *d;
+                    self.touch(d.path.as_str(), d.krate.as_str());
                 }
             }
             "textDocument/didClose" => {
@@ -361,11 +387,12 @@ impl Server {
                     .and_then(|u| u.as_str())
                     .unwrap_or("")
                     .to_string();
-                let mut k = String::new();
-                if let Some(d) = self.docs.get(&uri) {
-                    k = d.krate.clone();
-                }
-                self.docs.remove(&uri);
+                let Some(doc) = self.docs.remove(&uri) else {
+                    return;
+                };
+                let k = doc.krate.clone();
+                // (The file's text counts again.)
+                self.touch(doc.path.as_str(), k.as_str());
                 // Forget a crate no open document needs.
                 let mut used = false;
                 for d in self.docs.values() {
@@ -373,16 +400,50 @@ impl Server {
                         used = true;
                     }
                 }
-                if used {
-                    self.dirty.insert(k, true);
-                } else {
-                    self.analyses.remove(&k);
-                    self.dirty.remove(&k);
-                    self.order.retain(|x| x.as_str() != k.as_str());
+                if !used {
+                    self.forget(k.as_str());
+                }
+                // SAFETY: open made it, and only the map had it.
+                unsafe { free_box(doc) };
+            }
+            "initialized" => {
+                if self.can_watch {
+                    self.watch_files();
+                }
+            }
+            "workspace/didChangeWatchedFiles" => {
+                let changes = p.get("changes").and_then(|c| c.as_arr());
+                for c in changes.map_or(Vec::new(), |c| c.clone()).iter() {
+                    if let Some(u) = c.get("uri").and_then(|u| u.as_str()) {
+                        self.file_changed(u);
+                    }
                 }
             }
             _ => {}
         }
+    }
+}
+
+impl Server {
+    // Asks the client to tell of changes to source files and manifests that
+    // are not made in it.
+    fn watch_files(&self) {
+        let mut watchers = arr();
+        for g in ["**/*.fr", "**/fero.toml", "**/fero.lock"].iter() {
+            watchers = watchers.push(obj().set("globPattern", str(*g)));
+        }
+        let method = "workspace/didChangeWatchedFiles";
+        let reg = obj()
+            .set("id", str("files"))
+            .set("method", str(method))
+            .set("registerOptions", obj().set("watchers", watchers));
+        send(
+            &obj()
+                .set("jsonrpc", str("2.0"))
+                .set("id", str("files"))
+                .set("method", str("client/registerCapability"))
+                .set("params", obj().set("registrations", arr().push(reg))),
+        );
     }
 }
 

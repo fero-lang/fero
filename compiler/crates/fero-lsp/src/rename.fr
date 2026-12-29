@@ -1,0 +1,330 @@
+//! Renaming: the edits that give what a name refers to another name, or why
+//! they cannot be made (an edit that breaks the program is refused).
+
+use std::collections::HashMap;
+
+use crate::{
+    Server,
+    analysis::*,
+    arena::Mut,
+    features::{At, pick},
+    index::*,
+    json::{Json, arr, obj, str},
+    resolve::*,
+    syntax::token::IDENT,
+};
+
+const REFUSED: i64 = -32803;
+
+type Failure = (i64, String);
+
+fn refuse<T>(why: String) -> Result<T, Failure> {
+    Err((REFUSED, why))
+}
+
+// The text of a name without its r#.
+fn plain(s: &str) -> &str {
+    s.strip_prefix("r#").unwrap_or(s)
+}
+
+fn is_path_word(s: &str) -> bool {
+    matches!(s, "Self" | "self" | "super" | "crate")
+}
+
+/// Whether s can name something: an identifier, or a raw one (r#type).
+pub(crate) fn is_ident(s: &str) -> bool {
+    let name = plain(s);
+    let b = name.as_bytes();
+    if b.len() == 0 || name == "_" || b[0].is_ascii_digit() {
+        return false;
+    }
+    if !b.iter().all(|c| *c == b'_' || c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if name.len() < s.len() {
+        return !is_path_word(name);
+    }
+    crate::syntax::token::keyword(s) == IDENT && !crate::syntax::token::is_reserved(s)
+}
+
+fn text(fd: Mut<FileData>, r: &Ref) -> &'static str {
+    plain(&fd.sf.r().file.r().src.as_str()[r.lo as usize..r.hi as usize])
+}
+
+// Whether r is the new name in `use a as new;`.
+fn is_alias(fd: Mut<FileData>, r: &Ref) -> bool {
+    let before = fd.sf.r().file.r().src[..r.lo as usize].trim_end();
+    before.len() < r.lo as usize
+        && before
+            .strip_suffix("as")
+            .is_some_and(|x| x.ends_with(|c: char| c.is_whitespace()))
+}
+
+// Whether r is a name of its own (not the rest of a path, or a member).
+fn is_bare(fd: Mut<FileData>, r: &Ref) -> bool {
+    let before = fd.sf.r().file.r().src[..r.lo as usize].trim_end();
+    !matches!(r.target, Target::Field(_, _))
+        && !before.ends_with("::")
+        && (!before.ends_with('.') || before.ends_with(".."))
+}
+
+impl Analysis {
+    // What is renamed with t: a trait's item and the impls' items for it.
+    fn renamed_with(&self, t: &Target) -> Result<Vec<Target>, Failure> {
+        let mut out = Vec::new();
+        let (Target::Def(d), Some(info)) = (t, self.info) else {
+            out.push(t.clone());
+            return Ok(out);
+        };
+        let of = match d.parent {
+            Some(p) if p.kind == DEF_TRAIT => Some(p),
+            Some(p) if p.kind == DEF_IMPL => info
+                .impls
+                .get(&p.id)
+                .and_then(|im| im.trait_ref)
+                .and_then(|tr| tr.tdef),
+            _ => None,
+        };
+        let Some(tr) = of else {
+            out.push(t.clone());
+            return Ok(out);
+        };
+        if let Some(ti) = info.traits.get(&tr.id) {
+            if let Some(item) = ti.items.get(&d.name) {
+                out.push(Target::Def(*item));
+            }
+        }
+        for (_, im) in info.impls.iter() {
+            if im
+                .trait_ref
+                .and_then(|x| x.tdef)
+                .is_some_and(|x| x.id == tr.id)
+            {
+                if let Some(item) = im.items.get(&d.name) {
+                    out.push(Target::Def(*item));
+                }
+            }
+        }
+        for x in out.iter() {
+            if !self.is_editable(x) {
+                return refuse(
+                    format!("{} is an item of the trait {}, which is defined outside this crate", d.name, tr.name),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    // Whether the source that declares t may be edited: not std's, nor a
+    // fetched dependency's.
+    fn is_editable(&self, t: &Target) -> bool {
+        let f = match t {
+            Target::Def(d) | Target::Field(d, _) => d.file,
+            Target::Local(_) => return true,
+            Target::Prim(_) => return false,
+        };
+        let Some(fd) = f.and_then(|f| self.file_of(f)) else {
+            return false;
+        };
+        let fetched = crate::cache::pkg_dir()
+            .is_some_and(|p| std::path::Path::new(fd.path.as_str()).starts_with(p.as_str()));
+        fd.user && !fetched
+    }
+
+    // Whether t's struct, enum, impl, trait or module has something named
+    // name already.
+    fn is_taken(&self, t: &Target, name: &str) -> bool {
+        let Some(info) = self.info else {
+            return false;
+        };
+        let key = name.to_string();
+        match t {
+            Target::Field(d, _) => self.field_def(*d, name).is_some(),
+            Target::Def(d) => {
+                let Some(p) = d.parent else {
+                    return false;
+                };
+                if let Some(ti) = info.traits.get(&p.id) {
+                    return ti.items.contains_key(&key);
+                }
+                if let Some(im) = info.impls.get(&p.id) {
+                    return im.items.contains_key(&key);
+                }
+                if let Some(e) = info.adts.get(&p.id) {
+                    return e.variants.iter().any(|v| v.def.name == name);
+                }
+                p.kind == DEF_MOD
+                    && p.module
+                        .is_some_and(|m| m.bindings.iter().any(|ns| ns.contains_key(&key)))
+            }
+            _ => false,
+        }
+    }
+
+    // What is at a request's position, and the text it goes by there.
+    fn renamed(&self, at: &At) -> Result<Option<(Ref, &'static str)>, Failure> {
+        let Some(r) = pick(&at.idx.at(at.off)) else {
+            return Ok(None);
+        };
+        let old = text(at.fd, &r);
+        if !self.is_editable(&r.target) {
+            return refuse("cannot rename what is defined outside this crate".to_string());
+        }
+        if is_path_word(old) || old.as_bytes()[0].is_ascii_digit() {
+            return refuse(format!("cannot rename {}", old));
+        }
+        if let Target::Def(d) = &r.target {
+            if d.kind == DEF_ASSOC_TYPE {
+                return refuse(format!("cannot rename the associated type {}", old));
+            }
+            let own_file = d
+                .module
+                .and_then(|m| m.file)
+                .is_some_and(|f| d.file.is_some_and(|df| df.name != f.name));
+            if d.kind == DEF_MOD && d.name == old && (own_file || d.parent.is_none()) {
+                return refuse(
+                    format!("cannot rename the module {}: it is named after its file", old),
+                );
+            }
+        }
+        Ok(Some((r, old)))
+    }
+}
+
+impl Server {
+    pub fn prepare_rename(&mut self, p: &Json) -> Result<Json, Failure> {
+        let Some(at) = self.at(p) else {
+            return Ok(Json::Null);
+        };
+        let Some((r, _)) = at.a.renamed(&at)? else {
+            return Ok(Json::Null);
+        };
+        let src = at.fd.sf.file.src.as_str();
+        let (lo, hi) = (r.lo as usize, r.hi as usize);
+        Ok(obj()
+            .set("range", at.fd.lines.range(src, lo, hi))
+            .set("placeholder", str(&src[lo..hi])))
+    }
+
+    pub fn rename(&mut self, p: &Json) -> Result<Json, Failure> {
+        let new = p
+            .get("newName")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !is_ident(new.as_str()) {
+            return Err((-32602, format!("{} is not an identifier", new)));
+        }
+        let Some(mut at) = self.at(p) else {
+            return Ok(Json::Null);
+        };
+        let Some((r, old)) = at.a.renamed(&at)? else {
+            return Ok(Json::Null);
+        };
+        let name = plain(new.as_str());
+        if name == old {
+            return Ok(obj().set("changes", obj()));
+        }
+        let mut refs: Vec<(Mut<FileData>, Ref)> = Vec::new();
+        for t in at.a.renamed_with(&r.target)?.iter() {
+            refs.append(&mut at.a.all_refs(t, at.fd));
+        }
+        // The names use items give it (use a as b), which may be what is
+        // renamed.
+        let mut aliases: Vec<&'static str> = Vec::new();
+        for (fd, x) in refs.iter() {
+            if is_alias(*fd, x) {
+                aliases.push(text(*fd, x));
+            }
+        }
+        let own = match &r.target {
+            Target::Def(d) => d.name.as_str() == old,
+            Target::Local(l) => l.name.as_str() == old,
+            Target::Field(_, n) => n.as_str() == old,
+            Target::Prim(_) => false,
+        };
+        let mut edited: Vec<(Mut<FileData>, Ref)> = Vec::new();
+        for (fd, x) in refs.iter() {
+            let t = text(*fd, x);
+            if t == old {
+                edited.push((*fd, x.clone()));
+            } else if !is_path_word(t) && !aliases.contains(&t) && own {
+                // (An expansion's names are where the macro is used.)
+                return refuse(format!("cannot rename {}: the macro {} uses it", old, t));
+            }
+        }
+        if !own && !aliases.contains(&old) {
+            return refuse(format!("cannot rename {}: a macro makes it", old));
+        }
+        if own && at.a.is_taken(&r.target, name) {
+            return refuse(format!("there is a {} here already", name));
+        }
+        self.check_scopes(at.a, &edited, name)?;
+
+        let mut order: Vec<String> = Vec::new();
+        let mut by_uri: HashMap<String, Json> = HashMap::new();
+        for (fd, x) in edited.iter() {
+            let src = fd.sf.file.src.as_str();
+            let (mut lo, hi) = (x.lo as usize, x.hi as usize);
+            let mut to = new.clone();
+            if x.in_string {
+                if new.starts_with("r#") {
+                    return refuse(format!("a format string cannot name {}", new));
+                }
+            } else if let Some(start) = x.shorthand {
+                // S { x } keeps the other name: S { x: new }, S { new: x }.
+                let binding = &src[start as usize..lo];
+                to = match &x.target {
+                    Target::Field(_, _) => format!("{}: {}{}", new, binding, &src[lo..hi]),
+                    _ => format!("{}: {}{}", &src[lo..hi], binding, new),
+                };
+                lo = start as usize;
+            }
+            let e = obj()
+                .set("range", fd.lines.range(src, lo, hi))
+                .set("newText", str(to.as_str()));
+            let edits = by_uri.remove(&fd.uri).unwrap_or_else(|| {
+                order.push(fd.uri.clone());
+                arr()
+            });
+            by_uri.insert(fd.uri.clone(), edits.push(e));
+        }
+        let mut changes = obj();
+        for u in order.iter() {
+            changes = changes.set(u.as_str(), by_uri[u].clone());
+        }
+        Ok(obj().set("changes", changes))
+    }
+
+    // Refuses a new name that means something else in a function where the
+    // old one is used: a local, or for a local anything.
+    fn check_scopes(
+        &self,
+        mut a: Mut<Analysis>,
+        edited: &Vec<(Mut<FileData>, Ref)>,
+        name: &str,
+    ) -> Result<(), Failure> {
+        for (fd, x) in edited.iter() {
+            let Some(owner) = x.owner else {
+                continue;
+            };
+            if !is_bare(*fd, x) {
+                continue;
+            }
+            let local = matches!(x.target, Target::Local(_));
+            let Some(ix) = a.index(*fd) else {
+                continue;
+            };
+            for o in ix.refs.iter() {
+                if o.owner.is_some_and(|d| d.id == owner.id)
+                    && (local || matches!(o.target, Target::Local(_)))
+                    && text(*fd, o) == name
+                    && is_bare(*fd, o)
+                {
+                    return refuse(format!("{} is used in {} already", name, owner.name));
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -47,6 +47,11 @@ pub(crate) struct Ref {
     pub(crate) ty: Option<arena::Ref<Type>>,
     /// The function whose body it is in.
     pub(crate) owner: Option<Mut<Def>>,
+    /// The name stands for a field and its value or binding (S { x }):
+    /// where that starts (at the mut or ref of a binding).
+    pub(crate) shorthand: Option<Pos>,
+    /// The name is in a format string ("{x}").
+    pub(crate) in_string: bool,
 }
 
 pub(crate) struct FileIndex {
@@ -120,6 +125,9 @@ pub(crate) fn index_file(info: Mut<Info>, sf: arena::Ref<SourceFile>) -> Mut<Fil
         }
     }
     w.refs.sort_by(|a, b| a.lo.cmp(&b.lo));
+    // (use a::{b, c} names a twice in the walk.)
+    w.refs
+        .dedup_by(|a, b| a.lo == b.lo && a.hi == b.hi && a.target.same(&b.target));
     alloc_mut(FileIndex {
         refs: w.refs,
         bodies: w.bodies,
@@ -170,7 +178,47 @@ impl W {
             decl,
             ty,
             owner: self.owner,
+            shorthand: None,
+            in_string: false,
         });
+    }
+
+    // The struct or variant whose fields path's braces name.
+    fn fields_owner(&self, path: arena::Ref<Path>) -> Option<Mut<Def>> {
+        let mut d = self.info.res.paths.get(&path.id)?.def?;
+        if let Some(a) = self.info.aliases.get(&d.id) {
+            d = a.ty.def?;
+        }
+        if let Some(im) = self.info.impls.get(&d.id) {
+            d = im.self_ty.def?;
+        }
+        Some(d)
+    }
+
+    // A local a format string names ("{x:w$}"), at each of its places there.
+    fn captured(&mut self, x: arena::Ref<Expr>, lit: &crate::syntax::token::Token) {
+        let n0 = self.refs.len();
+        self.expr(x);
+        let ExprKind::Path(p) = &x.kind else {
+            return;
+        };
+        let name = p.segments[0].name.value.as_str();
+        let raw = lit.kind == crate::syntax::token::RAW_STRING;
+        let (lo, hi) = (lit.pos as usize, lit.end as usize);
+        let places = placeholders(&self.src[lo..hi], raw, name);
+        if places.len() == 0 {
+            return;
+        }
+        let found = self.refs.split_off(n0);
+        for r in found.iter() {
+            for at in places.iter() {
+                let mut c = r.clone();
+                c.lo = (lo + *at) as Pos;
+                c.hi = c.lo + name.len() as Pos;
+                c.in_string = true;
+                self.refs.push(c);
+            }
+        }
     }
 
     fn def_of(&self, id: u32) -> Option<Mut<Def>> {
@@ -592,7 +640,20 @@ impl W {
             ExprKind::Path(p) => self.path(*p, Some(x)),
             ExprKind::FormatArgs { args, .. } => {
                 for a in args.iter() {
-                    self.expr(*a);
+                    // (A name taken from the format string is at the string.)
+                    let i = self.fx.tok_index(a.pos());
+                    let t = self.fx.r().toks[i];
+                    if matches!(a.kind, ExprKind::Path(_))
+                        && t.pos == a.pos()
+                        && matches!(
+                            t.kind,
+                            crate::syntax::token::STRING | crate::syntax::token::RAW_STRING
+                        )
+                    {
+                        self.captured(*a, &t);
+                    } else {
+                        self.expr(*a);
+                    }
                 }
             }
             ExprKind::Unary { x: e, .. } => self.expr(*e),
@@ -660,11 +721,9 @@ impl W {
             ExprKind::Async { body, .. } => self.expr(*body),
             ExprKind::StructLit { path, fields, base } => {
                 self.path(*path, None);
-                let owner = match self.info.res.paths.get(&path.id) {
-                    Some(r) => r.def,
-                    None => None,
-                };
+                let owner = self.fields_owner(*path);
                 for f in fields.iter() {
+                    let n0 = self.refs.len();
                     if let Some(d) = owner {
                         let ft = self.body.and_then(|b| b.types.get(&f.value.id).map(|t| *t));
                         self.add(
@@ -674,8 +733,11 @@ impl W {
                             ft,
                         );
                     }
-                    // Shorthand: the value is the same name.
                     self.expr(f.value);
+                    // Shorthand: the value is the same name.
+                    if f.value.pos() == f.name.pos {
+                        self.set_shorthand(n0, f.name.pos);
+                    }
                 }
                 if let Some(b) = base {
                     self.expr(*b);
@@ -780,6 +842,14 @@ impl W {
         }
     }
 
+    // The names recorded from n0 on are shorthand for a field and what
+    // starts at start.
+    fn set_shorthand(&mut self, n0: usize, start: Pos) {
+        for i in n0..self.refs.len() {
+            self.refs[i].shorthand = Some(start);
+        }
+    }
+
     // The struct a field expression's receiver is (through references).
     fn field_owner(&mut self, recv: arena::Ref<Expr>) -> Option<Mut<Def>> {
         let b = self.body?;
@@ -862,26 +932,34 @@ impl W {
             }
             PatKind::Struct { path, fields, .. } => {
                 self.path(*path, None);
-                let owner = match self.info.res.paths.get(&path.id) {
-                    Some(r) => r.def,
-                    None => None,
-                };
+                let owner = self.fields_owner(*path);
                 for f in fields.iter() {
+                    let n0 = self.refs.len();
                     let shorthand = match &f.pat.kind {
                         PatKind::Ident { name, .. } => name.pos == f.name.pos,
                         _ => false,
                     };
                     if let Some(d) = owner {
-                        if !shorthand {
-                            self.add(
-                                f.name.pos,
-                                Target::Field(d, f.name.value.clone()),
-                                false,
-                                None,
-                            );
-                        }
+                        self.add(
+                            f.name.pos,
+                            Target::Field(d, f.name.value.clone()),
+                            false,
+                            None,
+                        );
                     }
                     self.pat(f.pat);
+                    if shorthand {
+                        let mut i = self.fx.tok_index(f.name.pos);
+                        while i > 0
+                            && matches!(
+                                self.fx.toks[i - 1].kind,
+                                crate::syntax::token::KW_MUT | crate::syntax::token::KW_REF
+                            )
+                        {
+                            i -= 1;
+                        }
+                        self.set_shorthand(n0, self.fx.toks[i].pos);
+                    }
                 }
             }
             PatKind::Slice { elems, .. } => {
@@ -898,4 +976,49 @@ impl W {
             _ => {}
         }
     }
+}
+
+// Where the placeholders of a format string literal name name: {name}, and
+// the name$ of a width or precision.
+fn placeholders(lit: &str, raw: bool, name: &str) -> Vec<usize> {
+    let b = lit.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && !raw {
+            // (The braces of \u{41} are not a placeholder's.)
+            i += if b[i..].starts_with(b"\\u{") { 3 } else { 2 };
+            continue;
+        }
+        if b[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        if b[i..].starts_with(b"{{") {
+            i += 2;
+            continue;
+        }
+        i += 1;
+        let mut first = true;
+        while i < b.len() && b[i] != b'}' {
+            let from = i;
+            while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            if &lit[from..i] == name && (first || i < b.len() && b[i] == b'$') {
+                out.push(from);
+            }
+            if i > from || b[i] != b' ' {
+                first = false;
+            }
+            if i == from {
+                i += 1;
+                while i < b.len() && (b[i] & 0xc0) == 0x80 {
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }

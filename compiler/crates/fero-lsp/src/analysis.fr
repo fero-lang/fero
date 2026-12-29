@@ -2,11 +2,17 @@
 //! with the open documents standing in for their files; diagnostics;
 //! URIs and positions.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::mpsc::{Sender, channel},
+};
 
 use crate::{
     Server,
-    arena::{Mut, Ref, alloc, alloc_mut},
+    arena::{
+        Mut, Ref, WorkerScopeGuard, alloc, alloc_box, alloc_mut, current_scope, enter_worker_scope,
+        free_box, scope,
+    },
     diag::Error,
     index::FileIndex,
     json::{Json, arr, int, obj, str},
@@ -51,9 +57,44 @@ pub(crate) struct Analysis {
     pub(crate) by_name: HashMap<String, usize>,
     /// By path.
     pub(crate) by_path: HashMap<String, usize>,
-    /// The URIs diagnostics were published for.
-    pub(crate) published: Vec<String>,
     pub(crate) indexes: HashMap<String, Mut<FileIndex>>,
+}
+
+/// The arena an analysis is made in: freed when this is dropped, after
+/// which nothing may use what the analysis has.
+pub(crate) struct Arena {
+    id: usize,
+    // (Closed when dropped, which ends the thread that has the arena.)
+    _open: Sender<()>,
+}
+
+impl Arena {
+    fn new() -> Arena {
+        let (send_id, id) = channel::<usize>();
+        let (open, closed) = channel::<()>();
+        std::thread::spawn(move || {
+            scope(|| {
+                let _ = send_id.send(current_scope());
+                let _ = closed.recv();
+            })
+        });
+        Arena {
+            id: id.recv().expect("no arena"),
+            _open: open,
+        }
+    }
+
+    /// Has this thread allocate in the arena until the guard is dropped.
+    fn enter(&self) -> WorkerScopeGuard {
+        // SAFETY: a Server drops the guard before the arena.
+        unsafe { enter_worker_scope(self.id) }
+    }
+}
+
+/// An analysis and the arena it is in.
+pub(crate) struct Analyzed {
+    pub(crate) a: Mut<Analysis>,
+    arena: Arena,
 }
 
 // --- Lines and positions -----------------------------------------------------
@@ -117,7 +158,8 @@ impl LineIndex {
         let mut n = 0;
         let mut off = start;
         for c in text[start..].chars() {
-            if n >= ch || c == '\n' {
+            // (A line may end with \r\n.)
+            if n >= ch || c == '\n' || c == '\r' && text[off..].starts_with("\r\n") {
                 break;
             }
             n += if (c as u32) >= 0x10000 { 2 } else { 1 };
@@ -293,18 +335,59 @@ impl Server {
             None => crate_root(path.as_str()),
         };
         let lines = LineIndex::new(text.as_str());
-        self.docs.insert(
+        self.touch(path.as_str(), krate.as_str());
+        let old = self.docs.insert(
             uri.to_string(),
-            alloc_mut(Doc {
+            alloc_box(Doc {
                 uri: uri.to_string(),
                 path,
                 text,
                 version,
-                krate: krate.clone(),
+                krate,
                 lines,
             }),
         );
-        self.dirty.insert(krate, true);
+        if let Some(d) = old {
+            // SAFETY: made here before, and only the map had it.
+            unsafe { free_box(d) };
+        }
+    }
+
+    /// Marks the crate a changed file belongs to for analysis, and those
+    /// whose analyses read the file.
+    pub fn touch(&mut self, path: &str, krate: &str) {
+        self.dirty.insert(krate.to_string(), true);
+        for (k, a) in self.analyses.iter() {
+            if a.a.by_path.contains_key(&path.to_string()) {
+                self.dirty.insert(k.clone(), true);
+            }
+        }
+    }
+
+    /// A file changed on disk, was made or was deleted.
+    pub fn file_changed(&mut self, uri: &str) {
+        let path = uri_to_path(uri);
+        // (Any crate may depend on what a manifest says.)
+        let all = !path.ends_with(".fr");
+        let krate = crate_root(path.as_str());
+        for (k, a) in self.analyses.iter() {
+            if all || *k == krate || a.a.by_path.contains_key(&path) {
+                self.dirty.insert(k.clone(), true);
+            }
+        }
+    }
+
+    /// Drops a crate no open document needs, and its diagnostics.
+    pub fn forget(&mut self, key: &str) {
+        let k = key.to_string();
+        self.analyses.remove(&k);
+        self.dirty.remove(&k);
+        self.order.retain(|x| x.as_str() != key);
+        for u in self.published.remove(&k).unwrap_or_default().iter() {
+            if !self.published.values().any(|us| us.contains(u)) {
+                publish_diagnostics(u.as_str(), arr());
+            }
+        }
     }
 
     pub fn change(&mut self, uri: &str, changes: &Vec<Json>, version: i64) {
@@ -346,20 +429,23 @@ impl Server {
             d.lines = LineIndex::new(d.text.as_str());
         }
         d.version = version;
-        let k = d.krate.clone();
-        self.dirty.insert(k, true);
+        self.touch(d.path.as_str(), d.krate.as_str());
     }
 
     /// Analyzes the crates that changed and publishes their diagnostics.
     pub fn refresh(&mut self) {
-        let keys: Vec<String> = self.dirty.keys().map(|k| k.clone()).collect();
-        for k in keys.iter() {
-            self.dirty.remove(k);
-            self.analyze(k.as_str());
+        // (Analyzing a crate may find that a document is one of its own.)
+        while let Some(k) = self.dirty.keys().next().map(|k| k.clone()) {
+            self.dirty.remove(&k);
+            let r = std::panic::catch_unwind(|| self.analyze(k.as_str()));
+            if r.is_err() {
+                log(format!("{}: internal error", k));
+            }
         }
     }
 
-    /// The analysis of a document's crate, brought up to date.
+    /// The analysis of a document's crate, brought up to date. What is
+    /// allocated until the request ends is freed with it.
     pub fn analysis_for(&mut self, uri: &str) -> Option<Mut<Analysis>> {
         let k = match self.docs.get(&uri.to_string()) {
             Some(d) => d.krate.clone(),
@@ -369,11 +455,19 @@ impl Server {
             self.dirty.remove(&k);
             self.analyze(k.as_str());
         }
-        self.analyses.get(&k).map(|a| *a)
+        self.entered = None;
+        let x = self.analyses.get(&k)?;
+        self.entered = Some(x.arena.enter());
+        Some(x.a)
     }
 
     fn analyze(&mut self, key: &str) {
         let t0 = crate::env::now_nanos();
+        self.entered = None;
+        let arena = Arena::new();
+        let _in = arena.enter();
+        crate::syntax::hygiene::reset();
+        crate::layout::reset();
         unsafe {
             crate::cache::OVERLAY.clear();
             crate::cache::READ.clear();
@@ -470,12 +564,8 @@ impl Server {
             files: Vec::new(),
             by_name: HashMap::new(),
             by_path: HashMap::new(),
-            published: Vec::new(),
             indexes: HashMap::new(),
         });
-        if let Some(old) = self.analyses.get(&key.to_string()) {
-            a.published = old.published.clone();
-        }
         if let Some(info) = a.info {
             for c in info.res.crates.iter() {
                 for sf in c.files.iter() {
@@ -502,7 +592,12 @@ impl Server {
                     }
                     let fd = alloc_mut(FileData {
                         path: path.clone(),
-                        uri: path_to_uri(path.as_str()),
+                        // (As the client spells it, if it has it open.)
+                        uri: self
+                            .docs
+                            .values()
+                            .find(|d| d.path == path)
+                            .map_or_else(|| path_to_uri(path.as_str()), |d| d.uri.clone()),
                         sf: sfx,
                         user: !c.is_std || specs.len() == 1,
                         lines: LineIndex::new(sfx.file.src.as_str()),
@@ -514,7 +609,8 @@ impl Server {
                 }
             }
         }
-        self.analyses.insert(key.to_string(), a);
+        // (This frees the one before.)
+        self.analyses.insert(key.to_string(), Analyzed { a, arena });
         // Keep a few crates' analyses (each holds a whole std).
         self.order.retain(|x| x.as_str() != key);
         self.order.push(key.to_string());
@@ -525,6 +621,20 @@ impl Server {
         // A document that is not part of its crate's module tree is a crate
         // of its own.
         if a.info.is_some() {
+            // One that now is part of it (mod foo; was added) no longer is.
+            let mut joined: Vec<String> = Vec::new();
+            for d in self.docs.values() {
+                if d.krate == d.path && d.path != key && a.by_path.contains_key(&d.path) {
+                    joined.push(d.uri.clone());
+                }
+            }
+            for u in joined.iter() {
+                let mut d = self.docs[u];
+                if crate_root(d.path.as_str()) == key {
+                    d.krate = key.to_string();
+                    self.forget(d.path.as_str());
+                }
+            }
             let mut moved: Vec<String> = Vec::new();
             for d in self.docs.values() {
                 if d.krate == key && !a.by_path.contains_key(&d.path) && d.path != key {
@@ -545,10 +655,17 @@ impl Server {
         log(format!("analyzed {} in {} ms", key, ms));
     }
 
-    fn publish(&mut self, mut a: Mut<Analysis>) {
+    fn publish(&mut self, a: Mut<Analysis>) {
+        // An open file of a crate this one depends on: that crate's analysis
+        // reports it (with the lints, which are only for the crate itself).
+        let elsewhere = |f: Mut<FileData>| {
+            self.docs
+                .values()
+                .any(|d| d.path == f.path && d.krate != a.key)
+        };
         let mut by_uri: HashMap<String, Json> = HashMap::new();
         for f in a.files.iter() {
-            if f.user {
+            if f.user && !elsewhere(*f) {
                 by_uri.insert(f.uri.clone(), arr());
             }
         }
@@ -573,7 +690,7 @@ impl Server {
                 }
             };
             let f = a.files[i];
-            if !f.user {
+            if !f.user || elsewhere(f) {
                 continue;
             }
             let src = f.sf.file.src.as_str();
@@ -602,8 +719,9 @@ impl Server {
             by_uri.insert(f.uri.clone(), cur.push(d));
         }
         // Clear what was published before and is gone.
-        for u in a.published.iter() {
-            if !by_uri.contains_key(u) {
+        let before = self.published.remove(&a.key).unwrap_or_default();
+        for u in before.iter() {
+            if !by_uri.contains_key(u) && !self.published.values().any(|us| us.contains(u)) {
                 by_uri.insert(u.clone(), arr());
             }
         }
@@ -612,20 +730,22 @@ impl Server {
         uris.sort();
         for u in uris.iter() {
             let ds = &by_uri[u];
-            notify(
-                "textDocument/publishDiagnostics",
-                obj()
-                    .set("uri", str(u.as_str()))
-                    .set("diagnostics", ds.clone()),
-            );
+            publish_diagnostics(u.as_str(), ds.clone());
             if let Json::Arr(items) = ds {
                 if items.len() > 0 {
                     published.push(u.clone());
                 }
             }
         }
-        a.published = published;
+        self.published.insert(a.key.clone(), published);
     }
+}
+
+fn publish_diagnostics(uri: &str, diagnostics: Json) {
+    notify(
+        "textDocument/publishDiagnostics",
+        obj().set("uri", str(uri)).set("diagnostics", diagnostics),
+    );
 }
 
 fn cat(a: &str, b: &str) -> String {
@@ -651,13 +771,19 @@ fn whole_token_end(f: &FileData, lo: usize) -> usize {
     token_end(f.sf.file.src.as_str(), lo)
 }
 
-/// The end of the word at lo (at least one character).
+/// The end of the word at lo (at least one character; r#type is one).
 pub(crate) fn token_end(src: &str, lo: usize) -> usize {
     let b = src.as_bytes();
     if lo >= b.len() {
         return b.len();
     }
     let mut i = lo;
+    if b[lo..].starts_with(b"r#")
+        && lo + 2 < b.len()
+        && (b[lo + 2] == b'_' || b[lo + 2].is_ascii_alphabetic())
+    {
+        i += 2;
+    }
     while i < b.len()
         && (b[i] == b'_'
             || (b[i] >= b'a' && b[i] <= b'z')

@@ -37,7 +37,11 @@ pub fn run(cx: &mut LintCtx) {
 
     // 2. Check `unused_imports` per module in the target crate.
     if let Some(root) = target_crate.root {
-        check_module_imports(cx, root);
+        let mut uses: HashMap<u32, IdentUses> = HashMap::new();
+        collect_ident_uses(cx, root, &mut uses);
+        let mut by_path: HashMap<String, bool> = HashMap::new();
+        collect_path_uses(root, &uses, &mut by_path);
+        check_module_imports(cx, root, &uses, &by_path);
     }
 
     // 3. Walk all files/items in the target crate with attribute scoping for `dead_code`,
@@ -218,8 +222,10 @@ fn collect_item_uses(cx: &LintCtx, it: Item, parent_owner: u32, used: &mut HashM
             }
         }
         Item::Impl(im) => {
+            mark_generics_uses(cx, im.generics, 0, used);
             if let Some(tp) = im.trait_path {
                 mark_path_res(cx, tp.id, 0, used);
+                mark_path_generic_uses(cx, tp, 0, used);
             }
             mark_ast_type_uses(cx, im.ty, 0, used);
             for sub in im.items.iter() {
@@ -227,6 +233,8 @@ fn collect_item_uses(cx: &LintCtx, it: Item, parent_owner: u32, used: &mut HashM
             }
         }
         Item::Trait(tr) => {
+            mark_generics_uses(cx, tr.generics, owner, used);
+            mark_bound_uses(cx, &tr.supers, owner, used);
             for sub in tr.items.iter() {
                 collect_item_uses(cx, *sub, owner, used);
             }
@@ -368,17 +376,56 @@ fn mark_ast_type_uses(
             }
         }
         TypeKind::Dyn { bounds, .. } | TypeKind::Impl { bounds, .. } => {
-            for b in bounds.iter() {
-                if let Some(p) = b.path() {
-                    mark_path_res(cx, p.id, owner, used);
-                }
-            }
+            mark_bound_uses(cx, bounds, owner, used);
         }
         _ => {}
     }
 }
 
+fn mark_bound_uses(
+    cx: &LintCtx,
+    bounds: &Vec<Ref<Bound>>,
+    owner: u32,
+    used: &mut HashMap<u32, bool>,
+) {
+    for b in bounds.iter() {
+        if let Some(p) = b.path() {
+            mark_path_res(cx, p.id, owner, used);
+            mark_path_generic_uses(cx, p, owner, used);
+        }
+    }
+}
+
+/// Marks what generic parameters and where clauses name (`T: Into<A>`).
+fn mark_generics_uses(cx: &LintCtx, g: Mut<Generics>, owner: u32, used: &mut HashMap<u32, bool>) {
+    for p in g.params.iter() {
+        mark_bound_uses(cx, &p.bounds, owner, used);
+        if let Some(d) = p.default {
+            mark_ast_type_uses(cx, d, owner, used);
+        }
+        if let Some(t) = p.ty {
+            mark_ast_type_uses(cx, t, owner, used);
+        }
+    }
+    for w in g.wheres.iter() {
+        if let WherePredicate::Type { ty, bounds, .. } = w.r() {
+            mark_ast_type_uses(cx, *ty, owner, used);
+            mark_bound_uses(cx, bounds, owner, used);
+        }
+    }
+}
+
 fn collect_item_type_paths(cx: &LintCtx, it: &Item, owner: u32, used: &mut HashMap<u32, bool>) {
+    match it {
+        Item::Fn(f) => mark_generics_uses(cx, f.generics, owner, used),
+        Item::Struct(s) => mark_generics_uses(cx, s.generics, owner, used),
+        Item::Enum(e) => mark_generics_uses(cx, e.generics, owner, used),
+        Item::TypeAlias(t) => {
+            mark_generics_uses(cx, t.generics, owner, used);
+            mark_bound_uses(cx, &t.bounds, owner, used);
+        }
+        _ => {}
+    }
     match it {
         Item::Fn(f) => {
             for p in f.params.iter() {
@@ -415,7 +462,98 @@ fn collect_item_type_paths(cx: &LintCtx, it: &Item, owner: u32, used: &mut HashM
 
 // --- `unused_imports` --------------------------------------------------------
 
-fn check_module_imports(cx: &mut LintCtx, m: Mut<Module>) {
+// The names and the traits (by definition) the items of a module use. Among
+// the names, whole, are the paths from self, super or crate (super::a::b).
+type IdentUses = (HashMap<String, bool>, HashMap<u32, bool>);
+
+fn collect_ident_uses(cx: &LintCtx, m: Mut<Module>, uses: &mut HashMap<u32, IdentUses>) {
+    if m.is_enum || m.anonymous {
+        return;
+    }
+    uses.insert(m.id, collect_module_ident_uses(cx, m));
+    for ch in m.children.iter() {
+        collect_ident_uses(cx, *ch, uses);
+    }
+}
+
+// The imports the paths and the use declarations of m and of the modules in
+// it go through, wherever these are: super::sys::f() uses super's import sys.
+fn collect_path_uses(
+    m: Mut<Module>,
+    uses: &HashMap<u32, IdentUses>,
+    out: &mut HashMap<String, bool>,
+) {
+    if let Some((names, _)) = uses.get(&m.id) {
+        for (n, _) in names.iter() {
+            if n.contains("::") {
+                note_path_use(m, n.split("::").collect(), out);
+            }
+        }
+    }
+    let note = |imp: Mut<resolve::Import>, out: &mut HashMap<String, bool>| {
+        let segs: Vec<&str> = imp.segs.iter().map(|s| s.value.as_str()).collect();
+        if is_keyword_seg(segs[0]) {
+            note_path_use(m, segs, out);
+        }
+    };
+    for ns in 0..resolve::NS_COUNT {
+        for (_, b) in m.bindings[ns].iter() {
+            if let Some(imp) = b.import {
+                note(imp, &mut *out);
+            }
+        }
+    }
+    for gs in m.glob_srcs.iter() {
+        if gs.segs.len() > 0 {
+            note(*gs, &mut *out);
+        }
+    }
+    for ch in m.children.iter() {
+        collect_path_uses(*ch, uses, out);
+    }
+}
+
+fn is_keyword_seg(s: &str) -> bool {
+    s == "self" || s == "super" || s == "crate"
+}
+
+// Follows segs, a path from self, super or crate in m, and notes the names it
+// goes through.
+fn note_path_use(m: Mut<Module>, segs: Vec<&str>, out: &mut HashMap<String, bool>) {
+    let mut cur = m;
+    while cur.anonymous
+        && let Some(p) = cur.parent
+    {
+        cur = p;
+    }
+    for s in segs.iter() {
+        let next = match *s {
+            "self" => Some(cur),
+            "super" => cur.parent,
+            "crate" => cur.krate.root,
+            name => {
+                out.insert(path_use_key(cur, name), true);
+                cur.lookup(name, resolve::TYPE_NS)
+                    .and_then(|b| resolve::imports::module_of_res(&b.res))
+            }
+        };
+        let Some(n) = next else {
+            return;
+        };
+        cur = n;
+    }
+}
+
+fn path_use_key(m: Mut<Module>, name: &str) -> String {
+    format!("{}.{}", m.id, name)
+}
+
+fn check_module_imports(
+    cx: &mut LintCtx,
+    m: Mut<Module>,
+    uses: &HashMap<u32, IdentUses>,
+    by_path: &HashMap<String, bool>,
+) {
     if m.is_enum || m.anonymous {
         return;
     }
@@ -440,7 +578,7 @@ fn check_module_imports(cx: &mut LintCtx, m: Mut<Module>) {
 
     if !has_super_glob_child {
         if let Some(file) = m.file {
-            let (used_names, used_traits) = collect_module_ident_uses(cx, m);
+            let (used_names, used_traits) = &uses[&m.id];
             // Push file-level attributes when checking this module.
             let file_attrs = find_file_attrs(cx, file);
             cx.scope.push_attrs(&file_attrs);
@@ -451,7 +589,7 @@ fn check_module_imports(cx: &mut LintCtx, m: Mut<Module>) {
                         continue;
                     }
                     cx.scope.push_attrs(&u.base.attrs);
-                    check_use_tree(cx, m, file, u.tree, &used_names, &used_traits);
+                    check_use_tree(cx, m, file, u.tree, used_names, used_traits, by_path);
                     cx.scope.pop();
                 }
             }
@@ -462,7 +600,7 @@ fn check_module_imports(cx: &mut LintCtx, m: Mut<Module>) {
     let children = m.children.clone();
     for ch in children.iter() {
         if !ch.is_enum && !ch.anonymous {
-            check_module_imports(cx, *ch);
+            check_module_imports(cx, *ch, uses, by_path);
         }
     }
 }
@@ -480,28 +618,9 @@ fn find_file_attrs(cx: &LintCtx, file: Ref<File>) -> Vec<Ref<Attr>> {
     Vec::new()
 }
 
-fn collect_module_ident_uses(
-    cx: &LintCtx,
-    m: Mut<Module>,
-) -> (HashMap<String, bool>, HashMap<u32, bool>) {
+fn collect_module_ident_uses(cx: &LintCtx, m: Mut<Module>) -> IdentUses {
     let mut names: HashMap<String, bool> = HashMap::new();
     let mut traits: HashMap<u32, bool> = HashMap::new();
-
-    // Also include single `use super::X` imports from direct child modules.
-    for ch in m.children.iter() {
-        if ch.anonymous || ch.is_enum {
-            continue;
-        }
-        for ns in 0..resolve::NS_COUNT {
-            for (_, b) in ch.bindings[ns].iter() {
-                if let Some(imp) = b.import {
-                    if imp.segs.len() >= 2 && imp.segs[0].value == "super" {
-                        names.insert(imp.segs[1].value.clone(), true);
-                    }
-                }
-            }
-        }
-    }
 
     // Include macro uses in this module's file (derives & attribute macros).
     if let Some(mfile) = m.file {
@@ -634,21 +753,13 @@ fn collect_mod_item_names(
         }
         Item::MacroDef(md) => {
             for r in md.rules.iter() {
-                for tok in r.tmpl.iter() {
-                    if tok.kind == token::IDENT {
-                        names.insert(tok.text.to_string(), true);
-                    }
-                }
+                mark_token_names(&r.tmpl, names);
             }
             return;
         }
         Item::MacroCall(mc) => {
             mark_path_first_seg(mc.call.path, names);
-            for tok in mc.call.tokens.iter() {
-                if tok.kind == token::IDENT {
-                    names.insert(tok.text.to_string(), true);
-                }
-            }
+            mark_token_names(&mc.call.tokens, names);
             return;
         }
         _ => {}
@@ -680,11 +791,7 @@ fn collect_mod_item_names(
                 }
                 ExprKind::MacroCall(mc) => {
                     mark_path_first_seg(mc.path, names);
-                    for tok in mc.tokens.iter() {
-                        if tok.kind == token::IDENT {
-                            names.insert(tok.text.to_string(), true);
-                        }
-                    }
+                    mark_token_names(&mc.tokens, names);
                 }
                 _ => {}
             },
@@ -726,7 +833,12 @@ fn mark_path_first_seg(p: Ref<Path>, names: &mut HashMap<String, bool>) {
             mark_path_first_seg(tp, names);
         }
     } else if p.segments.len() > 0 {
-        names.insert(p.segments[0].name.value.clone(), true);
+        let first = &p.segments[0].name.value;
+        names.insert(first.clone(), true);
+        if p.segments.len() > 1 && is_keyword_seg(first.as_str()) {
+            let segs: Vec<&str> = p.segments.iter().map(|s| s.name.value.as_str()).collect();
+            names.insert(segs.join("::"), true);
+        }
     }
     for s in p.segments.iter() {
         if let Some(a) = s.args {
@@ -737,6 +849,29 @@ fn mark_path_first_seg(p: Ref<Path>, names: &mut HashMap<String, bool>) {
                 mark_type_first_segs(b.ty, names);
             }
         }
+    }
+}
+
+// The names in tokens, and the paths from self, super or crate.
+fn mark_token_names(toks: &Vec<token::Token>, names: &mut HashMap<String, bool>) {
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].kind == token::IDENT {
+            names.insert(toks[i].text.to_string(), true);
+        } else if matches!(toks[i].kind, token::KW_SELF_VALUE | token::KW_SUPER | token::KW_CRATE) {
+            let mut path = toks[i].text.to_string();
+            while i + 2 < toks.len()
+                && toks[i + 1].kind == token::PATH_SEP
+                && matches!(toks[i + 2].kind, token::IDENT | token::KW_SUPER)
+            {
+                i += 2;
+                names.insert(toks[i].text.to_string(), true);
+                path.push_str("::");
+                path.push_str(toks[i].text);
+            }
+            names.insert(path, true);
+        }
+        i += 1;
     }
 }
 
@@ -804,13 +939,14 @@ fn check_use_tree(
     tree: Ref<UseTree>,
     used_names: &HashMap<String, bool>,
     used_traits: &HashMap<u32, bool>,
+    by_path: &HashMap<String, bool>,
 ) {
     if tree.glob {
         return;
     }
     if tree.group {
         for ch in tree.children.iter() {
-            check_use_tree(cx, m, file, *ch, used_names, used_traits);
+            check_use_tree(cx, m, file, *ch, used_names, used_traits, by_path);
         }
         return;
     }
@@ -838,7 +974,9 @@ fn check_use_tree(
     if leaf_name == "_" || leaf_name == "self" || leaf_name == "super" || leaf_name == "crate" {
         return;
     }
-    if used_names.contains_key(&leaf_name) {
+    if used_names.contains_key(&leaf_name)
+        || by_path.contains_key(&path_use_key(m, leaf_name.as_str()))
+    {
         return;
     }
     // Check if the binding resolves to a trait whose methods were called in
@@ -1074,6 +1212,9 @@ fn check_ptr_arg(cx: &mut LintCtx, file: Ref<File>, f: Mut<FnDecl>) {
         } = &ty.kind
         {
             if let TypeKind::Path(path) = &elem.kind {
+                if needs_owner_type(cx, f, p.pat) {
+                    continue;
+                }
                 let seg = last_seg(path);
                 if seg == "String" {
                     cx.emit_user(
@@ -1095,6 +1236,57 @@ fn check_ptr_arg(cx: &mut LintCtx, file: Ref<File>, f: Mut<FnDecl>) {
             }
         }
     }
+}
+
+// Whether f uses the parameter pat, a &Vec or &String, as no slice can be:
+// passed on as it is, or for its capacity.
+fn needs_owner_type(cx: &LintCtx, f: Mut<FnDecl>, pat: Ref<Pat>) -> bool {
+    let (Some(body), Some(d), Some(loc)) = (
+        f.body,
+        cx.info.res.get_def_of(f.base.id),
+        cx.info.res.get_binding(pat.id),
+    ) else {
+        return false;
+    };
+    let Some(binfo) = cx.info.bodies.get(&d.id).map(|b| *b) else {
+        return false;
+    };
+    // The uses a slice allows: calling a method, indexing, iterating and
+    // formatting.
+    let mut fine: HashMap<u32, bool> = HashMap::new();
+    let mut other = false;
+    crate::syntax::walk::inspect_expr(body, |v| {
+        let crate::syntax::walk::Visit::Expr(x) = v else {
+            return true;
+        };
+        match &x.kind {
+            ExprKind::MethodCall { recv, name, .. } if name.value != "capacity" => {
+                fine.insert(recv.id, true);
+            }
+            ExprKind::Index { x: base, .. } => {
+                fine.insert(base.id, true);
+            }
+            ExprKind::For { iter, .. } => {
+                fine.insert(iter.id, true);
+            }
+            ExprKind::FormatArgs { args, .. } => {
+                for a in args.iter() {
+                    fine.insert(a.id, true);
+                }
+            }
+            ExprKind::Path(_) => {
+                if expr_is_local(cx, x, loc.id)
+                    && !fine.contains_key(&x.id)
+                    && !binfo.adjust.contains_key(&x.id)
+                {
+                    other = true;
+                }
+            }
+            _ => {}
+        }
+        !other
+    });
+    other
 }
 
 fn is_concrete_layout_type(t: Ref<Type>) -> bool {
@@ -1203,18 +1395,53 @@ fn check_body(
             continue;
         }
         if !read_locals.contains_key(&loc.id) && !mutated_locals.contains_key(&loc.id) {
+            let help = if is_shorthand_field(owner, root_expr, loc.pos) {
+                format!("try ignoring the field: `{}: _`", name)
+            } else {
+                format!("if this is intentional, prefix it with an underscore: `_{}`", name)
+            };
             cx.emit_user(
                 "unused_variables",
                 Some(file),
                 loc.pos,
                 format!("unused variable: `{}`", name),
-                Some(format!("if this is intentional, prefix it with an underscore: `_{}`", name)),
+                Some(help),
             );
         }
     }
 
     // 2. Walk expressions in the body for type-aware lints.
     check_body_expr(cx, file, owner, binfo, root_expr);
+}
+
+// Whether the binding at pos is a field pattern's shorthand (`S { x }`).
+fn is_shorthand_field(owner: Mut<Def>, body: Ref<Expr>, pos: Pos) -> bool {
+    let mut found = false;
+    if let Node::Item(Item::Fn(f)) = owner.node {
+        for p in f.params.iter() {
+            crate::syntax::walk::inspect_pat(p.pat, |v| {
+                found = found || has_shorthand_at(&v, pos);
+                !found
+            });
+        }
+    }
+    crate::syntax::walk::inspect_expr(body, |v| {
+        found = found || has_shorthand_at(&v, pos);
+        !found
+    });
+    found
+}
+
+fn has_shorthand_at(v: &crate::syntax::walk::Visit, pos: Pos) -> bool {
+    let crate::syntax::walk::Visit::Pat(p) = v else {
+        return false;
+    };
+    let PatKind::Struct { fields, .. } = &p.kind else {
+        return false;
+    };
+    fields.iter().any(|f| {
+        f.name.pos == pos && matches!(&f.pat.kind, PatKind::Ident { name, .. } if name.pos == pos)
+    })
 }
 
 fn collect_local_uses(
@@ -1498,6 +1725,7 @@ fn check_body_expr(
                     }
                 }
             }
+            check_bool_comparison(cx, file, binfo, *op, *op_pos, *x, *y);
             // Type-checked `len_zero`: only warn when receiver actually has
             // `.is_empty()`.
             check_len_zero(cx, file, binfo, *op, *op_pos, *x, *y);
@@ -1561,8 +1789,23 @@ fn check_body_expr(
             check_body_expr(cx, file, owner, binfo, *cond);
             check_body_expr(cx, file, owner, binfo, *body);
         }
-        ExprKind::Unary { x, .. }
-        | ExprKind::Ref { x, .. }
+        ExprKind::Unary { op_pos, op, x } => {
+            // `!!x` on a bool (`needless_bool`).
+            if *op == token::NOT
+                && matches!(x.kind, ExprKind::Unary { op: token::NOT, .. })
+                && is_bool(binfo, *x)
+            {
+                cx.emit_user(
+                    "needless_bool",
+                    Some(file),
+                    *op_pos,
+                    "double boolean negation `!!x`".to_string(),
+                    Some("remove the redundant `!!`".to_string()),
+                );
+            }
+            check_body_expr(cx, file, owner, binfo, *x);
+        }
+        ExprKind::Ref { x, .. }
         | ExprKind::Cast { x, .. }
         | ExprKind::Try { x, .. }
         | ExprKind::Await { x, .. }
@@ -1676,6 +1919,39 @@ fn expr_diverges(binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
             .get(&e.id)
             .is_some_and(|t| t.kind == types::K_NEVER),
     }
+}
+
+fn is_bool(binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
+    binfo
+        .types
+        .get(&e.id)
+        .is_some_and(|t| t.kind == types::K_BOOL)
+}
+
+// `x == true`, `x != false`, ... where x is a bool (`needless_bool`).
+fn check_bool_comparison(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    binfo: Mut<BodyInfo>,
+    op: token::Kind,
+    op_pos: Pos,
+    x: Ref<Expr>,
+    y: Ref<Expr>,
+) {
+    if op != token::EQ_EQ && op != token::NE
+        || is_bool_lit(x).is_none() && is_bool_lit(y).is_none()
+        || !is_bool(binfo, x)
+        || !is_bool(binfo, y)
+    {
+        return;
+    }
+    cx.emit_user(
+        "needless_bool",
+        Some(file),
+        op_pos,
+        "equality checks against true or false are unnecessary".to_string(),
+        Some("simplify the boolean expression directly".to_string()),
+    );
 }
 
 fn len_call_recv(e: Ref<Expr>) -> Option<Ref<Expr>> {
@@ -2658,7 +2934,6 @@ fn check_needless_collect(
         "is_empty" => {
             "consider using `.next().is_none()` instead of `.collect::<Vec<_>>().is_empty()`"
         }
-        "iter" | "into_iter" => "iterating over the original iterator avoids allocating a `Vec`",
         _ => return,
     };
     if let ExprKind::MethodCall {
@@ -2839,7 +3114,15 @@ fn is_eager_fun_call(cx: &LintCtx, binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
         return false;
     }
     match &e.kind {
-        ExprKind::MethodCall { .. } => true,
+        // (Not one as cheap as the closure: s.len(), x.is_empty(), s.as_str().)
+        ExprKind::MethodCall {
+            recv, name, args, ..
+        } => {
+            let n = name.value.as_str();
+            let cheap =
+                args.len() == 0 && (n == "len" || n.starts_with("is_") || n.starts_with("as_"));
+            !cheap || is_eager_fun_call(cx, binfo, *recv)
+        }
         ExprKind::Call { fun, args, .. } => {
             let is_ctor = match binfo.callees.get(&fun.id) {
                 Some(c) => {
@@ -3249,7 +3532,7 @@ fn check_option_result_pair(
     }
     // 1. `manual_unwrap_or`: `Some(x) => x, None => d` / `Ok(x) => x, Err(_) => d`.
     if expr_is_local(cx, val_body, val_loc_id) && !binfo.adjust.contains_key(&val_body.id) {
-        if is_eager_safe_expr(other_body) {
+        if is_eager_safe_expr(binfo, other_body) {
             let msg = if what == "match" {
                 "this `match` can be replaced with `.unwrap_or(...)`".to_string()
             } else {
@@ -3423,7 +3706,7 @@ fn check_option_result_pair(
     } else {
         "Result::map_or"
     };
-    if is_eager_safe_expr(other_body)
+    if is_eager_safe_expr(binfo, other_body)
         && !shares_conflicting_local(cx, binfo, owner, val_body, other_body)
     {
         cx.emit_user(
@@ -3454,23 +3737,41 @@ fn check_option_result_pair(
 /// Pure expression that is also guaranteed not to panic or dereference raw
 /// pointers when evaluated eagerly (e.g. as `.unwrap_or(d)` or `.map_or(d,
 /// _)`).
-fn is_eager_safe_expr(e: Ref<Expr>) -> bool {
+fn is_eager_safe_expr(binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
     match &e.kind {
         ExprKind::Lit { .. } | ExprKind::Path(_) => true,
-        ExprKind::Paren { x, .. } => is_eager_safe_expr(*x),
-        ExprKind::Unary { op, x, .. } => *op != token::STAR && is_eager_safe_expr(*x),
-        ExprKind::Ref { x, .. } => is_eager_safe_expr(*x),
-        ExprKind::Cast { x, .. } => is_eager_safe_expr(*x),
-        ExprKind::Field { x, .. } => is_eager_safe_expr(*x),
+        ExprKind::Paren { x, .. } => is_eager_safe_expr(binfo, *x),
+        ExprKind::Unary { op, x, .. } => {
+            *op != token::STAR
+                && (*op != token::MINUS || !may_overflow(binfo, *x))
+                && is_eager_safe_expr(binfo, *x)
+        }
+        ExprKind::Ref { x, .. } => is_eager_safe_expr(binfo, *x),
+        ExprKind::Cast { x, .. } => is_eager_safe_expr(binfo, *x),
+        ExprKind::Field { x, .. } => is_eager_safe_expr(binfo, *x),
         ExprKind::Binary { op, x, y, .. } => {
             *op != token::SLASH
                 && *op != token::PERCENT
-                && is_eager_safe_expr(*x)
-                && is_eager_safe_expr(*y)
+                && (!matches!(
+                    *op,
+                    token::PLUS | token::MINUS | token::STAR | token::SHL | token::SHR
+                ) || !may_overflow(binfo, *x) && !may_overflow(binfo, *y))
+                && is_eager_safe_expr(binfo, *x)
+                && is_eager_safe_expr(binfo, *y)
         }
-        ExprKind::Tuple { elems, .. } => elems.iter().all(|a| is_eager_safe_expr(*a)),
+        ExprKind::Tuple { elems, .. } => elems.iter().all(|a| is_eager_safe_expr(binfo, *a)),
         _ => false,
     }
+}
+
+// Whether arithmetic on e may panic: not on floating-point numbers or
+// literals.
+fn may_overflow(binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
+    !matches!(e.kind, ExprKind::Lit { .. })
+        && !binfo
+            .types
+            .get(&e.id)
+            .is_some_and(|t| t.kind == types::K_FLOAT)
 }
 
 fn peel_trivial(e: Ref<Expr>) -> Ref<Expr> {
@@ -3757,6 +4058,11 @@ fn check_redundant_closure(
             _ => return,
         }
     } else {
+        return;
+    }
+    // The result may not be converted either: the function returns another
+    // type than the closure does then.
+    if binfo.adjust.contains_key(&body.id) {
         return;
     }
     // Each arg must be the exact corresponding parameter with no implicit
