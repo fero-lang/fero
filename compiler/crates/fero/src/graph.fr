@@ -4,7 +4,7 @@
 //! build's), -j at a time, each after those it depends on.
 
 use crate::{
-    arena::{Ref, alloc},
+    arena::{Mut, Ref, alloc},
     cleanup, driver,
     resolve::CrateSpec,
     util,
@@ -29,47 +29,61 @@ pub(crate) struct Job {
     pub(crate) needs_std_lib: bool,
 }
 
-fn dir_scan_fr(path: &str) -> (u64, bool) {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return (0, false);
-    };
-    let mut sum = 0u64;
-    let mut uses_std_macro = false;
-    for ent in entries.flatten() {
-        let p = ent.path();
-        let Ok(md) = std::fs::metadata(p.as_path()) else {
-            continue;
+// A crate's weight (the size of its sources), and whether they may use a
+// macro of std's, which its library is needed for.
+struct Metrics {
+    size: u64,
+    std_macro: bool,
+    // The directories read, by their real paths (a link may lead back up).
+    seen: std::collections::HashMap<std::path::PathBuf, bool>,
+    // How many more entries are looked at.
+    left: usize,
+}
+
+impl Metrics {
+    fn text(&mut self, text: &str) {
+        self.std_macro = self.std_macro
+            || ["FromAttrs", "wasm_export", "wasm_import", "ToJs", "FromJs"]
+                .iter()
+                .any(|m| text.contains(*m));
+    }
+
+    fn dir(&mut self, path: &std::path::Path) {
+        let Ok(real) = std::fs::canonicalize(path) else {
+            return;
         };
-        if md.is_dir() {
-            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                if name == "tests" || name == "examples" || name == "benches" || name == "target" {
-                    continue;
-                }
+        if self.seen.insert(real, true).is_some() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for ent in entries.flatten() {
+            if self.left == 0 {
+                // (Not a crate's sources alone: any of the rest may be.)
+                self.std_macro = true;
+                return;
             }
-            if let Some(ps) = p.to_str() {
-                let (s, m) = dir_scan_fr(ps);
-                sum += s;
-                if m {
-                    uses_std_macro = true;
+            self.left -= 1;
+            let p = ent.path();
+            let Ok(md) = std::fs::metadata(p.as_path()) else {
+                continue;
+            };
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if md.is_dir() {
+                if !matches!(name, "tests" | "examples" | "benches" | "target") {
+                    self.dir(p.as_path());
                 }
-            }
-        } else if p.to_str().is_some_and(|s| s.ends_with(".fr")) {
-            sum += md.len();
-            if !uses_std_macro {
-                if let Ok(text) = std::fs::read_to_string(p.as_path()) {
-                    if text.contains("FromAttrs")
-                        || text.contains("wasm_export")
-                        || text.contains("wasm_import")
-                        || text.contains("ToJs")
-                        || text.contains("FromJs")
-                    {
-                        uses_std_macro = true;
+            } else if name.ends_with(".fr") {
+                self.size += md.len();
+                if !self.std_macro {
+                    if let Ok(text) = std::fs::read_to_string(p.as_path()) {
+                        self.text(text.as_str());
                     }
                 }
             }
         }
     }
-    (sum, uses_std_macro)
 }
 
 fn crate_metrics(spec: Ref<CrateSpec>) -> (u64, bool) {
@@ -78,8 +92,23 @@ fn crate_metrics(spec: Ref<CrateSpec>) -> (u64, bool) {
     } else {
         spec.dir.as_str()
     };
-    let (b, m) = dir_scan_fr(base);
-    (if b > 0 { b } else { 4096 }, m)
+    let mut m = Metrics {
+        size: 0,
+        std_macro: false,
+        seen: std::collections::HashMap::new(),
+        left: 20000,
+    };
+    // A root without modules is the whole crate: what else its directory
+    // holds (a home directory, of a program that is one file) is not read.
+    let base = std::path::Path::new(base);
+    match std::fs::read_to_string(base.join(spec.root.as_str())) {
+        Ok(text) if !text.contains("mod") && !text.contains("include") => {
+            m.size = text.len() as u64;
+            m.text(text.as_str());
+        }
+        _ => m.dir(base),
+    }
+    (if m.size > 0 { m.size } else { 4096 }, m.std_macro)
 }
 
 static mut BG_DEPS: Option<std::thread::JoinHandle<Vec<String>>> = None;
@@ -99,6 +128,73 @@ pub(crate) fn wait_deps() {
     }
 }
 
+// The crates of the program being built (build_deps_opt's).
+static mut SPECS: Vec<Ref<CrateSpec>> = Vec::new();
+
+/// The object of dependency name, whose export data the program was compiled
+/// with, when the cache has it no more: the cache keeps one object of a crate,
+/// and another build, of a program with other versions of its dependencies, may
+/// have put its own there meanwhile. Compiled once more, the crates it depends
+/// on first if theirs are gone too.
+pub(crate) fn compile_again(name: &str, dwarf: bool) -> Result<Mut<crate::obj::Object>, String> {
+    let specs = unsafe { SPECS.clone() };
+    let (keys, abis) = (driver::all_split_keys(), driver::all_split_abis());
+    let deps_of = |n: &str| -> Vec<String> {
+        let c = specs.iter().find(|c| c.name == n);
+        c.map_or_else(Vec::new, |c| driver::spec_deps(*c))
+    };
+    let of = |names: &Vec<String>| -> Vec<Ref<CrateSpec>> {
+        let found = names
+            .iter()
+            .filter_map(|n| specs.iter().find(|c| c.name == *n));
+        found.map(|c| *c).collect()
+    };
+    let mut names = driver::deps_first(name, deps_of);
+    names.push(name.to_string());
+    let mut said = String::new();
+    let Some(me) = driver::exe_path() else {
+        return Err("internal error: fero does not know its own path".to_string());
+    };
+    // (It may be replaced again before it is read.)
+    for _ in 0..3 {
+        let dir = cleanup::temp_dir("crates");
+        let _ = std::fs::create_dir_all(dir.as_str());
+        for n in names.iter() {
+            let Some(key) = keys.get(n) else {
+                continue;
+            };
+            if crate::libcache::exists(key.as_str()) {
+                continue;
+            }
+            let mut cs = driver::deps_first(n.as_str(), deps_of);
+            cs.push(n.clone());
+            let text = driver::crate_specs_text_with(&of(&cs), key.as_str(), &keys, &abis);
+            let file = util::path_join(dir.as_str(), "again.specs");
+            let out = util::path_join(dir.as_str(), "again.out");
+            if std::fs::write(file.as_str(), text.as_bytes()).is_ok() {
+                let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+                compile(0, me.as_str(), file.as_str(), out.as_str(), &tx);
+                drop(tx);
+                for m in rx.iter() {
+                    if let Msg::Done(_, false, text) = m {
+                        said = text;
+                    }
+                }
+            }
+        }
+        cleanup::remove_dir(dir.as_str());
+        let o = keys
+            .get(name)
+            .and_then(|k| crate::libcache::load(k.as_str(), dwarf));
+        if let Some(o) = o {
+            return Ok(o);
+        }
+    }
+    Err(
+        format!("the object of crate {} is not in the build cache (is another program removing its files?)\n{}", name, said),
+    )
+}
+
 /// Starts compiling missing dependency crates; when `pipeline_top` is true,
 /// returns as soon as every dependency crate has written its `.feroh` (and
 /// any proc-macro crates have finished `.lib`) so the top crate can compile
@@ -110,6 +206,7 @@ pub(crate) fn build_deps_opt(
     pipeline_top: bool,
 ) -> (usize, bool) {
     wait_deps();
+    unsafe { SPECS = specs.clone() };
     let mut jobs: Vec<Ref<Job>> = Vec::new();
     let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     plan(specs, &mut jobs, &mut seen);
