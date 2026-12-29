@@ -1,0 +1,1113 @@
+//! Types, impls and layouts for the constants types need
+//! (types/consteval.fr). They are asked for while signatures are collected:
+//! impls are found among the program's definitions, not only those
+//! collected, and a type whose fields are being lowered has no layout yet.
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref},
+    layout,
+    resolve::{self, Def, Node},
+    syntax::{
+        ast::{self, Expr, ExprKind, Item, TypeKind},
+        source::Pos,
+    },
+    types::{collect::Collector, consteval::*, lower::*, *},
+};
+
+const GENERIC: &str = "constant expression depends on a generic parameter";
+
+/// The impls of the crates being compiled, by the trait they implement and
+/// inherent ones by their type (0: an alias's).
+pub struct ImplIndex {
+    traits: HashMap<u32, Vec<Mut<Def>>>,
+    inherent: HashMap<u32, Vec<Mut<Def>>>,
+}
+
+/// Whether type a, parts of which may be the error type (not known), may be
+/// b.
+pub(crate) fn may_be(a: Ref<Type>, b: Ref<Type>) -> bool {
+    same(a, b) || match_types(a, b, &mut HashMap::new(), false)
+}
+
+/// Matches declared type p with t, taking the parameters in p from it (m).
+/// Parts of t may be the error type; mutability and unsizing do not count
+/// (t is a value's).
+pub(crate) fn match_type(p: Ref<Type>, t: Ref<Type>, m: &mut ParamMap) -> bool {
+    match_types(p, t, m, false)
+}
+
+fn match_list(a: &Vec<Ref<Type>>, b: &Vec<Ref<Type>>, m: &mut ParamMap, exact: bool) -> bool {
+    let (a, b) = (erase_list(a), erase_list(b));
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut ok = true;
+    for i in 0..a.len() {
+        ok = match_types(a[i], b[i], m, exact) && ok;
+    }
+    ok
+}
+
+fn match_types(p: Ref<Type>, t: Ref<Type>, m: &mut ParamMap, exact: bool) -> bool {
+    if t.kind == K_ERROR || p.kind == K_ERROR {
+        return true;
+    }
+    if p.kind == K_PARAM && !p.is_self {
+        let id = p.d().id;
+        return match m.get(&id).copied() {
+            Some(old) if old.kind != K_ERROR => same(old, t) || may_be(old, t),
+            _ => {
+                m.insert(id, t);
+                true
+            }
+        };
+    }
+    if p.kind != t.kind {
+        return !exact
+            && p.kind == K_SLICE
+            && t.kind == K_ARRAY
+            && match_types(p.el(), t.el(), m, exact);
+    }
+    match p.kind {
+        K_REF | K_PTR => (!exact || p.is_mut == t.is_mut) && match_types(p.el(), t.el(), m, exact),
+        K_SLICE => match_types(p.el(), t.el(), m, exact),
+        K_ARRAY => {
+            let len = match (p.ret, t.ret) {
+                (None, None) => p.len == t.len,
+                (Some(n), None) => {
+                    let mut ctx = crate::layout::tail_info().ctx;
+                    match_types(n, ctx.const_val(t.len), m, exact)
+                }
+                (Some(a), Some(b)) => match_types(a, b, m, exact),
+                _ => false,
+            };
+            match_types(p.el(), t.el(), m, exact) && len
+        }
+        K_TUPLE => p.len == t.len && match_list(&p.elems, &t.elems, m, exact),
+        K_ADT => p.d().id == t.d().id && match_list(&p.args, &t.args, m, exact),
+        K_FN => {
+            p.is_unsafe == t.is_unsafe
+                && p.abi == t.abi
+                && match_list(&p.elems, &t.elems, m, exact)
+                && match_types(p.ret.unwrap(), t.ret.unwrap(), m, exact)
+        }
+        _ => same(p, t),
+    }
+}
+
+// Whether t has the error type in it: a part not known.
+fn has_unknown(t: Ref<Type>) -> bool {
+    mentions(t, K_ERROR, false)
+}
+
+impl Collector {
+    // --- Written types -------------------------------------------------------
+
+    // Collects the aliases and generics type syntax t names, whose errors
+    // are to be reported (it is lowered quietly in a body); holes: whether
+    // it has a _. A type parameter outside any item's evaluation: an error.
+    fn visit_written(&mut self, t: Ref<ast::Type>, holes: &mut bool) -> Eval<()> {
+        match &t.kind {
+            TypeKind::Path(p) => {
+                if let Some(d) = self.info.res.get_path(p.id).and_then(|r| r.def) {
+                    if d.kind == resolve::DEF_TYPE_PARAM {
+                        let f = self.const_frame.ok_or(Fail::Unknown)?;
+                        if f.def.is_none() {
+                            return at(
+                                t.pos(),
+                                "generic parameters may not be used in const operations",
+                            );
+                        }
+                    }
+                    let q = self.quiet;
+                    self.quiet = 0;
+                    match d.kind {
+                        resolve::DEF_TYPE_ALIAS => {
+                            self.alias(d);
+                        }
+                        resolve::DEF_STRUCT | resolve::DEF_ENUM => {
+                            self.generics_of(d);
+                        }
+                        _ => {}
+                    }
+                    self.quiet = q;
+                }
+                if let Some(q) = p.qself {
+                    self.visit_written(q.ty, holes)?;
+                    if let Some(tp) = q.trait_path {
+                        self.visit_args(tp, holes)?;
+                    }
+                }
+                self.visit_args(*p, holes)
+            }
+            TypeKind::Ref { elem, .. }
+            | TypeKind::Ptr { elem, .. }
+            | TypeKind::Slice { elem, .. }
+            | TypeKind::Array { elem, .. } => self.visit_written(*elem, holes),
+            TypeKind::Tuple { elems, .. } => {
+                for e in elems.iter() {
+                    self.visit_written(*e, holes)?;
+                }
+                Ok(())
+            }
+            TypeKind::Fn { params, result, .. } => {
+                for e in params.iter() {
+                    self.visit_written(*e, holes)?;
+                }
+                match result {
+                    Some(r) => self.visit_written(*r, holes),
+                    None => Ok(()),
+                }
+            }
+            TypeKind::Infer(_) => {
+                *holes = true;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn visit_args(&mut self, p: Ref<ast::Path>, holes: &mut bool) -> Eval<()> {
+        for s in p.segments.iter() {
+            if let Some(ga) = s.args {
+                for a in ga.args.iter() {
+                    self.visit_written(*a, holes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // The environment of types written in what is evaluated: regions do not
+    // count.
+    fn written_env(&mut self, holes: bool) -> Eval<Env> {
+        let mut e = self.const_env()?.no_impl("constants");
+        e.regions = RM_NONE;
+        if holes {
+            e.holes = Some(infer::new_infer(self.info.ctx));
+        }
+        Ok(e)
+    }
+
+    /// The type t written in what is evaluated (a _ in it is the error
+    /// type: not known).
+    pub(crate) fn const_ty(&mut self, t: Ref<ast::Type>) -> Eval<Ref<Type>> {
+        let mut holes = false;
+        if let TypeKind::Path(p) = &t.kind {
+            if let Some(r) = self.info.res.get_path(p.id) {
+                if r.kind == resolve::RES_PRIM && r.rest.len() == 0 {
+                    return Ok(self.prim(r.prim.as_str()));
+                }
+            }
+        }
+        self.visit_written(t, &mut holes)?;
+        let e = self.written_env(holes)?;
+        self.quietly(t.pos(), |c| c.lower_type(e, t))
+    }
+
+    // What lower gives, instantiated. In an item its errors are dropped: the
+    // check of its body reports them.
+    fn quietly<F: FnOnce(&mut Collector) -> Ref<Type>>(
+        &mut self,
+        pos: Pos,
+        lower: F,
+    ) -> Eval<Ref<Type>> {
+        let in_item = self.const_frame.is_some_and(|f| f.def.is_some());
+        let n = self.attempts;
+        self.quiet += in_item as i32;
+        let lt = lower(&mut *self);
+        self.quiet -= in_item as i32;
+        if self.attempts > n {
+            return if in_item {
+                at(pos, "a type in it has an error")
+            } else {
+                Err(Fail::Reported)
+            };
+        }
+        self.instance_type(lt)
+    }
+
+    /// Type t of the item evaluated with its generic arguments.
+    pub(crate) fn instance_type(&mut self, t: Ref<Type>) -> Eval<Ref<Type>> {
+        let Some(f) = self.const_frame else {
+            return Err(Fail::Unknown);
+        };
+        let r = subst(self.info.ctx, t, &f.r().map, f.self_ty);
+        Ok(self.plain(r))
+    }
+
+    /// Type t of a function's signature with arguments map (what they do not
+    /// tell yet is the error type).
+    pub(crate) fn given_type(
+        &mut self,
+        t: Ref<Type>,
+        map: &ParamMap,
+        self_ty: Option<Ref<Type>>,
+    ) -> Eval<Ref<Type>> {
+        let ctx = self.info.ctx;
+        let r = subst(ctx, t, map, self_ty);
+        let r = if mentions(r, K_PARAM, false) {
+            let err = ctx.err;
+            fold_type(ctx, r, |x| {
+                if x.kind == K_PARAM && !map.values().any(|v| same(*v, x)) {
+                    Some(err)
+                } else {
+                    None
+                }
+            })
+        } else {
+            r
+        };
+        Ok(self.plain(r))
+    }
+
+    /// t without inference variables (the error type) and with the
+    /// projections that have a value replaced.
+    pub(crate) fn plain(&mut self, t: Ref<Type>) -> Ref<Type> {
+        let ctx = self.info.ctx;
+        let infer = mentions(t, K_INFER, false);
+        if !infer && !mentions(t, K_PROJ, false) {
+            return erased(t);
+        }
+        let err = ctx.err;
+        let c = Mut::from_mut(self);
+        fold_type(ctx, erased(t), |x| match x.kind {
+            K_INFER => Some(err),
+            K_PROJ => c.m().projected(x),
+            _ => None,
+        })
+    }
+
+    // What projection t (<S as Trait>::Name, a type or a constant) is.
+    fn projected(&mut self, t: Ref<Type>) -> Option<Ref<Type>> {
+        let tr = t.tr();
+        let st = self.plain(tr.self_ty?);
+        if st.kind == K_PARAM || st.kind == K_PROJ {
+            return None;
+        }
+        self.proj_depth += 1;
+        let r = if self.proj_depth > 32 {
+            None
+        } else {
+            let args: Vec<Ref<Type>> = tr.args.iter().map(|a| self.plain(*a)).collect();
+            self.projected_from(t, st, args)
+        };
+        self.proj_depth -= 1;
+        r
+    }
+
+    fn projected_from(
+        &mut self,
+        t: Ref<Type>,
+        st: Ref<Type>,
+        args: Vec<Ref<Type>>,
+    ) -> Option<Ref<Type>> {
+        let decl = t.d();
+        let td = t.tr().trait_def();
+        if decl.kind == resolve::DEF_ASSOC_CONST {
+            let p = self.trait_const(td, decl, st, args, decl.pos).ok()?;
+            let v = p.num().ok()?;
+            let mut ctx = self.info.ctx;
+            return Some(ctx.const_val(v as i64));
+        }
+        let (ii, map) = self.find_impl(td, st, &args)?;
+        let item = ii.items.get(&decl.name).copied()?;
+        let mut map = map;
+        let g = self.generics_of(item);
+        for (i, p) in g.params.iter().enumerate() {
+            if i < t.args.len() {
+                map.insert(p.def.id, t.args[i]);
+            }
+        }
+        let v = self.assoc_type(item).value?;
+        let v = subst(self.info.ctx, v, &map, Some(st));
+        Some(self.plain(v))
+    }
+
+    /// The generic arguments written in ga for params.
+    pub(crate) fn written_args(
+        &mut self,
+        params: &Vec<Mut<TypeParam>>,
+        ga: Ref<ast::GenericArgs>,
+    ) -> Eval<Vec<Ref<Type>>> {
+        if ga.args.len() > params.len() {
+            return Err(Fail::Unknown);
+        }
+        let mut out = Vec::new();
+        for (i, a) in ga.args.iter().enumerate() {
+            let mut holes = false;
+            self.visit_written(*a, &mut holes)?;
+            let e = self.written_env(holes)?;
+            let (p, a) = (params[i], *a);
+            out.push(self.quietly(a.pos(), |c| c.lower_generic_arg(e, p, a))?);
+        }
+        Ok(out)
+    }
+
+    // d's type with the arguments written in ga, else those of want, a type
+    // of d too, else not known.
+    fn adt_with(
+        &mut self,
+        d: Mut<Def>,
+        ga: Option<Ref<ast::GenericArgs>>,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Ref<Type>> {
+        let mut ctx = self.info.ctx;
+        let g = self.generics_of(d);
+        let mut args = match ga {
+            Some(ga) => self.written_args(&g.params, ga)?,
+            None => Vec::new(),
+        };
+        if args.len() == 0 {
+            if let Some(w) = want {
+                if w.kind == K_ADT && w.d().id == d.id {
+                    return Ok(w);
+                }
+            }
+        }
+        while args.len() < g.params.len() {
+            args.push(ctx.err);
+        }
+        Ok(ctx.adt(d, args))
+    }
+
+    /// The type of the struct or variant path p (res, a definition) names.
+    pub(crate) fn ctor_adt(
+        &mut self,
+        p: Ref<ast::Path>,
+        res: &resolve::Res,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Ref<Type>> {
+        let d = res.def.ok_or(Fail::Unknown)?;
+        let n = p.segments.len();
+        match d.kind {
+            resolve::DEF_VARIANT => {
+                let mut ga = p.segments[n - 1].args;
+                if ga.is_none() && n >= 2 {
+                    ga = p.segments[n - 2].args;
+                }
+                self.adt_with(d.parent.unwrap(), ga, want)
+            }
+            resolve::DEF_STRUCT => self.adt_with(d, p.segments[n - 1].args, want),
+            resolve::DEF_TYPE_ALIAS => {
+                let t = self.base_of(p, res, want)?.0;
+                if t.kind == K_ADT {
+                    Ok(t)
+                } else {
+                    Err(Fail::Unknown)
+                }
+            }
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    /// What Self is.
+    pub(crate) fn self_type(&mut self, pos: Pos) -> Eval<Ref<Type>> {
+        match self.const_env()?.self_ty {
+            Some(t) => {
+                let t = self.instance_type(t)?;
+                if t.kind == K_PARAM {
+                    at(pos, GENERIC)
+                } else {
+                    Ok(t)
+                }
+            }
+            None => Err(Fail::Unknown),
+        }
+    }
+
+    /// The type (and trait: <T as Trait>) before the associated item path p
+    /// names.
+    pub(crate) fn base_of(
+        &mut self,
+        p: Ref<ast::Path>,
+        res: &resolve::Res,
+        want: Option<Ref<Type>>,
+    ) -> Eval<(Ref<Type>, Option<Ref<TraitRef>>)> {
+        if res.kind == resolve::RES_QUALIFIED {
+            let q = p.qself.ok_or(Fail::Unknown)?;
+            let t = self.const_ty(q.ty)?;
+            let Some(tp) = q.trait_path else {
+                return Ok((t, None));
+            };
+            let mut holes = false;
+            self.visit_args(tp, &mut holes)?;
+            let e = self.written_env(holes)?;
+            let n = self.attempts;
+            self.quiet += 1;
+            let tr = self.lower_trait_ref(e, tp, Some(t));
+            self.quiet -= 1;
+            if self.attempts > n {
+                return Err(Fail::Unknown);
+            }
+            return Ok((t, tr));
+        }
+        if res.rest.len() > 1 {
+            return Err(Fail::Unknown);
+        }
+        let seg = p.segments[p.segments.len() - 1 - res.rest.len()];
+        match res.kind {
+            resolve::RES_PRIM => Ok((self.prim(res.prim.as_str()), None)),
+            resolve::RES_SELF_TY => Ok((self.self_type(p.pos())?, None)),
+            resolve::RES_DEF => {
+                let d = res.def.unwrap();
+                match d.kind {
+                    resolve::DEF_STRUCT | resolve::DEF_ENUM => {
+                        Ok((self.adt_with(d, seg.args, want)?, None))
+                    }
+                    resolve::DEF_TYPE_ALIAS => {
+                        let ai = self.alias(d).ok_or(Fail::Reported)?;
+                        let mut args = match seg.args {
+                            Some(ga) => self.written_args(&ai.generics.params, ga)?,
+                            None => Vec::new(),
+                        };
+                        while args.len() < ai.generics.params.len() {
+                            args.push(self.info.ctx.err);
+                        }
+                        let m = param_map(Some(ai.generics), &args);
+                        let t = subst(self.info.ctx, ai.ty, &m, None);
+                        Ok((self.plain(t), None))
+                    }
+                    resolve::DEF_TYPE_PARAM => {
+                        let t = self.const_frame.and_then(|f| f.map.get(&d.id).copied());
+                        match t {
+                            Some(t) if t.kind == K_ERROR => Err(Fail::Unknown),
+                            Some(t) if t.kind != K_PARAM => Ok((t, None)),
+                            _ => at(p.pos(), GENERIC),
+                        }
+                    }
+                    _ => Err(Fail::Unknown),
+                }
+            }
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    // --- Impls ---------------------------------------------------------------
+
+    fn impl_index(&mut self) -> Option<Mut<ImplIndex>> {
+        if self.info.ctx.shared() {
+            // (Every impl is collected.)
+            return None;
+        }
+        if self.const_impls.is_none() {
+            let mut ix = ImplIndex {
+                traits: HashMap::new(),
+                inherent: HashMap::new(),
+            };
+            let defs = self.info.res.defs.clone();
+            for d in defs.iter() {
+                if d.kind != resolve::DEF_IMPL || d.krate.preloaded_types {
+                    continue;
+                }
+                let Node::Item(Item::Impl(n)) = d.node else {
+                    continue;
+                };
+                let (m, key) = match n.trait_path {
+                    Some(tp) => (&mut ix.traits, self.info.res.get_path(tp.id)),
+                    None => match &n.ty.kind {
+                        TypeKind::Path(p) => (&mut ix.inherent, self.info.res.get_path(p.id)),
+                        _ => continue,
+                    },
+                };
+                let key = match key.and_then(|r| r.def) {
+                    Some(t) if t.kind != resolve::DEF_TYPE_ALIAS => t.id,
+                    _ => 0,
+                };
+                if !m.contains_key(&key) {
+                    m.insert(key, Vec::new());
+                }
+                m.get_mut(&key).unwrap().push(*d);
+            }
+            self.const_impls = Some(crate::arena::alloc_mut(ix));
+        }
+        self.const_impls
+    }
+
+    // Collects the impls defs says for key, errors reported.
+    fn collect_impls(&mut self, defs: Option<&Vec<Mut<Def>>>) {
+        if let Some(v) = defs {
+            let q = self.quiet;
+            self.quiet = 0;
+            for d in v.iter() {
+                self.impl_info(*d);
+            }
+            self.quiet = q;
+        }
+    }
+
+    /// The impl of trait td (arguments args, the error type where not known)
+    /// for t, with its generic arguments. (Coherence leaves one that
+    /// matches; whether its bounds hold is the checks' to say.)
+    pub(crate) fn find_impl(
+        &mut self,
+        td: Mut<Def>,
+        t: Ref<Type>,
+        args: &Vec<Ref<Type>>,
+    ) -> Option<(Mut<ImplInfo>, ParamMap)> {
+        if let Some(ix) = self.impl_index() {
+            self.collect_impls(ix.r().traits.get(&td.id));
+        }
+        for ii in self.info.impls_of_trait(td.id).iter() {
+            let Some(tr) = ii.trait_ref else {
+                continue;
+            };
+            if ii.negative {
+                continue;
+            }
+            let mut m: ParamMap = HashMap::new();
+            if match_types(ii.self_ty, t, &mut m, true) && match_list(&tr.args, args, &mut m, true)
+            {
+                return Some((*ii, m));
+            }
+        }
+        None
+    }
+
+    /// The function or constant name of t's inherent impls, with its impl's
+    /// generic arguments.
+    pub(crate) fn inherent_item(
+        &mut self,
+        t: Ref<Type>,
+        name: &str,
+    ) -> Option<(Mut<Def>, ParamMap)> {
+        if t.kind != K_ADT {
+            return None;
+        }
+        if let Some(ix) = self.impl_index() {
+            self.collect_impls(ix.r().inherent.get(&t.d().id));
+            self.collect_impls(ix.r().inherent.get(&0));
+        }
+        let key = name.to_string();
+        for ii in self.info.inherent_impls_of_adt(t.d()).iter() {
+            let Some(it) = ii.items.get(&key) else {
+                continue;
+            };
+            let mut m: ParamMap = HashMap::new();
+            if it.kind != resolve::DEF_ASSOC_TYPE && match_types(ii.self_ty, t, &mut m, true) {
+                return Some((*it, m));
+            }
+        }
+        None
+    }
+
+    // Constant decl of trait td for t: its impl's, else the trait's own.
+    fn trait_const(
+        &mut self,
+        td: Mut<Def>,
+        decl: Mut<Def>,
+        t: Ref<Type>,
+        args: Vec<Ref<Type>>,
+        pos: Pos,
+    ) -> Eval<Place> {
+        if t.kind == K_PARAM || t.kind == K_PROJ {
+            return at(pos, GENERIC);
+        }
+        let Some((ii, map)) = self.find_impl(td, t, &args) else {
+            return at(
+                pos,
+                format!("the trait bound {}: {} is not satisfied", t, td.name).as_str(),
+            );
+        };
+        if let Some(it) = ii.items.get(&decl.name) {
+            return self.const_with(*it, map, pos);
+        }
+        let g = self.generics_of(td);
+        // (The impl's trait arguments, as its header has them.)
+        let targs = ii.trait_ref.map_or(args, |tr| {
+            subst_list(self.info.ctx, &erase_list(&tr.args), &map, Some(t))
+        });
+        let m = param_map(Some(g), &targs);
+        self.const_of(decl, m, Some(t), pos)
+    }
+
+    // Constant d of an impl with generic arguments map.
+    fn const_with(&mut self, d: Mut<Def>, map: ParamMap, pos: Pos) -> Eval<Place> {
+        if map.len() == 0 {
+            return self.const_place(d, pos);
+        }
+        self.const_of(d, map, None, pos)
+    }
+
+    // const_run, a failure reported at pos, where d is named.
+    fn const_of(
+        &mut self,
+        d: Mut<Def>,
+        map: ParamMap,
+        self_ty: Option<Ref<Type>>,
+        pos: Pos,
+    ) -> Eval<Place> {
+        match self.const_run(d, map, self_ty) {
+            Err(Fail::At(_, m)) => Err(Fail::At(
+                pos,
+                format!("constant {} has no value: {}", d.name, m),
+            )),
+            r => r,
+        }
+    }
+
+    /// The value of constant d with generic arguments args (its impl's or
+    /// trait's) and Self self_ty, if it has one here.
+    pub(crate) fn const_instance(
+        &mut self,
+        d: Mut<Def>,
+        args: &Vec<Ref<Type>>,
+        self_ty: Option<Ref<Type>>,
+    ) -> Option<Place> {
+        self.info.enter();
+        let td = d.parent.filter(|p| p.kind == resolve::DEF_TRAIT);
+        let r = match (td, self_ty) {
+            (Some(td), Some(t)) => self.trait_const(td, d, t, args.clone(), d.pos),
+            _ => {
+                let mut m: ParamMap = HashMap::new();
+                for (i, p) in self.generics_of(d).all().iter().enumerate() {
+                    if i < args.len() {
+                        m.insert(p.def.id, args[i]);
+                    }
+                }
+                self.const_with(d, m, d.pos)
+            }
+        };
+        self.info.leave();
+        r.ok()
+    }
+
+    /// The value of path p, Type::NAME, Self::NAME or <T as Trait>::NAME.
+    pub(crate) fn assoc_value(
+        &mut self,
+        x: Ref<ast::Expr>,
+        p: Ref<ast::Path>,
+        res: resolve::Res,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Value> {
+        let pos = x.pos();
+        let (t, tr) = self.base_of(p, &res, want)?;
+        let name = p.segments[p.segments.len() - 1].name.value.clone();
+        if let Some(tr) = tr {
+            for s in self.supertraits(tr).iter() {
+                if let Some(v) =
+                    self.trait_value(s.trait_def(), &name, t, erase_list(&s.args), pos)?
+                {
+                    return Ok(v);
+                }
+            }
+            return Err(Fail::Unknown);
+        }
+        if t.kind == K_ADT {
+            if let Some(i) = self.variant_named(t.d(), name.as_str()) {
+                let vd = self.variant_def(t.d(), i);
+                return self.construct(t, vd, Vec::new(), pos);
+            }
+        }
+        // (Self in a trait, a parameter: only what its bounds have.)
+        let e = self.const_env()?;
+        let is_param = res.def.is_some_and(|d| d.kind == resolve::DEF_TYPE_PARAM);
+        let bound = is_param || res.kind == resolve::RES_SELF_TY && e.trait_owner.is_some();
+        if !bound {
+            if let Some((d, map)) = self.inherent_item(t, name.as_str()) {
+                if d.kind == resolve::DEF_ASSOC_FN {
+                    return Ok(Value {
+                        ty: None,
+                        v: Val::Opaque,
+                    });
+                }
+                let c = self.const_with(d, map, pos)?;
+                return Ok(c.r().clone());
+            }
+            if let Some(v) = self.std_const(t, name.as_str()) {
+                return Ok(v);
+            }
+        }
+        let mut tds: Vec<(Mut<Def>, Vec<Ref<Type>>)> = Vec::new();
+        for tr in self.bounds_named(e, &res).iter() {
+            for s in self.supertraits(*tr).iter() {
+                let a = subst_trait_ref(
+                    self.info.ctx,
+                    *s,
+                    &self.const_frame.unwrap().r().map,
+                    Some(t),
+                );
+                tds.push((s.trait_def(), erase_list(&a.args)));
+            }
+        }
+        if !bound {
+            let at_def = self.const_frame.and_then(|f| f.def).or(e.owner);
+            if let Some(m) = at_def.and_then(resolve::module_of) {
+                for td in m.traits_in_scope().iter() {
+                    let g = self.generics_of(*td);
+                    let mut args: Vec<Ref<Type>> = Vec::new();
+                    for _ in g.params.iter() {
+                        args.push(self.info.ctx.err);
+                    }
+                    tds.push((*td, args));
+                }
+            }
+        }
+        for (td, args) in tds.into_iter() {
+            let has = self
+                .trait_info(td)
+                .is_some_and(|ti| ti.items.contains_key(&name));
+            if !has || !bound && self.find_impl(td, t, &args).is_none() {
+                continue;
+            }
+            if let Some(v) = self.trait_value(td, &name, t, args, pos)? {
+                return Ok(v);
+            }
+        }
+        if mentions(t, K_PARAM, false) {
+            return at(pos, GENERIC);
+        }
+        at(
+            pos,
+            format!("no associated constant named {} found for {}", name, t).as_str(),
+        )
+    }
+
+    // The bounds of the parameter, or of Self in a trait or trait impl, that
+    // res names.
+    fn bounds_named(&mut self, e: Env, res: &resolve::Res) -> Vec<Ref<TraitRef>> {
+        let mut out: Vec<Ref<TraitRef>> = Vec::new();
+        if res.kind == resolve::RES_SELF_TY {
+            if let Some(td) = e.trait_owner {
+                out.push(self.self_trait_ref(td));
+            }
+            if let Some(tr) = e.impl_trait {
+                out.push(tr);
+            }
+        }
+        let param = res.def.filter(|d| d.kind == resolve::DEF_TYPE_PARAM);
+        for p in e.gen.all_preds().iter() {
+            let st = p.trait_ref.self_ty;
+            let same_param = st.is_some_and(|t| {
+                t.kind == K_PARAM && !t.is_self && param.is_some_and(|d| t.d().id == d.id)
+            });
+            if same_param {
+                out.push(p.trait_ref);
+            }
+        }
+        out
+    }
+
+    fn trait_value(
+        &mut self,
+        td: Mut<Def>,
+        name: &String,
+        t: Ref<Type>,
+        args: Vec<Ref<Type>>,
+        pos: Pos,
+    ) -> Eval<Option<Value>> {
+        let Some(it) = self
+            .trait_info(td)
+            .and_then(|ti| ti.items.get(name).copied())
+        else {
+            return Ok(None);
+        };
+        if it.kind != resolve::DEF_ASSOC_CONST {
+            return Ok(None);
+        }
+        let c = self.trait_const(td, it, t, args, pos)?;
+        Ok(Some(c.r().clone()))
+    }
+
+    // --- Structs and enums ---------------------------------------------------
+
+    /// Whether d's fields are being lowered.
+    pub(crate) fn is_open(&self, d: Mut<Def>) -> bool {
+        self.open_adts.contains(&d.id)
+    }
+
+    /// The struct or enum d, which must not be the type whose definition
+    /// asks for this constant.
+    pub(crate) fn closed_adt(&mut self, d: Mut<Def>, pos: Pos) -> Eval<Mut<AdtInfo>> {
+        let q = self.quiet;
+        self.quiet = 0;
+        let ai = self.adt(d);
+        self.quiet = q;
+        if self.is_open(d) {
+            return at(
+                pos,
+                format!("the definition of {} depends on this constant, which depends on it", d.name)
+                    .as_str(),
+            );
+        }
+        Ok(ai)
+    }
+
+    /// The field types of struct t, or of variant i of enum t.
+    pub(crate) fn fields_of(&mut self, t: Ref<Type>, i: usize) -> Eval<Vec<Ref<Type>>> {
+        let ai = self.closed_adt(t.d(), 0)?;
+        let fs = if ai.is_enum {
+            &ai.r().variants[i].fields
+        } else {
+            &ai.r().fields
+        };
+        let m = param_map(Some(ai.generics), &t.args);
+        let mut out = Vec::new();
+        for f in fs.iter() {
+            let ft = subst(self.info.ctx, f.ty, &m, None);
+            out.push(self.plain(ft));
+        }
+        Ok(out)
+    }
+
+    /// The field names of struct d, or of variant i of enum d.
+    pub(crate) fn field_names(&mut self, d: Mut<Def>, i: usize, pos: Pos) -> Eval<Vec<String>> {
+        if self.is_open(d) {
+            if let Node::Item(Item::Enum(n)) = d.node {
+                if n.variants[i].fields.len() == 0 {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        let ai = self.closed_adt(d, pos)?;
+        let fs = if ai.is_enum {
+            &ai.r().variants[i].fields
+        } else {
+            &ai.r().fields
+        };
+        Ok(fs.iter().map(|f| f.name.clone()).collect())
+    }
+
+    // The definitions of enum d's variants.
+    fn variants_of(&mut self, d: Mut<Def>) -> Vec<Mut<Def>> {
+        if d.kind != resolve::DEF_ENUM {
+            return Vec::new();
+        }
+        if self.is_open(d) {
+            if let Node::Item(Item::Enum(n)) = d.node {
+                let vs = n.variants.iter();
+                return vs.filter_map(|v| self.info.res.get_def_of(v.id)).collect();
+            }
+        }
+        self.adt(d).variants.iter().map(|v| v.def).collect()
+    }
+
+    /// The index of variant vd in its enum.
+    pub(crate) fn variant_of(&mut self, vd: Mut<Def>) -> Eval<usize> {
+        let vs = self.variants_of(vd.parent.ok_or(Fail::Unknown)?);
+        vs.iter().position(|v| v.id == vd.id).ok_or(Fail::Unknown)
+    }
+
+    pub(crate) fn variant_named(&mut self, d: Mut<Def>, name: &str) -> Option<usize> {
+        self.variants_of(d).iter().position(|v| v.name == name)
+    }
+
+    pub(crate) fn variant_def(&mut self, d: Mut<Def>, i: usize) -> Option<Mut<Def>> {
+        self.variants_of(d).get(i).copied()
+    }
+
+    /// The discriminant of variant i of enum d (whose discriminants may be
+    /// being evaluated).
+    pub(crate) fn discriminant(&mut self, d: Mut<Def>, i: usize, pos: Pos) -> Eval<i128> {
+        let ai = self.adt(d);
+        let r = ai.repr;
+        let signed = r.int < 0 || int_signed(r.int as IntKind);
+        let Node::Item(Item::Enum(n)) = d.node else {
+            let v = ai.variants[i].discr;
+            return Ok(if signed { v as i128 } else { v as u64 as i128 });
+        };
+        if !self.is_open(d) {
+            let v = ai.variants[i].discr;
+            return Ok(if signed { v as i128 } else { v as u64 as i128 });
+        }
+        // The last one written, counted on from.
+        let mut j = i;
+        while j > 0 && n.variants[j].discriminant.is_none() {
+            j -= 1;
+        }
+        let Some(x) = n.variants[j].discriminant else {
+            return Ok(i as i128);
+        };
+        let vd = self
+            .info
+            .res
+            .get_def_of(n.variants[j].id)
+            .ok_or(Fail::Unknown)?;
+        if self.busy.contains_key(&vd.id) {
+            return at(
+                pos,
+                format!("the discriminant of {} depends on itself", vd.name).as_str(),
+            );
+        }
+        let t = self
+            .info
+            .ctx
+            .int(if r.int >= 0 { r.int as IntKind } else { ISIZE });
+        self.busy.insert(vd.id, true);
+        let v = self
+            .enter_frame(d, HashMap::new(), None, pos)
+            .and_then(|old| {
+                let v = self.eval(x, Some(t)).and_then(|v| self.typed(v, t, pos));
+                self.const_frame = old;
+                v
+            });
+        self.busy.remove(&vd.id);
+        Ok(v?.num()? + (i - j) as i128)
+    }
+
+    /// Whether v has a destructor: reading it moves it.
+    pub(crate) fn moves(&mut self, v: &Value) -> bool {
+        match &v.v {
+            Val::Adt(_, l) => {
+                let Some(t) = v.ty else {
+                    return false;
+                };
+                self.runs_drop(t) || l.iter().any(|p| self.moves(p.r()))
+            }
+            Val::Tuple(l) => l.iter().any(|p| self.moves(p.r())),
+            Val::Array(l) => l.len() > 0 && self.moves(l[0].r()),
+            _ => false,
+        }
+    }
+
+    fn runs_drop(&mut self, t: Ref<Type>) -> bool {
+        let Some(td) = self.info.lang_def("Drop") else {
+            return false;
+        };
+        if t.d().krate.is_std && t.d().kind == resolve::DEF_ENUM {
+            return false;
+        }
+        self.find_impl(td, t, &Vec::new()).is_some()
+    }
+
+    // --- Layouts -------------------------------------------------------------
+
+    /// The size and alignment of t.
+    pub(crate) fn const_layout(&mut self, t: Ref<Type>, pos: Pos) -> Eval<(i64, i64)> {
+        let t = self.plain(t);
+        if has_unknown(t) {
+            return Err(Fail::Unknown);
+        }
+        let mut seen: Vec<u32> = Vec::new();
+        self.lay_ready(t, pos, &mut seen)?;
+        let mut c = layout::new_computer(self.info);
+        let l = c.of(t);
+        if let Some(m) = c.size_error() {
+            return at(pos, m.as_str());
+        }
+        if l.unsized {
+            return at(
+                pos,
+                format!("{} has no size known at compile time", t).as_str(),
+            );
+        }
+        Ok((l.size, l.align))
+    }
+
+    /// The type and the offset of x, offset_of!'s argument: fields of
+    /// offset_base::<T>().
+    pub(crate) fn offset_place_const(&mut self, x: Ref<Expr>) -> Eval<(Ref<Type>, i64)> {
+        let (base, name) = match &x.kind {
+            ExprKind::Field { x: base, name } => (*base, *name),
+            ExprKind::Call { fun, .. } => {
+                let ExprKind::Path(p) = &fun.r().kind else {
+                    return Err(Fail::Unknown);
+                };
+                let d = self.info.res.get_path(p.id).and_then(|r| r.def);
+                let targs = p.segments.last().and_then(|s| s.args);
+                let (Some(d), Some(targs)) = (d, targs) else {
+                    return Err(Fail::Unknown);
+                };
+                let g = self.generics_of(d);
+                let ts = self.written_args(&g.params, targs)?;
+                let t = *ts.get(0).ok_or(Fail::Unknown)?;
+                return Ok((self.plain(t), 0));
+            }
+            _ => return Err(Fail::Unknown),
+        };
+        let (t, n) = self.offset_place_const(base)?;
+        let types = match t.kind {
+            K_TUPLE => t.elems.clone(),
+            K_ADT if !self.closed_adt(t.d(), x.pos())?.is_enum => self.fields_of(t, 0)?,
+            _ => return Err(Fail::Unknown),
+        };
+        let i = if t.kind == K_TUPLE {
+            (0..types.len()).find(|i| i.to_string() == name.value)
+        } else {
+            let names = self.field_names(t.d(), 0, x.pos())?;
+            names.iter().position(|f| *f == name.value)
+        };
+        let i = i.ok_or(Fail::Unknown)?;
+        // (Reports a type without a layout.)
+        self.const_layout(t, x.pos())?;
+        let at = layout::new_computer(self.info).of(t).fields[i];
+        Ok((types[i], n + at))
+    }
+
+    // Collects what t's layout needs; an error if it has none yet.
+    fn lay_ready(&mut self, t: Ref<Type>, pos: Pos, seen: &mut Vec<u32>) -> Eval<()> {
+        match t.kind {
+            K_ERROR | K_INFER => Err(Fail::Unknown),
+            K_PARAM | K_PROJ | K_OPAQUE => at(pos, GENERIC),
+            K_CLOSURE if !t.is_self => Err(Fail::Unknown),
+            K_REF | K_PTR => self.tail_ready(t.el(), pos, 0),
+            K_SLICE => self.lay_ready(t.el(), pos, seen),
+            K_ARRAY => {
+                if t.ret.is_some() {
+                    return at(pos, GENERIC);
+                }
+                self.lay_ready(t.el(), pos, seen)
+            }
+            K_TUPLE => {
+                for e in t.elems.iter() {
+                    self.lay_ready(*e, pos, seen)?;
+                }
+                Ok(())
+            }
+            K_ADT => {
+                if seen.contains(&t.id) {
+                    return Ok(());
+                }
+                seen.push(t.id);
+                let ai = self.closed_adt(t.d(), pos)?;
+                let n = if ai.is_enum { ai.variants.len() } else { 1 };
+                for i in 0..n {
+                    for f in self.fields_of(t, i)?.iter() {
+                        self.lay_ready(*f, pos, seen)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    // Collects what says whether a pointer to t is a fat one: t's last
+    // field, and so on.
+    fn tail_ready(&mut self, t: Ref<Type>, pos: Pos, depth: u32) -> Eval<()> {
+        if t.kind == K_PARAM || t.kind == K_PROJ || t.kind == K_OPAQUE {
+            return at(pos, GENERIC);
+        }
+        if t.kind != K_ADT || depth > 16 {
+            return Ok(());
+        }
+        let d = t.d();
+        if self.is_open(d) {
+            // (Its last field, as written, is enough if it is a sized
+            // type's.)
+            let Node::Item(Item::Struct(n)) = d.node else {
+                return Ok(());
+            };
+            let sized = n.fields.last().is_none_or(|f| match &f.ty.kind {
+                TypeKind::Path(p) => self.info.res.get_path(p.id).is_some_and(|r| {
+                    r.kind == resolve::RES_PRIM && r.prim != "str"
+                        || r.def.is_some_and(|x| x.kind == resolve::DEF_ENUM)
+                }),
+                TypeKind::Slice { .. } | TypeKind::Dyn { .. } | TypeKind::MacroCall(_) => false,
+                _ => true,
+            });
+            if !sized {
+                self.closed_adt(d, pos)?;
+            }
+            return Ok(());
+        }
+        let ai = self.closed_adt(d, pos)?;
+        if ai.is_enum || ai.fields.len() == 0 {
+            return Ok(());
+        }
+        let fs = self.fields_of(t, 0)?;
+        self.tail_ready(fs[fs.len() - 1], pos, depth + 1)
+    }
+}

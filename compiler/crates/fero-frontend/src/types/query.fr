@@ -220,6 +220,10 @@ impl Info {
             if !changed {
                 return cur;
             }
+            // (<impl IntoIterator as IntoIterator>::IntoIter is known now.)
+            if crate::types::lower::mentions(cur, K_PROJ, false) {
+                cur = self.normalize(None, cur);
+            }
             rounds += 1;
         }
         cur
@@ -241,11 +245,7 @@ impl Info {
         if r.def.id == m.id {
             // (The trait's default body: its own hidden type, for this Self
             // and these arguments; an async fn's default.)
-            let sig = self.fn_sig_of(m);
-            if sig.opaques.len() == 0 {
-                return None;
-            }
-            let ident = sig.opaques[0];
+            let ident = *self.fn_sig_of(m).opaques.get(t.index as usize)?;
             let mut h_opt = self.hidden.get(&ident.id).map(|x| *x);
             if h_opt.is_none() {
                 h_opt = crate::feroh_mir::load_hidden(Mut::from_mut(self), m, ident.id);
@@ -265,15 +265,91 @@ impl Info {
             return Some(crate::types::lower::subst(self.ctx, h, &map, Some(st)));
         }
         let sig = self.fn_sig_of(r.def);
-        let g = self.generics_of(r.def);
-        let map = crate::types::lower::param_map(Some(g), &r.args);
-        if sig.ret.kind == K_OPAQUE && sig.ret.args.len() == 0 {
+        // (The impl's arguments, then the method's own.)
+        let mut map: crate::types::lower::ParamMap = HashMap::new();
+        for (p, a) in self.generics_of(r.def).all().iter().zip(r.args.iter()) {
+            map.insert(p.def.id, *a);
+        }
+        let of = self.fn_sig_of(m).ret;
+        if of.kind == K_OPAQUE
+            && of.index == t.index
+            && sig.ret.kind == K_OPAQUE
+            && sig.ret.args.len() == 0
+        {
             let h = self.hidden_of(sig.ret)?;
             return Some(crate::types::lower::subst(self.ctx, h, &map, r.self_ty));
         }
-        Some(crate::types::lower::subst(
-            self.ctx, sig.ret, &map, r.self_ty,
-        ))
+        let got = crate::types::lower::subst(self.ctx, sig.ret, &map, r.self_ty);
+        if of.kind == K_OPAQUE && of.index == t.index {
+            return Some(got);
+        }
+        // (One in the result, Option<impl Debug>, or in another's bound,
+        // impl Iterator<Item = impl Debug>.)
+        let all = self.generics_of(m).all();
+        let mut own: crate::types::lower::ParamMap = HashMap::new();
+        let mut i = 0;
+        while i < all.len() && i < rest.len() {
+            own.insert(all[i].def.id, rest[i]);
+            i += 1;
+        }
+        let of = crate::types::lower::subst(self.ctx, of, &own, Some(st));
+        let of = self.normalize(None, of);
+        let got = self.normalize(None, got);
+        self.opaque_at(of, got, t)
+    }
+
+    // What is in type got where the impl Trait type want (of a trait
+    // method) is in type of, the method's declared result; got is an impl's.
+    fn opaque_at(&mut self, of: Ref<Type>, got: Ref<Type>, want: Ref<Type>) -> Option<Ref<Type>> {
+        if !of.has_kind(&[K_OPAQUE]) {
+            return None;
+        }
+        if of.kind == K_OPAQUE && of.d().id == want.d().id {
+            if of.index == want.index {
+                return Some(got);
+            }
+            let got = self.reveal_all(got);
+            for b in of.bounds.iter() {
+                for bd in b.bindings.iter() {
+                    if !bd.ty.has_kind(&[K_OPAQUE]) {
+                        continue;
+                    }
+                    let tr = trait_ref(b.trait_def(), Some(got), b.args.clone());
+                    let assoc = self.col().find_assoc_type_in_supers(tr, bd.name.as_str())?;
+                    let owner = self.col().trait_ref_for(tr, assoc.parent.unwrap());
+                    let p = self.ctx.proj_args(assoc, owner, bd.args.clone());
+                    let v = self.normalize(None, p);
+                    if let Some(x) = self.opaque_at(bd.ty, v, want) {
+                        return Some(x);
+                    }
+                }
+            }
+            return None;
+        }
+        if of.kind != got.kind {
+            return None;
+        }
+        if let (Some(a), Some(b)) = (of.elem, got.elem) {
+            if let Some(x) = self.opaque_at(a, b, want) {
+                return Some(x);
+            }
+        }
+        if let (Some(a), Some(b)) = (of.ret, got.ret) {
+            if let Some(x) = self.opaque_at(a, b, want) {
+                return Some(x);
+            }
+        }
+        for i in 0..of.elems.len().min(got.elems.len()) {
+            if let Some(x) = self.opaque_at(of.elems[i], got.elems[i], want) {
+                return Some(x);
+            }
+        }
+        for i in 0..of.args.len().min(got.args.len()) {
+            if let Some(x) = self.opaque_at(of.args[i], got.args[i], want) {
+                return Some(x);
+            }
+        }
+        None
     }
 
     // The Collector a query solves with: while threads share Info, a copy
@@ -339,6 +415,22 @@ impl Info {
         let r = fc.holds(trait_ref(tdef, Some(t), Vec::new())) == SEL_YES;
         c.quiet -= 1;
         r
+    }
+
+    /// Whether t: tdef holds in the body of owner, with all it needs in
+    /// turn (implements takes what is not decided yet to hold).
+    pub fn proves(&mut self, owner: Mut<Def>, t: Ref<Type>, tdef: Mut<Def>) -> bool {
+        let sg = self.solver();
+        let mut c = sg.c;
+        let fg = self.scratch(c, Some(owner));
+        let mut fc = fg.fc;
+        fc.settled = true;
+        c.quiet += 1;
+        let before = c.attempts;
+        fc.require(trait_ref(tdef, Some(t), Vec::new()), 0);
+        fc.solve_pending(true);
+        c.quiet -= 1;
+        c.attempts == before
     }
 
     /// Finds any `impl` of `trait_def` whose header matches `(self_ty, trait_args)`
@@ -455,6 +547,9 @@ impl Info {
     }
 
     fn has_unsettled_closure(&mut self, t: Ref<Type>) -> bool {
+        if !t.has_kind(&[K_CLOSURE]) {
+            return false;
+        }
         match t.kind {
             K_CLOSURE => {
                 if t.is_self {
@@ -961,6 +1056,11 @@ impl Info {
             }
         }
         out
+    }
+
+    /// See Collector::all_bounds.
+    pub fn all_bounds(&mut self, t: Ref<Type>) -> Vec<Ref<TraitRef>> {
+        self.col().all_bounds(t)
     }
 
     /// tr and all its supertraits.

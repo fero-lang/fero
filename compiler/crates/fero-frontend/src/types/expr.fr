@@ -17,6 +17,15 @@ use crate::{
 /// The error for a closure that captures used as a fn value.
 pub const CAPTURING_FN: &str = "this closure captures variables, so it is not a fn value (as in Rust: take a type parameter with a Fn or FnMut bound, or &dyn Fn)";
 
+const OFFSET_FIELDS: &str = "offset_of! takes a type and a field of it, as offset_of!(Type, a.b.0)";
+
+// What the ? operator is applied to: TryKind::Result also a Poll of one.
+enum TryKind {
+    Option,
+    Result,
+    ControlFlow,
+}
+
 fn op_symbol(name: &str) -> &str {
     match name {
         "Add" => "+",
@@ -128,8 +137,32 @@ impl FnCtx {
             } => self.unary(x, *op, *op_pos, *inner, hint),
             ExprKind::Ref {
                 amp,
+                raw: true,
                 is_mut,
                 x: inner,
+            } => {
+                let elem_hint = h.filter(|t| t.kind == K_PTR).map(|t| t.el());
+                let mut place = *inner;
+                while let ExprKind::Paren { x: p, .. } = &place.kind {
+                    place = *p;
+                }
+                self.raw_place_id = place.id;
+                let t = self.infer(*inner, elem_hint);
+                if !self.has_address(place) {
+                    self.errorf(
+                        inner.pos(),
+                        "cannot take address of a temporary".to_string(),
+                    );
+                } else if *is_mut {
+                    self.check_mut_place(*inner, 0, "borrow as mutable", *amp);
+                }
+                self.ctx().ptr(*is_mut, t)
+            }
+            ExprKind::Ref {
+                amp,
+                is_mut,
+                x: inner,
+                ..
             } => {
                 // (A struct whose last field is unsized is no hint, as
                 // rustc's ExpectRvalueLikeUnsized: &W { x: [1; 3] } as a
@@ -177,6 +210,14 @@ impl FnCtx {
                 }
                 // (A closure as fn(..): the coercion to a fn pointer.)
                 let (sf, st) = (self.inf.shallow(from), self.inf.shallow(to));
+                // (A pointer to a dyn, as Rust's: the coercion if it is one.)
+                if st.kind == K_PTR
+                    && (sf.kind == K_PTR || sf.kind == K_REF)
+                    && self.inf.shallow(st.el()).kind == K_DYN
+                    && self.coerce(Some(*inner), from, to)
+                {
+                    return to;
+                }
                 if sf.kind == K_CLOSURE
                     && !sf.is_self
                     && !is_coroutine(sf)
@@ -186,7 +227,13 @@ impl FnCtx {
                     self.coerce_to(*inner, from, to, inner.pos());
                     return to;
                 }
-                if self.inf.var_kind_of(self.inf.shallow(to)) == Some(VAR_GENERAL) {
+                // (*const _ too: what is done with it may say.)
+                let open = if sf.kind == K_PTR && st.kind == K_PTR {
+                    st.el()
+                } else {
+                    to
+                };
+                if self.inf.var_kind_of(self.inf.shallow(open)) == Some(VAR_GENERAL) {
                     self.casts.push((*ty, from, to));
                 } else {
                     self.check_cast(*ty, from, to);
@@ -286,7 +333,7 @@ impl FnCtx {
                     self.repeat_copy(*value, el, -1);
                     return self.ctx().array_n(el, ln);
                 }
-                let (n, ok) = self.c.eval_len(self.file, *count);
+                let (n, ok) = self.c.eval_len(self.env.unwrap(), *count);
                 if !ok {
                     return self.ctx().err;
                 }
@@ -429,7 +476,11 @@ impl FnCtx {
                 else_body,
                 ..
             } => self.select_expr(*pos, arms, *else_body, hint),
-            ExprKind::MacroCall(_) | ExprKind::Bad(_) => self.ctx().err,
+            // (Reported when it was made.)
+            ExprKind::MacroCall(_) | ExprKind::Bad(_) => {
+                self.bad = true;
+                self.ctx().err
+            }
         }
     }
 
@@ -565,12 +616,16 @@ impl FnCtx {
         hint: Option<Ref<Type>>,
     ) -> Ref<Type> {
         if op == token::STAR {
+            // (&raw const *p reads nothing through p.)
+            let raw = x.id == self.raw_place_id;
             let it = self.infer(inner, None);
             let t = self.inf.shallow(it);
             match t.kind {
                 K_REF => return t.el(),
                 K_PTR => {
-                    self.require_unsafe(op_pos, "dereference of raw pointer".to_string());
+                    if !raw {
+                        self.require_unsafe(op_pos, "dereference of raw pointer".to_string());
+                    }
                     return t.el();
                 }
                 K_ERROR => return self.ctx().err,
@@ -673,11 +728,19 @@ impl FnCtx {
             || op == token::LE
             || op == token::GE
         {
+            let name = if op != token::EQ_EQ && op != token::NE {
+                "PartialOrd"
+            } else {
+                "PartialEq"
+            };
             // (As rustc's: the right operand's type is its own, not the
             // left's, so [String; 1] == ["x"] finds String: PartialEq<&str>;
-            // numbers still unify below.)
+            // but the only type the left one compares with is expected of
+            // it: Some(b"ab") as an Option<&[u8]>. Numbers still unify
+            // below.)
             let l = self.infer(xl, None);
-            let r = self.infer(xr, None);
+            let want = self.only_operand(name, l);
+            let r = self.infer(xr, want);
             let ls = self.inf.shallow(l);
             let rs = self.inf.shallow(r);
             if self.scalar_like(ls) && self.scalar_like(rs) && self.inf.try_unify(ls, rs) {
@@ -686,11 +749,6 @@ impl FnCtx {
                     return self.ctx().bool_;
                 }
             }
-            let name = if op != token::EQ_EQ && op != token::NE {
-                "PartialOrd"
-            } else {
-                "PartialEq"
-            };
             self.op_trait(name, l, Some(r), op_pos);
             return self.ctx().bool_;
         }
@@ -717,7 +775,11 @@ impl FnCtx {
         if let Some(k) = self.inf.var_kind_of(ls) {
             if k != VAR_GENERAL {
                 let rr = self.inf.resolve(rs);
-                if !has_infer(rr) && rr.kind != K_ERROR {
+                let known = !has_infer(rr) && rr.kind != K_ERROR;
+                if known && self.number_with(bin_trait(op), k, ls, rr) {
+                    return self.op_trait(bin_trait(op), l, Some(r), op_pos);
+                }
+                if known {
                     let sym = if op == token::AND
                         || op == token::OR
                         || op == token::CARET
@@ -740,6 +802,57 @@ impl FnCtx {
         }
         let r = self.coerce_rhs(bin_trait(op), l, r, xr);
         self.op_trait(bin_trait(op), l, Some(r), op_pos)
+    }
+
+    // Whether number types have operator trait name with r on the right, l a
+    // number of a type not known yet: it is the type, if that is only one
+    // (2.0 * v by an impl Mul<Vector> for f64).
+    fn number_with(&mut self, name: &str, kind: VarKind, l: Ref<Type>, r: Ref<Type>) -> bool {
+        let Some(d) = self.lang(name) else {
+            return false;
+        };
+        let mut types: Vec<Ref<Type>> = Vec::new();
+        if kind == VAR_FLOAT {
+            types.push(self.ctx().f32);
+            types.push(self.ctx().f64);
+        } else {
+            for k in [
+                I8, I16, I32, I64, I128, ISIZE, U8, U16, U32, U64, U128, USIZE,
+            ] {
+                types.push(self.ctx().int(k));
+            }
+        }
+        types.retain(|t| self.holds(trait_ref(d, Some(*t), vec![r])) != SEL_NO);
+        if types.len() == 1 {
+            self.inf.unify(l, types[0]);
+        }
+        types.len() > 0
+    }
+
+    // The only type operator trait name of l takes on the right, if there is
+    // one.
+    fn only_operand(&mut self, name: &str, l: Ref<Type>) -> Option<Ref<Type>> {
+        let ll = self.inf.resolve(l);
+        if ll.kind != K_ADT && ll.kind != K_TUPLE {
+            return None;
+        }
+        let d = self.lang(name)?;
+        let snap = self.snap();
+        let first = self.inf.vars.len();
+        let v = self.inf.fresh();
+        let (_, st) = self.select_trait(trait_ref(d, Some(ll), vec![v]), 0);
+        let want = self.inf.resolve(v);
+        self.undo(snap);
+        // (Not one with variables the selection made.)
+        let mut known = true;
+        crate::types::lower::visit(want, |x| {
+            known = known && (x.kind != K_INFER || (x.var as usize) < first);
+        });
+        if st == SEL_YES && known {
+            Some(want)
+        } else {
+            None
+        }
     }
 
     // The type of right operand xr (r, a reference) once coerced to the only
@@ -903,7 +1016,16 @@ impl FnCtx {
         } else if is_int_t(f) && f.int == U8 && t.kind == K_CHAR {
             true
         } else if f.kind == K_REF && t.kind == K_PTR {
-            self.inf.try_unify(f.el(), t.el()) && (f.is_mut || !t.is_mut)
+            // (&[T; N] as *const T too: its first element.)
+            let a = self.inf.shallow(f.el());
+            (f.is_mut || !t.is_mut)
+                && (self.inf.try_unify(a, t.el())
+                    || a.kind == K_ARRAY && self.inf.try_unify(a.el(), t.el()))
+        } else if f.kind == K_PTR
+            && t.kind == K_PTR
+            && self.inf.var_kind_of(self.inf.shallow(t.el())) == Some(VAR_GENERAL)
+        {
+            self.inf.try_unify(f.el(), t.el())
         } else if (f.kind == K_PTR || is_int_t(f)) && t.kind == K_PTR {
             // (An address alone is no pointer to a slice, str or dyn.)
             let to = self.inf.shallow(t.el()).kind;
@@ -914,7 +1036,15 @@ impl FnCtx {
                     && sized.is_some_and(|d| {
                         self.holds(trait_ref(d, Some(f.el()), Vec::new())) == SEL_YES
                     });
-            !(fat && thin)
+            // (Nor one to another trait's dyn: its vtable is not.)
+            let e = if f.kind == K_PTR {
+                self.inf.shallow(f.el())
+            } else {
+                f
+            };
+            let other =
+                e.kind == K_DYN && to == K_DYN && !same_principal(e, self.inf.shallow(t.el()));
+            !(fat && thin) && !other
         } else if f.kind == K_PTR && is_int_t(t) {
             true
         } else if f.kind == K_ADT && is_int_t(t) {
@@ -922,7 +1052,7 @@ impl FnCtx {
             if ai.is_enum {
                 let mut all_unit = true;
                 for v in ai.variants.iter() {
-                    if v.kind != StructKind::Unit {
+                    if v.kind != StructKind::Unit || self.may_grow(f.d(), v.open) {
                         all_unit = false;
                     }
                 }
@@ -930,8 +1060,12 @@ impl FnCtx {
             } else {
                 false
             }
-        } else if f.kind == K_FN && (t.kind == K_PTR || is_int_t(t)) && f.abi == "C" {
+        } else if f.kind == K_FN && is_int_t(t) {
             true
+        } else if f.kind == K_FN && t.kind == K_PTR {
+            // (An address alone, as above.)
+            let sized = self.c.lang_name_def("Sized");
+            sized.is_some_and(|d| self.holds(trait_ref(d, Some(t.el()), Vec::new())) == SEL_YES)
         } else {
             self.inf.try_unify(f, t)
         };
@@ -1012,6 +1146,19 @@ impl FnCtx {
                 k += 1;
             }
         }
+        if let Some(cl) = self.body.callees.get(&callee.id).map(|c| *c) {
+            if crate::include::is_std_intrinsic(cl.def, "offset_of") {
+                if args.len() == 1 {
+                    self.offset_place(args[0]);
+                } else {
+                    self.errorf(
+                        lparen,
+                        "offset_of! takes a type and one field of it".to_string(),
+                    );
+                }
+                return self.ctx().int(USIZE);
+            }
+        }
         let mut ft = self.inf.shallow(f0);
         if ft.kind == K_INFER {
             self.solve_pending(false);
@@ -1083,7 +1230,10 @@ impl FnCtx {
                 let n = self.inf.snapshot();
                 if self.inf.try_unify(ret, ht) {
                     for e in ft.elems.iter() {
-                        expect.push(self.inf.resolve(*e));
+                        // (One the result says nothing of: the parameter's
+                        // own variable, a closure's signature its bound's.)
+                        let r = self.inf.resolve(*e);
+                        expect.push(if r.kind == K_INFER { *e } else { r });
                     }
                 }
                 self.inf.rollback(n);
@@ -1216,6 +1366,92 @@ impl FnCtx {
         }
     }
 
+    // The type of x, offset_of's argument: a field of offset_base's type or
+    // of a field of it, without the dereferences a value's field may have.
+    fn offset_place(&mut self, x: Ref<Expr>) -> Ref<Type> {
+        let (base_x, name) = match &x.kind {
+            ExprKind::Field { x: base, name } => (*base, *name),
+            ExprKind::Call { fun, .. } => {
+                let t = self.infer(x, None);
+                let base = self
+                    .body
+                    .callees
+                    .get(&fun.id)
+                    .is_some_and(|c| crate::include::is_std_intrinsic(c.def, "offset_base"));
+                if base {
+                    let t = self.normalize(self.inf.shallow(t).el());
+                    return self.record(x, t);
+                }
+                if self.inf.shallow(t).kind != K_ERROR {
+                    self.errorf(x.pos(), OFFSET_FIELDS.to_string());
+                }
+                return self.ctx().err;
+            }
+            _ => {
+                self.errorf(x.pos(), OFFSET_FIELDS.to_string());
+                return self.ctx().err;
+            }
+        };
+        let base = self.offset_place(base_x);
+        let s = self.inf.shallow(base);
+        let found = match s.kind {
+            K_ADT if self.c.adt(s.d()).is_enum => {
+                self.errorf(
+                    name.pos,
+                    "offset_of! of an enum's variant is not supported".to_string(),
+                );
+                None
+            }
+            K_ADT | K_TUPLE => {
+                let f = self.field_of(s, name);
+                if f.is_none() {
+                    let r = self.inf.resolve(s);
+                    self.errorf(name.pos, format!("no field {} on type {}", name.value, r));
+                }
+                f
+            }
+            K_ERROR => None,
+            _ => {
+                let r = self.inf.resolve(s);
+                self.errorf(name.pos, format!("no field {} on type {}", name.value, r));
+                None
+            }
+        };
+        let Some((idx, t)) = found else {
+            let e = self.ctx().err;
+            return self.record(x, e);
+        };
+        self.body.fields.insert(x.id, idx);
+        if let Some(sized) = self.lang("Sized") {
+            self.require(trait_ref(sized, Some(t), Vec::new()), name.pos);
+        }
+        self.record(x, t)
+    }
+
+    // The field of struct, union or tuple type s called name: its number and
+    // type (an error if it is private).
+    fn field_of(&mut self, s: Ref<Type>, name: Ref<ast::Name>) -> Option<(i32, Ref<Type>)> {
+        if s.kind == K_TUPLE {
+            let j = (0..s.elems.len()).find(|j| itoa(*j) == name.value)?;
+            return Some((j as i32, s.elems[j]));
+        }
+        let ai = self.c.adt(s.d());
+        if ai.is_enum {
+            return None;
+        }
+        let j = ai.fields.iter().position(|f| f.name == name.value)?;
+        let f = ai.fields[j];
+        if !self.module.is_none_or(|md| f.vis.accessible_from(md)) {
+            self.errorf(
+                name.pos,
+                format!("field {} of {} is private", f.name, s.d().name),
+            );
+        }
+        let m = param_map(Some(ai.generics), &s.args);
+        let st = subst(self.ctx(), f.ty, &m, None);
+        Some((j as i32, self.normalize(st)))
+    }
+
     /// The signature (a fn type) of a value of type t that can be called
     /// other than as a fn: a closure, a type parameter with a Fn or FnMut
     /// bound (Fn(A, B) -> C), or a reference to one (docs/mono.md).
@@ -1248,9 +1484,7 @@ impl FnCtx {
                         }
                     }
                 } else {
-                    for b in t.bounds.iter() {
-                        bounds.push(*b);
-                    }
+                    bounds = self.c.all_bounds(t);
                 }
                 let mut params: Option<Vec<Ref<Type>>> = None;
                 let mut ret: Option<Ref<Type>> = None;
@@ -1366,6 +1600,7 @@ impl FnCtx {
     }
 
     fn field(&mut self, x: Ref<Expr>, base_x: Ref<Expr>, name: Ref<ast::Name>) -> Ref<Type> {
+        let raw = x.id == self.raw_place_id;
         let base = self.infer(base_x, None);
         if self.inf.shallow(base).kind == K_INFER {
             self.solve_pending(false);
@@ -1381,52 +1616,17 @@ impl FnCtx {
                     via_shared = true;
                 }
             }
-            let mut ft: Option<Ref<Type>> = None;
-            let mut idx = -1i32;
-            match s.kind {
-                K_ADT => {
-                    let ai = self.c.adt(s.d());
-                    if ai.is_enum {
-                        i += 1;
-                        continue;
-                    }
-                    let m = param_map(Some(ai.generics), &s.args);
-                    for j in 0..ai.fields.len() {
-                        let f = ai.fields[j];
-                        if f.name == name.value {
-                            let accessible = self.module.is_none_or(|md| f.vis.accessible_from(md));
-                            if !accessible {
-                                self.errorf(
-                                    name.pos,
-                                    format!("field {} of {} is private", f.name, s.d().name),
-                                );
-                            }
-                            if ai.is_union && x.id != self.assign_lhs_id {
-                                self.require_unsafe(
-                                    name.pos,
-                                    format!("access to union field {}", f.name),
-                                );
-                            }
-                            let st = subst(self.ctx(), f.ty, &m, None);
-                            ft = Some(self.normalize(st));
-                            idx = j as i32;
-                        }
-                    }
-                }
-                K_TUPLE => {
-                    for j in 0..s.elems.len() {
-                        if itoa(j) == name.value {
-                            ft = Some(s.elems[j]);
-                            idx = j as i32;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            let Some(mut t) = ft else {
+            let found = match s.kind {
+                K_ADT | K_TUPLE => self.field_of(s, name),
+                _ => None,
+            };
+            let Some((idx, mut t)) = found else {
                 i += 1;
                 continue;
             };
+            if s.kind == K_ADT && self.c.adt(s.d()).is_union && !raw && x.id != self.assign_lhs_id {
+                self.require_unsafe(name.pos, format!("access to union field {}", name.value));
+            }
             self.body.fields.insert(x.id, idx);
             if i > 0 {
                 self.adjust_of(base_x).m().derefs = i as i32;
@@ -1509,53 +1709,128 @@ impl FnCtx {
             self.solve_pending(false);
             t = self.inf.shallow(it);
         }
-        let mut ret = self.inf.shallow(self.ret_ty());
-        let opt_def = self.lang("Option");
-        let res_def = self.lang("Result");
         if t.kind == K_ERROR {
             return self.ctx().err;
         }
-        let is_opt = t.kind == K_ADT && opt_def.is_some_and(|d| t.d().id == d.id);
-        let is_res = t.kind == K_ADT && res_def.is_some_and(|d| t.d().id == d.id);
-        if !is_opt && !is_res {
+        let Some((kind, stop, out)) = self.try_parts(t) else {
             let r = self.inf.resolve(t);
             self.errorf(
                 question,
-                format!("the ? operator can only be applied to Result or Option, not {}", r),
+                format!(
+                    "the ? operator can only be applied to Result, Option or ControlFlow, not {}",
+                    r
+                ),
             );
             return self.ctx().err;
-        }
-        if is_opt {
-            let od = opt_def.unwrap();
-            let ret_opt = ret.kind == K_ADT && ret.d().id == od.id;
-            if !ret_opt {
+        };
+        let ret = self.inf.shallow(self.ret_ty());
+        match kind {
+            TryKind::Option => {
                 let mut args = Vec::new();
                 args.push(self.inf.fresh());
-                let ot = self.ctx().adt(od, args);
-                if !self.inf.try_unify(ret, ot) {
+                if !self.unify_adt(ret, "Option", args) {
                     self.errorf(question, "the ? operator on an Option can only be used in a function that returns Option".to_string());
                 }
             }
-            return t.args[0];
+            TryKind::ControlFlow => {
+                // (The Break's value as it is: no From.)
+                let mut args = Vec::new();
+                args.push(self.inf.fresh());
+                args.push(self.inf.fresh());
+                let to = args[0];
+                if !self.unify_adt(ret, "ControlFlow", args) {
+                    self.errorf(question, "the ? operator on a ControlFlow can only be used in a function that returns ControlFlow".to_string());
+                } else if !self.inf.try_unify(stop, to) {
+                    let (a, b) = (self.inf.resolve(stop), self.inf.resolve(to));
+                    self.errorf(question, format!("the ? operator on a ControlFlow that breaks with {} cannot be used in a function whose ControlFlow breaks with {}", a, b));
+                }
+            }
+            _ => self.try_error(ret, stop, question),
         }
-        let rd = res_def.unwrap();
+        // (Not said by anything else (`Err(e)?;`): (), as Rust's, whose
+        // other arm, the return, is of type !.)
+        let o = self.inf.shallow(out);
+        if o.kind == K_INFER {
+            self.inf.vars[o.var as usize].m().diverging = true;
+        }
+        out
+    }
+
+    // What the ? operator takes a value of type t apart into: which kind it
+    // is, what it stops with (nothing for an Option's None) and what the
+    // expression is if it does not.
+    fn try_parts(&mut self, t: Ref<Type>) -> Option<(TryKind, Ref<Type>, Ref<Type>)> {
+        if t.kind != K_ADT {
+            return None;
+        }
+        let unit = self.ctx().unit;
+        match self.lang_name(t.d()).as_str() {
+            "Option" => Some((TryKind::Option, unit, t.args[0])),
+            "Result" => Some((TryKind::Result, t.args[1], t.args[0])),
+            "ControlFlow" => Some((TryKind::ControlFlow, t.args[0], t.args[1])),
+            "Poll" => {
+                // Poll<Result<T, E>> gives a Poll<T>, and
+                // Poll<Option<Result<T, E>>> a Poll<Option<T>>.
+                let mut inner = self.inf.shallow(t.args[0]);
+                if inner.kind != K_ADT {
+                    return None;
+                }
+                let option = self.lang_name(inner.d()) == "Option";
+                let mut args = Vec::new();
+                if option {
+                    let od = inner.d();
+                    inner = self.inf.shallow(inner.args[0]);
+                    if inner.kind != K_ADT || self.lang_name(inner.d()) != "Result" {
+                        return None;
+                    }
+                    args.push(self.ctx().adt(od, vec![inner.args[0]]));
+                } else if self.lang_name(inner.d()) == "Result" {
+                    args.push(inner.args[0]);
+                } else {
+                    return None;
+                }
+                Some((TryKind::Result, inner.args[1], self.ctx().adt(t.d(), args)))
+            }
+            _ => None,
+        }
+    }
+
+    // Whether t is, or can be, std's name<args>.
+    fn unify_adt(&mut self, t: Ref<Type>, name: &str, args: Vec<Ref<Type>>) -> bool {
+        let Some(d) = self.lang(name) else {
+            return false;
+        };
+        let a = self.ctx().adt(d, args);
+        self.inf.try_unify(t, a)
+    }
+
+    // The ? of a value that stops with an error of type err_from, in a
+    // function that returns ret: a Result, or a Poll of one (or of an Option
+    // of one), whose error type is made From it.
+    fn try_error(&mut self, ret: Ref<Type>, err_from: Ref<Type>, question: Pos) {
+        let mut ret = ret;
         if ret.kind == K_INFER {
             let mut args = Vec::new();
             args.push(self.inf.fresh());
             args.push(self.inf.fresh());
-            let rt = self.ctx().adt(rd, args);
+            let rt = self.ctx().adt(self.lang("Result").unwrap(), args);
             self.inf.unify(ret, rt);
             ret = self.inf.shallow(ret);
         }
-        if !(ret.kind == K_ADT && ret.d().id == rd.id) {
+        if ret.kind == K_ADT && self.lang_name(ret.d()) == "Poll" {
+            ret = self.inf.shallow(ret.args[0]);
+            if ret.kind == K_ADT && self.lang_name(ret.d()) == "Option" {
+                ret = self.inf.shallow(ret.args[0]);
+            }
+        }
+        if !(ret.kind == K_ADT && self.lang_name(ret.d()) == "Result") {
             self.errorf(
                 question,
                 "the ? operator on a Result can only be used in a function that returns Result"
                     .to_string(),
             );
-            return t.args[0];
+            return;
         }
-        let err_from = t.args[1];
         let err_to = ret.args[1];
         let snap = self.snap();
         let same_err = self.inf.unify(err_from, err_to);
@@ -1577,7 +1852,6 @@ impl FnCtx {
         } else {
             self.inf.unify(err_from, err_to);
         }
-        t.args[0]
     }
 
     /// What path, naming type alias d, is in a struct literal or pattern.
@@ -1667,12 +1941,14 @@ impl FnCtx {
         let ai = self.c.adt(at.d());
         let mut fields = &ai.r().fields;
         let mut kind = ai.kind;
+        let mut open = ai.open;
         match variant {
             Some(vd) => {
                 for v in ai.variants.iter() {
                     if v.def.id == vd.id {
                         fields = &v.r().fields;
                         kind = v.kind;
+                        open = v.open;
                     }
                 }
             }
@@ -1685,6 +1961,16 @@ impl FnCtx {
                     return self.ctx().err;
                 }
             }
+        }
+        if self.may_grow(at.d(), open) {
+            self.errorf(
+                path.pos(),
+                format!(
+                    "cannot create {} here: it is #[non_exhaustive] in crate {}",
+                    variant.map_or(at.d(), |v| v).name,
+                    at.d().krate.name
+                ),
+            );
         }
         let m = param_map(Some(ai.generics), &at.args);
         let mut seen: HashMap<String, bool> = HashMap::new();
@@ -2984,9 +3270,7 @@ impl FnCtx {
                         }
                     }
                 } else {
-                    for b in t.bounds.iter() {
-                        bounds.push(*b);
-                    }
+                    bounds = self.c.all_bounds(t);
                 }
                 for b in bounds.iter() {
                     let n = self.lang_name(b.trait_def());
@@ -3035,7 +3319,7 @@ impl FnCtx {
     // (the arguments tuple, Output or a new variable).
     // The signature a dyn Fn(A) -> B (or FnMut, FnOnce) object type says.
     fn sig_from_dyn(&mut self, d: Ref<Type>) -> Option<Ref<Type>> {
-        for bd in d.bounds.iter() {
+        for bd in self.c.all_bounds(d).iter() {
             let n = self.lang_name(bd.trait_def());
             if (n != "Fn" && n != "FnMut" && n != "FnOnce") || bd.args.len() != 1 {
                 continue;
@@ -3081,17 +3365,30 @@ impl FnCtx {
             if !same(st, v) {
                 continue;
             }
-            let n = self.lang_name(o.tr.trait_def());
+            // (T: St of trait St: Fn(&str): the supertrait's.)
+            let mut tr = o.tr;
+            let d = tr.trait_def();
+            if !d.krate.is_std && self.c.trait_info(d).unwrap().supers.len() > 0 {
+                let supers = self.c.supertraits(tr);
+                let s = supers
+                    .iter()
+                    .find(|s| self.lang_name(s.trait_def()).starts_with("Fn"));
+                match s {
+                    Some(s) => tr = *s,
+                    None => continue,
+                }
+            }
+            let n = self.lang_name(tr.trait_def());
             let is_ab = n == "AsyncFn" || n == "AsyncFnMut" || n == "AsyncFnOnce";
-            if (!is_ab && n != "Fn" && n != "FnMut" && n != "FnOnce") || o.tr.args.len() != 1 {
+            if (!is_ab && n != "Fn" && n != "FnMut" && n != "FnOnce") || tr.args.len() != 1 {
                 continue;
             }
-            let a = self.inf.shallow(o.tr.args[0]);
+            let a = self.inf.shallow(tr.args[0]);
             if a.kind != K_TUPLE {
                 continue;
             }
             let mut ret: Option<Ref<Type>> = None;
-            for bd in o.tr.bindings.iter() {
+            for bd in tr.bindings.iter() {
                 if bd.name == "Output" {
                     ret = Some(bd.ty);
                 }
@@ -3106,7 +3403,7 @@ impl FnCtx {
                 ps.push(self.normalize(*e));
             }
             if crate::dflags::on("fndebug") {
-                let a2 = self.inf.resolve(o.tr.args[0]);
+                let a2 = self.inf.resolve(tr.args[0]);
                 let mut pr: Vec<String> = Vec::new();
                 for x in ps.iter() {
                     pr.push(self.inf.resolve(*x).to_string());
@@ -3227,6 +3524,30 @@ impl FnCtx {
             K_REF | K_PTR | K_FN => align >= 8,
             K_TUPLE => t.elems.iter().all(|e| self.known_align_at_most(*e, align)),
             K_ARRAY | K_SLICE => self.known_align_at_most(t.el(), align),
+            _ => false,
+        }
+    }
+
+    // Whether x, typed, is a place &raw may take the address of: a variable,
+    // a static, what a pointer points to, or a part of one (not of a value
+    // made here, which is gone at the end of the statement).
+    fn has_address(&self, x: Ref<Expr>) -> bool {
+        match &x.kind {
+            ExprKind::Paren { x: inner, .. } => self.has_address(*inner),
+            ExprKind::Path(p) => match self.info.res.get_path(p.id) {
+                Some(r) if r.kind == resolve::RES_LOCAL => true,
+                Some(r) if r.kind == resolve::RES_DEF => r.def.is_some_and(|d| {
+                    d.kind == resolve::DEF_STATIC || d.kind == resolve::DEF_EXTERN_STATIC
+                }),
+                // (Not found: reported.)
+                r => r.is_none_or(|r| r.kind == resolve::RES_ERR),
+            },
+            ExprKind::Field { x: base, .. } | ExprKind::Index { x: base, .. } => {
+                self.body.adjust.get(&base.id).is_some_and(|a| a.derefs > 0)
+                    || self.has_address(*base)
+            }
+            ExprKind::Unary { op, .. } => *op == token::STAR,
+            ExprKind::Bad(_) => true,
             _ => false,
         }
     }
@@ -3568,5 +3889,21 @@ fn is_place_expr(x: Ref<Expr>) -> bool {
         }
         ExprKind::Unary { op, .. } => *op == token::STAR,
         _ => false,
+    }
+}
+
+// Whether dyn types a and b have the same trait beside auto traits (or
+// one has none).
+fn same_principal(a: Ref<Type>, b: Ref<Type>) -> bool {
+    let of = |t: Ref<Type>| {
+        let b = t
+            .bounds
+            .iter()
+            .find(|b| !crate::mir::mono::is_auto(b.trait_def()));
+        b.map(|b| b.trait_def().id)
+    };
+    match (of(a), of(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
     }
 }

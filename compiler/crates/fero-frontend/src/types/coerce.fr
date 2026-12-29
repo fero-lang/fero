@@ -6,6 +6,14 @@ use crate::{
     types::{body::*, infer::*, lower::*, solve::*, *},
 };
 
+// What FnCtx::dyn_to_dyn says.
+#[derive(Clone, Copy, PartialEq)]
+enum DynTo {
+    No,
+    Same,
+    Super,
+}
+
 impl FnCtx {
     /// Checks that a value of type got (produced by x) can be used where
     /// want is expected, recording implicit conversions; it reports a
@@ -28,11 +36,11 @@ impl FnCtx {
         false
     }
 
-    // Whether dyn g coerces to dyn w by leaving out auto traits (dyn Error
-    // + Send + Sync to dyn Error: the same vtable), as Rust's: each of w's
-    // non-auto traits matches g's in order (including associated type bindings),
-    // and g's extra traits are auto traits.
-    fn drops_auto_traits(&mut self, g: Ref<Type>, w: Ref<Type>) -> bool {
+    // How dyn g coerces to dyn w, as Rust's: by leaving out auto traits (dyn
+    // Error + Send + Sync to dyn Error: the same vtable), or to a
+    // supertrait of its trait (with another vtable). w's auto traits are
+    // g's or its trait's supertraits.
+    fn dyn_to_dyn(&mut self, g: Ref<Type>, w: Ref<Type>) -> DynTo {
         let snap = self.inf.snapshot();
         let mut g_non: Vec<Ref<TraitRef>> = Vec::new();
         let mut g_auto: Vec<Ref<TraitRef>> = Vec::new();
@@ -52,30 +60,99 @@ impl FnCtx {
                 w_non.push(*wb);
             }
         }
-        if g_non.len() != w_non.len() {
-            self.inf.rollback(snap);
+        let mut supers: Vec<Ref<TraitRef>> = Vec::new();
+        for b in g_non.iter() {
+            let own = alloc(TraitRef {
+                tdef: b.tdef,
+                self_ty: Some(g),
+                args: b.args.clone(),
+                bindings: Vec::new(),
+            });
+            supers.extend(self.c.supertraits(own));
+        }
+        for wb in w_auto.iter() {
+            let id = wb.trait_def().id;
+            let has = |bs: &Vec<Ref<TraitRef>>| bs.iter().any(|b| b.trait_def().id == id);
+            if !has(&g_auto) && !has(&supers) {
+                self.inf.rollback(snap);
+                return DynTo::No;
+            }
+        }
+        if w_non.len() == 0 {
+            return DynTo::Same;
+        }
+        if g_non.len() == w_non.len()
+            && (0..g_non.len()).all(|i| self.match_dyn_bound(g_non[i], w_non[i]))
+        {
+            return DynTo::Same;
+        }
+        self.inf.rollback(snap);
+        if g_non.len() == 1 && w_non.len() == 1 {
+            for s in supers[1..].iter() {
+                let snap = self.inf.snapshot();
+                if self.match_super(*s, w_non[0]) {
+                    return DynTo::Super;
+                }
+                self.inf.rollback(snap);
+            }
+        }
+        DynTo::No
+    }
+
+    // Whether supertrait s of a dyn's trait (Self the dyn) is what bound wb
+    // says: its arguments and associated types.
+    fn match_super(&mut self, s: Ref<TraitRef>, wb: Ref<TraitRef>) -> bool {
+        if s.trait_def().id != wb.trait_def().id || s.args.len() != wb.args.len() {
             return false;
         }
-        for i in 0..g_non.len() {
-            if !self.match_dyn_bound(g_non[i], w_non[i]) {
-                self.inf.rollback(snap);
+        for k in 0..s.args.len() {
+            let a = self.normalize(s.args[k]);
+            if !self.inf.try_unify(a, wb.args[k]) {
                 return false;
             }
         }
-        for wb in w_auto.iter() {
-            let mut found = false;
-            for gb in g_auto.iter() {
-                if gb.trait_def().id == wb.trait_def().id {
-                    found = true;
-                    break;
+        for b in wb.bindings.iter() {
+            // (trait T: Fn(i32) -> i32: as the bound says.)
+            if let Some(own) = s.bindings.iter().find(|o| o.name == b.name) {
+                let v = self.normalize(own.ty);
+                if b.args.len() > 0 || !self.inf.try_unify(v, b.ty) {
+                    return false;
                 }
+                continue;
+            }
+            let mut found = false;
+            for t in self.c.supertraits(s).iter() {
+                let Some(d) = self.c.find_own_assoc_type(t.trait_def(), b.name.as_str()) else {
+                    continue;
+                };
+                if b.args.len() > 0 {
+                    return false;
+                }
+                let p = self.ctx().proj(d, *t);
+                let v = self.normalize(p);
+                found = self.inf.try_unify(v, b.ty);
+                break;
             }
             if !found {
-                self.inf.rollback(snap);
                 return false;
             }
         }
         true
+    }
+
+    // Coerces x, a pointer to dyn ge, to pointer type w, one to dyn we.
+    fn dyn_coerced(
+        &mut self,
+        x: Option<Ref<Expr>>,
+        ge: Ref<Type>,
+        we: Ref<Type>,
+        w: Ref<Type>,
+    ) -> bool {
+        let how = self.dyn_to_dyn(ge, we);
+        if how == DynTo::Super {
+            self.adjust(x).m().to_dyn = Some(w);
+        }
+        how != DynTo::No
     }
 
     fn match_dyn_bound(&mut self, gb: Ref<TraitRef>, wb: Ref<TraitRef>) -> bool {
@@ -223,8 +300,8 @@ impl FnCtx {
             // (A literal's number type: its obligations wait for its
             // default.)
             let literal = ge.kind == K_INFER && self.inf.var_kind_of(ge) != Some(VAR_GENERAL);
-            if we.kind == K_DYN && ge.kind == K_DYN && self.drops_auto_traits(ge, we) {
-                return true;
+            if we.kind == K_DYN && ge.kind == K_DYN {
+                return self.dyn_coerced(x, ge, we, w);
             }
             // Box<[T; N]> as Box<[T]> (Rust's CoerceUnsized, as &[T; N] to
             // &[T]).
@@ -268,13 +345,20 @@ impl FnCtx {
         }
         match w.kind {
             K_REF if g.kind == K_REF && (g.is_mut || !w.is_mut) => {
+                // (b.as_ref() of a Box<S> as &dyn Trait: what it refers to
+                // is decided first, not taken to be the dyn.)
+                if self.inf.var_kind_of(self.inf.shallow(g.el())) == Some(VAR_GENERAL)
+                    && self.inf.shallow(w.el()).kind == K_DYN
+                {
+                    self.solve_pending(false);
+                }
                 if self.inf.try_unify(g.el(), w.el()) {
                     return true;
                 }
                 let ge = self.inf.shallow(g.el());
                 let we = self.inf.shallow(w.el());
-                if ge.kind == K_DYN && we.kind == K_DYN && self.drops_auto_traits(ge, we) {
-                    return true;
+                if ge.kind == K_DYN && we.kind == K_DYN {
+                    return self.dyn_coerced(x, ge, we, w);
                 }
                 if ge.kind == K_ARRAY && we.kind == K_SLICE && self.inf.try_unify(ge.el(), we.el())
                 {
@@ -433,7 +517,7 @@ impl FnCtx {
         }
         if w.kind == K_DYN {
             if g.kind == K_DYN {
-                return self.drops_auto_traits(g, w);
+                return self.dyn_to_dyn(g, w) != DynTo::No;
             }
             let general = g.kind == K_INFER && self.inf.var_kind_of(g) == Some(VAR_GENERAL);
             if general || g.kind == K_STR || g.kind == K_SLICE || crate::layout::is_fat(g) {

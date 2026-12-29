@@ -78,6 +78,10 @@ pub struct Info {
     pub bodies: HashMap<u32, Mut<BodyInfo>>,
     /// The concrete type each opaque return type stands for (by type id).
     pub hidden: HashMap<u32, Ref<Type>>,
+    /// The Send, Sync, Unpin, Clone and Copy bounds taken to hold while
+    /// what a closure, an async block or an impl Trait has in it was not
+    /// known: decided once it is (crate::mir::autobound).
+    pub auto_bounds: Vec<AutoBound>,
     pub c: Option<Mut<Collector>>,
     /// std bodies are type-checked on first use (Info::body) instead of
     /// all at once: a program uses a small part of std.
@@ -101,8 +105,8 @@ pub struct Info {
     /// While threads build MIR (ctx.shared()), the queries that check bodies
     /// lazily or fill caches hold this lock (re-entered by its owner).
     pub qlock: Ref<QLock>,
-    /// Held by constant evaluation (any copy of the Collector: the consts
-    /// cache is shared).
+    /// Held while Collector.consts is read or written (every copy of the
+    /// Collector shares it).
     pub clock: Ref<Mutex<()>>,
     /// Selections of trait refs without variables, parameters or
     /// projections (the same in every body), by trait_key.
@@ -328,13 +332,35 @@ pub struct Collector {
     pub(crate) worker: bool,
     pub(crate) new_bodies: Vec<(u32, Mut<BodyInfo>)>,
     pub(crate) new_hidden: Vec<(u32, Ref<Type>)>,
-    // Constant evaluations under way (info.clock held while above 0).
-    pub(crate) const_depth: i32,
-    /// The const fn call being evaluated.
+    pub(crate) new_auto: Vec<AutoBound>,
+    /// The constant evaluation under way (types/consteval.fr; it holds the
+    /// query lock): its innermost call, and the steps it has taken.
     pub(crate) const_frame: Option<Mut<crate::types::constfn::Frame>>,
+    pub(crate) const_steps: u32,
+    /// The values of the constants evaluated, and why others have none (no
+    /// message: this evaluator does not know them).
+    pub(crate) const_places: Mut<HashMap<u32, crate::types::consteval::Place>>,
+    pub(crate) const_fails: Mut<HashMap<u32, Option<String>>>,
+    pub(crate) const_impls: Option<Mut<crate::types::constty::ImplIndex>>,
+    /// The structs and enums whose definitions are being lowered.
+    pub(crate) open_adts: Vec<u32>,
+    pub(crate) proj_depth: u32,
+    /// The constant expressions evaluated in types, with the item each is in
+    /// and the type wanted: checked like bodies (FnCtx::check_anon).
+    pub(crate) anon: Vec<(Option<Mut<Def>>, Ref<ast::Expr>, Ref<Type>)>,
     /// Errors reported, quiet or not (a selection that reported one is not
     /// cached).
     pub attempts: usize,
+}
+
+/// A bound of the body of owner still to be decided (Info::auto_bounds).
+#[derive(Clone, Copy)]
+pub struct AutoBound {
+    pub owner: Mut<Def>,
+    pub tr: Ref<TraitRef>,
+    pub pos: Pos,
+    /// Whether it does not hold whatever is still unknown.
+    pub fails: bool,
 }
 
 impl Collector {
@@ -361,8 +387,15 @@ impl Collector {
             worker: true,
             new_bodies: Vec::new(),
             new_hidden: Vec::new(),
-            const_depth: 0,
+            new_auto: Vec::new(),
             const_frame: None,
+            const_steps: 0,
+            const_places: self.const_places,
+            const_fails: self.const_fails,
+            const_impls: self.const_impls,
+            open_adts: Vec::new(),
+            proj_depth: 0,
+            anon: Vec::new(),
             attempts: 0,
         })
     }
@@ -372,6 +405,14 @@ impl Collector {
             self.new_bodies.push((id, b));
         } else {
             self.info.bodies.insert(id, b);
+        }
+    }
+
+    pub fn add_auto_bound(&mut self, b: AutoBound) {
+        if self.worker {
+            self.new_auto.push(b);
+        } else {
+            self.info.auto_bounds.push(b);
         }
     }
 
@@ -507,6 +548,7 @@ pub fn collect_with_inc(
         lang: HashMap::new(),
         bodies: HashMap::new(),
         hidden: HashMap::new(),
+        auto_bounds: Vec::new(),
         c: None,
         lazy_std: !force_all && !crate::dflags::on("checkstd"),
         norm_cache: new_cache(),
@@ -555,8 +597,15 @@ pub fn collect_with_inc(
         worker: false,
         new_bodies: Vec::new(),
         new_hidden: Vec::new(),
-        const_depth: 0,
+        new_auto: Vec::new(),
         const_frame: None,
+        const_steps: 0,
+        const_places: alloc_mut(HashMap::new()),
+        const_fails: alloc_mut(HashMap::new()),
+        const_impls: None,
+        open_adts: Vec::new(),
+        proj_depth: 0,
+        anon: Vec::new(),
         attempts: 0,
     });
     info.c = Some(c);
@@ -684,6 +733,10 @@ pub fn collect_with_inc(
         }
     }
     c.check_bodies();
+    // (With other errors no body is built: what is known already.)
+    if errs.sorted().iter().any(|e| !e.warning) {
+        crate::mir::autobound::check_known(info, errs);
+    }
     info
 }
 
@@ -699,7 +752,7 @@ pub fn lang_path(name: &str) -> &'static str {
     ""
 }
 
-const LANG_PATHS: [&'static str; 87] = [
+const LANG_PATHS: [&'static str; 88] = [
     "Future=future::Future",
     "IntoFuture=future::IntoFuture",
     "Poll=task::Poll",
@@ -743,6 +796,7 @@ const LANG_PATHS: [&'static str; 87] = [
     "RangeTo=ops::RangeTo",
     "RangeToInclusive=ops::RangeToInclusive",
     "RangeFull=ops::RangeFull",
+    "ControlFlow=ops::ControlFlow",
     "PartialEq=cmp::PartialEq",
     "PartialOrd=cmp::PartialOrd",
     "Eq=cmp::Eq",
@@ -919,6 +973,7 @@ impl Collector {
     pub fn env_for(&mut self, d: Mut<Def>) -> Env {
         let gen = self.generics_of(d);
         let mut e = new_env(d.file, d.krate, gen);
+        e.owner = Some(d);
         let owner = if is_assoc(d) { d.parent.unwrap() } else { d };
         match owner.kind {
             resolve::DEF_TRAIT => {
@@ -997,6 +1052,7 @@ impl Collector {
             g.params.push(tp);
         }
         let mut e = new_env(d.file, d.krate, g);
+        e.owner = Some(d);
         e.impl_note = "generic bounds";
         if d.kind == resolve::DEF_TRAIT {
             e.trait_owner = Some(d);
@@ -1200,6 +1256,28 @@ impl Collector {
         path.pop();
     }
 
+    /// The bounds of dyn or impl type t, and the supertraits of those of the
+    /// program's traits (trait T: Fn(i32): what makes a dyn T callable).
+    pub fn all_bounds(&mut self, t: Ref<Type>) -> Vec<Ref<TraitRef>> {
+        let mut out = t.bounds.clone();
+        for b in t.bounds.iter() {
+            let d = b.trait_def();
+            if d.krate.is_std || self.trait_info(d).is_none_or(|ti| ti.supers.len() == 0) {
+                continue;
+            }
+            let own = alloc(TraitRef {
+                tdef: Some(d),
+                self_ty: Some(t),
+                args: b.args.clone(),
+                bindings: Vec::new(),
+            });
+            for s in self.supertraits(own)[1..].iter() {
+                out.push(*s);
+            }
+        }
+        out
+    }
+
     /// The supertrait reference of tr naming trait def.
     pub fn trait_ref_for(&mut self, tr: Ref<TraitRef>, def: Mut<Def>) -> Ref<TraitRef> {
         for t in self.supertraits(tr).iter() {
@@ -1273,7 +1351,15 @@ impl Collector {
             kind: ast::StructKind::Named,
             fields: Vec::new(),
             variants: Vec::new(),
+            open: has_attr(attrs, "non_exhaustive"),
         });
+        if is_union && ai.open {
+            self.errorf(
+                d.file,
+                d.pos,
+                "#[non_exhaustive] is for structs, enums and enum variants".to_string(),
+            );
+        }
         self.sealed("adts");
         self.info.adts.insert(d.id, ai);
         let mut e = self.env_for(d);
@@ -1286,6 +1372,7 @@ impl Collector {
             own.push(p.ty);
         }
         e.self_ty = Some(self.ctx().adt(d, own));
+        self.open_adts.push(d.id);
         match d.node {
             Node::Item(Item::Struct(n)) => {
                 ai.kind = n.kind;
@@ -1315,9 +1402,12 @@ impl Collector {
                         kind: v.kind,
                         fields,
                         discr: 0,
+                        open: has_attr(&v.attrs, "non_exhaustive"),
                     });
                     if let Some(dx) = v.discriminant {
-                        let (val, ok) = self.eval_const(d.file, dx, dt);
+                        self.busy.insert(vd.id, true);
+                        let (val, ok) = self.eval_const(e, dx, dt);
+                        self.busy.remove(&vd.id);
                         if ok {
                             next = if int_signed(dt.int) {
                                 val as i128
@@ -1363,6 +1453,7 @@ impl Collector {
             }
             _ => {}
         }
+        self.open_adts.pop();
         ai
     }
 
@@ -1700,6 +1791,7 @@ impl Collector {
         let n = impl_decl(d);
         let g = self.generics_of(d);
         let mut e = new_env(d.file, d.krate, g);
+        e.owner = Some(d);
         e.impl_note = "impl headers";
         e.ast_gen.push(Some(n.generics));
         let (t, rt) = self.lower_decl(e, n.ty, RM_FRESH);
@@ -1751,6 +1843,7 @@ impl Collector {
         let key = match n.trait_path {
             Some(tp) => {
                 let mut e = new_env(d.file, d.krate, g);
+                e.owner = Some(d);
                 e.impl_note = "impl headers";
                 e.ast_gen.push(Some(n.generics));
                 if let Some(rs) = ii.rself_ty {
@@ -1916,20 +2009,6 @@ impl Collector {
         fs.ret = er;
         let in_trait =
             d.kind == resolve::DEF_ASSOC_FN && d.parent.unwrap().kind == resolve::DEF_TRAIT;
-        // Each impl's method decides the type: it must be the whole
-        // return type, and the trait gives no body for it.
-        // (A default body gives it for the impls that do not: an async
-        // fn's, query::trait_hidden.)
-        if in_trait
-            && fs.opaques.len() > 0
-            && (fs.opaques.len() > 1 || !same(fs.ret, erased(fs.opaques[0])))
-        {
-            self.errorf(
-                d.file,
-                d.pos,
-                format!("impl Trait in trait method {} must be its whole return type", d.name),
-            );
-        }
         if has_attr(&n.base.attrs, "conservative_frame") && !d.krate.is_std {
             self.errorf(
                 d.file,

@@ -83,13 +83,18 @@ impl Collector {
             for p in ds.params.iter() {
                 wp.push(fc.conv_sig(*p, &m, Some(ii.self_ty)));
             }
-            // A trait method returning impl Trait leaves the type to the impl.
-            let trait_opaque = ds.ret.kind == K_OPAQUE && ds.ret.args.len() > 0;
-            let wr = if trait_opaque {
-                fc.norm_sig(is.ret)
-            } else {
-                fc.conv_sig(ds.ret, &m, Some(ii.self_ty))
-            };
+            // A trait method returning impl Trait leaves the types to the impl:
+            // variables that the impl's result decides.
+            let trait_opaque = ds.opaques.len() > 0;
+            let vars: Vec<Ref<Type>> = ds.opaques.iter().map(|_| fc.inf.fresh()).collect();
+            let gr = fc.norm_sig(is.ret);
+            let mut wr = fc.conv_sig(ds.ret, &m, Some(ii.self_ty));
+            if trait_opaque {
+                let w = opaques_as(self.ctx(), wr, decl, &vars);
+                if fc.inf.unify(w, gr) {
+                    wr = gr;
+                }
+            }
             let want = self
                 .ctx()
                 .func_unsafe(wp, wr, ds.abi.as_str(), ds.is_unsafe);
@@ -100,33 +105,40 @@ impl Collector {
             for p in is.params.iter() {
                 gp.push(fc.norm_sig(*p));
             }
-            let gr = fc.norm_sig(is.ret);
             let got = self
                 .ctx()
                 .func_unsafe(gp, gr, is.abi.as_str(), is.is_unsafe);
             if !same(want, got) && !has_infer(want) && !has_infer(got) {
                 self.errorf(item.file, item.pos, format!("method {} has an incompatible signature for trait {}: expected {}, found {}", name, ti.def.name, want, got));
             } else if trait_opaque && !has_infer(gr) && gr.kind != K_ERROR {
-                // Verify the impl's concrete return type satisfies the trait's
-                // RPITIT bounds (e.g., `-> impl Send`, `-> impl Future<Output = T>`).
-                let is_own_opaque =
-                    gr.kind == K_OPAQUE && gr.def.is_some_and(|od| od.id == item.id);
-                for b in ds.ret.bounds.iter() {
-                    let nb = subst_trait_ref(self.ctx(), *b, &m, Some(ii.self_ty));
-                    let bd = nb.trait_def();
-                    let is_auto = bd.krate.is_std
-                        && bd.kind == resolve::DEF_TRAIT
-                        && (bd.name == "Send" || bd.name == "Sync" || bd.name == "Unpin");
-                    if is_own_opaque && is_auto {
-                        continue;
+                // Verify the impl's concrete types satisfy the trait's RPITIT
+                // bounds (e.g., `-> impl Send`, `-> impl Future<Output = T>`).
+                for k in 0..vars.len() {
+                    for b in ds.opaques[k].bounds.iter() {
+                        let eb = crate::types::erase_trait_ref(*b);
+                        let nb = subst_trait_ref(self.ctx(), eb, &m, Some(ii.self_ty));
+                        let bd = nb.trait_def();
+                        let own = fc.inf.shallow(vars[k]);
+                        let is_own_opaque =
+                            own.kind == K_OPAQUE && own.def.is_some_and(|od| od.id == item.id);
+                        let is_auto = bd.krate.is_std
+                            && bd.kind == resolve::DEF_TRAIT
+                            && (bd.name == "Send" || bd.name == "Sync" || bd.name == "Unpin");
+                        if is_own_opaque && is_auto {
+                            continue;
+                        }
+                        let mut bindings = nb.bindings.clone();
+                        for x in bindings.iter_mut() {
+                            x.ty = opaques_as(self.ctx(), x.ty, decl, &vars);
+                        }
+                        let tr = alloc(TraitRef {
+                            tdef: Some(bd),
+                            self_ty: Some(vars[k]),
+                            args: nb.args.clone(),
+                            bindings,
+                        });
+                        fc.require(tr, item.pos);
                     }
-                    let tr = alloc(TraitRef {
-                        tdef: Some(bd),
-                        self_ty: Some(gr),
-                        args: nb.args.clone(),
-                        bindings: nb.bindings.clone(),
-                    });
-                    fc.require(tr, item.pos);
                 }
                 fc.solve_pending(true);
             }
@@ -218,10 +230,13 @@ impl Collector {
         //   > 0 = rigid DEF_LIFETIME_PARAM def.id as i64
         //   < 0 = existential impl-method lifetime variable
         let mut edges: Vec<(i64, i64)> = Vec::new();
+        // The trait method's parameter types: the caller proves what they imply.
+        let mut implied: Vec<Ref<Type>> = vec![rself];
         // Relate parameters contravariantly (trait param <: impl param).
         if let (Some(ds_self), Some(is_self)) = (drs.self_ty, irs.self_ty) {
             let ws = subst(self.ctx(), ds_self, &reg_map, Some(rself));
             let is_self = self.with_assoc_values(is_self, ii);
+            implied.push(ws);
             self.sig_relate_regions(ws, is_self, COVARIANT, &impl_lt_var, &mut edges, 0);
         }
         let nparams = if drs.params.len() < irs.params.len() {
@@ -229,8 +244,6 @@ impl Collector {
         } else {
             irs.params.len()
         };
-        // The trait method's parameter types: the caller proves what they imply.
-        let mut implied: Vec<Ref<Type>> = vec![rself];
         for i in 0..nparams {
             let wp = subst(self.ctx(), drs.params[i], &reg_map, Some(rself));
             let wp = self.with_assoc_values(wp, ii);
@@ -238,12 +251,27 @@ impl Collector {
             implied.push(wp);
             self.sig_relate_regions(wp, ip, COVARIANT, &impl_lt_var, &mut edges, 0);
         }
-        // Relate return type covariantly (impl ret <: trait ret).
-        if !trait_opaque {
+        // Relate return type covariantly (impl ret <: trait ret); a type in it
+        // may have to outlive a region.
+        let mut needs: Vec<Outlive> = Vec::new();
+        {
             let wr = subst(self.ctx(), drs.ret, &reg_map, Some(rself));
             let wr = self.with_assoc_values(wr, ii);
             let ir = self.with_assoc_values(irs.ret, ii);
-            self.sig_relate_regions(ir, wr, COVARIANT, &impl_lt_var, &mut edges, 0);
+            if trait_opaque {
+                self.relate_opaque(
+                    ir,
+                    wr,
+                    item,
+                    COVARIANT,
+                    &impl_lt_var,
+                    &mut edges,
+                    &mut needs,
+                    0,
+                );
+            } else {
+                self.sig_relate_regions(ir, wr, COVARIANT, &impl_lt_var, &mut edges, 0);
+            }
         }
         // Add the impl method's own outlives bounds as required constraints.
         for o in is.generics.outlives.iter() {
@@ -260,23 +288,41 @@ impl Collector {
         // implied. (T outlives a lifetime of the method that need outlive
         // nothing: the call.)
         let mut facts: Vec<Outlive> = Vec::new();
-        for (x, r) in self.type_bounds(is.generics).iter() {
-            if facts.len() == 0 {
-                self.declared_outlives(ii.generics, &mut facts);
-                let mut theirs = Vec::new();
-                self.declared_outlives(ds.generics, &mut theirs);
-                for (a, b) in theirs.iter() {
-                    let b = subst(self.ctx(), *b, &reg_map, Some(rself));
-                    let mut parts = Vec::new();
-                    outlive_parts(subst(self.ctx(), *a, &reg_map, Some(rself)), &mut parts);
-                    for p in parts.iter() {
-                        facts.push((*p, b));
-                    }
-                }
-                for t in implied.iter() {
-                    self.implied_outlives(*t, &mut facts);
+        let bounds = self.type_bounds(is.generics);
+        if bounds.len() > 0 || needs.len() > 0 || edges.len() > 0 {
+            self.declared_outlives(ii.generics, &mut facts);
+            let mut theirs = Vec::new();
+            self.declared_outlives(ds.generics, &mut theirs);
+            // (Self::I: 'a, of what the impl says I is.)
+            for o in ds.generics.outlives.iter() {
+                if o.ty.kind == K_PROJ {
+                    theirs.push((o.ty, o.bound));
                 }
             }
+            for (a, b) in theirs.iter() {
+                let b = subst(self.ctx(), *b, &reg_map, Some(rself));
+                let mut parts = Vec::new();
+                let a = subst(self.ctx(), *a, &reg_map, Some(rself));
+                outlive_parts(self.with_assoc_values(a, ii), &mut parts);
+                for p in parts.iter() {
+                    facts.push((*p, b));
+                }
+            }
+            for t in implied.iter() {
+                self.implied_outlives(*t, &mut facts);
+            }
+        }
+        for (x, r) in needs.iter() {
+            if !outlives_known(*x, *r, &facts) {
+                self.errorf(
+                    item.file,
+                    item.pos,
+                    format!("method {} returns a type with {} for trait {}, which must outlive {}", item.name, x, trait_name, r),
+                );
+                return;
+            }
+        }
+        for (x, r) in bounds.iter() {
             let ok = match sig_region_node(*r, &impl_lt_var) {
                 Some(v) if v < 0 => sig_reach(v, &edges).iter().all(|n| {
                     *n < 0
@@ -299,8 +345,17 @@ impl Collector {
         if edges.len() == 0 {
             return;
         }
-        // Known rigid outlives facts from the trait method & impl header.
+        // Known rigid outlives facts from the trait method & impl header, and
+        // those its parameters' types imply.
         let mut known: Vec<(i64, i64)> = Vec::new();
+        for (a, b) in facts.iter() {
+            if let (Some(a), Some(b)) = (
+                sig_region_node(*a, &impl_lt_var),
+                sig_region_node(*b, &impl_lt_var),
+            ) {
+                known.push((a, b));
+            }
+        }
         for o in ds.generics.outlives.iter() {
             let ty = subst(self.ctx(), o.ty, &reg_map, Some(rself));
             let bd = subst(self.ctx(), o.bound, &reg_map, Some(rself));
@@ -353,6 +408,217 @@ impl Collector {
                 }
             }
         }
+    }
+
+    // Relates it, what impl method item returns, to want, the trait method's
+    // with impl Trait types: what stands for one has its bounds' regions
+    // (+ 'a, Iterator<Item = &'a str>). needs: the types that must outlive a
+    // region for it.
+    #[allow(too_many_arguments)]
+    fn relate_opaque(
+        &mut self,
+        it: Ref<Type>,
+        want: Ref<Type>,
+        item: Mut<Def>,
+        v: Variance,
+        impl_lt_var: &HashMap<u32, i64>,
+        edges: &mut Vec<(i64, i64)>,
+        needs: &mut Vec<Outlive>,
+        depth: i32,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        if !want.has_kind(&[K_OPAQUE]) {
+            self.sig_relate_regions(it, want, v, impl_lt_var, edges, 0);
+            return;
+        }
+        if want.kind == K_OPAQUE {
+            if let Some(r) = want.ret {
+                let mut parts = Vec::new();
+                self.captured_parts(it, item, &mut parts);
+                must_outlive(&parts, r, impl_lt_var, edges, needs);
+            }
+            for b in want.bounds.iter() {
+                for i in 0..b.args.len() + b.bindings.len() {
+                    let w = if i < b.args.len() {
+                        b.args[i]
+                    } else {
+                        b.bindings[i - b.args.len()].ty
+                    };
+                    if !has_regions(w.r()) && !w.has_kind(&[K_OPAQUE]) {
+                        continue;
+                    }
+                    match self.bound_part(it, *b, i, item, 0) {
+                        Some(g) => self.relate_opaque(
+                            g,
+                            w,
+                            item,
+                            INVARIANT,
+                            impl_lt_var,
+                            edges,
+                            needs,
+                            depth + 1,
+                        ),
+                        // (Not known: what it has outlives the bound's.)
+                        None => {
+                            let mut parts = Vec::new();
+                            self.captured_parts(it, item, &mut parts);
+                            let mut rs: Vec<Ref<Type>> = Vec::new();
+                            visit(w, |x| {
+                                if x.kind == K_REGION {
+                                    rs.push(x);
+                                } else if let Some(r) = x.ret {
+                                    rs.push(r);
+                                }
+                            });
+                            for r in rs.iter() {
+                                must_outlive(&parts, *r, impl_lt_var, edges, needs);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if it.kind != want.kind {
+            return;
+        }
+        match it.kind {
+            K_REF | K_PTR | K_SLICE | K_ARRAY => {
+                if let (Some(a), Some(b)) = (it.ret, want.ret) {
+                    self.sig_relate_regions(a, b, v, impl_lt_var, edges, 0);
+                }
+                let (a, b) = (it.el(), want.el());
+                let ev = if it.is_mut { INVARIANT } else { v };
+                self.relate_opaque(a, b, item, ev, impl_lt_var, edges, needs, depth + 1);
+            }
+            K_TUPLE => {
+                for i in 0..it.elems.len().min(want.elems.len()) {
+                    let (a, b) = (it.elems[i], want.elems[i]);
+                    self.relate_opaque(a, b, item, v, impl_lt_var, edges, needs, depth + 1);
+                }
+            }
+            K_ADT if it.d().id == want.d().id => {
+                for i in 0..it.args.len().min(want.args.len()) {
+                    let pv = crate::types::variance::param_variance(self.info, it.d().id, i);
+                    let (a, b) = (it.args[i], want.args[i]);
+                    let av = xform(v, pv);
+                    self.relate_opaque(a, b, item, av, impl_lt_var, edges, needs, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // The regions and type parameters in t; for an impl Trait of item without
+    // a + 'a, all it captures.
+    fn captured_parts(&mut self, t: Ref<Type>, item: Mut<Def>, out: &mut Vec<Ref<Type>>) {
+        let mut ops: Vec<Ref<Type>> = Vec::new();
+        visit(t, |x| {
+            if x.kind == K_OPAQUE {
+                ops.push(x);
+            }
+        });
+        outlive_parts(t, out);
+        for o in ops.iter() {
+            if let Some(r) = o.ret {
+                out.push(r);
+                continue;
+            }
+            let mut next = Some(self.generics_of(item));
+            while let Some(g) = next {
+                for l in g.lifetimes.iter() {
+                    out.push(self.ctx().region_param(*l));
+                }
+                for p in g.params.iter() {
+                    out.push(p.ty);
+                }
+                next = g.parent;
+            }
+        }
+    }
+
+    // What type t, with its regions, has for argument i of bound b, or (after
+    // them) its binding; none if that is not told.
+    fn bound_part(
+        &mut self,
+        t: Ref<Type>,
+        b: Ref<TraitRef>,
+        i: usize,
+        item: Mut<Def>,
+        depth: i32,
+    ) -> Option<Ref<Type>> {
+        let td = b.trait_def();
+        let n = b.args.len();
+        if t.kind == K_OPAQUE || t.kind == K_DYN {
+            for tb in t.bounds.iter() {
+                if i < n && tb.trait_def().id == td.id {
+                    return tb.args.get(i).copied();
+                }
+                if i >= n {
+                    let name = &b.bindings[i - n].name;
+                    if let Some(x) = tb.bindings.iter().find(|x| x.name == *name) {
+                        return Some(x.ty);
+                    }
+                }
+            }
+            return None;
+        }
+        if depth > 8 {
+            return None;
+        }
+        let tr = erase_trait_ref(alloc(TraitRef {
+            tdef: b.tdef,
+            self_ty: Some(t),
+            args: b.args.clone(),
+            bindings: Vec::new(),
+        }));
+        let mut info = self.info;
+        let ii = info.impl_holding(Some(item), tr)?;
+        let mut m: ParamMap = HashMap::new();
+        crate::mir::nll::match_rparams(ii.rself_ty?, t, &mut m);
+        let itr = ii.rtrait_ref?;
+        if i < n {
+            let r = subst(self.ctx(), *itr.args.get(i)?, &m, Some(t));
+            return own_params_gone(r, ii).then_some(r);
+        }
+        let it = *ii.items.get(&b.bindings[i - n].name)?;
+        if it.kind != resolve::DEF_ASSOC_TYPE {
+            return None;
+        }
+        let rv = self.assoc_type(it).rvalue?;
+        let r = subst(self.ctx(), rv, &m, Some(t));
+        if !own_params_gone(r, ii) {
+            return None;
+        }
+        // (type Item = I::Item: of what I is.)
+        let mut c = Mut::from_mut(self);
+        let mut known = true;
+        let r = fold_type(self.ctx(), r, |x| {
+            if x.kind != K_PROJ {
+                return None;
+            }
+            let ptr = x.tr();
+            let one = alloc(TraitRef {
+                tdef: ptr.tdef,
+                self_ty: ptr.self_ty,
+                args: ptr.args.clone(),
+                bindings: vec![AssocBinding {
+                    name: x.d().name.clone(),
+                    args: Vec::new(),
+                    ty: x,
+                }],
+            });
+            let s = ptr.self_ty?;
+            if s.kind == K_PARAM || x.args.len() > 0 {
+                return None;
+            }
+            let got = c.bound_part(s, one, ptr.args.len(), item, depth + 1);
+            known = known && got.is_some();
+            got
+        });
+        known.then_some(r)
     }
 
     // t with the associated types impl ii gives (Self::I) in their place,
@@ -992,7 +1258,8 @@ impl Collector {
             if is_sized(*sp) {
                 return Some("it requires `Self: Sized`".to_string());
             }
-            let uses_self = sp.args.iter().any(|a| !only_self_assoc(*a, &supers))
+            // (Its associated types too: no vtable could say which.)
+            let uses_self = sp.args.iter().any(|a| mentions_self(*a))
                 || sp
                     .bindings
                     .iter()
@@ -1279,4 +1546,52 @@ fn overlap_head_key(t: Ref<Type>) -> Option<(u8, u32)> {
         K_TUPLE | K_FN => Some((t.kind, t.elems.len() as u32)),
         _ => None,
     }
+}
+
+// t with the impl Trait types of method m's signature replaced by vars, by
+// their index.
+fn opaques_as(ctx: Mut<Ctx>, t: Ref<Type>, m: Mut<Def>, vars: &Vec<Ref<Type>>) -> Ref<Type> {
+    if !t.has_kind(&[K_OPAQUE]) {
+        return t;
+    }
+    crate::types::lower::fold_type(ctx, t, |x| {
+        if x.kind == K_OPAQUE && x.d().id == m.id {
+            Some(vars[x.index as usize])
+        } else {
+            None
+        }
+    })
+}
+
+// Each of parts must outlive r: an edge for a region, a type to needs.
+fn must_outlive(
+    parts: &Vec<Ref<Type>>,
+    r: Ref<Type>,
+    impl_lt_var: &HashMap<u32, i64>,
+    edges: &mut Vec<(i64, i64)>,
+    needs: &mut Vec<Outlive>,
+) {
+    let Some(to) = sig_region_node(r, impl_lt_var) else {
+        return;
+    };
+    for p in parts.iter() {
+        if p.kind != K_REGION {
+            needs.push((*p, r));
+        } else if let Some(from) = sig_region_node(*p, impl_lt_var) {
+            if from != to {
+                edges.push((from, to));
+            }
+        }
+    }
+}
+
+// Whether t mentions none of the type parameters of impl ii.
+fn own_params_gone(t: Ref<Type>, ii: Mut<ImplInfo>) -> bool {
+    let mut gone = true;
+    visit(t, |x| {
+        if x.kind == K_PARAM && ii.generics.params.iter().any(|p| p.def.id == x.d().id) {
+            gone = false;
+        }
+    });
+    gone
 }

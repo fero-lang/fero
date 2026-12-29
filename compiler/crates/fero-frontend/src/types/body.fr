@@ -1,6 +1,6 @@
 //! Body type checking: the per-body context and the stored results.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     arena::{Mut, Ref, alloc, alloc_box, alloc_mut},
@@ -138,6 +138,10 @@ pub struct FnCtx {
     /// (BodyInfo.written_args, once it has its callee).
     pub args_written: Vec<(u32, Ref<Type>)>,
     pub pending: Vec<Mut<Obligation>>,
+    /// Bounds to decide again (Info::auto_bounds).
+    pub auto_bounds: Vec<(Ref<TraitRef>, Pos, bool)>,
+    /// Whether every body is built: nothing more to note there.
+    pub settled: bool,
     /// The type parameter each inference variable stands for (by variable).
     pub var_origin: Vec<Option<Mut<TypeParam>>>,
     pub cur_pos: Pos,
@@ -149,6 +153,13 @@ pub struct FnCtx {
     /// Expression id of a simple assignment (`=`) left-hand side so writing a
     /// union field does not require unsafe.
     pub assign_lhs_id: u32,
+    /// The place a &raw takes the address of (a node id): its last step,
+    /// a dereference of a raw pointer, a static or a union's field, reads
+    /// nothing and does not require unsafe.
+    pub raw_place_id: u32,
+    /// Whether the body has an expression that is an error already reported
+    /// (a macro call's that failed).
+    pub bad: bool,
     /// True while checking a pattern inside an immutable `&pat` reference pattern.
     pub pat_shared: bool,
     /// Whether the pattern being checked is inside a &mut pattern.
@@ -238,12 +249,16 @@ pub fn bare_ctx(c: Mut<Collector>, owner: Mut<Def>, file: Option<Ref<File>>) -> 
         ret: None,
         loops: Vec::new(),
         pending: Vec::new(),
+        auto_bounds: Vec::new(),
+        settled: false,
         var_origin: Vec::new(),
         cur_pos: 0,
         unsafe_depth: 0,
         unsafe_block_depth: 0,
         unsafe_paths: Vec::new(),
         assign_lhs_id: 0,
+        raw_place_id: 0,
+        bad: false,
         pat_shared: false,
         pat_through: false,
         pat_need: NEED_NONE,
@@ -286,6 +301,7 @@ pub struct Snap {
     n: usize,
     pending: Vec<Mut<Obligation>>,
     projs: usize,
+    auto_bounds: usize,
 }
 
 impl FnCtx {
@@ -294,12 +310,14 @@ impl FnCtx {
             n: self.inf.snapshot(),
             pending: self.pending.clone(),
             projs: self.proj_log.len(),
+            auto_bounds: self.auto_bounds.len(),
         }
     }
 
     pub fn undo(&mut self, s: Snap) {
         self.inf.rollback(s.n);
         self.pending = s.pending;
+        self.auto_bounds.truncate(s.auto_bounds);
         while self.proj_log.len() > s.projs {
             let k = self.proj_log.pop().unwrap();
             self.projs.remove(&k);
@@ -376,7 +394,18 @@ impl Collector {
             }
             todo.push(*d);
         }
+        // The constant expressions in signatures and definitions.
+        let list = std::mem::replace(&mut self.anon, Vec::new());
         self.check_defs(todo);
+        for a in list.iter() {
+            if let (Some(d), false) = (a.0, is_plain(a.1)) {
+                let mut fc = self.new_fn_ctx(d);
+                fc.cur_pos = a.1.pos();
+                fc.in_const = true;
+                fc.check(a.1, a.2);
+                fc.settle_types();
+            }
+        }
     }
 
     /// Checks the bodies of todo (see check_bodies).
@@ -432,6 +461,9 @@ impl Collector {
             }
             for (id, t) in c.hidden.iter() {
                 self.info.hidden.insert(*id, *t);
+            }
+            for b in c.auto_bounds.iter() {
+                self.info.auto_bounds.push(*b);
             }
         }
     }
@@ -535,7 +567,7 @@ impl Collector {
                     bindings.push(AssocBinding {
                         name: bd.name.clone(),
                         args: crate::types::erase_list(&bd.args),
-                        ty: crate::types::erased(bd.ty),
+                        ty: fc.replace_opaques(crate::types::erased(bd.ty)),
                     });
                 }
                 let tr = alloc(TraitRef {
@@ -682,7 +714,8 @@ impl FnCtx {
     /// Substitutes the hidden-type variables for opaque types.
     pub fn replace_opaques(&mut self, t0: Ref<Type>) -> Ref<Type> {
         let mut t = t0;
-        for o in self.opaque_order.iter() {
+        // (The last first: one in another's bound comes before it.)
+        for o in self.opaque_order.iter().rev() {
             // (The same opaque type with its regions or without: an async
             // fn's impl Future<Output = G<'_>>.)
             let new = self.opaques[&o.id];
@@ -766,6 +799,14 @@ impl FnCtx {
     }
 
     pub fn finish(&mut self) {
+        self.settle_types();
+        let body = self.body;
+        self.c.set_body(self.owner.id, body);
+    }
+
+    // Decides every type of the body, and reports what cannot be.
+    fn settle_types(&mut self) {
+        self.check_anon();
         self.solve_pending(false);
         // Literal fallback: integers default to i32, floats to f64.
         let i32_ = self.ctx().int(I32);
@@ -785,12 +826,35 @@ impl FnCtx {
             }
         }
         // A function whose body never returns (todo(), loop {}) leaves its
-        // opaque return type undetermined; it is ! then.
+        // opaque return type undetermined; it is ! then. (One nested in the
+        // return type, the T of a None, is an error; not an async fn's.)
         let nv = self.ctx().never;
+        let mut whole: Vec<Ref<Type>> = self.ret.iter().map(|t| *t).collect();
         for o in self.opaque_order.iter() {
-            let r = self.inf.shallow(self.opaques[&o.id]);
+            for b in o.bounds.iter() {
+                if self.lang_name(b.trait_def()) == "Future" {
+                    for bd in b.bindings.iter() {
+                        whole.push(erased(bd.ty));
+                    }
+                }
+            }
+        }
+        for t in whole.iter() {
+            let t = self.replace_opaques(*t);
+            let r = self.inf.shallow(t);
             if r.kind == K_INFER {
                 self.inf.unify(r, nv);
+            }
+        }
+        for k in 0..self.opaque_order.len() {
+            let o = self.opaque_order[k];
+            let r = self.inf.resolve(self.opaques[&o.id]);
+            if has_infer(r) && self.c.errs.len() == self.errs_at_start {
+                let pos = self.owner.pos;
+                self.errorf(
+                    pos,
+                    format!("type annotations needed: cannot infer the type of {}", erased(o)),
+                );
             }
         }
         // A variable only ! was coerced to (the result of a closure that
@@ -821,7 +885,7 @@ impl FnCtx {
             }
             k += 1;
         }
-        let tainted = self.c.errs.len() > self.errs_at_start;
+        let tainted = self.bad || self.c.errs.len() > self.errs_at_start;
         if tainted {
             // Earlier errors leave types unknown; reporting the resulting
             // ambiguities would only add noise.
@@ -875,8 +939,32 @@ impl FnCtx {
         }
         if tainted {
             self.c.quiet -= 1;
+        } else {
+            let mut seen: HashSet<(u32, u32, Pos, bool)> = HashSet::new();
+            for (tr, pos, fails) in self.auto_bounds.clone().iter() {
+                let tr = self.inf.resolve_trait_ref(*tr);
+                if seen.insert((tr.trait_def().id, tr.self_ty.unwrap().id, *pos, *fails)) {
+                    self.c.add_auto_bound(AutoBound {
+                        owner: self.owner,
+                        tr,
+                        pos: *pos,
+                        fails: *fails,
+                    });
+                }
+            }
         }
-        self.c.set_body(self.owner.id, body);
+    }
+
+    // Checks the constant expressions in the types written in the body, which
+    // were evaluated as they were lowered.
+    fn check_anon(&mut self) {
+        let list = std::mem::replace(&mut self.c.anon, Vec::new());
+        for a in list.iter() {
+            let own = a.0.is_some_and(|d| d.id == self.owner.id);
+            if own && !self.body.types.contains_key(&a.1.id) {
+                self.check(a.1, a.2);
+            }
+        }
     }
 
     fn res_final(&mut self, t: Ref<Type>, pos: Pos, reported: &mut bool) -> Ref<Type> {
@@ -961,6 +1049,9 @@ impl FnCtx {
 
     // Whether a type without regions is one whose regions are left out.
     fn may_have_regions(&mut self, t: Ref<Type>) -> bool {
+        if !t.has_kind(&[K_REF, K_DYN, K_FN, K_ADT]) {
+            return false;
+        }
         match t.kind {
             K_REF | K_DYN | K_FN => true,
             K_PTR | K_SLICE | K_ARRAY => self.may_have_regions(t.el()),
@@ -1050,6 +1141,7 @@ pub struct Checked {
     errs: Mut<Sink>,
     bodies: Vec<(u32, Mut<BodyInfo>)>,
     hidden: Vec<(u32, Ref<Type>)>,
+    auto_bounds: Vec<AutoBound>,
 }
 
 // Checks bodies of todo, 8 at a time, until none is left.
@@ -1069,18 +1161,32 @@ fn check_some(
             w.errs = Sink::new();
             w.new_bodies = Vec::new();
             w.new_hidden = Vec::new();
+            w.new_auto = Vec::new();
             w.check_body_of(todo[i]);
             let bodies = std::mem::replace(&mut w.new_bodies, Vec::new());
             let hidden = std::mem::replace(&mut w.new_hidden, Vec::new());
+            let auto_bounds = std::mem::replace(&mut w.new_auto, Vec::new());
             res.push((
                 i,
                 alloc_mut(Checked {
                     errs: w.errs,
                     bodies,
                     hidden,
+                    auto_bounds,
                 }),
             ));
             i += 1;
         }
+    }
+}
+
+// Whether constant expression x is a literal or a constant's name (its
+// evaluation has checked it).
+fn is_plain(x: Ref<Expr>) -> bool {
+    match &x.kind {
+        ExprKind::Lit { .. } => true,
+        ExprKind::Path(p) => p.segments.len() == 1,
+        ExprKind::Paren { x, .. } => is_plain(*x),
+        _ => false,
     }
 }

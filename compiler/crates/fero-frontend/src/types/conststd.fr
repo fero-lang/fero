@@ -1,0 +1,1385 @@
+//! What Rust has const of std, in the constants types need
+//! (types/consteval.fr): the methods of integers, floats, chars, strs,
+//! slices and arrays, computed here, and the functions whose bodies are
+//! evaluated (const_in_rust; std does not declare them const).
+
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    mir::build::qual_name,
+    resolve::{self, Def},
+    syntax::{
+        ast::{self, Expr, ExprKind},
+        source::Pos,
+        token,
+    },
+    types::{collect::Collector, consteval::*, constfn::*, exhaustive::int_bits, *},
+};
+
+/// Whether std's d is a const fn in Rust, and is evaluated from its body.
+pub(crate) fn const_in_rust(d: Mut<Def>) -> bool {
+    let q = qual_name(Some(d));
+    let Some((ty, name)) = q.rsplit_once("::") else {
+        return false;
+    };
+    if ty.starts_with("std::option::Option") {
+        return matches!(
+            name,
+            "is_some"
+                | "is_none"
+                | "unwrap"
+                | "expect"
+                | "as_ref"
+                | "as_mut"
+                | "copied"
+                | "take"
+                | "replace"
+                | "flatten"
+                | "unwrap_unchecked"
+        );
+    }
+    if ty.starts_with("std::result::Result") {
+        return matches!(name, "is_ok" | "is_err" | "as_ref" | "as_mut" | "copied");
+    }
+    if ty == "std::cmp::Ordering" {
+        return matches!(
+            name,
+            "is_eq" | "is_ne" | "is_lt" | "is_gt" | "is_le" | "is_ge" | "reverse" | "then"
+        );
+    }
+    q == "std::convert::identity"
+}
+
+// The unsigned integer type as wide as t.
+fn unsigned(k: IntKind) -> IntKind {
+    match k {
+        I128 => U128,
+        _ if int_signed(k) => k + U8,
+        _ => k,
+    }
+}
+
+fn signed(k: IntKind) -> IntKind {
+    match k {
+        U128 => I128,
+        _ if int_signed(k) => k,
+        _ => k - U8,
+    }
+}
+
+// The bits of v, of integer type t.
+fn bits_of(t: Ref<Type>, v: i128) -> u128 {
+    let n = int_bits(t.int);
+    if n == 128 {
+        v as u128
+    } else {
+        v as u128 & ((1u128 << n) - 1)
+    }
+}
+
+fn from_bits(t: Ref<Type>, b: u128) -> i128 {
+    wrap(t, b as i128)
+}
+
+fn min_of(t: Ref<Type>) -> i128 {
+    int_range(t).0
+}
+
+// (u128's as its bits.)
+fn max_of(t: Ref<Type>) -> i128 {
+    if is_u128(t) { -1 } else { int_range(t).1 }
+}
+
+// a o b for +, -, *, / and % in t, wrapping (None: by zero).
+fn wrapping(t: Ref<Type>, o: token::Kind, a: i128, b: i128) -> Option<i128> {
+    if (o == token::SLASH || o == token::PERCENT) && b == 0 {
+        return None;
+    }
+    let r = match o {
+        token::PLUS => a.wrapping_add(b),
+        token::MINUS => a.wrapping_sub(b),
+        token::STAR => a.wrapping_mul(b),
+        _ if is_u128(t) => return int_op(Some(t), o, a, b),
+        token::SLASH => a.wrapping_div(b),
+        _ => a.wrapping_rem(b),
+    };
+    Some(wrap(t, r))
+}
+
+fn saturating(t: Ref<Type>, o: token::Kind, a: i128, b: i128) -> i128 {
+    if let Some(v) = int_op(Some(t), o, a, b) {
+        return v;
+    }
+    let low = int_signed(t.int)
+        && match o {
+            token::PLUS => b < 0,
+            token::MINUS => b > 0,
+            token::STAR => (a < 0) != (b < 0),
+            _ => false,
+        };
+    if low || o == token::MINUS && !int_signed(t.int) {
+        min_of(t)
+    } else {
+        max_of(t)
+    }
+}
+
+fn checked_pow(t: Ref<Type>, a: i128, n: u32) -> Option<i128> {
+    if a == 0 || a == 1 {
+        return Some(if n == 0 { 1 } else { a });
+    }
+    if a == -1 && !is_u128(t) {
+        return Some(if n & 1 == 0 { 1 } else { -1 });
+    }
+    let mut r = 1;
+    for _ in 0..n {
+        r = int_op(Some(t), token::STAR, r, a)?;
+    }
+    Some(r)
+}
+
+fn wrapping_pow(t: Ref<Type>, a: i128, n: u32) -> i128 {
+    let (mut r, mut b, mut n) = (1i128, a, n);
+    while n > 0 {
+        if n & 1 == 1 {
+            r = wrap(t, r.wrapping_mul(b));
+        }
+        b = wrap(t, b.wrapping_mul(b));
+        n >>= 1;
+    }
+    r
+}
+
+// a / b and a % b, the remainder never negative (None: past the range).
+fn div_euclid(t: Ref<Type>, a: i128, b: i128) -> Option<(i128, i128)> {
+    let q = int_op(Some(t), token::SLASH, a, b)?;
+    let r = int_op(Some(t), token::PERCENT, a, b)?;
+    if is_u128(t) || r >= 0 {
+        return Some((q, r));
+    }
+    Some(if b > 0 {
+        (q - 1, r + b)
+    } else {
+        (q + 1, r - b)
+    })
+}
+
+fn isqrt(v: u128) -> u128 {
+    let (mut lo, mut hi) = (0u128, 1u128 << 64);
+    while hi - lo > 1 {
+        let m = lo + (hi - lo) / 2;
+        if m <= u64::MAX as u128 && m * m <= v {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    lo
+}
+
+fn ilog(v: u128, b: u128) -> i128 {
+    let (mut n, mut v) = (0, v);
+    while v >= b {
+        v /= b;
+        n += 1;
+    }
+    n
+}
+
+const OPS: [(&'static str, token::Kind); 5] = [
+    ("add", token::PLUS),
+    ("sub", token::MINUS),
+    ("mul", token::STAR),
+    ("div", token::SLASH),
+    ("rem", token::PERCENT),
+];
+
+// The operator of name, checked_add and the like without the prefix.
+fn op_named(name: &str) -> Option<token::Kind> {
+    OPS.iter().find(|o| o.0 == name).map(|o| o.1)
+}
+
+const INT_METHODS: &'static str = " pow count_ones count_zeros leading_zeros trailing_zeros
+leading_ones trailing_ones rotate_left rotate_right swap_bytes reverse_bits to_be to_le
+to_be_bytes to_le_bytes to_ne_bytes is_power_of_two next_power_of_two abs signum is_positive
+is_negative unsigned_abs abs_diff rem_euclid div_euclid isqrt ilog2 ilog10 ilog div_ceil
+next_multiple_of is_multiple_of midpoint cast_signed cast_unsigned unbounded_shl unbounded_shr ";
+
+const INT_OPS: &'static str = " add sub mul div rem neg shl shr pow abs next_power_of_two ilog2
+ilog10 ilog div_euclid rem_euclid add_signed add_unsigned sub_unsigned next_multiple_of isqrt
+signed_diff ";
+
+const BYTE_METHODS: &'static str = " is_ascii is_ascii_digit is_ascii_alphabetic
+is_ascii_hexdigit is_ascii_whitespace is_ascii_punctuation is_ascii_graphic is_ascii_control
+is_ascii_uppercase is_ascii_lowercase is_ascii_alphanumeric to_ascii_uppercase
+to_ascii_lowercase eq_ignore_ascii_case ";
+
+const CHAR_METHODS: &'static str = " is_digit to_digit len_utf8 len_utf16 is_whitespace ";
+
+const FLOAT_METHODS: &'static str = " to_bits abs max min clamp is_nan is_infinite is_finite
+floor ceil round trunc mul_add signum is_sign_negative is_sign_positive recip to_radians
+to_degrees copysign ";
+
+const STR_METHODS: &'static str = " len is_empty as_bytes is_ascii split_at split_at_checked
+is_char_boundary trim_ascii trim_ascii_start trim_ascii_end eq_ignore_ascii_case ";
+
+const SLICE_METHODS: &'static str = " len is_empty first last first_mut last_mut split_first
+split_last split_at split_at_mut split_at_checked swap reverse copy_from_slice as_slice
+as_mut_slice ";
+
+const BYTES_METHODS: &'static str = " is_ascii eq_ignore_ascii_case trim_ascii trim_ascii_start
+trim_ascii_end ";
+
+fn listed(list: &str, name: &str) -> bool {
+    list.split_whitespace().any(|n| n == name)
+}
+
+// name without its prefix (checked_, ...) and the prefix.
+fn split_op(name: &str) -> Option<(&str, &str)> {
+    let (how, op) = name.split_once('_')?;
+    let ok = matches!(how, "checked" | "wrapping" | "saturating" | "overflowing");
+    if ok && listed(INT_OPS, op) {
+        Some((how, op))
+    } else {
+        None
+    }
+}
+
+impl Collector {
+    fn u32_(&self, v: i128) -> Value {
+        number(self.info.ctx.int(U32), v)
+    }
+
+    fn bool_(&self, v: bool) -> Value {
+        number(self.info.ctx.bool_, v as i128)
+    }
+
+    // An Option<t>.
+    fn option(&mut self, v: Option<Value>, t: Ref<Type>, pos: Pos) -> Eval<Value> {
+        let d = self.info.lang_def("Option").ok_or(Fail::Unknown)?;
+        let mut ctx = self.info.ctx;
+        let ot = ctx.adt(d, vec![t]);
+        let i = self.variant_named(d, if v.is_some() { "Some" } else { "None" });
+        let vd = self.variant_def(d, i.ok_or(Fail::Unknown)?);
+        self.construct(ot, vd, v.into_iter().collect(), pos)
+    }
+
+    // A Result<t, E>, E not known.
+    fn result(&mut self, v: Option<Value>, t: Ref<Type>, pos: Pos) -> Eval<Value> {
+        let d = self.info.lang_def("Result").ok_or(Fail::Unknown)?;
+        let mut ctx = self.info.ctx;
+        let args = vec![t, ctx.err];
+        let rt = ctx.adt(d, args);
+        let i = self.variant_named(d, if v.is_some() { "Ok" } else { "Err" });
+        let vd = self.variant_def(d, i.ok_or(Fail::Unknown)?);
+        let opaque = Value {
+            ty: Some(ctx.err),
+            v: Val::Opaque,
+        };
+        self.construct(rt, vd, vec![v.unwrap_or(opaque)], pos)
+    }
+
+    /// Associated constant name of std's type t (i32::MAX, f64::EPSILON).
+    pub(crate) fn std_const(&mut self, t: Ref<Type>, name: &str) -> Option<Value> {
+        if t.kind == K_INT {
+            return match name {
+                "MIN" => Some(number(t, min_of(t))),
+                "MAX" => Some(number(t, max_of(t))),
+                "BITS" => Some(self.u32_(int_bits(t.int) as i128)),
+                _ => None,
+            };
+        }
+        if t.kind == K_CHAR {
+            return match name {
+                "MIN" => Some(number(t, 0)),
+                "MAX" => Some(number(t, 0x10FFFF)),
+                "REPLACEMENT_CHARACTER" => Some(number(t, 0xFFFD)),
+                _ => None,
+            };
+        }
+        if t.kind != K_FLOAT {
+            return None;
+        }
+        let v = if t.f64 {
+            match name {
+                "MIN" => f64::MIN,
+                "MAX" => f64::MAX,
+                "EPSILON" => f64::EPSILON,
+                "MIN_POSITIVE" => f64::MIN_POSITIVE,
+                "INFINITY" => f64::INFINITY,
+                "NEG_INFINITY" => f64::NEG_INFINITY,
+                "NAN" => f64::NAN,
+                _ => return None,
+            }
+        } else {
+            (match name {
+                "MIN" => f32::MIN,
+                "MAX" => f32::MAX,
+                "EPSILON" => f32::EPSILON,
+                "MIN_POSITIVE" => f32::MIN_POSITIVE,
+                "INFINITY" => f32::INFINITY,
+                "NEG_INFINITY" => f32::NEG_INFINITY,
+                "NAN" => f32::NAN,
+                _ => return None,
+            }) as f64
+        };
+        Some(Value {
+            ty: Some(t),
+            v: Val::Float(v),
+        })
+    }
+
+    /// Whether std has a const method name for the value v is (not what it
+    /// refers to).
+    pub(crate) fn has_std_method(&mut self, v: &Value, name: &str) -> bool {
+        match &v.v {
+            Val::Num(_) => match v.ty {
+                Some(t) if t.kind == K_CHAR => {
+                    listed(BYTE_METHODS, name) || listed(CHAR_METHODS, name)
+                }
+                Some(t) if t.kind == K_BOOL => false,
+                Some(t) if t.int == U8 && listed(BYTE_METHODS, name) => true,
+                _ => {
+                    (listed(INT_METHODS, name) || split_op(name).is_some())
+                        && v.ty.is_none_or(|t| int_has(t, name))
+                }
+            },
+            Val::Float(_) => listed(FLOAT_METHODS, name),
+            Val::Bytes(..) if v.ty.is_some_and(is_text) => listed(STR_METHODS, name),
+            Val::Bytes(..) => listed(SLICE_METHODS, name) || listed(BYTES_METHODS, name),
+            Val::Array(_) | Val::Slice(..) => listed(SLICE_METHODS, name),
+            _ => false,
+        }
+    }
+
+    /// The value of std's method name on p with arguments vs.
+    pub(crate) fn std_method(
+        &mut self,
+        p: Place,
+        name: &str,
+        _targs: Option<Ref<ast::GenericArgs>>,
+        vs: Vec<Value>,
+        _want: Option<Ref<Type>>,
+        pos: Pos,
+    ) -> Eval<Value> {
+        let r = match &p.v {
+            Val::Num(v) => {
+                let Some(t) = p.ty else {
+                    return at(
+                        pos,
+                        format!("cannot call method {} on an ambiguous numeric type", name)
+                            .as_str(),
+                    );
+                };
+                if t.kind == K_CHAR || t.int == U8 && listed(BYTE_METHODS, name) {
+                    self.char_method(t, name, *v, &vs, pos)?
+                } else {
+                    self.int_method(t, name, *v, &vs, pos)?
+                }
+            }
+            Val::Float(v) => match p.ty {
+                Some(t) => self.float_method(t, name, *v, &vs, pos)?,
+                None => None,
+            },
+            _ => self.seq_method(p, name, &vs, pos)?,
+        };
+        match r {
+            Some(v) => Ok(v),
+            None => at(
+                pos,
+                format!("{} is not supported in a constant a type needs", name).as_str(),
+            ),
+        }
+    }
+
+    // The i-th of vs, a number of type t.
+    fn arg(&mut self, vs: &Vec<Value>, i: usize, t: Ref<Type>, pos: Pos) -> Eval<i128> {
+        let v = vs.get(i).ok_or(Fail::Unknown)?.clone();
+        self.typed(v, t, pos)?.num()
+    }
+
+    fn int_method(
+        &mut self,
+        t: Ref<Type>,
+        name: &str,
+        v: i128,
+        vs: &Vec<Value>,
+        pos: Pos,
+    ) -> Eval<Option<Value>> {
+        if let Some((how, op)) = split_op(name) {
+            return self.int_op_method(t, how, op, v, vs, pos);
+        }
+        let ctx = self.info.ctx;
+        let n = int_bits(t.int);
+        let b = bits_of(t, v);
+        let u = ctx.int(unsigned(t.int));
+        let u32t = ctx.int(U32);
+        let past = "attempt to compute a constant expression with overflow";
+        let of = |r: Option<i128>| -> Eval<Option<Value>> {
+            match r {
+                Some(r) => Ok(Some(number(t, r))),
+                None => at(pos, past),
+            }
+        };
+        let r = match name {
+            "pow" => {
+                let e = self.arg(vs, 0, u32t, pos)?;
+                return of(checked_pow(t, v, e as u32));
+            }
+            "count_ones" => self.u32_(b.count_ones() as i128),
+            "count_zeros" => self.u32_((n - b.count_ones()) as i128),
+            "leading_zeros" => self.u32_((b.leading_zeros() - (128 - n)) as i128),
+            "trailing_zeros" => self.u32_(b.trailing_zeros().min(n) as i128),
+            "leading_ones" => self.u32_((b << (128 - n)).leading_ones() as i128),
+            "trailing_ones" => self.u32_(b.trailing_ones() as i128),
+            "rotate_left" | "rotate_right" => {
+                let k = (self.arg(vs, 0, u32t, pos)? as u32) % n;
+                let k = if name == "rotate_left" || k == 0 {
+                    k
+                } else {
+                    n - k
+                };
+                let r = if k == 0 { b } else { b << k | b >> (n - k) };
+                number(t, from_bits(t, r))
+            }
+            "swap_bytes" | "to_be" => number(t, from_bits(t, b.swap_bytes() >> (128 - n))),
+            "to_le" => number(t, v),
+            "reverse_bits" => number(t, from_bits(t, b.reverse_bits() >> (128 - n))),
+            "to_le_bytes" | "to_ne_bytes" | "to_be_bytes" => {
+                let k = (n / 8) as usize;
+                let mut out: Vec<Place> = Vec::new();
+                for i in 0..k {
+                    let i = if name == "to_be_bytes" { k - 1 - i } else { i };
+                    let byte = (b >> (8 * i) as u32) as u8;
+                    out.push(alloc_mut(number(ctx.int(U8), byte as i128)));
+                }
+                let mut c = ctx;
+                Value {
+                    ty: Some(c.array(ctx.int(U8), k as i64)),
+                    v: Val::Array(alloc_mut(out)),
+                }
+            }
+            "is_power_of_two" => self.bool_(b.is_power_of_two()),
+            "next_power_of_two" => return of(next_power(t, b)),
+            "abs" => {
+                return of(if v < 0 {
+                    fits(t, v.checked_neg())
+                } else {
+                    Some(v)
+                });
+            }
+            "signum" => number(t, v.signum()),
+            "is_positive" => self.bool_(v > 0),
+            "is_negative" => self.bool_(v < 0),
+            "unsigned_abs" => number(u, wrap(u, v.wrapping_abs())),
+            "abs_diff" => {
+                let w = self.arg(vs, 0, t, pos)?;
+                let less = if is_u128(t) {
+                    (v as u128) < w as u128
+                } else {
+                    v < w
+                };
+                let d = if less {
+                    w.wrapping_sub(v)
+                } else {
+                    v.wrapping_sub(w)
+                };
+                number(u, wrap(u, d))
+            }
+            "rem_euclid" | "div_euclid" => {
+                let w = self.arg(vs, 0, t, pos)?;
+                if w == 0 {
+                    return at(pos, "division by zero in a constant expression");
+                }
+                let r = div_euclid(t, v, w);
+                return of(r.map(|(q, r)| if name == "div_euclid" { q } else { r }));
+            }
+            "isqrt" => {
+                if int_signed(t.int) && v < 0 {
+                    return at(pos, "argument of integer square root cannot be negative");
+                }
+                number(t, isqrt(v as u128) as i128)
+            }
+            "ilog2" | "ilog10" | "ilog" => {
+                let base = self.log_base(t, name, vs, pos)?;
+                if b == 0 || int_signed(t.int) && v < 0 || base < 2 {
+                    return at(pos, "argument of integer logarithm must be positive");
+                }
+                self.u32_(ilog(b, base))
+            }
+            "div_ceil" | "next_multiple_of" | "is_multiple_of" => {
+                let w = self.arg(vs, 0, t, pos)? as u128;
+                if name == "is_multiple_of" {
+                    return Ok(Some(self.bool_(if w == 0 { b == 0 } else { b % w == 0 })));
+                }
+                if w == 0 {
+                    return at(pos, "division by zero in a constant expression");
+                }
+                let q = b / w + (b % w != 0) as u128;
+                if name == "div_ceil" {
+                    return Ok(Some(number(t, q as i128)));
+                }
+                return of(int_op(Some(t), token::STAR, q as i128, w as i128));
+            }
+            "midpoint" => {
+                let w = self.arg(vs, 0, t, pos)?;
+                if is_u128(t) {
+                    let (x, y) = (v as u128, w as u128);
+                    number(t, ((x & y) + ((x ^ y) >> 1)) as i128)
+                } else if t.int == I128 {
+                    let m = (v & w) + ((v ^ w) >> 1);
+                    // (Rounded towards zero.)
+                    number(t, if m < 0 && (v ^ w) & 1 == 1 { m + 1 } else { m })
+                } else {
+                    number(t, (v + w) / 2)
+                }
+            }
+            "cast_signed" => {
+                let s = ctx.int(signed(t.int));
+                number(s, wrap(s, v))
+            }
+            "cast_unsigned" => number(u, wrap(u, v)),
+            "unbounded_shl" | "unbounded_shr" => {
+                let k = self.arg(vs, 0, u32t, pos)?;
+                let left = name == "unbounded_shl";
+                let o = if left { token::SHL } else { token::SHR };
+                if k < n as i128 {
+                    return of(int_op(Some(t), o, v, k));
+                }
+                number(
+                    t,
+                    if !left && int_signed(t.int) && v < 0 {
+                        -1
+                    } else {
+                        0
+                    },
+                )
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(r))
+    }
+
+    fn log_base(&mut self, t: Ref<Type>, name: &str, vs: &Vec<Value>, pos: Pos) -> Eval<u128> {
+        Ok(match name {
+            "ilog2" => 2,
+            "ilog10" => 10,
+            _ => self.arg(vs, 0, t, pos)? as u128,
+        })
+    }
+
+    // checked_add, wrapping_shl, overflowing_neg, ...
+    fn int_op_method(
+        &mut self,
+        t: Ref<Type>,
+        how: &str,
+        op: &str,
+        v: i128,
+        vs: &Vec<Value>,
+        pos: Pos,
+    ) -> Eval<Option<Value>> {
+        let mut ctx = self.info.ctx;
+        let u32t = ctx.int(U32);
+        let n = int_bits(t.int);
+        // The exact result if it is one of t's, and the wrapped one.
+        let (exact, low, sat) = if let Some(o) = op_named(op) {
+            let w = self.arg(vs, 0, t, pos)?;
+            let low = wrapping(t, o, v, w);
+            if low.is_none() && how != "checked" {
+                return at(pos, "division by zero in a constant expression");
+            }
+            let sat = if low.is_some() {
+                saturating(t, o, v, w)
+            } else {
+                0
+            };
+            (
+                int_op(Some(t), o, v, w).filter(|_| low.is_some()),
+                low.unwrap_or(0),
+                sat,
+            )
+        } else {
+            match op {
+                "neg" => {
+                    let low = wrap(t, v.wrapping_neg());
+                    let e = if is_u128(t) {
+                        Some(0).filter(|_| v == 0)
+                    } else {
+                        fits(t, v.checked_neg())
+                    };
+                    (e, low, e.unwrap_or_else(|| max_of(t)))
+                }
+                "abs" => {
+                    let e = fits(t, v.checked_abs());
+                    (e, wrap(t, v.wrapping_abs()), e.unwrap_or_else(|| max_of(t)))
+                }
+                "shl" | "shr" => {
+                    let k = self.arg(vs, 0, u32t, pos)?;
+                    let o = if op == "shl" { token::SHL } else { token::SHR };
+                    let low = int_op(Some(t), o, v, k % n as i128).unwrap_or(0);
+                    (Some(low).filter(|_| k < n as i128), low, low)
+                }
+                "pow" => {
+                    let k = self.arg(vs, 0, u32t, pos)? as u32;
+                    let e = checked_pow(t, v, k);
+                    let neg = !is_u128(t) && v < 0 && k & 1 == 1;
+                    let sat = if neg { min_of(t) } else { max_of(t) };
+                    (e, wrapping_pow(t, v, k), e.unwrap_or(sat))
+                }
+                "div_euclid" | "rem_euclid" => {
+                    let w = self.arg(vs, 0, t, pos)?;
+                    if w == 0 && how != "checked" {
+                        return at(pos, "division by zero in a constant expression");
+                    }
+                    let e = if w == 0 { None } else { div_euclid(t, v, w) };
+                    let e = e.map(|(q, r)| if op == "div_euclid" { q } else { r });
+                    // (Only MIN by -1 is past the range.)
+                    (e, if op == "div_euclid" { v } else { 0 }, 0)
+                }
+                "add_signed" | "add_unsigned" | "sub_unsigned" => {
+                    let k = if op == "add_signed" {
+                        signed(t.int)
+                    } else {
+                        unsigned(t.int)
+                    };
+                    let w = self.arg(vs, 0, ctx.int(k), pos)?;
+                    let o = if op == "sub_unsigned" {
+                        token::MINUS
+                    } else {
+                        token::PLUS
+                    };
+                    let low = wrapping(t, o, v, w).unwrap_or(0);
+                    let e = mixed(t, op, v, w);
+                    let down = op == "sub_unsigned" || op == "add_signed" && w < 0;
+                    (
+                        e,
+                        low,
+                        e.unwrap_or(if down { min_of(t) } else { max_of(t) }),
+                    )
+                }
+                "signed_diff" => {
+                    let w = self.arg(vs, 0, t, pos)?;
+                    let s = ctx.int(signed(t.int));
+                    let d = wrap(s, v.wrapping_sub(w));
+                    let ge = v as u128 >= w as u128;
+                    let r = Some(number(s, d)).filter(|_| ge == (d >= 0));
+                    return Ok(Some(self.option(r, s, pos)?));
+                }
+                "next_power_of_two" => (next_power(t, bits_of(t, v)), 0, 0),
+                "next_multiple_of" => {
+                    let w = self.arg(vs, 0, t, pos)? as u128;
+                    let b = bits_of(t, v);
+                    let e = if w == 0 {
+                        None
+                    } else {
+                        let q = b / w + (b % w != 0) as u128;
+                        int_op(Some(t), token::STAR, q as i128, w as i128)
+                    };
+                    (e, 0, 0)
+                }
+                "isqrt" => {
+                    let neg = int_signed(t.int) && v < 0;
+                    (
+                        if neg {
+                            None
+                        } else {
+                            Some(isqrt(v as u128) as i128)
+                        },
+                        0,
+                        0,
+                    )
+                }
+                "ilog2" | "ilog10" | "ilog" => {
+                    let base = self.log_base(t, op, vs, pos)?;
+                    let none = v == 0 || int_signed(t.int) && v < 0 || base < 2;
+                    let r = if none {
+                        None
+                    } else {
+                        Some(self.u32_(ilog(bits_of(t, v), base)))
+                    };
+                    return Ok(Some(self.option(r, u32t, pos)?));
+                }
+                _ => return Ok(None),
+            }
+        };
+        Ok(Some(match how {
+            "checked" => self.option(exact.map(|r| number(t, r)), t, pos)?,
+            "wrapping" => number(t, exact.unwrap_or(low)),
+            "saturating" => number(t, sat),
+            _ => {
+                let b = self.bool_(exact.is_none());
+                let l = vec![alloc_mut(number(t, exact.unwrap_or(low))), alloc_mut(b)];
+                let parts = vec![t, ctx.bool_];
+                let pair = ctx.tuple(parts);
+                Value {
+                    ty: Some(pair),
+                    v: Val::Tuple(alloc_mut(l)),
+                }
+            }
+        }))
+    }
+
+    // Methods of a char, and a u8's of the same names.
+    fn char_method(
+        &mut self,
+        t: Ref<Type>,
+        name: &str,
+        v: i128,
+        vs: &Vec<Value>,
+        pos: Pos,
+    ) -> Eval<Option<Value>> {
+        let ascii = v < 128;
+        let c = if ascii { v as u8 } else { 0 };
+        let r = match name {
+            "is_ascii" => ascii,
+            "is_ascii_digit" => ascii && c.is_ascii_digit(),
+            "is_ascii_alphabetic" => ascii && c.is_ascii_alphabetic(),
+            "is_ascii_hexdigit" => ascii && c.is_ascii_hexdigit(),
+            "is_ascii_whitespace" => ascii && c.is_ascii_whitespace(),
+            "is_ascii_punctuation" => ascii && c.is_ascii_punctuation(),
+            "is_ascii_graphic" => ascii && c.is_ascii_graphic(),
+            "is_ascii_control" => ascii && c.is_ascii_control(),
+            "is_ascii_uppercase" => ascii && c.is_ascii_uppercase(),
+            "is_ascii_lowercase" => ascii && c.is_ascii_lowercase(),
+            "is_ascii_alphanumeric" => ascii && c.is_ascii_alphanumeric(),
+            "to_ascii_uppercase" | "to_ascii_lowercase" => {
+                let r = if !ascii {
+                    v
+                } else if name == "to_ascii_uppercase" {
+                    c.to_ascii_uppercase() as i128
+                } else {
+                    c.to_ascii_lowercase() as i128
+                };
+                return Ok(Some(number(t, r)));
+            }
+            "eq_ignore_ascii_case" => {
+                let w = match vs.get(0).map(|v| &v.v) {
+                    Some(Val::Ref(p)) => p.r().clone(),
+                    _ => return Err(Fail::Unknown),
+                };
+                let w = self.typed(w, t, pos)?.num()?;
+                v == w || ascii && w < 128 && c.eq_ignore_ascii_case(&(w as u8))
+            }
+            "is_digit" | "to_digit" => {
+                let u32t = self.info.ctx.int(U32);
+                let radix = self.arg(vs, 0, u32t, pos)?;
+                if radix < 2 || radix > 36 {
+                    return at(pos, "the radix of a digit is from 2 to 36");
+                }
+                let d = char::from_u32(v as u32).and_then(|c| c.to_digit(radix as u32));
+                if name == "to_digit" {
+                    let d = d.map(|d| self.u32_(d as i128));
+                    return Ok(Some(self.option(d, u32t, pos)?));
+                }
+                d.is_some()
+            }
+            "len_utf8" | "len_utf16" => {
+                let n = if name == "len_utf16" {
+                    1 + (v > 0xFFFF) as i128
+                } else {
+                    1 + (v > 0x7F) as i128 + (v > 0x7FF) as i128 + (v > 0xFFFF) as i128
+                };
+                return Ok(Some(number(self.info.ctx.usize_(), n)));
+            }
+            "is_whitespace" => char::from_u32(v as u32).is_some_and(|c| c.is_whitespace()),
+            _ => return Ok(None),
+        };
+        Ok(Some(self.bool_(r)))
+    }
+
+    fn float_method(
+        &mut self,
+        t: Ref<Type>,
+        name: &str,
+        v: f64,
+        vs: &Vec<Value>,
+        pos: Pos,
+    ) -> Eval<Option<Value>> {
+        let mut args: Vec<f64> = Vec::new();
+        for w in vs.iter() {
+            match self.typed(w.clone(), t, pos)?.v {
+                Val::Float(f) => args.push(f),
+                _ => return Err(Fail::Unknown),
+            }
+        }
+        let want = match name {
+            "max" | "min" | "copysign" => 1,
+            "clamp" | "mul_add" => 2,
+            _ => 0,
+        };
+        if args.len() != want {
+            return Err(Fail::Unknown);
+        }
+        let r = match name {
+            "to_bits" => {
+                let k = if t.f64 { U64 } else { U32 };
+                let b = if t.f64 {
+                    v.to_bits()
+                } else {
+                    (v as f32).to_bits() as u64
+                };
+                return Ok(Some(number(self.info.ctx.int(k), b as i128)));
+            }
+            "is_nan" => return Ok(Some(self.bool_(v.is_nan()))),
+            "is_infinite" => return Ok(Some(self.bool_(v.is_infinite()))),
+            "is_finite" => return Ok(Some(self.bool_(v.is_finite()))),
+            "is_sign_negative" => return Ok(Some(self.bool_(v.is_sign_negative()))),
+            "is_sign_positive" => return Ok(Some(self.bool_(!v.is_sign_negative()))),
+            "abs" => v.abs(),
+            "max" => v.max(args[0]),
+            "min" => v.min(args[0]),
+            "clamp" => {
+                if !(args[0] <= args[1]) {
+                    return at(pos, "min > max, or either was NaN, in clamp");
+                }
+                v.max(args[0]).min(args[1])
+            }
+            "floor" => v.floor(),
+            "ceil" => v.ceil(),
+            "round" => v.round(),
+            "trunc" => v.trunc(),
+            "signum" => v.signum(),
+            "copysign" => v.copysign(args[0]),
+            "recip" => 1.0 / v,
+            // (An f32's in f32.)
+            "mul_add" if !t.f64 => (v as f32).mul_add(args[0] as f32, args[1] as f32) as f64,
+            "mul_add" => v.mul_add(args[0], args[1]),
+            "to_radians" if !t.f64 => (v as f32).to_radians() as f64,
+            "to_radians" => v.to_radians(),
+            "to_degrees" if !t.f64 => (v as f32).to_degrees() as f64,
+            "to_degrees" => v.to_degrees(),
+            _ => return Ok(None),
+        };
+        Ok(Some(Value {
+            ty: Some(t),
+            v: Val::Float(if t.f64 { r } else { (r as f32) as f64 }),
+        }))
+    }
+
+    // Methods of a str, slice or array p.
+    fn seq_method(
+        &mut self,
+        p: Place,
+        name: &str,
+        vs: &Vec<Value>,
+        pos: Pos,
+    ) -> Eval<Option<Value>> {
+        let mut ctx = self.info.ctx;
+        let us = ctx.usize_();
+        let n = seq_len(&p.v).ok_or(Fail::Unknown)?;
+        let text = p.ty.is_some_and(is_text);
+        // What a slice of it is, by reference.
+        let st = if text {
+            let s = ctx.str_;
+            ctx.reference(false, s)
+        } else {
+            let mut t = self.type_of(p.r());
+            if t.kind == K_REF {
+                t = t.el();
+            }
+            let el = ctx.slice(t.el());
+            ctx.reference(name.ends_with("mut") || name == "as_mut_slice", el)
+        };
+        let part = |from: usize, to: usize| -> Eval<Value> {
+            Ok(Value {
+                ty: Some(st),
+                v: slice_of(&p.v, from, to).ok_or(Fail::Unknown)?,
+            })
+        };
+        let bytes = match &p.v {
+            Val::Bytes(b, lo, hi) => Some(&b.r()[*lo..*hi]),
+            _ => None,
+        };
+        let r = match name {
+            "len" => number(us, n as i128),
+            "is_empty" => self.bool_(n == 0),
+            "as_bytes" => {
+                let u8_ = ctx.int(U8);
+                let bt = ctx.slice(u8_);
+                Value {
+                    ty: Some(ctx.reference(false, bt)),
+                    v: p.v.clone(),
+                }
+            }
+            "as_slice" | "as_mut_slice" => part(0, n)?,
+            "first" | "last" | "first_mut" | "last_mut" | "split_first" | "split_last" => {
+                let first = name.contains("first");
+                let et = ctx.reference(name.ends_with("mut"), st.el().el());
+                let split = name.starts_with("split");
+                let t = if split { ctx.tuple(vec![et, st]) } else { et };
+                let v = if n == 0 {
+                    None
+                } else {
+                    let e = self.element_at(p.r(), if first { 0 } else { n - 1 })?;
+                    let e = self.reference_to(e, false);
+                    Some(if split {
+                        let rest = if first { part(1, n)? } else { part(0, n - 1)? };
+                        Value {
+                            ty: None,
+                            v: Val::Tuple(alloc_mut(vec![alloc_mut(e), alloc_mut(rest)])),
+                        }
+                    } else {
+                        e
+                    })
+                };
+                self.option(v, t, pos)?
+            }
+            "split_at" | "split_at_mut" | "split_at_checked" => {
+                let k = self.arg(vs, 0, us, pos)?;
+                let ok = k >= 0
+                    && k <= n as i128
+                    && (!text || bytes.is_some_and(|b| boundary(b, k as usize)));
+                let checked = name == "split_at_checked";
+                if !ok && !checked {
+                    return at(pos, "the evaluated program panicked: mid > len");
+                }
+                let t = ctx.tuple(vec![st, st]);
+                let v = if ok {
+                    let k = k as usize;
+                    let l = vec![alloc_mut(part(0, k)?), alloc_mut(part(k, n)?)];
+                    Some(Value {
+                        ty: Some(t),
+                        v: Val::Tuple(alloc_mut(l)),
+                    })
+                } else {
+                    None
+                };
+                if checked {
+                    self.option(v, t, pos)?
+                } else {
+                    v.unwrap()
+                }
+            }
+            "is_char_boundary" => {
+                let k = self.arg(vs, 0, us, pos)?;
+                let b = bytes.ok_or(Fail::Unknown)?;
+                self.bool_(k >= 0 && k <= n as i128 && boundary(b, k as usize))
+            }
+            "swap" => {
+                let (i, j) = (self.arg(vs, 0, us, pos)?, self.arg(vs, 1, us, pos)?);
+                if i < 0 || j < 0 || i >= n as i128 || j >= n as i128 {
+                    return at(pos, "index out of bounds in swap");
+                }
+                let mut a = self.element_at(p.r(), i as usize)?;
+                let mut b = self.element_at(p.r(), j as usize)?;
+                let t = a.r().clone();
+                *a = b.r().clone();
+                *b = t;
+                self.unit()
+            }
+            "reverse" => {
+                for i in 0..n / 2 {
+                    self.eval_step(pos)?;
+                    let mut a = self.element_at(p.r(), i)?;
+                    let mut b = self.element_at(p.r(), n - 1 - i)?;
+                    let t = a.r().clone();
+                    *a = b.r().clone();
+                    *b = t;
+                }
+                self.unit()
+            }
+            "copy_from_slice" => {
+                let v = self.typed(vs.get(0).ok_or(Fail::Unknown)?.clone(), st, pos)?;
+                if seq_len(&v.v) != Some(n) {
+                    return at(
+                        pos,
+                        "the evaluated program panicked: copy_from_slice: source slice length does not match",
+                    );
+                }
+                for i in 0..n {
+                    let from = self.element_at(&v, i)?;
+                    let w = self.read(from, pos)?;
+                    let mut to = self.element_at(p.r(), i)?;
+                    *to = w;
+                }
+                self.unit()
+            }
+            "is_ascii" => self.bool_(bytes.ok_or(Fail::Unknown)?.is_ascii()),
+            "eq_ignore_ascii_case" => {
+                let v = self.typed(vs.get(0).ok_or(Fail::Unknown)?.clone(), st, pos)?;
+                let (Some(a), Val::Bytes(b, lo, hi)) = (bytes, &v.v) else {
+                    return Err(Fail::Unknown);
+                };
+                self.bool_(a.eq_ignore_ascii_case(&b.r()[*lo..*hi]))
+            }
+            "trim_ascii" | "trim_ascii_start" | "trim_ascii_end" => {
+                let b = bytes.ok_or(Fail::Unknown)?;
+                let (mut lo, mut hi) = (0, n);
+                while name != "trim_ascii_end" && lo < hi && b[lo].is_ascii_whitespace() {
+                    lo += 1;
+                }
+                while name != "trim_ascii_start" && lo < hi && b[hi - 1].is_ascii_whitespace() {
+                    hi -= 1;
+                }
+                part(lo, hi)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(r))
+    }
+
+    /// The value of std's associated function name of t (u32::from_le_bytes,
+    /// or a method called as one: u32::pow(2, 3)).
+    pub(crate) fn std_assoc(
+        &mut self,
+        t: Ref<Type>,
+        name: &str,
+        vs: Vec<Value>,
+        pos: Pos,
+    ) -> Eval<Option<Value>> {
+        let ctx = self.info.ctx;
+        if t.kind == K_INT {
+            match name {
+                "max_value" if vs.len() == 0 => return Ok(Some(number(t, max_of(t)))),
+                "min_value" if vs.len() == 0 => return Ok(Some(number(t, min_of(t)))),
+                "from_be" | "from_le" => {
+                    let v = self.arg(&vs, 0, t, pos)?;
+                    let n = int_bits(t.int);
+                    let b = bits_of(t, v).swap_bytes() >> (128 - n);
+                    return Ok(Some(number(
+                        t,
+                        if name == "from_le" {
+                            v
+                        } else {
+                            from_bits(t, b)
+                        },
+                    )));
+                }
+                "from_le_bytes" | "from_ne_bytes" | "from_be_bytes" => {
+                    let k = (int_bits(t.int) / 8) as usize;
+                    let mut c = ctx;
+                    let at_ = c.array(ctx.int(U8), k as i64);
+                    let v = self.typed(vs.get(0).ok_or(Fail::Unknown)?.clone(), at_, pos)?;
+                    let mut b = 0u128;
+                    for i in 0..k {
+                        let e = self.element_at(&v, i)?.num()? as u128;
+                        let i = if name == "from_be_bytes" {
+                            k - 1 - i
+                        } else {
+                            i
+                        };
+                        b |= e << (8 * i) as u32;
+                    }
+                    return Ok(Some(number(t, from_bits(t, b))));
+                }
+                "from_str_radix" => {
+                    let radix = self.arg(&vs, 1, ctx.int(U32), pos)?;
+                    let Some(Val::Bytes(b, lo, hi)) = vs.get(0).map(|v| &v.v) else {
+                        return Err(Fail::Unknown);
+                    };
+                    if radix < 2 || radix > 36 {
+                        return at(pos, "the radix of a digit is from 2 to 36");
+                    }
+                    let v = parse_radix(t, &b.r()[*lo..*hi], radix);
+                    return Ok(Some(self.result(v.map(|v| number(t, v)), t, pos)?));
+                }
+                _ => {}
+            }
+        }
+        if t.kind == K_CHAR {
+            if let Some(v) = self.char_fn(name, &vs, pos)? {
+                return Ok(Some(v));
+            }
+        }
+        if t.kind == K_FLOAT && name == "from_bits" {
+            let b = self.arg(&vs, 0, ctx.int(if t.f64 { U64 } else { U32 }), pos)?;
+            let v = if t.f64 {
+                f64::from_bits(b as u64)
+            } else {
+                f32::from_bits(b as u32) as f64
+            };
+            return Ok(Some(Value {
+                ty: Some(t),
+                v: Val::Float(v),
+            }));
+        }
+        if t.kind == K_STR && name.starts_with("from_utf8") {
+            return self.utf8_fn(name, &vs, pos);
+        }
+        let mut vs = vs;
+        if vs.len() == 0 {
+            return Ok(None);
+        }
+        let v = vs.remove(0);
+        let v = if t.kind == K_INT || t.kind == K_FLOAT || t.kind == K_CHAR {
+            match &v.v {
+                Val::Ref(p) => p.r().clone(),
+                _ => self.typed(v, t, pos)?,
+            }
+        } else {
+            v
+        };
+        let p = self.through(alloc_mut(v));
+        if !self.has_std_method(p.r(), name) {
+            return Ok(None);
+        }
+        self.std_method(p, name, None, vs, None, pos).map(Some)
+    }
+
+    fn char_fn(&mut self, name: &str, vs: &Vec<Value>, pos: Pos) -> Eval<Option<Value>> {
+        let ctx = self.info.ctx;
+        let u32t = ctx.int(U32);
+        let r = match name {
+            "from_u32" | "from_u32_unchecked" => {
+                let v = self.arg(vs, 0, u32t, pos)?;
+                char::from_u32(v as u32)
+            }
+            "from_digit" => {
+                let (v, radix) = (self.arg(vs, 0, u32t, pos)?, self.arg(vs, 1, u32t, pos)?);
+                if radix > 36 {
+                    return at(pos, "from_digit: radix is too high (maximum 36)");
+                }
+                char::from_digit(v as u32, radix as u32)
+            }
+            _ => return Ok(None),
+        };
+        let r = r.map(|c| number(ctx.char_, c as i128));
+        if name == "from_u32_unchecked" {
+            return r.ok_or(Fail::Unknown).map(Some);
+        }
+        Ok(Some(self.option(r, ctx.char_, pos)?))
+    }
+
+    fn utf8_fn(&mut self, name: &str, vs: &Vec<Value>, pos: Pos) -> Eval<Option<Value>> {
+        let mut ctx = self.info.ctx;
+        let Some(Val::Bytes(b, lo, hi)) = vs.get(0).map(|v| &v.v) else {
+            return Err(Fail::Unknown);
+        };
+        let ok = std::str::from_utf8(&b.r()[*lo..*hi]).is_ok();
+        let s = ctx.str_;
+        let t = ctx.reference(false, s);
+        let v = Value {
+            ty: Some(t),
+            v: Val::Bytes(*b, *lo, *hi),
+        };
+        match name {
+            "from_utf8" => Ok(Some(self.result(Some(v).filter(|_| ok), t, pos)?)),
+            "from_utf8_unchecked" if ok => Ok(Some(v)),
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    /// The value of a call of std's function d, if it is computed here.
+    pub(crate) fn std_call(
+        &mut self,
+        d: Mut<Def>,
+        targs: Option<Ref<ast::GenericArgs>>,
+        args: &Vec<Ref<Expr>>,
+        want: Option<Ref<Type>>,
+        pos: Pos,
+    ) -> Eval<Option<Value>> {
+        if d.kind != resolve::DEF_FN {
+            return Ok(None);
+        }
+        let us = self.info.ctx.usize_();
+        let q = qual_name(Some(d));
+        let q = q.strip_prefix("std::").unwrap_or(q.as_str());
+        match q {
+            "mem::size_of" | "mem::align_of" | "intrinsics::size_of" | "intrinsics::align_of" => {
+                let g = self.generics_of(d);
+                let ga = targs.ok_or(Fail::Unknown)?;
+                let ts = self.written_args(&g.params, ga)?;
+                let (size, align) = self.const_layout(*ts.get(0).ok_or(Fail::Unknown)?, pos)?;
+                let v = if q.ends_with("size_of") { size } else { align };
+                known(us, v as i128).map(Some)
+            }
+            "intrinsics::offset_of" => {
+                let x = *args.get(0).ok_or(Fail::Unknown)?;
+                let (_, n) = self.offset_place_const(x)?;
+                known(us, n as i128).map(Some)
+            }
+            "mem::size_of_val" | "mem::align_of_val" => {
+                let v = self.eval(*args.get(0).ok_or(Fail::Unknown)?, None)?;
+                let v = self.deref(v)?.r().clone();
+                let (t, n) = match v.ty {
+                    Some(t) if t.kind == K_STR => (self.info.ctx.int(U8), seq_len(&v.v)),
+                    Some(t) if t.kind == K_SLICE => (t.el(), seq_len(&v.v)),
+                    _ => (self.type_for_args(&v), Some(1)),
+                };
+                let n = n.unwrap_or(0) as i64;
+                let (size, align) = self.const_layout(t, pos)?;
+                let v = if q.ends_with("size_of_val") {
+                    size * n
+                } else {
+                    align
+                };
+                known(us, v as i128).map(Some)
+            }
+            "mem::swap" | "mem::replace" => {
+                let a = self.eval(*args.get(0).ok_or(Fail::Unknown)?, None)?;
+                let Val::Ref(mut a) = a.v else {
+                    return Err(Fail::Unknown);
+                };
+                let b = self.eval(*args.get(1).ok_or(Fail::Unknown)?, a.ty)?;
+                let old = a.r().clone();
+                if q == "mem::replace" {
+                    *a = match a.ty {
+                        Some(t) => self.typed(b, t, pos)?,
+                        None => b,
+                    };
+                    return Ok(Some(old));
+                }
+                let Val::Ref(mut b) = b.v else {
+                    return Err(Fail::Unknown);
+                };
+                *a = b.r().clone();
+                *b = old;
+                Ok(Some(self.unit()))
+            }
+            "mem::forget" => {
+                self.eval(*args.get(0).ok_or(Fail::Unknown)?, None)?;
+                Ok(Some(self.unit()))
+            }
+            "hint::black_box" => self
+                .eval(*args.get(0).ok_or(Fail::Unknown)?, want)
+                .map(Some),
+            "str::from_utf8" | "str::from_utf8_unchecked" => {
+                let v = self.eval(*args.get(0).ok_or(Fail::Unknown)?, None)?;
+                self.utf8_fn(&q[5..], &vec![v], pos)
+            }
+            "char::from_u32" | "char::from_digit" | "char::from_u32_unchecked" => {
+                let mut vs = Vec::new();
+                for a in args.iter() {
+                    vs.push(self.eval(*a, None)?);
+                }
+                self.char_fn(&q[6..], &vs, pos)
+            }
+            "panic::_panic_str"
+            | "panic::_panic_fmt"
+            | "panicking::panic_str"
+            | "panicking::panic_at"
+            | "panicking::panic_message" => {
+                let m = self.message(args.get(0).copied());
+                at(
+                    pos,
+                    format!("the evaluated program panicked: {}", m).as_str(),
+                )
+            }
+            "panic::_assert_cond" => {
+                let m = self.message(args.get(0).copied());
+                at(
+                    pos,
+                    format!("the evaluated program panicked: assertion failed: {}", m).as_str(),
+                )
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // The text of a panic's message, where it is known.
+    fn message(&mut self, x: Option<Ref<Expr>>) -> String {
+        let Some(x) = x else {
+            return "explicit panic".to_string();
+        };
+        let ExprKind::FormatArgs { args, pieces, .. } = &x.kind else {
+            let v = self.eval(x, None);
+            return v.map_or("explicit panic".to_string(), |v| shown(&v));
+        };
+        let mut out = String::new();
+        for p in pieces.iter() {
+            if p.is_lit {
+                out.push_str(p.text.as_str());
+                continue;
+            }
+            match args.get(p.arg_idx as usize) {
+                Some(a) => out.push_str(self.message(Some(*a)).as_str()),
+                None => out.push('_'),
+            }
+        }
+        out
+    }
+}
+
+// v as {} prints it.
+fn shown(v: &Value) -> String {
+    match &v.v {
+        Val::Num(n) if v.is(K_BOOL) => format!("{}", *n != 0),
+        Val::Num(n) if v.is(K_CHAR) => {
+            char::from_u32(*n as u32).map_or("_".to_string(), |c| c.to_string())
+        }
+        Val::Num(n) if v.ty.is_some_and(is_u128) => format!("{}", *n as u128),
+        Val::Num(n) => format!("{}", n),
+        Val::Float(f) => format!("{}", f),
+        Val::Ref(p) => shown(p.r()),
+        Val::Bytes(b, lo, hi) => String::from_utf8_lossy(&b.r()[*lo..*hi]).to_string(),
+        _ => "_".to_string(),
+    }
+}
+
+// Whether integer type t has method name (a signed type's, an unsigned's).
+fn int_has(t: Ref<Type>, name: &str) -> bool {
+    let op = split_op(name).map_or(name, |(_, op)| op);
+    let s = int_signed(t.int);
+    match op {
+        "abs" | "signum" | "is_positive" | "is_negative" | "unsigned_abs" | "cast_unsigned"
+        | "add_unsigned" | "sub_unsigned" => s,
+        "is_power_of_two" | "next_power_of_two" | "div_ceil" | "next_multiple_of"
+        | "is_multiple_of" | "cast_signed" | "add_signed" | "signed_diff" => !s,
+        _ => true,
+    }
+}
+
+// v if it is one of t's (not a u128).
+fn fits(t: Ref<Type>, v: Option<i128>) -> Option<i128> {
+    let (lo, hi) = int_range(t);
+    v.filter(|v| *v >= lo && *v <= hi)
+}
+
+fn next_power(t: Ref<Type>, b: u128) -> Option<i128> {
+    let r = b.checked_next_power_of_two()?;
+    if is_u128(t) {
+        Some(r as i128)
+    } else {
+        fits(t, i128::try_from(r).ok())
+    }
+}
+
+// v + w, w of the other signedness (op add_signed, add_unsigned), or v - w
+// (sub_unsigned), if it is one of t's.
+fn mixed(t: Ref<Type>, op: &str, v: i128, w: i128) -> Option<i128> {
+    if int_bits(t.int) < 128 {
+        return fits(t, Some(if op == "sub_unsigned" { v - w } else { v + w }));
+    }
+    match op {
+        "add_signed" if w < 0 => (v as u128).checked_sub(w.unsigned_abs()).map(|r| r as i128),
+        "add_signed" => (v as u128).checked_add(w as u128).map(|r| r as i128),
+        "add_unsigned" => {
+            let room = (i128::MAX as u128).wrapping_sub(v as u128);
+            if w as u128 <= room {
+                Some(v.wrapping_add(w))
+            } else {
+                None
+            }
+        }
+        _ => {
+            let room = (v as u128).wrapping_sub(i128::MIN as u128);
+            if w as u128 <= room {
+                Some(v.wrapping_sub(w))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+// Whether byte offset i of the text b is between chars.
+fn boundary(b: &[u8], i: usize) -> bool {
+    i == 0 || i == b.len() || i < b.len() && b[i] & 0xC0 != 0x80
+}
+
+fn parse_radix(t: Ref<Type>, s: &[u8], radix: i128) -> Option<i128> {
+    let (neg, s) = match s {
+        [b'-', r @ ..] if int_signed(t.int) => (true, r),
+        [b'+', r @ ..] => (false, r),
+        _ => (false, s),
+    };
+    if s.len() == 0 {
+        return None;
+    }
+    let mut v = 0i128;
+    for c in s.iter() {
+        let d = (*c as char).to_digit(radix as u32)? as i128;
+        v = int_op(Some(t), token::STAR, v, radix)?;
+        v = int_op(Some(t), if neg { token::MINUS } else { token::PLUS }, v, d)?;
+    }
+    Some(v)
+}

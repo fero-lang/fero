@@ -1,147 +1,625 @@
-//! Calls of const fns in the constants types need (array lengths,
-//! discriminants, patterns), before any body is checked: functions of
-//! integers, bools and chars made of let, assignments, if, while, loop,
-//! return and calls. The rest is not known here (types/consteval.fr).
+//! Const fns, statements, places and patterns in the constants types need
+//! (types/consteval.fr), on the syntax: every value has its type with it.
 
 use std::collections::HashMap;
 
 use crate::{
     arena::{Mut, Ref, alloc_mut},
-    resolve::{self, Local, Node},
+    resolve::{self, Def, Node},
     syntax::{
-        ast::{self, Expr, ExprKind, Item, PatKind, Stmt},
-        source::{File, Pos},
+        ast::{self, Expr, ExprKind, Item, LitKind, Pat, PatKind, Stmt},
+        source::Pos,
         token,
     },
-    types::{collect::Collector, consteval::*, expr::assign_base, *},
+    types::{
+        collect::Collector,
+        consteval::*,
+        conststd::const_in_rust,
+        constty::{match_type, may_be},
+        expr::assign_base,
+        lower::{Env, ParamMap},
+        *,
+    },
 };
 
-/// The loops' turns and calls one constant may take.
-const MAX_STEPS: u32 = 100_000;
+/// The loops' turns, calls and elements made or copied one constant may
+/// take.
+const MAX_STEPS: u32 = 1_000_000;
 
-/// The calls that may be under way at once.
+/// The calls and constants that may be under way at once.
 const MAX_CALLS: u32 = 128;
 
-/// A call under way.
+/// What is being evaluated: a call, a constant, or a constant expression
+/// in a type (def none).
 pub struct Frame {
+    pub(crate) def: Option<Mut<Def>>,
+    // Where its types are lowered (made when first needed).
+    env: Option<Env>,
+    // The generic arguments of def, and Self in a trait's item.
+    pub(crate) map: ParamMap,
+    pub(crate) self_ty: Option<Ref<Type>>,
     // By local id.
-    locals: HashMap<u32, Value>,
+    pub(crate) locals: HashMap<u32, Place>,
     depth: u32,
-    steps: u32,
 }
 
-// v, written at pos, as a value of type t.
-fn typed(v: Value, t: Ref<Type>, pos: Pos) -> Result<Value, Fail> {
-    match v.ty {
-        Some(x) if same(x, t) => Ok(v),
-        Some(x) => Err(Fail::At(
-            pos,
-            format!("mismatched types: expected {}, found {}", t, x),
-        )),
-        None if t.kind == K_INT => fit(
-            Some(t),
-            Some(v.v),
-            pos,
-            format!("literal out of range for {}", t).as_str(),
-        ),
-        None => Err(Fail::Unknown),
+impl Frame {
+    pub(crate) fn new(
+        def: Option<Mut<Def>>,
+        env: Option<Env>,
+        map: ParamMap,
+        self_ty: Option<Ref<Type>>,
+    ) -> Mut<Frame> {
+        alloc_mut(Frame {
+            def,
+            env,
+            map,
+            self_ty,
+            locals: HashMap::new(),
+            depth: 0,
+        })
     }
+}
+
+const NOT_CONST: &str = "is not a const fn: a constant cannot call it";
+
+fn array_of(items: Vec<Place>) -> Val {
+    Val::Array(alloc_mut(items))
 }
 
 impl Collector {
-    pub(crate) fn eval_local(
+    /// Makes f the frame, and gives the one before.
+    pub(crate) fn push_frame(&mut self, f: Mut<Frame>) -> Option<Mut<Frame>> {
+        let old = self.const_frame;
+        let mut f = f;
+        f.depth = old.map_or(0, |o| o.depth + 1);
+        self.const_frame = Some(f);
+        old
+    }
+
+    /// push_frame for item d with generic arguments map and Self self_ty.
+    pub(crate) fn enter_frame(
         &mut self,
-        l: Mut<Local>,
-        want: Option<Ref<Type>>,
+        d: Mut<Def>,
+        map: ParamMap,
+        self_ty: Option<Ref<Type>>,
         pos: Pos,
-    ) -> Result<Value, Fail> {
-        let Some(v) = self.const_frame.and_then(|f| f.locals.get(&l.id).copied()) else {
-            return Err(Fail::Unknown);
+    ) -> Eval<Option<Mut<Frame>>> {
+        self.eval_step(pos)?;
+        if self.const_frame.is_some_and(|f| f.depth >= MAX_CALLS) {
+            return at(pos, "it takes too many steps");
+        }
+        Ok(self.push_frame(Frame::new(Some(d), None, map, self_ty)))
+    }
+
+    /// The environment types are lowered in.
+    pub(crate) fn const_env(&mut self) -> Eval<Env> {
+        let mut f = self.const_frame.ok_or(Fail::Unknown)?;
+        if let Some(e) = f.env {
+            return Ok(e);
+        }
+        let e = self.env_for(f.def.ok_or(Fail::Unknown)?);
+        f.env = Some(e);
+        Ok(e)
+    }
+
+    pub(crate) fn eval_step(&mut self, pos: Pos) -> Eval<()> {
+        self.const_steps += 1;
+        if self.const_steps > MAX_STEPS {
+            return at(pos, "it takes too many steps");
+        }
+        Ok(())
+    }
+
+    fn set_local(&mut self, id: u32, p: Place) {
+        if let Some(mut f) = self.const_frame {
+            f.locals.insert(id, p);
+        }
+    }
+
+    // --- Places --------------------------------------------------------------
+
+    /// A copy of v: its parts are its own (what it refers to is shared).
+    pub(crate) fn copy_of(&mut self, v: &Value, pos: Pos) -> Eval<Value> {
+        let nv = match &v.v {
+            Val::Tuple(l) => Val::Tuple(self.copy_list(*l, pos)?),
+            Val::Array(l) => Val::Array(self.copy_list(*l, pos)?),
+            Val::Adt(i, l) => Val::Adt(*i, self.copy_list(*l, pos)?),
+            x => x.clone(),
         };
-        // (let mut n = 0: of the type it is used as.)
-        match want {
-            Some(t) if v.ty.is_none() => typed(v, t, pos),
-            _ => Ok(v),
-        }
+        Ok(Value { ty: v.ty, v: nv })
     }
 
-    pub(crate) fn eval_block(
-        &mut self,
-        file: Option<Ref<File>>,
-        b: Mut<ast::Block>,
-        want: Option<Ref<Type>>,
-    ) -> Result<Value, Fail> {
-        if b.stmts.len() > 0 && self.const_frame.is_none() {
+    fn copy_list(&mut self, l: Mut<Vec<Place>>, pos: Pos) -> Eval<Mut<Vec<Place>>> {
+        let mut out: Vec<Place> = Vec::with_capacity(l.len());
+        for p in l.iter() {
+            self.eval_step(pos)?;
+            out.push(alloc_mut(self.copy_of(p.r(), pos)?));
+        }
+        Ok(alloc_mut(out))
+    }
+
+    /// The value at p.
+    pub(crate) fn read(&mut self, p: Place, pos: Pos) -> Eval<Value> {
+        if let Val::Uninit = &p.v {
             return Err(Fail::Unknown);
         }
-        for s in b.stmts.iter() {
-            match s.r() {
-                Stmt::Let(l) => {
-                    let (Some(init), None) = (l.init, l.els) else {
-                        return Err(Fail::Unknown);
+        self.copy_of(p.r(), pos)
+    }
+
+    /// The place x is (a new one holding its value if it is none); is_mut:
+    /// to be written, so that a constant's is a copy.
+    pub(crate) fn eval_place(&mut self, x: Ref<Expr>, is_mut: bool) -> Eval<Place> {
+        self.eval_place_as(x, is_mut, None)
+    }
+
+    /// eval_place, its value expected to be of type want.
+    pub(crate) fn eval_place_as(
+        &mut self,
+        x: Ref<Expr>,
+        is_mut: bool,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Place> {
+        match &x.kind {
+            ExprKind::Paren { x, .. } => return self.eval_place_as(*x, is_mut, want),
+            ExprKind::Path(p) => {
+                let Some(res) = self.info.res.get_path(p.id) else {
+                    return Err(Fail::Unknown);
+                };
+                if res.kind == resolve::RES_LOCAL {
+                    let id = res.local.unwrap().id;
+                    return match self.const_frame.and_then(|f| f.locals.get(&id).copied()) {
+                        Some(p) => Ok(p),
+                        None => at(x.pos(), "attempt to use a non-constant value in a constant"),
                     };
-                    let t = match l.ty {
-                        Some(t) => Some(self.cast_type(t).ok_or(Fail::Unknown)?),
-                        None => None,
+                }
+                if res.kind != resolve::RES_PRIM {
+                    let v = self.path_value(x, *p, res, want)?;
+                    let v = if is_mut {
+                        self.copy_of(&v, x.pos())?
+                    } else {
+                        v
                     };
-                    let mut v = self.eval(file, init, t)?;
-                    if let Some(t) = t {
-                        v = typed(v, t, init.pos())?;
-                    }
-                    self.set_local(l.pat, v)?;
+                    return Ok(alloc_mut(v));
                 }
-                Stmt::Expr { x, .. } => {
-                    self.eval(file, *x, None)?;
-                }
-                Stmt::Item(_) | Stmt::Empty(_) => {}
             }
+            ExprKind::Field { x: base, name } => {
+                let b = self.eval_place(*base, is_mut)?;
+                let b = self.through(b);
+                return self.field_of(b, name.value.as_str(), name.pos);
+            }
+            ExprKind::Index { x: base, index, .. } => {
+                let b = self.eval_place(*base, is_mut)?;
+                let b = self.through(b);
+                let us = self.info.ctx.usize_();
+                let i = self.eval(*index, Some(us))?;
+                if !matches!(i.v, Val::Num(_)) {
+                    return at(
+                        index.pos(),
+                        "only a usize can index in a constant a type needs",
+                    );
+                }
+                let i = self.typed(i, us, index.pos())?.num()?;
+                let n = seq_len(&b.v).ok_or(Fail::Unknown)?;
+                if i < 0 || i >= n as i128 {
+                    return at(
+                        index.pos(),
+                        format!("index out of bounds: the length is {} but the index is {}", n, i)
+                            .as_str(),
+                    );
+                }
+                return self.element_at(b.r(), i as usize);
+            }
+            ExprKind::Unary { op, x: inner, .. } if *op == token::STAR => {
+                let v = self.eval(*inner, None)?;
+                return self.deref(v);
+            }
+            _ => {}
         }
-        match b.tail {
-            Some(t) => self.eval(file, t, want),
-            None => known(self.info.ctx.unit, 0),
+        Ok(alloc_mut(self.eval(x, want)?))
+    }
+
+    // What reference v refers to.
+    pub(crate) fn deref(&mut self, v: Value) -> Eval<Place> {
+        match &v.v {
+            Val::Ref(p) => Ok(*p),
+            Val::Bytes(b, lo, hi) => {
+                let t = v.ty.filter(|t| t.kind == K_REF).ok_or(Fail::Unknown)?;
+                if t.el().kind == K_ARRAY {
+                    let mut out: Vec<Place> = Vec::new();
+                    let u8_ = self.info.ctx.int(U8);
+                    for i in *lo..*hi {
+                        self.eval_step(0)?;
+                        out.push(alloc_mut(number(u8_, b[i] as i128)));
+                    }
+                    return Ok(alloc_mut(Value {
+                        ty: Some(t.el()),
+                        v: array_of(out),
+                    }));
+                }
+                Ok(alloc_mut(Value {
+                    ty: Some(t.el()),
+                    v: v.v.clone(),
+                }))
+            }
+            Val::Slice(..) => Ok(alloc_mut(Value {
+                ty: v.ty.filter(|t| t.kind == K_REF).map(|t| t.el()),
+                v: v.v.clone(),
+            })),
+            _ => Err(Fail::Unknown),
         }
     }
 
-    // Binds pattern p, a name or _, to v.
-    fn set_local(&mut self, p: Ref<ast::Pat>, v: Value) -> Result<(), Fail> {
-        match &p.kind {
-            PatKind::Wild(_) => Ok(()),
-            PatKind::Ident {
-                by_ref: false,
-                sub: None,
-                ..
-            } => {
-                let l = self.info.res.get_binding(p.id).ok_or(Fail::Unknown)?;
-                let mut f = self.const_frame.ok_or(Fail::Unknown)?;
-                f.locals.insert(l.id, v);
-                Ok(())
+    /// The value behind the references at p.
+    pub(crate) fn through(&mut self, p: Place) -> Place {
+        let mut p = p;
+        while let Val::Ref(q) = &p.r().v {
+            p = *q;
+        }
+        p
+    }
+
+    /// The i-th element of array or slice v (i below its length).
+    pub(crate) fn element_at(&mut self, v: &Value, i: usize) -> Eval<Place> {
+        match &v.v {
+            Val::Array(l) => Ok(l[i]),
+            Val::Slice(l, lo, _) => Ok(l[*lo + i]),
+            Val::Bytes(b, lo, _) if !v.ty.is_some_and(is_text) => {
+                Ok(alloc_mut(number(self.info.ctx.int(U8), b[*lo + i] as i128)))
             }
             _ => Err(Fail::Unknown),
         }
     }
 
-    fn eval_step(&mut self, pos: Pos) -> Result<(), Fail> {
-        if let Some(mut f) = self.const_frame {
-            f.steps += 1;
-            if f.steps > MAX_STEPS {
-                return Err(Fail::At(pos, "it takes too many steps".to_string()));
+    // Field name of the tuple or struct at p.
+    fn field_of(&mut self, p: Place, name: &str, pos: Pos) -> Eval<Place> {
+        match &p.v {
+            Val::Tuple(l) => match name.parse::<usize>() {
+                Ok(i) if i < l.len() => Ok(l[i]),
+                _ => Err(Fail::Unknown),
+            },
+            Val::Adt(_, l) => {
+                let t = p.ty.ok_or(Fail::Unknown)?;
+                let ai = self.closed_adt(t.d(), pos)?;
+                match ai.fields.iter().position(|f| f.name == name) {
+                    Some(i) if !ai.is_enum && i < l.len() => Ok(l[i]),
+                    _ => Err(Fail::Unknown),
+                }
             }
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    // --- Types of values -----------------------------------------------------
+
+    /// v, written at pos, as a value of type t: what has no type yet gets
+    /// it, and references unsize. (Parts of t may be the error type: not
+    /// known.)
+    pub(crate) fn typed(&mut self, v: Value, t: Ref<Type>, pos: Pos) -> Eval<Value> {
+        if t.kind == K_ERROR || t.kind == K_PARAM || t.kind == K_NEVER {
+            return Ok(v);
+        }
+        if v.ty.is_some_and(|x| same(x, t)) {
+            return Ok(v);
+        }
+        let out = |v: Val| -> Eval<Value> { Ok(Value { ty: Some(t), v }) };
+        match &v.v {
+            Val::Num(n) if v.ty.is_none() && t.kind == K_INT => {
+                return fit(
+                    Some(t),
+                    Some(*n),
+                    pos,
+                    format!("literal out of range for {}", t).as_str(),
+                );
+            }
+            Val::Float(f) if v.ty.is_none() && t.kind == K_FLOAT => {
+                return out(Val::Float(if t.f64 { *f } else { (*f as f32) as f64 }));
+            }
+            Val::Tuple(l) if t.kind == K_TUPLE && t.elems.len() == l.len() => {
+                for i in 0..l.len() {
+                    self.type_place(l[i], t.elems[i], pos)?;
+                }
+                return out(Val::Tuple(*l));
+            }
+            Val::Array(l) if t.kind == K_ARRAY && (t.ret.is_some() || t.len == l.len() as i64) => {
+                for p in l.iter() {
+                    self.type_place(*p, t.el(), pos)?;
+                }
+                let mut ctx = self.info.ctx;
+                return Ok(Value {
+                    ty: Some(ctx.array(t.el(), l.len() as i64)),
+                    v: Val::Array(*l),
+                });
+            }
+            Val::Adt(i, l) if t.kind == K_ADT && v.ty.is_some_and(|x| x.d().id == t.d().id) => {
+                let old = v.ty.unwrap();
+                for k in 0..old.args.len().min(t.args.len()) {
+                    if !may_be(old.args[k], t.args[k]) {
+                        return self.mismatched(&v, t, pos);
+                    }
+                }
+                if !self.is_open(t.d()) {
+                    let fs = self.fields_of(t, *i)?;
+                    for k in 0..fs.len().min(l.len()) {
+                        self.type_place(l[k], fs[k], pos)?;
+                    }
+                }
+                return out(Val::Adt(*i, *l));
+            }
+            Val::Ref(p) if t.kind == K_REF => {
+                let el = t.el();
+                let mut p = *p;
+                // (&&T where &T is expected.)
+                while let Val::Ref(q) = &p.r().v {
+                    if el.kind == K_REF {
+                        break;
+                    }
+                    p = *q;
+                }
+                match &p.r().v {
+                    Val::Array(l) if el.kind == K_SLICE => {
+                        for q in l.iter() {
+                            self.type_place(*q, el.el(), pos)?;
+                        }
+                        return out(Val::Slice(*l, 0, l.len()));
+                    }
+                    Val::Bytes(..) | Val::Slice(..) if el.kind != K_REF => {
+                        return self.typed(p.r().clone(), t, pos);
+                    }
+                    _ => {}
+                }
+                self.type_place(p, el, pos)?;
+                return out(Val::Ref(p));
+            }
+            Val::Bytes(_, lo, hi) if t.kind == K_REF && v.ty.is_some_and(|x| x.kind == K_REF) => {
+                let (el, from) = (t.el(), v.ty.unwrap().el());
+                let ok = match el.kind {
+                    K_STR => from.kind == K_STR,
+                    K_SLICE => from.kind != K_STR && may_be(el.el(), self.info.ctx.int(U8)),
+                    K_ARRAY => {
+                        from.kind == K_ARRAY && (el.ret.is_some() || el.len == (*hi - *lo) as i64)
+                    }
+                    K_ERROR => true,
+                    _ => false,
+                };
+                if ok {
+                    return if el.kind == K_SLICE {
+                        out(v.v.clone())
+                    } else {
+                        Ok(v)
+                    };
+                }
+            }
+            Val::Slice(l, lo, hi) if t.kind == K_REF && t.el().kind == K_SLICE => {
+                for i in *lo..*hi {
+                    self.type_place(l[i], t.el().el(), pos)?;
+                }
+                return out(v.v.clone());
+            }
+            Val::Opaque | Val::Uninit => return out(v.v.clone()),
+            _ => {}
+        }
+        if t.kind == K_REF && t.el().kind == K_ERROR && matches!(v.v, Val::Ref(_)) {
+            return Ok(v);
+        }
+        self.mismatched(&v, t, pos)
+    }
+
+    fn mismatched(&mut self, v: &Value, t: Ref<Type>, pos: Pos) -> Eval<Value> {
+        let found = match v.v {
+            Val::Num(_) if v.ty.is_none() => "an integer".to_string(),
+            Val::Float(_) if v.ty.is_none() => "a floating-point number".to_string(),
+            _ => format!("{}", self.type_of(v)),
+        };
+        at(
+            pos,
+            format!("mismatched types: expected {}, found {}", t, found).as_str(),
+        )
+    }
+
+    fn type_place(&mut self, p: Place, t: Ref<Type>, pos: Pos) -> Eval<()> {
+        if p.ty.is_some_and(|x| same(x, t)) {
+            return Ok(());
+        }
+        self.eval_step(pos)?;
+        let mut p = p;
+        let v = self.typed(p.r().clone(), t, pos)?;
+        *p = v;
+        Ok(())
+    }
+
+    /// The type of v (the error type where it is not known).
+    pub(crate) fn type_of(&mut self, v: &Value) -> Ref<Type> {
+        if let Some(t) = v.ty {
+            return t;
+        }
+        let mut ctx = self.info.ctx;
+        match &v.v {
+            Val::Tuple(l) => {
+                let ts = l.iter().map(|p| self.type_of(p.r())).collect();
+                ctx.tuple(ts)
+            }
+            Val::Array(l) => {
+                let el = if l.len() > 0 {
+                    self.type_of(l[0].r())
+                } else {
+                    ctx.err
+                };
+                ctx.array(el, l.len() as i64)
+            }
+            Val::Ref(p) => {
+                let el = self.type_of(p.r());
+                ctx.reference(false, el)
+            }
+            _ => ctx.err,
+        }
+    }
+
+    // v's type to infer generic arguments from: a literal's own, i32 or f64,
+    // where nothing else says.
+    pub(crate) fn type_for_args(&mut self, v: &Value) -> Ref<Type> {
+        let ctx = self.info.ctx;
+        match &v.v {
+            Val::Num(_) if v.ty.is_none() => ctx.int(I32),
+            Val::Float(_) if v.ty.is_none() => ctx.f64,
+            Val::Tuple(_) | Val::Array(_) | Val::Ref(_) if v.ty.is_none() => {
+                let mut w = v.clone();
+                w.ty = None;
+                let t = self.type_of(&w);
+                if t.kind == K_ARRAY && t.el().kind == K_ERROR {
+                    if let Val::Array(l) = &v.v {
+                        if l.len() > 0 {
+                            let mut c = ctx;
+                            let el = self.type_for_args(l[0].r());
+                            return c.array(el, l.len() as i64);
+                        }
+                    }
+                }
+                if let Val::Tuple(l) = &v.v {
+                    let mut c = ctx;
+                    let ts = l.iter().map(|p| self.type_for_args(p.r())).collect();
+                    return c.tuple(ts);
+                }
+                if let Val::Ref(p) = &v.v {
+                    let mut c = ctx;
+                    let el = self.type_for_args(p.r());
+                    return c.reference(false, el);
+                }
+                t
+            }
+            _ => self.type_of(v),
+        }
+    }
+
+    // --- Statements and control flow -----------------------------------------
+
+    pub(crate) fn eval_block(
+        &mut self,
+        b: Mut<ast::Block>,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Value> {
+        for s in b.stmts.iter() {
+            match s.r() {
+                Stmt::Let(l) => {
+                    let t = match l.ty {
+                        Some(t) => Some(self.const_ty(t)?),
+                        None => None,
+                    };
+                    let Some(init) = l.init else {
+                        self.declare(l.pat, t)?;
+                        continue;
+                    };
+                    let mut v = self.eval(init, t)?;
+                    if let Some(t) = t {
+                        v = self.typed(v, t, init.pos())?;
+                    }
+                    if !self.bind(l.pat, alloc_mut(v))? {
+                        let Some(els) = l.els else {
+                            return Err(Fail::Unknown);
+                        };
+                        self.eval(els, None)?;
+                        return Err(Fail::Unknown);
+                    }
+                }
+                Stmt::Expr { x, .. } => {
+                    self.eval(*x, None)?;
+                }
+                Stmt::Item(_) | Stmt::Empty(_) => {}
+            }
+        }
+        match b.tail {
+            Some(t) => self.eval(t, want),
+            None => Ok(self.unit()),
+        }
+    }
+
+    // let p; : a variable assigned later.
+    fn declare(&mut self, p: Ref<Pat>, t: Option<Ref<Type>>) -> Eval<()> {
+        match &p.kind {
+            PatKind::Ident { sub: None, .. } => {
+                let l = self.info.res.get_binding(p.id).ok_or(Fail::Unknown)?;
+                self.set_local(
+                    l.id,
+                    alloc_mut(Value {
+                        ty: t,
+                        v: Val::Uninit,
+                    }),
+                );
+                Ok(())
+            }
+            PatKind::Tuple { elems, .. } => {
+                for q in elems.iter() {
+                    self.declare(*q, None)?;
+                }
+                Ok(())
+            }
+            PatKind::Wild(_) => Ok(()),
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    // Writes v, of expression y, to what x names.
+    fn assign(&mut self, x: Ref<Expr>, v: Value, pos: Pos) -> Eval<()> {
+        // ((a, b) = (b, a).)
+        match (&x.kind, &v.v) {
+            (ExprKind::Paren { x, .. }, _) => return self.assign(*x, v, pos),
+            (ExprKind::Tuple { elems, .. }, Val::Tuple(l)) => {
+                return self.assign_all(elems, l.r(), pos);
+            }
+            (ExprKind::Array { elems, .. }, Val::Array(l)) => {
+                return self.assign_all(elems, l.r(), pos);
+            }
+            _ => {}
+        }
+        let mut p = self.eval_place(x, true)?;
+        if !matches!(p.v, Val::Uninit) {
+            self.writable(x)?;
+        }
+        let v = match p.ty {
+            Some(t) => self.typed(v, t, pos)?,
+            None => v,
+        };
+        *p = v;
+        Ok(())
+    }
+
+    // x, a variable or a part of one, may be written once it has a value.
+    // (The bodies of const fns are borrow checked too, not the constants
+    // written in types.)
+    pub(crate) fn writable(&mut self, x: Ref<Expr>) -> Eval<()> {
+        match &x.kind {
+            ExprKind::Paren { x, .. } | ExprKind::Field { x, .. } | ExprKind::Index { x, .. } => {
+                // (Through a reference: that is its type's.)
+                let p = self.eval_place(*x, true)?;
+                if matches!(p.v, Val::Ref(_) | Val::Slice(..)) {
+                    return Ok(());
+                }
+                self.writable(*x)
+            }
+            ExprKind::Path(p) => match self.info.res.get_path(p.id).and_then(|r| r.local) {
+                Some(l) if !l.is_mut && l.name != "self" => at(
+                    x.pos(),
+                    format!("cannot assign to immutable variable {}", l.name).as_str(),
+                ),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    fn assign_all(&mut self, xs: &Vec<Ref<Expr>>, vs: &Vec<Place>, pos: Pos) -> Eval<()> {
+        if xs.len() != vs.len() {
+            return Err(Fail::Unknown);
+        }
+        for i in 0..xs.len() {
+            self.assign(xs[i], vs[i].r().clone(), pos)?;
         }
         Ok(())
     }
 
-    /// What a body has beyond an expression of values: assignments, loops,
-    /// return, break and continue (without labels).
-    pub(crate) fn eval_flow(
-        &mut self,
-        file: Option<Ref<File>>,
-        x: Ref<Expr>,
-        want: Option<Ref<Type>>,
-    ) -> Result<Value, Fail> {
-        let unit = Value {
-            ty: Some(self.info.ctx.unit),
-            v: 0,
-        };
+    /// What a body has beyond expressions of values: assignments, matches,
+    /// loops, return, break and continue.
+    pub(crate) fn eval_flow(&mut self, x: Ref<Expr>, want: Option<Ref<Type>>) -> Eval<Value> {
         match &x.kind {
             ExprKind::Assign {
                 op,
@@ -149,146 +627,1008 @@ impl Collector {
                 x: to,
                 y,
             } => {
-                let ExprKind::Path(p) = &to.kind else {
-                    return Err(Fail::Unknown);
-                };
-                let l = self.info.res.get_path(p.id).and_then(|r| r.local);
-                let l = l.ok_or(Fail::Unknown)?;
-                let mut old = self.eval_local(l, None, to.pos())?;
+                if *op == token::EQ {
+                    let t = match &to.kind {
+                        ExprKind::Tuple { .. } | ExprKind::Array { .. } => None,
+                        _ => self.eval_place(*to, true)?.ty,
+                    };
+                    let v = self.eval(*y, t)?;
+                    self.assign(*to, v, y.pos())?;
+                    return Ok(self.unit());
+                }
+                self.writable(*to)?;
                 let shift = *op == token::SHL_EQ || *op == token::SHR_EQ;
-                let mut v = self.eval(file, *y, if shift { None } else { old.ty })?;
+                let mut p = self.eval_place(*to, true)?;
+                let mut v = self.eval(*y, if shift { None } else { p.ty })?;
+                let mut old = self.read(p, to.pos())?;
                 if !shift {
                     match (old.ty, v.ty) {
-                        (Some(t), _) => v = typed(v, t, y.pos())?,
-                        (None, Some(t)) => old = typed(old, t, to.pos())?,
+                        (Some(t), _) => v = self.typed(v, t, y.pos())?,
+                        (None, Some(t)) => old = self.typed(old, t, to.pos())?,
                         _ => {}
                     }
                 }
-                if *op != token::EQ {
-                    v = self.compute(assign_base(*op), *op_pos, old, v)?;
+                *p = self.compute(assign_base(*op), *op_pos, old, v)?;
+                Ok(self.unit())
+            }
+            ExprKind::Let { pat, x: of, .. } => {
+                let p = self.eval_place(*of, true)?;
+                let b = self.bind(*pat, p)?;
+                known(self.info.ctx.bool_, b as i128)
+            }
+            ExprKind::Match { x: of, arms, .. } => {
+                let p = self.eval_place(*of, true)?;
+                for a in arms.iter() {
+                    if !self.bind(a.pat, p)? {
+                        continue;
+                    }
+                    if let Some(g) = a.guard {
+                        if !self.eval(g, Some(self.info.ctx.bool_))?.truth()? {
+                            continue;
+                        }
+                    }
+                    return self.eval(a.body, want);
                 }
-                let mut f = self.const_frame.ok_or(Fail::Unknown)?;
-                f.locals.insert(l.id, v);
-                Ok(unit)
+                Err(Fail::Unknown)
             }
             ExprKind::While {
-                label: None,
-                cond,
-                body,
+                label, cond, body, ..
+            } => loop {
+                self.eval_step(x.pos())?;
+                if !self.eval(*cond, Some(self.info.ctx.bool_))?.truth()? {
+                    return Ok(self.unit());
+                }
+                let r = self.eval(*body, None);
+                if let Some(v) = left_loop(r, *label)? {
+                    return Ok(v);
+                }
+            },
+            ExprKind::Loop { label, body, .. } => loop {
+                self.eval_step(x.pos())?;
+                let r = self.eval(*body, None);
+                if let Some(v) = left_loop(r, *label)? {
+                    return Ok(v);
+                }
+            },
+            ExprKind::Break { label, value, .. } => {
+                let v = match value {
+                    Some(v) => self.eval(*v, None)?,
+                    None => self.unit(),
+                };
+                Err(Fail::Break(label.map(|l| l.value.clone()), v))
+            }
+            ExprKind::Continue { label, .. } => Err(Fail::Continue(label.map(|l| l.value.clone()))),
+            ExprKind::Return { value, .. } => {
+                let v = match value {
+                    Some(v) => {
+                        let t = self
+                            .const_frame
+                            .and_then(|f| f.def)
+                            .map(|d| self.fn_sig(d).ret);
+                        let t = match t {
+                            Some(t) => self.instance_type(t).ok(),
+                            None => None,
+                        };
+                        self.eval(*v, t)?
+                    }
+                    None => self.unit(),
+                };
+                Err(Fail::Return(v))
+            }
+            ExprKind::For { .. } => at(x.pos(), "a constant cannot use a for loop"),
+            ExprKind::Try { .. } => at(x.pos(), "a constant cannot use the ? operator"),
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    // --- Patterns ------------------------------------------------------------
+
+    /// Whether p matches the value at v; its variables are bound then.
+    fn bind(&mut self, p: Ref<Pat>, v: Place) -> Eval<bool> {
+        let mut vars: Vec<(u32, Place)> = Vec::new();
+        if !self.matches(p, v, false, &mut vars)? {
+            return Ok(false);
+        }
+        for (id, q) in vars.iter() {
+            self.set_local(*id, *q);
+        }
+        Ok(true)
+    }
+
+    // matches of each of ps with its place.
+    fn match_all(
+        &mut self,
+        ps: &Vec<Ref<Pat>>,
+        vs: &Vec<Place>,
+        by_ref: bool,
+        vars: &mut Vec<(u32, Place)>,
+    ) -> Eval<bool> {
+        let rest = ps.iter().position(|p| matches!(p.kind, PatKind::Rest(_)));
+        let n = ps.len() - rest.is_some() as usize;
+        if vs.len() < n || rest.is_none() && vs.len() != n {
+            return Err(Fail::Unknown);
+        }
+        let mut j = 0;
+        for i in 0..ps.len() {
+            if Some(i) == rest {
+                j += vs.len() - n;
+                continue;
+            }
+            if !self.matches(ps[i], vs[j], by_ref, vars)? {
+                return Ok(false);
+            }
+            j += 1;
+        }
+        Ok(true)
+    }
+
+    // Whether p matches the value at v0; by_ref: a reference was matched
+    // through, so variables borrow (match ergonomics).
+    fn matches(
+        &mut self,
+        p: Ref<Pat>,
+        v0: Place,
+        by_ref: bool,
+        vars: &mut Vec<(u32, Place)>,
+    ) -> Eval<bool> {
+        self.eval_step(p.pos())?;
+        let mut v = v0;
+        let mut by_ref = by_ref;
+        match &p.kind {
+            PatKind::Wild(_) | PatKind::Rest(_) => return Ok(true),
+            PatKind::Or(ps) => {
+                for q in ps.iter() {
+                    let n = vars.len();
+                    if self.matches(*q, v, by_ref, vars)? {
+                        return Ok(true);
+                    }
+                    vars.truncate(n);
+                }
+                return Ok(false);
+            }
+            PatKind::Ident {
+                by_ref: r,
+                is_mut,
+                sub,
                 ..
-            } => loop {
-                self.eval_step(x.pos())?;
-                let c = self.eval(file, *cond, Some(self.info.ctx.bool_))?;
-                if !c.ty.is_some_and(|t| t.kind == K_BOOL) {
+            } => {
+                if let Some(res) = self.info.res.get_pat_const(p.id) {
+                    let d = res.def.ok_or(Fail::Unknown)?;
+                    return self.match_def(d, v, p.pos());
+                }
+                if let Some(q) = sub {
+                    if !self.matches(*q, v, by_ref, vars)? {
+                        return Ok(false);
+                    }
+                }
+                let l = self.info.res.get_binding(p.id).ok_or(Fail::Unknown)?;
+                let b = if *r || by_ref && !*is_mut {
+                    self.reference_to(v, false)
+                } else {
+                    let c = self.read(v, p.pos())?;
+                    if self.moves(&c) {
+                        v.v = Val::Uninit;
+                    }
+                    c
+                };
+                vars.push((l.id, alloc_mut(b)));
+                return Ok(true);
+            }
+            PatKind::Ref { pat, .. } => {
+                let r = self.deref(v.r().clone())?;
+                return self.matches(*pat, r, false, vars);
+            }
+            _ => {}
+        }
+        // (The other patterns look through references.)
+        while let Val::Ref(q) = &v.r().v {
+            v = *q;
+            by_ref = true;
+        }
+        match &p.kind {
+            PatKind::Lit(x) => {
+                if let ExprKind::Lit { kind, .. } = &x.kind {
+                    if *kind == LitKind::Str {
+                        return at(p.pos(), "a constant cannot match on a str");
+                    }
+                }
+                let w = self.eval(*x, v.ty)?;
+                self.equal(v.r(), &w)
+            }
+            PatKind::Range {
+                lo, hi, inclusive, ..
+            } => {
+                let bool_ = self.info.ctx.bool_;
+                for (b, is_lo) in [(lo, true), (hi, false)].iter() {
+                    let Some(b) = b else {
+                        continue;
+                    };
+                    let mut w = self.eval(*b, v.ty)?;
+                    let mut x = v.r().clone();
+                    match (x.ty, w.ty) {
+                        (Some(t), None) => w = self.typed(w, t, b.pos())?,
+                        (None, Some(t)) => x = self.typed(x, t, b.pos())?,
+                        _ => {}
+                    }
+                    let op = if *is_lo {
+                        token::GE
+                    } else if *inclusive {
+                        token::LE
+                    } else {
+                        token::LT
+                    };
+                    if !same_opt(x.ty, w.ty) || w.ty.is_some_and(|t| same(t, bool_)) {
+                        return Err(Fail::Unknown);
+                    }
+                    if !self.compute(op, p.pos(), x, w)?.truth()? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            PatKind::Path(path) => {
+                let res = self.info.res.get_path(path.id).ok_or(Fail::Unknown)?;
+                if res.rest.len() == 0 && res.kind == resolve::RES_DEF {
+                    return self.match_def(res.def.unwrap(), v, p.pos());
+                }
+                let x = ast::expr(ExprKind::Path(*path));
+                let w = self.path_value(x, *path, res, v.ty)?;
+                self.equal(v.r(), &w)
+            }
+            PatKind::Tuple { elems, .. } => match &v.v {
+                Val::Tuple(l) => self.match_all(elems, l.r(), by_ref, vars),
+                _ => Err(Fail::Unknown),
+            },
+            PatKind::TupleStruct { path, elems } => {
+                let Val::Adt(i, l) = &v.v else {
                     return Err(Fail::Unknown);
+                };
+                if !self.is_variant(*path, v.ty.unwrap(), *i, p.pos())? {
+                    return Ok(false);
                 }
-                if c.v == 0 {
-                    return Ok(unit);
+                self.match_all(elems, l.r(), by_ref, vars)
+            }
+            PatKind::Struct { path, fields, .. } => {
+                let Val::Adt(i, l) = &v.v else {
+                    return Err(Fail::Unknown);
+                };
+                let t = v.ty.unwrap();
+                if !self.is_variant(*path, t, *i, p.pos())? {
+                    return Ok(false);
                 }
-                match self.eval(file, *body, None) {
-                    Ok(_) | Err(Fail::Continue) => {}
-                    Err(Fail::Break(_)) => return Ok(unit),
-                    Err(e) => return Err(e),
+                let names = self.field_names(t.d(), *i, p.pos())?;
+                for f in fields.iter() {
+                    let k = names.iter().position(|n| *n == f.name.value);
+                    let k = k.ok_or(Fail::Unknown)?;
+                    if !self.matches(f.pat, l[k], by_ref, vars)? {
+                        return Ok(false);
+                    }
                 }
+                Ok(true)
+            }
+            PatKind::Slice { elems, .. } => self.match_slice(p, elems, v, by_ref, vars),
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    // [a, rest @ .., b] with the array or slice at v.
+    fn match_slice(
+        &mut self,
+        p: Ref<Pat>,
+        elems: &Vec<Ref<Pat>>,
+        v: Place,
+        by_ref: bool,
+        vars: &mut Vec<(u32, Place)>,
+    ) -> Eval<bool> {
+        let n = seq_len(&v.v).ok_or(Fail::Unknown)?;
+        let is_array = matches!(v.v, Val::Array(_));
+        let by_ref = by_ref || !is_array;
+        let rest = elems.iter().position(|q| pat::is_rest(*q));
+        let fixed = elems.len() - rest.is_some() as usize;
+        if n < fixed || rest.is_none() && n != fixed {
+            return Ok(false);
+        }
+        let mut j = 0;
+        for i in 0..elems.len() {
+            if Some(i) != rest {
+                let e = self.element_at(v.r(), j)?;
+                if !self.matches(elems[i], e, by_ref, vars)? {
+                    return Ok(false);
+                }
+                j += 1;
+                continue;
+            }
+            let (from, to) = (j, j + n - fixed);
+            j = to;
+            if pat::is_plain_rest(elems[i]) {
+                continue;
+            }
+            // (Of an array an array, of a slice a slice.)
+            let b = match &v.v {
+                Val::Array(l) => {
+                    let part = alloc_mut(Value {
+                        ty: None,
+                        v: array_of(l[from..to].to_vec()),
+                    });
+                    if by_ref {
+                        self.reference_to(part, false)
+                    } else {
+                        self.copy_of(part.r(), p.pos())?
+                    }
+                }
+                _ => {
+                    let part = slice_of(&v.v, from, to).ok_or(Fail::Unknown)?;
+                    let t = v.ty.ok_or(Fail::Unknown)?;
+                    let t = if t.kind == K_REF { t.el() } else { t };
+                    let mut ctx = self.info.ctx;
+                    let el = if t.kind == K_ARRAY {
+                        ctx.slice(t.el())
+                    } else {
+                        t
+                    };
+                    Value {
+                        ty: Some(ctx.reference(false, el)),
+                        v: part,
+                    }
+                }
+            };
+            let l = self
+                .info
+                .res
+                .get_binding(elems[i].id)
+                .ok_or(Fail::Unknown)?;
+            vars.push((l.id, alloc_mut(b)));
+        }
+        Ok(true)
+    }
+
+    // Whether the value at v is what d, a unit struct, a variant or a
+    // constant used as a pattern, is.
+    fn match_def(&mut self, d: Mut<Def>, v: Place, pos: Pos) -> Eval<bool> {
+        let v = self.through(v);
+        match d.kind {
+            resolve::DEF_STRUCT => Ok(true),
+            resolve::DEF_VARIANT => match &v.v {
+                Val::Adt(i, _) => Ok(*i == self.variant_of(d)?),
+                _ => Err(Fail::Unknown),
             },
-            ExprKind::Loop {
-                label: None, body, ..
-            } => loop {
-                self.eval_step(x.pos())?;
-                match self.eval(file, *body, None) {
-                    Ok(_) | Err(Fail::Continue) => {}
-                    Err(Fail::Break(v)) => return Ok(v),
-                    Err(e) => return Err(e),
-                }
-            },
-            ExprKind::Break {
-                label: None, value, ..
-            } => match value {
-                Some(v) => Err(Fail::Break(self.eval(file, *v, want)?)),
-                None => Err(Fail::Break(unit)),
-            },
-            ExprKind::Continue { label: None, .. } => Err(Fail::Continue),
-            ExprKind::Return { value: Some(v), .. } => {
-                Err(Fail::Return(self.eval(file, *v, None)?))
+            resolve::DEF_CONST => {
+                let c = self.const_place(d, pos)?;
+                self.equal(v.r(), c.r())
             }
             _ => Err(Fail::Unknown),
         }
     }
 
-    /// The value of call x of a const fn. A failure in it is reported at x.
+    // Whether path, of a struct or tuple struct pattern, names variant i of
+    // t (or t, a struct).
+    fn is_variant(&mut self, path: Ref<ast::Path>, t: Ref<Type>, i: usize, pos: Pos) -> Eval<bool> {
+        let res = self.info.res.get_path(path.id).ok_or(Fail::Unknown)?;
+        if res.rest.len() == 1 {
+            // (Self::A, Alias::A.)
+            let name = res.rest[0].name.value.as_str();
+            return Ok(self.variant_named(t.d(), name) == Some(i));
+        }
+        match res.def {
+            Some(d) if d.kind == resolve::DEF_VARIANT => Ok(self.variant_of(d)? == i),
+            _ => {
+                self.closed_adt(t.d(), pos)?;
+                Ok(true)
+            }
+        }
+    }
+
+    // a == b, as a constant pattern compares.
+    fn equal(&mut self, a: &Value, b: &Value) -> Eval<bool> {
+        match (&a.v, &b.v) {
+            (Val::Num(x), Val::Num(y)) => Ok(*x == *y),
+            (Val::Float(x), Val::Float(y)) => Ok(*x == *y),
+            (Val::Tuple(x), Val::Tuple(y)) => self.all_equal(x.r(), y.r()),
+            (Val::Adt(i, x), Val::Adt(j, y)) => Ok(*i == *j && self.all_equal(x.r(), y.r())?),
+            (Val::Ref(x), _) => self.equal(x.r(), b),
+            (_, Val::Ref(y)) => self.equal(a, y.r()),
+            _ => {
+                let (Some(n), Some(m)) = (seq_len(&a.v), seq_len(&b.v)) else {
+                    return Err(Fail::Unknown);
+                };
+                if n != m {
+                    return Ok(false);
+                }
+                if let (Val::Bytes(x, xl, xh), Val::Bytes(y, yl, yh)) = (&a.v, &b.v) {
+                    return Ok(x[*xl..*xh] == y[*yl..*yh]);
+                }
+                for i in 0..n {
+                    let (x, y) = (self.element_at(a, i)?, self.element_at(b, i)?);
+                    if !self.equal(x.r(), y.r())? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn all_equal(&mut self, a: &Vec<Place>, b: &Vec<Place>) -> Eval<bool> {
+        for i in 0..a.len().min(b.len()) {
+            if !self.equal(a[i].r(), b[i].r())? {
+                return Ok(false);
+            }
+        }
+        Ok(a.len() == b.len())
+    }
+
+    // --- Structs and variants ------------------------------------------------
+
+    /// A struct (vd none) or variant value of type t with fields vs.
+    pub(crate) fn construct(
+        &mut self,
+        t: Ref<Type>,
+        vd: Option<Mut<Def>>,
+        vs: Vec<Value>,
+        pos: Pos,
+    ) -> Eval<Value> {
+        let i = match vd {
+            Some(d) => self.variant_of(d)?,
+            None => 0,
+        };
+        let names = self.field_names(t.d(), i, pos)?;
+        if names.len() != vs.len() {
+            return if vs.len() == 0 {
+                // (The constructor itself, a function.)
+                Ok(Value {
+                    ty: None,
+                    v: Val::Opaque,
+                })
+            } else {
+                Err(Fail::Unknown)
+            };
+        }
+        let t = self.with_fields(t, i, &vs)?;
+        let v = Value {
+            ty: None,
+            v: Val::Uninit,
+        };
+        let mut l: Vec<Place> = Vec::new();
+        if names.len() > 0 {
+            let fs = self.fields_of(t, i)?;
+            for (k, w) in vs.iter().enumerate() {
+                l.push(alloc_mut(self.typed(w.clone(), fs[k], pos)?));
+            }
+        }
+        Ok(Value {
+            ty: Some(t),
+            v: Val::Adt(i, alloc_mut(l)),
+            ..v
+        })
+    }
+
+    // t with the arguments not known that fields vs of its variant i tell.
+    fn with_fields(&mut self, t: Ref<Type>, i: usize, vs: &Vec<Value>) -> Eval<Ref<Type>> {
+        if !t.args.iter().any(|a| a.kind == K_ERROR) || vs.len() == 0 {
+            return Ok(t);
+        }
+        let ai = self.adt(t.d());
+        let decl = if ai.is_enum {
+            &ai.r().variants[i].fields
+        } else {
+            &ai.r().fields
+        };
+        let mut m: ParamMap = HashMap::new();
+        for (k, v) in vs.iter().enumerate() {
+            if k < decl.len() {
+                let vt = self.type_of(v);
+                match_type(decl[k].ty, vt, &mut m);
+            }
+        }
+        let mut args = t.args.clone();
+        for k in 0..args.len().min(ai.generics.params.len()) {
+            if args[k].kind == K_ERROR {
+                if let Some(a) = m.get(&ai.generics.params[k].def.id) {
+                    args[k] = *a;
+                }
+            }
+        }
+        let mut ctx = self.info.ctx;
+        Ok(ctx.adt(t.d(), args))
+    }
+
+    pub(crate) fn eval_struct(
+        &mut self,
+        x: Ref<Expr>,
+        path: Ref<ast::Path>,
+        fields: &Vec<Ref<ast::FieldInit>>,
+        base: Option<Ref<Expr>>,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Value> {
+        let res = self.info.res.get_path(path.id).ok_or(Fail::Unknown)?;
+        let (t, i) = if res.kind == resolve::RES_SELF_TY || res.rest.len() > 0 {
+            let t = self.base_of(path, &res, want)?.0;
+            if t.kind != K_ADT {
+                return Err(Fail::Unknown);
+            }
+            match res.rest.len() {
+                0 => (t, 0),
+                _ => {
+                    let i = self.variant_named(t.d(), res.rest[0].name.value.as_str());
+                    (t, i.ok_or(Fail::Unknown)?)
+                }
+            }
+        } else {
+            let d = res.def.ok_or(Fail::Unknown)?;
+            let t = self.ctor_adt(path, &res, want)?;
+            let i = if d.kind == resolve::DEF_VARIANT {
+                self.variant_of(d)?
+            } else {
+                0
+            };
+            (t, i)
+        };
+        let names = self.field_names(t.d(), i, x.pos())?;
+        if self.adt(t.d()).is_union {
+            return Err(Fail::Unknown);
+        }
+        let known_args = !t.args.iter().any(|a| a.kind == K_ERROR);
+        let types = if names.len() > 0 && known_args {
+            self.fields_of(t, i)?
+        } else {
+            Vec::new()
+        };
+        let mut vs: Vec<Option<Value>> = names.iter().map(|_| None).collect();
+        for f in fields.iter() {
+            let k = names.iter().position(|n| *n == f.name.value);
+            let k = k.ok_or(Fail::Unknown)?;
+            vs[k] = Some(self.eval(f.value, types.get(k).copied())?);
+        }
+        if let Some(b) = base {
+            let b = self.eval_place(b, false)?;
+            let Val::Adt(_, l) = &b.v else {
+                return Err(Fail::Unknown);
+            };
+            for k in 0..vs.len() {
+                if vs[k].is_none() {
+                    vs[k] = Some(self.read(l[k], x.pos())?);
+                }
+            }
+        }
+        let vs: Option<Vec<Value>> = vs.into_iter().collect();
+        let vs = vs.ok_or(Fail::Unknown)?;
+        let t = self.with_fields(t, i, &vs)?;
+        let types = if vs.len() > 0 {
+            self.fields_of(t, i)?
+        } else {
+            Vec::new()
+        };
+        let mut l: Vec<Place> = Vec::new();
+        for (k, v) in vs.into_iter().enumerate() {
+            l.push(alloc_mut(self.typed(v, types[k], x.pos())?));
+        }
+        Ok(Value {
+            ty: Some(t),
+            v: Val::Adt(i, alloc_mut(l)),
+        })
+    }
+
+    // --- Calls ---------------------------------------------------------------
+
+    fn eval_args(&mut self, args: &Vec<Ref<Expr>>) -> Eval<Vec<Value>> {
+        let mut vs = Vec::new();
+        for a in args.iter() {
+            vs.push(self.eval(*a, None)?);
+        }
+        Ok(vs)
+    }
+
+    /// The value of call x. A failure in the function is reported at x.
     pub(crate) fn eval_call(
         &mut self,
-        file: Option<Ref<File>>,
         x: Ref<Expr>,
         fun: Ref<Expr>,
         args: &Vec<Ref<Expr>>,
-    ) -> Result<Value, Fail> {
-        let ExprKind::Path(p) = &fun.kind else {
-            return Err(Fail::Unknown);
+        want: Option<Ref<Type>>,
+    ) -> Eval<Value> {
+        let mut fun = fun;
+        while let ExprKind::Paren { x, .. } = &fun.r().kind {
+            fun = *x;
+        }
+        let ExprKind::Path(p) = &fun.r().kind else {
+            return at(
+                x.pos(),
+                "function pointer calls are not allowed in constants",
+            );
         };
+        let p = *p;
         let Some(res) = self.info.res.get_path(p.id) else {
             return Err(Fail::Unknown);
         };
-        if res.kind != resolve::RES_DEF || res.rest.len() > 0 {
-            return Err(Fail::Unknown);
+        let last = p.segments[p.segments.len() - 1];
+        if res.rest.len() == 0 && res.kind == resolve::RES_SELF_TY {
+            let t = self.self_type(x.pos())?;
+            return self.call_ctor(x, t, None, args);
         }
-        let d = res.def.unwrap();
-        if d.kind != resolve::DEF_FN {
-            return Err(Fail::Unknown);
+        if res.rest.len() == 0 && res.kind == resolve::RES_DEF {
+            let d = res.def.unwrap();
+            match d.kind {
+                resolve::DEF_FN => {
+                    return self.call_fn(x, d, HashMap::new(), None, last.args, None, args, want);
+                }
+                resolve::DEF_STRUCT | resolve::DEF_VARIANT => {
+                    let t = self.ctor_adt(p, &res, want)?;
+                    let vd = if d.kind == resolve::DEF_VARIANT {
+                        Some(d)
+                    } else {
+                        None
+                    };
+                    return self.call_ctor(x, t, vd, args);
+                }
+                resolve::DEF_EXTERN_FN => {
+                    return at(x.pos(), format!("{} {}", d.name, NOT_CONST).as_str());
+                }
+                _ => {
+                    return at(
+                        x.pos(),
+                        "function pointer calls are not allowed in constants",
+                    );
+                }
+            }
+        }
+        if res.rest.len() == 0 && res.kind == resolve::RES_LOCAL {
+            return at(
+                x.pos(),
+                "function pointer calls are not allowed in constants",
+            );
+        }
+        // Type::f(...), <T as Trait>::f(...).
+        let (t, tr) = self.base_of(p, &res, want)?;
+        let name = last.name.value.as_str();
+        if tr.is_some() {
+            return at(x.pos(), format!("{} {}", name, NOT_CONST).as_str());
+        }
+        if t.kind == K_ADT {
+            if let Some(i) = self.variant_named(t.d(), name) {
+                let vd = self.variant_def(t.d(), i);
+                return self.call_ctor(x, t, vd, args);
+            }
+        }
+        if let Some((d, map)) = self.inherent_item(t, name) {
+            return self.call_fn(x, d, map, None, last.args, None, args, want);
+        }
+        let mut vs = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            vs.push(self.eval(
+                *a,
+                if i == 0 && t.kind == K_INT {
+                    Some(t)
+                } else {
+                    None
+                },
+            )?);
+        }
+        if let Some(v) = self.std_assoc(t, name, vs, x.pos())? {
+            return Ok(v);
+        }
+        at(x.pos(), format!("{} {}", name, NOT_CONST).as_str())
+    }
+
+    fn call_ctor(
+        &mut self,
+        x: Ref<Expr>,
+        t: Ref<Type>,
+        vd: Option<Mut<Def>>,
+        args: &Vec<Ref<Expr>>,
+    ) -> Eval<Value> {
+        let i = match vd {
+            Some(d) => self.variant_of(d)?,
+            None => 0,
+        };
+        let known_args = !t.args.iter().any(|a| a.kind == K_ERROR);
+        let types = if known_args && args.len() > 0 {
+            self.fields_of(t, i)?
+        } else {
+            Vec::new()
+        };
+        let mut vs = Vec::new();
+        for (k, a) in args.iter().enumerate() {
+            let v = self.eval(*a, types.get(k).copied())?;
+            vs.push(match types.get(k) {
+                Some(t) => self.typed(v, *t, a.pos())?,
+                None => v,
+            });
+        }
+        self.construct(t, vd, vs, x.pos())
+    }
+
+    /// The value of method call x.
+    pub(crate) fn eval_method(
+        &mut self,
+        x: Ref<Expr>,
+        recv: Ref<Expr>,
+        name: Ref<ast::Name>,
+        targs: Option<Ref<ast::GenericArgs>>,
+        args: &Vec<Ref<Expr>>,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Value> {
+        // (The length in an array's type needs no value.)
+        if name.value == "len" || name.value == "is_empty" {
+            if let Some(n) = self.declared_len(recv) {
+                let us = self.info.ctx.usize_();
+                return if name.value == "len" {
+                    known(us, n as i128)
+                } else {
+                    known(self.info.ctx.bool_, (n == 0) as i128)
+                };
+            }
+        }
+        let mut p = self.eval_place(recv, true)?;
+        loop {
+            let t = self.type_of(p.r());
+            if t.kind == K_ADT {
+                if let Some((d, map)) = self.inherent_item(t, name.value.as_str()) {
+                    return self.call_fn(x, d, map, Some(p), targs, None, args, want);
+                }
+            }
+            if self.has_std_method(p.r(), name.value.as_str()) {
+                let vs = self.eval_args(args)?;
+                return self.std_method(p, name.value.as_str(), targs, vs, want, x.pos());
+            }
+            if let Val::Ref(q) = &p.r().v {
+                p = *q;
+                continue;
+            }
+            // (NonZero::new's, of the trait of what a NonZero is of.)
+            if let Val::Num(n) = &p.r().v {
+                let in_std = self
+                    .const_frame
+                    .is_some_and(|f| f.def.is_some_and(|d| d.krate.is_std));
+                if in_std && name.value == "is_zero" {
+                    return known(self.info.ctx.bool_, (*n == 0) as i128);
+                }
+            }
+            return at(name.pos, format!("{} {}", name.value, NOT_CONST).as_str());
+        }
+    }
+
+    // The length of constant, static or local x if its declared type is an
+    // array.
+    fn declared_len(&mut self, x: Ref<Expr>) -> Option<i64> {
+        let ExprKind::Path(p) = &x.kind else {
+            return None;
+        };
+        let res = self.info.res.get_path(p.id)?;
+        if res.kind != resolve::RES_DEF || res.rest.len() > 0 {
+            return None;
+        }
+        let d = res.def?;
+        if d.kind != resolve::DEF_CONST && d.kind != resolve::DEF_STATIC {
+            return None;
+        }
+        let mut t = self.const_type(d);
+        while t.kind == K_REF {
+            t = t.el();
+        }
+        if t.kind == K_ARRAY && t.ret.is_none() {
+            Some(t.len)
+        } else {
+            None
+        }
+    }
+
+    /// Calls function d: map its impl's arguments, targs its own written
+    /// ones, recv the place the method is called on, vals the arguments
+    /// evaluated or else args.
+    #[allow(too_many_arguments)]
+    pub(crate) fn call_fn(
+        &mut self,
+        x: Ref<Expr>,
+        d: Mut<Def>,
+        map: ParamMap,
+        recv: Option<Place>,
+        targs: Option<Ref<ast::GenericArgs>>,
+        self_ty: Option<Ref<Type>>,
+        args: &Vec<Ref<Expr>>,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Value> {
+        let pos = x.pos();
+        if d.krate.is_std {
+            if let Some(v) = self.std_call(d, targs, args, want, pos)? {
+                return Ok(v);
+            }
         }
         resolve::ensure_loaded(self.info.res, d);
         let Node::Item(Item::Fn(n)) = d.node else {
             return Err(Fail::Unknown);
         };
-        let (Some(body), Some(ret)) = (n.body, n.result) else {
+        if !n.is_const && !(d.krate.is_std && const_in_rust(d)) {
+            return at(pos, format!("{} {}", d.name, NOT_CONST).as_str());
+        }
+        let Some(body) = n.body else {
             return Err(Fail::Unknown);
         };
-        if n.elided || n.is_async || n.generics.params.len() > 0 || n.params.len() != args.len() {
+        let sig = self.fn_sig(d);
+        // (A method called as a function: its receiver is an argument.)
+        let mut own = args.len();
+        let mut self_arg: Option<Ref<Expr>> = None;
+        if n.self_param.is_some() && recv.is_none() {
+            if args.len() == 0 {
+                return Err(Fail::Unknown);
+            }
+            self_arg = Some(args[0]);
+            own -= 1;
+        }
+        let skip = args.len() - own;
+        if n.elided || n.is_async || sig.params.len() < n.params.len() {
             return Err(Fail::Unknown);
         }
-        let rt = self.cast_type(ret).ok_or(Fail::Unknown)?;
-        if !n.is_const {
-            return Err(Fail::At(
-                x.pos(),
-                format!("{} is not a const fn: a constant cannot call it", d.name),
-            ));
+        if n.params.len() != own {
+            return at(
+                pos,
+                format!(
+                    "wrong number of arguments: expected {}, found {}",
+                    n.params.len(),
+                    own
+                )
+                    .as_str(),
+            );
         }
-        let mut vals = Vec::new();
-        for i in 0..args.len() {
-            let t = n.params[i].ty.and_then(|t| self.cast_type(t));
-            let t = t.ok_or(Fail::Unknown)?;
-            let v = self.eval(file, args[i], Some(t))?;
-            vals.push(typed(v, t, args[i].pos())?);
+        let mut map = map;
+        let given = match targs {
+            Some(ga) => self.written_args(&sig.generics.params, ga)?,
+            None => Vec::new(),
+        };
+        for (i, a) in given.iter().enumerate() {
+            map.insert(sig.generics.params[i].def.id, *a);
         }
-        let old = self.const_frame;
-        let f = alloc_mut(Frame {
-            locals: HashMap::new(),
-            depth: old.map_or(1, |o| o.depth + 1),
-            steps: old.map_or(1, |o| o.steps + 1),
-        });
-        if f.depth > MAX_CALLS || f.steps > MAX_STEPS {
-            return Err(Fail::At(x.pos(), "it takes too many steps".to_string()));
+        if let (Some(w), true) = (want, sig.generics.params.len() > 0) {
+            let mut m = map.clone();
+            if match_type(sig.ret, w, &mut m) {
+                map = m;
+            }
         }
-        self.const_frame = Some(f);
-        let mut r = Ok(());
-        for i in 0..args.len() {
-            r = r.and_then(|_| self.set_local(n.params[i].pat, vals[i]));
+        // The receiver as the method takes it.
+        let mut self_val: Option<Value> = None;
+        if let Some(st) = sig.self_ty {
+            let v = match (recv, self_arg) {
+                (Some(p), _) if st.kind == K_REF => self.reference_to(p, st.is_mut),
+                (Some(mut p), _) => {
+                    let v = self.read(p, pos)?;
+                    if self.moves(&v) {
+                        p.v = Val::Uninit;
+                    }
+                    v
+                }
+                (None, Some(a)) => self.eval(a, None)?,
+                _ => return Err(Fail::Unknown),
+            };
+            self_val = Some(v);
         }
-        let r = r.and_then(|_| self.eval(d.file, body, Some(rt)));
+        let mut vals: Vec<Value> = Vec::new();
+        for i in 0..own {
+            let a = args[skip + i];
+            let t = self.given_type(sig.params[i], &map, self_ty)?;
+            let v = self.eval(a, Some(t))?;
+            let vt = self.type_of(&v);
+            match_type(sig.params[i], vt, &mut map);
+            vals.push(v);
+        }
+        // (Literals are i32s and f64s where nothing else says.)
+        for i in 0..own {
+            let vt = self.type_for_args(&vals[i]);
+            match_type(sig.params[i], vt, &mut map);
+        }
+        for i in 0..own {
+            let t = self.given_type(sig.params[i], &map, self_ty)?;
+            let v = vals[i].clone();
+            vals[i] = self.typed(v, t, args[skip + i].pos())?;
+        }
+        for p in sig.generics.params.iter() {
+            if !map.contains_key(&p.def.id) {
+                map.insert(p.def.id, self.info.ctx.err);
+            }
+        }
+        let rt = self.given_type(sig.ret, &map, self_ty)?;
+        let old = self.enter_frame(d, map, self_ty, pos)?;
+        let r = self.run_body(n, self_val, vals, body, rt);
+        let f = self.const_frame.unwrap();
         self.const_frame = old;
-        if let Some(mut o) = old {
-            o.steps = f.steps;
-        }
+        let r = match r {
+            Ok(v) | Err(Fail::Return(v)) => {
+                let v = self.typed(v, rt, pos)?;
+                self.no_drops(f, pos).map(|_| v)
+            }
+            Err(e) => Err(e),
+        };
+        let inner = old.is_some_and(|o| o.depth > 0 && o.def.is_some_and(is_fn));
         match r {
-            Ok(v) | Err(Fail::Return(v)) => typed(v, rt, x.pos()),
             // (Of calls in calls, the first is named.)
-            Err(Fail::At(_, m)) if old.is_some() => Err(Fail::At(x.pos(), m)),
+            Err(Fail::At(_, m)) if inner => Err(Fail::At(pos, m)),
             Err(Fail::At(_, m)) => Err(Fail::At(
-                x.pos(),
+                pos,
                 format!("the call of {} has no value: {}", d.name, m),
             )),
-            Err(Fail::Reported) => Err(Fail::Reported),
-            Err(_) => Err(Fail::Unknown),
+            Err(Fail::Break(..)) | Err(Fail::Continue(_)) => Err(Fail::Unknown),
+            r => r,
         }
     }
+
+    fn run_body(
+        &mut self,
+        n: Mut<ast::FnDecl>,
+        self_val: Option<Value>,
+        vals: Vec<Value>,
+        body: Ref<Expr>,
+        rt: Ref<Type>,
+    ) -> Eval<Value> {
+        if let Some(v) = self_val {
+            let l = self
+                .info
+                .res
+                .get_self_local(n.base.id)
+                .ok_or(Fail::Unknown)?;
+            self.set_local(l.id, alloc_mut(v));
+        }
+        for (i, v) in vals.into_iter().enumerate() {
+            if !self.bind(n.params[i].pat, alloc_mut(v))? {
+                return Err(Fail::Unknown);
+            }
+        }
+        self.eval(body, Some(rt))
+    }
+
+    // Nothing in f's variables has a destructor to run when the call ends.
+    fn no_drops(&mut self, f: Mut<Frame>, pos: Pos) -> Eval<()> {
+        for (_, p) in f.locals.iter() {
+            if self.moves(p.r()) {
+                let t = self.type_of(p.r());
+                return at(
+                    pos,
+                    format!("the destructor of {} cannot run in a constant", t).as_str(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_fn(d: Mut<Def>) -> bool {
+    d.kind == resolve::DEF_FN || d.kind == resolve::DEF_ASSOC_FN
+}
+
+// What a loop labeled label does after its body gave r: the loop's value
+// if it was left.
+fn left_loop(r: Eval<Value>, label: Option<Ref<ast::Name>>) -> Eval<Option<Value>> {
+    let mine = |l: &Option<String>| match (l, label) {
+        (None, _) => true,
+        (Some(a), Some(b)) => *a == b.value,
+        _ => false,
+    };
+    match r {
+        Ok(_) => Ok(None),
+        Err(Fail::Continue(l)) if mine(&l) => Ok(None),
+        Err(Fail::Break(l, v)) if mine(&l) => Ok(Some(v)),
+        Err(e) => Err(e),
+    }
+}
+
+/// The length of an array, a slice or bytes.
+pub(crate) fn seq_len(v: &Val) -> Option<usize> {
+    match v {
+        Val::Array(l) => Some(l.len()),
+        Val::Slice(_, lo, hi) => Some(*hi - *lo),
+        Val::Bytes(_, lo, hi) => Some(*hi - *lo),
+        _ => None,
+    }
+}
+
+/// Elements from..to of a slice, array or bytes, as a slice.
+pub(crate) fn slice_of(v: &Val, from: usize, to: usize) -> Option<Val> {
+    match v {
+        Val::Array(l) => Some(Val::Slice(*l, from, to)),
+        Val::Slice(l, lo, _) => Some(Val::Slice(*l, *lo + from, *lo + to)),
+        Val::Bytes(b, lo, _) => Some(Val::Bytes(*b, *lo + from, *lo + to)),
+        _ => None,
+    }
+}
+
+/// Whether t is str or &str.
+pub(crate) fn is_text(t: Ref<Type>) -> bool {
+    t.kind == K_STR || t.kind == K_REF && t.el().kind == K_STR
 }

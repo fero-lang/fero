@@ -35,6 +35,8 @@ pub struct Env {
     pub impl_arg: Option<Mut<Vec<Mut<TypeParam>>>>,
     pub impl_ret: Option<Mut<Vec<Ref<Type>>>>,
     pub impl_note: &'static str,
+    /// In a bound of an impl Trait, whose own arguments have none.
+    pub impl_bound: bool,
     /// In a function body: its inference table, a `_` anywhere in a type
     /// becoming a fresh variable (`Vec<_>`, `(i32, _)`). None in an item's
     /// signature, where `_` is an error (as Rust's).
@@ -50,6 +52,8 @@ pub struct Env {
     /// RM_OUTPUT: what a lifetime not written is (and its binder level);
     /// None: an error.
     pub elided: Option<(Ref<Type>, i32)>,
+    /// The item the types are written in, for the constants in them.
+    pub owner: Option<Mut<Def>>,
 }
 
 /// No regions.
@@ -94,11 +98,13 @@ pub fn new_env(file: Option<Ref<File>>, krate: Mut<Crate>, gen: Mut<Generics>) -
         impl_arg: None,
         impl_ret: None,
         impl_note: "",
+        impl_bound: false,
         holes: None,
         regions: RM_NONE,
         binders: None,
         seen: None,
         elided: None,
+        owner: None,
     }
 }
 
@@ -461,70 +467,14 @@ pub fn mentions_self(t: Ref<Type>) -> bool {
 
 /// Whether t mentions a struct or enum with type arguments.
 pub fn has_args(t: Ref<Type>) -> bool {
-    match t.kind {
-        K_ADT => t.args.len() > 0,
-        K_REF | K_PTR | K_SLICE | K_ARRAY => has_args(t.el()),
-        K_TUPLE => t.elems.iter().any(|e| has_args(*e)),
-        K_FN | K_PROJ | K_DYN | K_OPAQUE | K_CLOSURE => true,
-        _ => false,
-    }
+    t.kinds & HAS_ARGS != 0
 }
 
 /// Whether t (or a type nested in it) has kind k (and, for K_PARAM with
-/// self_only, is Self). Called very often: no closure, no allocation.
+/// self_only, is Self). Called very often.
 pub fn mentions(t: Ref<Type>, k: Kind, self_only: bool) -> bool {
-    if t.kind == k && (!self_only || t.is_self) {
-        return true;
-    }
-    match t.kind {
-        K_REF | K_PTR | K_SLICE => mentions(t.el(), k, self_only),
-        K_ARRAY => {
-            if mentions(t.el(), k, self_only) {
-                return true;
-            }
-            t.ret.is_some_and(|l| mentions(l, k, self_only))
-        }
-        K_TUPLE => mentions_any(&t.elems, k, self_only),
-        K_CLOSURE => mentions(t.el(), k, self_only) || mentions_any(&t.args, k, self_only),
-        K_FN => {
-            if mentions_any(&t.elems, k, self_only) {
-                return true;
-            }
-            t.ret.is_some_and(|r| mentions(r, k, self_only))
-        }
-        K_ADT => mentions_any(&t.args, k, self_only),
-        K_PROJ => {
-            if let Some(s) = t.tr().self_ty {
-                if mentions(s, k, self_only) {
-                    return true;
-                }
-            }
-            mentions_any(&t.tr().args, k, self_only) || mentions_any(&t.args, k, self_only)
-        }
-        K_DYN | K_OPAQUE => {
-            for b in t.bounds.iter() {
-                if mentions_any(&b.args, k, self_only) {
-                    return true;
-                }
-                for bd in b.bindings.iter() {
-                    if mentions_any(&bd.args, k, self_only) || mentions(bd.ty, k, self_only) {
-                        return true;
-                    }
-                }
-            }
-            mentions_any(&t.args, k, self_only)
-        }
-        _ => false,
-    }
-}
-
-fn mentions_any(ts: &Vec<Ref<Type>>, k: Kind, self_only: bool) -> bool {
-    for t in ts.iter() {
-        if mentions(*t, k, self_only) {
-            return true;
-        }
-    }
-    false
+    let bit = if self_only { HAS_SELF } else { 1 << k as u32 };
+    t.kinds & bit != 0
 }
 
 // visit, f called through a reference.
@@ -638,7 +588,7 @@ impl Collector {
                 if let Some(l) = self.assoc_const_len(*len, e.self_ty, &preds) {
                     return self.ctx().array_n(el, l);
                 }
-                let (n, ok) = self.eval_len(e.file, *len);
+                let (n, ok) = self.eval_len(e, *len);
                 if !ok {
                     return self.ctx().err;
                 }
@@ -927,6 +877,7 @@ impl Collector {
             TypeKind::Impl { bounds, .. } => bounds.clone(),
             _ => Vec::new(),
         };
+        e.impl_bound = true;
         if let Some(mut list) = e.impl_arg {
             // Argument position: an anonymous type parameter with these bounds.
             let name = crate::syntax::print::ty(t);
@@ -1331,6 +1282,12 @@ impl Collector {
             ae.regions = RM_BOUND;
             ae.seen = Some(seen);
         }
+        if paren {
+            ae = ae.no_impl("the parameters of a Fn bound");
+        } else if e.impl_bound {
+            ae = ae.no_impl("the arguments of an impl Trait");
+        }
+        ae.impl_bound = false;
         let args = self.lower_generic_args(
             ae,
             trait_def,
@@ -1339,11 +1296,15 @@ impl Collector {
             self_ty,
             p.pos(),
         );
-        let be = if paren && ae.regions == RM_BOUND {
+        let mut be = if paren && ae.regions == RM_BOUND {
             self.output_env(e, seen.r(), None)
         } else {
             e
         };
+        if paren {
+            be = be.no_impl("the result of a Fn bound");
+        }
+        be.impl_bound = false;
         let mut tr = alloc_mut(TraitRef {
             tdef: Some(trait_def),
             self_ty,
@@ -1352,7 +1313,9 @@ impl Collector {
         });
         if let Some(ga) = last.args {
             for b in ga.bindings.iter() {
-                let ty = self.lower_type(be.no_impl("associated type bindings"), b.ty);
+                // (impl Iterator<Item = impl Debug>: one more parameter, or
+                // type of the function's.)
+                let ty = self.lower_type(be, b.ty);
                 let Some(assoc) =
                     self.find_assoc_type_in_supers(tr.as_ref(), b.name.value.as_str())
                 else {
@@ -1481,7 +1444,7 @@ impl Collector {
                         format!("mismatched types: expected {}, found {}", want, t)
                     }
                     None => {
-                        let (n, ok) = self.eval_const(e.file, x, want);
+                        let (n, ok) = self.eval_const(e, x, want);
                         return if ok {
                             self.ctx().const_val(n)
                         } else {

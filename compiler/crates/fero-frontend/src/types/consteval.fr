@@ -1,18 +1,26 @@
-//! Integer constant evaluation for array lengths, enum discriminants and
-//! patterns (full const evaluation runs on MIR). Calls of const fns:
-//! types/constfn.fr.
+//! Evaluation of the constants types need (array lengths, discriminants,
+//! const generic arguments, patterns), on the syntax and before any body is
+//! checked (the program's constants run on MIR). Here: values, literals,
+//! operators, casts and constants. Const fns, statements and patterns:
+//! types/constfn.fr; types, impls and layouts: types/constty.fr; std's
+//! functions: types/conststd.fr.
+
+use std::collections::HashMap;
 
 use crate::{
-    arena::{Mut, Ref},
+    arena::{Mut, Ref, alloc, alloc_mut},
     resolve::{self, Def, Node},
     syntax::{
         ast::{self, Expr, ExprKind, Item, LitKind},
-        source::{File, Pos},
+        lexer,
+        source::Pos,
         token,
     },
     types::{
         collect::Collector,
+        constfn::Frame,
         exhaustive::{char_value, int_bits},
+        lower::{Env, ParamMap},
         *,
     },
 };
@@ -24,27 +32,90 @@ pub(crate) enum Fail {
     /// Reported where it is.
     Reported,
     At(Pos, String),
-    /// In a const fn: what leaves the expression, not a failure.
+    /// What leaves the expression, not a failure: a const fn's value, a
+    /// loop's or labeled block's (by its label).
     Return(Value),
-    Break(Value),
-    Continue,
+    Break(Option<String>, Value),
+    Continue(Option<String>),
 }
 
-/// A value and its type: an integer (a u128 past i128's range is not
-/// known here), a bool (0 or 1) or a char. An integer literal, and what is
-/// computed of literals alone, has no type yet.
-#[derive(Clone, Copy)]
+pub(crate) type Eval<T> = Result<T, Fail>;
+
+/// Where a value is: a local, a constant, a field or an element.
+pub(crate) type Place = Mut<Value>;
+
+/// A value and its type. An integer or float literal, and what is computed
+/// of literals alone, has no type yet; a tuple's, array's or reference's is
+/// its parts' until it is given one (Collector::typed). A generic argument
+/// not known yet is the error type.
+#[derive(Clone)]
 pub(crate) struct Value {
     pub(crate) ty: Option<Ref<Type>>,
-    pub(crate) v: i128,
+    pub(crate) v: Val,
 }
 
-pub(crate) fn known(ty: Ref<Type>, v: i128) -> Result<Value, Fail> {
-    Ok(Value { ty: Some(ty), v })
+#[derive(Clone)]
+pub(crate) enum Val {
+    /// An integer (a u128's bits), a bool (0 or 1) or a char.
+    Num(i128),
+    /// A float (an f32's value, exact).
+    Float(f64),
+    Tuple(Mut<Vec<Place>>),
+    Array(Mut<Vec<Place>>),
+    /// A struct's fields, or an enum variant's (by its index).
+    Adt(usize, Mut<Vec<Place>>),
+    Ref(Place),
+    /// A reference to bytes: a &str, &[u8] or &[u8; N] (its type says). The
+    /// value such a reference points to is written alike, of type str or
+    /// [u8].
+    Bytes(Ref<Vec<u8>>, usize, usize),
+    /// A &[T], alike.
+    Slice(Mut<Vec<Place>>, usize, usize),
+    /// One nothing here looks into: a closure, a function.
+    Opaque,
+    /// A local not assigned yet, or moved out of.
+    Uninit,
 }
 
-/// The least and the greatest value of integer type t (of u128: that is
-/// known here).
+pub(crate) fn known(ty: Ref<Type>, v: i128) -> Eval<Value> {
+    Ok(number(ty, v))
+}
+
+pub(crate) fn number(ty: Ref<Type>, v: i128) -> Value {
+    Value {
+        ty: Some(ty),
+        v: Val::Num(v),
+    }
+}
+
+pub(crate) fn at<T>(pos: Pos, msg: &str) -> Eval<T> {
+    Err(Fail::At(pos, msg.to_string()))
+}
+
+impl Value {
+    /// An integer's, bool's or char's bits.
+    pub(crate) fn num(&self) -> Eval<i128> {
+        match &self.v {
+            Val::Num(v) => Ok(*v),
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    pub(crate) fn is(&self, k: Kind) -> bool {
+        self.ty.is_some_and(|t| t.kind == k)
+    }
+
+    pub(crate) fn truth(&self) -> Eval<bool> {
+        if self.is(K_BOOL) {
+            Ok(self.num()? != 0)
+        } else {
+            Err(Fail::Unknown)
+        }
+    }
+}
+
+/// The least and the greatest value of integer type t (of u128: that an
+/// i128 holds).
 pub fn int_range(t: Ref<Type>) -> (i128, i128) {
     let bits = int_bits(t.int);
     if int_signed(t.int) {
@@ -61,7 +132,7 @@ pub fn int_range(t: Ref<Type>) -> (i128, i128) {
 }
 
 /// v as integer type t: its low bits.
-fn wrap(t: Ref<Type>, v: i128) -> i128 {
+pub(crate) fn wrap(t: Ref<Type>, v: i128) -> i128 {
     let bits = int_bits(t.int);
     if bits == 128 {
         return v;
@@ -82,55 +153,102 @@ fn is_cmp(o: token::Kind) -> bool {
         || o == token::GE
 }
 
-// v as the value of a computation of type ty, in its range.
-pub(crate) fn fit(
-    ty: Option<Ref<Type>>,
-    v: Option<i128>,
-    pos: Pos,
-    what: &str,
-) -> Result<Value, Fail> {
-    if let Some(x) = v {
-        let Some(t) = ty else {
-            return Ok(Value { ty, v: x });
+pub(crate) fn is_u128(t: Ref<Type>) -> bool {
+    t.kind == K_INT && t.int == U128
+}
+
+/// a o b in integer type t (None: one not known yet), if it is one of
+/// t's; a shift's b is below the width.
+pub(crate) fn int_op(t: Option<Ref<Type>>, o: token::Kind, a: i128, b: i128) -> Option<i128> {
+    if t.is_some_and(is_u128) {
+        let (x, y) = (a as u128, b as u128);
+        let r = match o {
+            token::PLUS => x.checked_add(y),
+            token::MINUS => x.checked_sub(y),
+            token::STAR => x.checked_mul(y),
+            token::SLASH => x.checked_div(y),
+            token::PERCENT => x.checked_rem(y),
+            token::SHL => Some(x << b as u32),
+            token::SHR => Some(x >> b as u32),
+            token::AND => Some(x & y),
+            token::OR => Some(x | y),
+            _ => Some(x ^ y),
         };
-        let (lo, hi) = int_range(t);
-        if x >= lo && x <= hi {
-            return Ok(Value { ty, v: x });
-        }
-        if t.int == U128 && x >= 0 {
-            return Err(Fail::Unknown);
+        return r.map(|v| v as i128);
+    }
+    let r = match o {
+        token::PLUS => a.checked_add(b),
+        token::MINUS => a.checked_sub(b),
+        token::STAR => a.checked_mul(b),
+        token::SLASH => a.checked_div(b),
+        token::PERCENT => a.checked_rem(b),
+        token::SHL => match t {
+            Some(t) => Some(wrap(t, a << b as u32)),
+            None => Some(a << b as u32),
+        },
+        token::SHR => Some(a >> b as u32),
+        token::AND => Some(a & b),
+        token::OR => Some(a | b),
+        _ => Some(a ^ b),
+    }?;
+    let Some(t) = t else {
+        return Some(r);
+    };
+    let (lo, hi) = int_range(t);
+    if r >= lo && r <= hi { Some(r) } else { None }
+}
+
+// v as the value of a computation of type ty, in its range.
+pub(crate) fn fit(ty: Option<Ref<Type>>, v: Option<i128>, pos: Pos, what: &str) -> Eval<Value> {
+    if let Some(x) = v {
+        let ok = ty.is_none_or(|t| {
+            let (lo, hi) = int_range(t);
+            x >= lo && x <= hi
+        });
+        if ok {
+            return Ok(Value { ty, v: Val::Num(x) });
         }
     }
-    Err(Fail::At(pos, what.to_string()))
+    at(pos, what)
 }
 
 impl Collector {
     /// Evaluates a constant expression of type want (an integer, bool or
-    /// char type): literals, constants, arithmetic, comparisons, casts and
-    /// if. The bits of the value (a u64's too), or false: reported.
-    pub fn eval_const(
-        &mut self,
-        file: Option<Ref<File>>,
-        x: Ref<Expr>,
-        want: Ref<Type>,
-    ) -> (i64, bool) {
-        let msg = match self.eval(file, x, Some(want)) {
-            Ok(r) => match r.ty {
-                Some(t) if !same(t, want) => (
+    /// char type), written in e. The bits of the value (a u64's too), or
+    /// false: reported.
+    pub fn eval_const(&mut self, e: Env, x: Ref<Expr>, want: Ref<Type>) -> (i64, bool) {
+        self.info.enter();
+        let old = self.push_frame(Frame::new(None, Some(e), HashMap::new(), None));
+        self.const_steps = 0;
+        let v = self.eval(x, Some(want));
+        self.const_frame = old;
+        self.info.leave();
+        let msg = match v {
+            Ok(r) => match (r.ty, &r.v) {
+                (Some(t), _) if !same(t, want) => (
                     x.pos(),
                     format!("mismatched types: expected {}, found {}", want, t),
                 ),
-                None if want.kind != K_INT => (
+                (None, Val::Num(_)) if want.kind != K_INT => (
                     x.pos(),
                     format!("mismatched types: expected {}, found an integer", want),
                 ),
-                _ if r.v >= i64::MIN as i128 && r.v <= u64::MAX as i128 => {
-                    return (r.v as i64, true);
+                (_, Val::Num(v)) => {
+                    let fits = if is_u128(want) {
+                        *v as u128 <= u64::MAX as u128
+                    } else {
+                        *v >= i64::MIN as i128 && *v <= u64::MAX as i128
+                    };
+                    if fits {
+                        self.anon.push((e.owner, x, want));
+                        return (*v as i64, true);
+                    }
+                    (
+                        x.pos(),
+                        "constant values past 64 bits are not supported here".to_string(),
+                    )
                 }
-                _ => (
-                    x.pos(),
-                    "constant values past 64 bits are not supported here".to_string(),
-                ),
+                _ => (x.pos(), format!("mismatched types: expected {}", want)),
             },
             Err(Fail::At(pos, m)) => (pos, m),
             Err(Fail::Reported) => return (0, false),
@@ -139,180 +257,191 @@ impl Collector {
                 "expected a constant integer expression".to_string(),
             ),
         };
-        self.errorf(file, msg.0, msg.1);
+        self.errorf(e.file, msg.0, msg.1);
         (0, false)
     }
 
-    /// The length of an array written x: a usize no object is too long for.
-    pub fn eval_len(&mut self, file: Option<Ref<File>>, x: Ref<Expr>) -> (i64, bool) {
+    /// The length of an array written x: a usize.
+    pub fn eval_len(&mut self, e: Env, x: Ref<Expr>) -> (i64, bool) {
         let us = self.info.ctx.usize_();
-        let (n, ok) = self.eval_const(file, x, us);
+        let (n, ok) = self.eval_const(e, x, us);
         if ok && n < 0 {
-            self.errorf(file, x.pos(), "array length is too large".to_string());
+            self.errorf(e.file, x.pos(), "array length is too large".to_string());
             return (0, false);
         }
         (n, ok)
     }
 
-    pub(crate) fn eval(
-        &mut self,
-        file: Option<Ref<File>>,
-        x: Ref<Expr>,
-        want: Option<Ref<Type>>,
-    ) -> Result<Value, Fail> {
+    /// The value of x, expected to be of type want (what decides a
+    /// literal's type; not checked).
+    pub(crate) fn eval(&mut self, x: Ref<Expr>, want: Option<Ref<Type>>) -> Eval<Value> {
         let ctx = self.info.ctx;
-        // (An operand's type, when it is not known: an integer's only.)
-        let int_want = want.filter(|t| t.kind == K_INT);
         match &x.kind {
-            ExprKind::Lit { kind, value, .. } => match *kind {
-                LitKind::Int => self.eval_int(x, value.as_str(), int_want, false),
-                LitKind::Bool => known(ctx.bool_, if value == "true" { 1 } else { 0 }),
-                LitKind::Char => match char_value(value.as_str()) {
-                    (v, true) => known(ctx.char_, v),
-                    _ => Err(Fail::Unknown),
-                },
-                LitKind::Byte => match char_value(&value[1..]) {
-                    (v, true) => known(ctx.int(U8), v),
-                    _ => Err(Fail::Unknown),
-                },
-                _ => Err(Fail::Unknown),
-            },
-            ExprKind::Paren { x, .. } => self.eval(file, *x, want),
-            ExprKind::Block(b) => self.eval_block(file, *b, want),
+            ExprKind::Lit { kind, value, .. } => self.eval_lit(x, *kind, value.as_str(), want),
+            ExprKind::Paren { x, .. } => self.eval(*x, want),
+            ExprKind::Block(b) => self.eval_block(*b, want),
+            ExprKind::Unary { op, .. } if *op == token::STAR => {
+                let p = self.eval_place(x, false)?;
+                self.read(p, x.pos())
+            }
             ExprKind::Unary { op, x: inner, .. } => {
                 if *op == token::MINUS {
                     if let ExprKind::Lit { kind, value, .. } = &inner.kind {
                         if *kind == LitKind::Int {
-                            return self.eval_int(x, value.as_str(), int_want, true);
+                            return self.eval_int(x, value.as_str(), want, true);
                         }
                     }
                 }
-                let r = self.eval(file, *inner, want)?;
-                let is_int = r.ty.is_none_or(|t| t.kind == K_INT);
-                if *op == token::MINUS && is_int {
-                    return fit(
-                        r.ty,
-                        r.v.checked_neg(),
-                        x.pos(),
-                        "attempt to negate with overflow in a constant expression",
-                    );
-                }
-                if *op != token::NOT {
-                    return Err(Fail::Unknown);
-                }
-                match r.ty {
-                    Some(t) if t.kind == K_BOOL => known(t, 1 - r.v),
-                    Some(t) if t.kind == K_INT => {
-                        if t.int == U128 {
-                            return Err(Fail::Unknown);
-                        }
-                        known(t, wrap(t, !r.v))
-                    }
-                    None if self.const_frame.is_none() => Ok(Value { ty: None, v: !r.v }),
-                    _ => Err(Fail::Unknown),
-                }
+                let r = self.eval(*inner, want)?;
+                self.negate(*op, x.pos(), r)
             }
-            ExprKind::Cast { x: inner, ty } => {
-                let Some(t) = self.cast_type(*ty) else {
-                    return Err(Fail::Unknown);
-                };
-                let mut r = self.eval(file, *inner, None)?;
-                if r.ty.is_none() {
-                    // (A literal with no other type is an i32.)
-                    r = self.eval(file, *inner, Some(ctx.int(I32)))?;
-                }
-                if t.kind == K_INT {
-                    if t.int == U128 && r.v < 0 {
-                        return Err(Fail::Unknown);
-                    }
-                    return known(t, wrap(t, r.v));
-                }
-                if r.ty.is_some_and(|f| same(f, t))
-                    || t.kind == K_CHAR && r.ty.is_some_and(|f| f.kind == K_INT && f.int == U8)
-                {
-                    return known(t, r.v);
-                }
-                Err(Fail::Unknown)
-            }
+            ExprKind::Cast { x: inner, ty } => self.eval_cast(x, *inner, *ty),
             ExprKind::If {
                 cond, then, els, ..
             } => {
-                let c = self.eval(file, *cond, Some(ctx.bool_))?;
-                if !c.ty.is_some_and(|t| t.kind == K_BOOL) {
-                    return Err(Fail::Unknown);
-                }
-                if c.v != 0 {
-                    return self.eval(file, *then, want);
+                if self.eval(*cond, Some(ctx.bool_))?.truth()? {
+                    return self.eval(*then, want);
                 }
                 match els {
-                    Some(e) => self.eval(file, *e, want),
-                    None => known(ctx.unit, 0),
+                    Some(e) => self.eval(*e, want),
+                    None => Ok(self.unit()),
                 }
             }
-            ExprKind::Binary { op, op_pos, x, y } => {
-                self.eval_binary(file, *op, *op_pos, *x, *y, want)
+            ExprKind::Binary { op, op_pos, x, y } => self.eval_binary(*op, *op_pos, *x, *y, want),
+            ExprKind::Path(p) => self.eval_path(x, *p, want),
+            ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                let p = self.eval_place(x, false)?;
+                self.read(p, x.pos())
             }
-            ExprKind::Path(p) => {
-                let Some(res) = self.info.res.get_path(p.id) else {
-                    return Err(Fail::Unknown);
-                };
-                // i32::MAX, u8::BITS.
-                if res.kind == resolve::RES_PRIM && res.rest.len() == 1 {
-                    let t = self.prim(res.prim.as_str());
-                    if t.kind != K_INT {
-                        return Err(Fail::Unknown);
-                    }
-                    let (lo, hi) = int_range(t);
-                    return match res.rest[0].name.value.as_str() {
-                        "MIN" => known(t, lo),
-                        "MAX" if t.int != U128 => known(t, hi),
-                        "BITS" => known(ctx.int(U32), int_bits(t.int) as i128),
-                        _ => Err(Fail::Unknown),
-                    };
-                }
-                if res.kind == resolve::RES_LOCAL {
-                    return self.eval_local(res.local.unwrap(), int_want, x.pos());
-                }
-                if res.kind != resolve::RES_DEF
-                    || res.def.unwrap().kind != resolve::DEF_CONST
-                    || res.rest.len() > 0
-                {
-                    return Err(Fail::Unknown);
-                }
-                let d = res.def.unwrap();
-                let (v, ok) = self.const_value(d);
-                if !ok {
-                    return Err(self.why_unknown(d, x.pos()));
-                }
-                known(self.const_type(d), v)
+            ExprKind::Ref {
+                is_mut, x: inner, ..
+            } => {
+                // (A slice's elements are of its element type.)
+                let el = want.filter(|t| t.kind == K_REF).map(|t| t.el());
+                let p = self.eval_place_as(*inner, *is_mut, el)?;
+                Ok(self.reference_to(p, *is_mut))
             }
-            ExprKind::Call { fun, args, .. } => self.eval_call(file, x, *fun, args),
-            _ if self.const_frame.is_some() => self.eval_flow(file, x, want),
-            _ => Err(Fail::Unknown),
+            ExprKind::Tuple { elems, .. } => {
+                let ts = want.filter(|t| t.kind == K_TUPLE && t.elems.len() == elems.len());
+                let mut out: Vec<Place> = Vec::new();
+                for i in 0..elems.len() {
+                    out.push(alloc_mut(self.eval(elems[i], ts.map(|t| t.elems[i]))?));
+                }
+                if out.len() == 0 {
+                    return Ok(self.unit());
+                }
+                Ok(Value {
+                    ty: None,
+                    v: Val::Tuple(alloc_mut(out)),
+                })
+            }
+            ExprKind::Array { elems, .. } => {
+                let el = element(want);
+                let mut out: Vec<Place> = Vec::new();
+                for y in elems.iter() {
+                    self.eval_step(x.pos())?;
+                    out.push(alloc_mut(self.eval(*y, el)?));
+                }
+                Ok(Value {
+                    ty: None,
+                    v: Val::Array(alloc_mut(out)),
+                })
+            }
+            ExprKind::ArrayRepeat { value, count, .. } => {
+                let us = ctx.usize_();
+                let n = self.eval(*count, Some(us))?;
+                let n = self.typed(n, us, count.pos())?.num()?;
+                let v = self.eval(*value, element(want))?;
+                let mut out: Vec<Place> = Vec::new();
+                for _ in 0..n {
+                    self.eval_step(x.pos())?;
+                    out.push(alloc_mut(self.copy_of(&v, x.pos())?));
+                }
+                Ok(Value {
+                    ty: None,
+                    v: Val::Array(alloc_mut(out)),
+                })
+            }
+            ExprKind::Closure { .. } => Ok(Value {
+                ty: None,
+                v: Val::Opaque,
+            }),
+            ExprKind::Call { fun, args, .. } => self.eval_call(x, *fun, args, want),
+            ExprKind::MethodCall {
+                recv,
+                name,
+                type_args,
+                args,
+            } => self.eval_method(x, *recv, *name, *type_args, args, want),
+            ExprKind::StructLit { path, fields, base } => {
+                self.eval_struct(x, *path, fields, *base, want)
+            }
+            _ => self.eval_flow(x, want),
         }
     }
 
-    // Why constant d, named at pos, has no value.
-    fn why_unknown(&mut self, d: Mut<Def>, pos: Pos) -> Fail {
-        if self.busy.contains_key(&d.id) {
-            return Fail::Reported;
+    pub(crate) fn unit(&self) -> Value {
+        Value {
+            ty: Some(self.info.ctx.unit),
+            v: Val::Tuple(alloc_mut(Vec::new())),
         }
-        if let Node::Item(Item::Const(n)) = &d.node {
-            if let Some(v) = n.value {
-                let t = self.const_type(d);
-                self.busy.insert(d.id, true);
-                let r = self.eval(d.file, v, Some(t));
-                self.busy.remove(&d.id);
-                match r {
-                    Err(Fail::At(_, m)) => {
-                        return Fail::At(pos, format!("constant {} has no value: {}", d.name, m));
-                    }
-                    Err(Fail::Reported) => return Fail::Reported,
-                    _ => {}
-                }
+    }
+
+    // A reference to p (to what p refers to, if p is the str or slice a
+    // reference to one points to).
+    pub(crate) fn reference_to(&mut self, p: Place, is_mut: bool) -> Value {
+        if let Some(t) = p.ty {
+            if t.kind == K_STR || t.kind == K_SLICE {
+                return Value {
+                    ty: Some(self.info.ctx.reference(is_mut, t)),
+                    v: p.v.clone(),
+                };
             }
         }
-        Fail::Unknown
+        Value {
+            ty: None,
+            v: Val::Ref(p),
+        }
+    }
+
+    fn eval_lit(
+        &mut self,
+        x: Ref<Expr>,
+        kind: LitKind,
+        value: &str,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Value> {
+        let mut ctx = self.info.ctx;
+        let u8_ = ctx.int(U8);
+        match kind {
+            LitKind::Int => self.eval_int(x, value, want, false),
+            LitKind::Bool => known(ctx.bool_, if value == "true" { 1 } else { 0 }),
+            LitKind::Char | LitKind::Byte => {
+                let byte = kind == LitKind::Byte;
+                match char_value(if byte { &value[1..] } else { value }) {
+                    (v, true) => known(if byte { u8_ } else { ctx.char_ }, v),
+                    _ => Err(Fail::Unknown),
+                }
+            }
+            LitKind::Float => self.eval_float(x, value, want),
+            LitKind::Str | LitKind::ByteStr => {
+                let b = lexer::unquote(if kind == LitKind::Str {
+                    value
+                } else {
+                    &value[1..]
+                });
+                let n = b.len();
+                let t = if kind == LitKind::Str {
+                    ctx.str_
+                } else {
+                    ctx.array(u8_, n as i64)
+                };
+                Ok(Value {
+                    ty: Some(ctx.reference(false, t)),
+                    v: Val::Bytes(alloc(b), 0, n),
+                })
+            }
+        }
     }
 
     // Integer literal lit (negated: neg), of its suffix's type, else want.
@@ -322,47 +451,234 @@ impl Collector {
         lit: &str,
         want: Option<Ref<Type>>,
         neg: bool,
-    ) -> Result<Value, Fail> {
+    ) -> Eval<Value> {
+        let hex = lit.starts_with("0x");
+        let float = !hex && (lit.ends_with("f32") || lit.ends_with("f64"));
+        if float || want.is_some_and(|t| t.kind == K_FLOAT) && int_suffix(lit).is_none() {
+            let v = self.eval_float(x, lit, want)?;
+            return if neg {
+                self.negate(token::MINUS, x.pos(), v)
+            } else {
+                Ok(v)
+            };
+        }
         let (h, l, ok) = parse_int_bits128(lit);
-        let float = !lit.starts_with("0x") && (lit.ends_with("f32") || lit.ends_with("f64"));
-        if !ok || h >> 63 != 0 || float {
+        if !ok {
             return Err(Fail::Unknown);
         }
-        let v = ((h as u128) << 64 | l as u128) as i128;
-        let ty = match int_suffix(lit) {
+        let v = (h as u128) << 64 | l as u128;
+        let mut ty = match int_suffix(lit) {
             Some(k) => Some(self.info.ctx.int(k)),
-            None => want,
+            None => want.filter(|t| t.kind == K_INT),
         };
         let what = ty.map_or_else(String::new, |t| format!("literal out of range for {}", t));
+        if v > i128::MAX as u128 {
+            // (-i128::MIN, and what only a u128 holds.)
+            if neg && v == 1 << 127 && ty.is_none_or(|t| t.int == I128) {
+                return Ok(Value {
+                    ty,
+                    v: Val::Num(i128::MIN),
+                });
+            }
+            if ty.is_none() {
+                ty = Some(self.info.ctx.int(U128));
+            }
+            if neg || !ty.is_some_and(is_u128) {
+                return at(x.pos(), what.as_str());
+            }
+            return Ok(Value {
+                ty,
+                v: Val::Num(v as i128),
+            });
+        }
+        let v = v as i128;
         fit(ty, Some(if neg { -v } else { v }), x.pos(), what.as_str())
+    }
+
+    fn eval_float(&mut self, x: Ref<Expr>, lit: &str, want: Option<Ref<Type>>) -> Eval<Value> {
+        let ctx = self.info.ctx;
+        let ty = if lit.ends_with("f32") {
+            Some(ctx.f32)
+        } else if lit.ends_with("f64") {
+            Some(ctx.f64)
+        } else {
+            want.filter(|t| t.kind == K_FLOAT)
+        };
+        let s = lit.replace("_", "").replace("f32", "").replace("f64", "");
+        let Ok(v) = s.parse::<f64>() else {
+            return at(x.pos(), "invalid float literal");
+        };
+        // (Rounded once, to its type.)
+        let v = match ty {
+            Some(t) if !t.f64 => s.parse::<f32>().map_or(v, |f| f as f64),
+            _ => v,
+        };
+        Ok(Value {
+            ty,
+            v: Val::Float(v),
+        })
+    }
+
+    // -v or !v, at pos.
+    fn negate(&mut self, op: token::Kind, pos: Pos, r: Value) -> Eval<Value> {
+        if let Val::Float(f) = &r.v {
+            if op != token::MINUS {
+                return Err(Fail::Unknown);
+            }
+            return Ok(Value {
+                ty: r.ty,
+                v: Val::Float(-*f),
+            });
+        }
+        let v = r.num()?;
+        let is_int = r.ty.is_none_or(|t| t.kind == K_INT);
+        if op == token::MINUS && is_int {
+            let v = if r.ty.is_some_and(is_u128) {
+                None
+            } else {
+                v.checked_neg()
+            };
+            return fit(
+                r.ty,
+                v,
+                pos,
+                "attempt to negate with overflow in a constant expression",
+            );
+        }
+        if op != token::NOT {
+            return Err(Fail::Unknown);
+        }
+        match r.ty {
+            Some(t) if t.kind == K_BOOL => known(t, 1 - v),
+            Some(t) if t.kind == K_INT => known(t, wrap(t, !v)),
+            None if self.literals_only() => Ok(Value {
+                ty: None,
+                v: Val::Num(!v),
+            }),
+            _ => Err(Fail::Unknown),
+        }
+    }
+
+    // Whether what has no type yet comes from literals alone (an i32 if
+    // nothing says otherwise), not from a variable that its other uses give
+    // a type.
+    fn literals_only(&self) -> bool {
+        self.const_frame.is_none_or(|f| f.locals.len() == 0)
+    }
+
+    fn eval_cast(&mut self, x: Ref<Expr>, inner: Ref<Expr>, ty: Ref<ast::Type>) -> Eval<Value> {
+        let ctx = self.info.ctx;
+        let t = self.const_ty(ty)?;
+        let mut r = self.eval(inner, None)?;
+        if t.kind == K_REF || t.kind == K_FN {
+            return self.typed(r, t, x.pos());
+        }
+        if r.ty.is_none() {
+            // (A literal with no other type is an i32 or an f64.)
+            r = match &r.v {
+                Val::Num(_) => {
+                    if t.kind == K_FLOAT || t.kind == K_INT || t.kind == K_ERROR {
+                        self.typed(r, ctx.int(I32), inner.pos())?
+                    } else if t.kind == K_CHAR {
+                        self.typed(r, ctx.int(U8), inner.pos())?
+                    } else {
+                        return Err(Fail::Unknown);
+                    }
+                }
+                Val::Float(_) => self.typed(r, ctx.f64, inner.pos())?,
+                _ => return Err(Fail::Unknown),
+            };
+        }
+        if t.kind == K_ERROR {
+            return Ok(r);
+        }
+        let from = r.ty.unwrap();
+        match &r.v {
+            Val::Num(v) => {
+                if t.kind == K_INT {
+                    return known(t, wrap(t, *v));
+                }
+                if same(from, t) || t.kind == K_CHAR && from.kind == K_INT && from.int == U8 {
+                    return known(t, *v);
+                }
+                if t.kind == K_FLOAT && from.kind == K_INT {
+                    let f = match (is_u128(from), t.f64) {
+                        (true, true) => *v as u128 as f64,
+                        (true, false) => (*v as u128 as f32) as f64,
+                        (false, true) => *v as f64,
+                        (false, false) => (*v as f32) as f64,
+                    };
+                    return Ok(Value {
+                        ty: Some(t),
+                        v: Val::Float(f),
+                    });
+                }
+                Err(Fail::Unknown)
+            }
+            Val::Float(f) => {
+                if t.kind == K_FLOAT {
+                    return Ok(Value {
+                        ty: Some(t),
+                        v: Val::Float(if t.f64 { *f } else { (*f as f32) as f64 }),
+                    });
+                }
+                if t.kind != K_INT {
+                    return Err(Fail::Unknown);
+                }
+                if is_u128(t) {
+                    return known(t, *f as u128 as i128);
+                }
+                let (lo, hi) = int_range(t);
+                known(t, (*f as i128).max(lo).min(hi))
+            }
+            Val::Adt(i, fields) if t.kind == K_INT && from.kind == K_ADT => {
+                // (An enum of variants without fields.)
+                if fields.len() > 0
+                    || self
+                        .adt(from.d())
+                        .variants
+                        .iter()
+                        .any(|v| v.fields.len() > 0)
+                {
+                    return Err(Fail::Unknown);
+                }
+                let v = self.discriminant(from.d(), *i, x.pos())?;
+                known(t, wrap(t, v))
+            }
+            Val::Ref(_) | Val::Bytes(..) | Val::Slice(..) | Val::Opaque if t.kind == K_INT => {
+                at(x.pos(), "pointers cannot be cast to integers in a constant")
+            }
+            _ => Err(Fail::Unknown),
+        }
     }
 
     fn eval_binary(
         &mut self,
-        file: Option<Ref<File>>,
         o: token::Kind,
         pos: Pos,
         x: Ref<Expr>,
         y: Ref<Expr>,
         want: Option<Ref<Type>>,
-    ) -> Result<Value, Fail> {
+    ) -> Eval<Value> {
         let ctx = self.info.ctx;
-        let logic = o == token::AND_AND || o == token::OR_OR;
-        let cmp = is_cmp(o);
-        let shift = o == token::SHL || o == token::SHR;
-        let mut a = self.eval(file, x, if cmp || logic { None } else { want })?;
-        if logic {
-            if !a.ty.is_some_and(|t| t.kind == K_BOOL) {
-                return Err(Fail::Unknown);
-            }
-            if (a.v != 0) == (o == token::OR_OR) {
+        if o == token::AND_AND || o == token::OR_OR {
+            let a = self.eval(x, Some(ctx.bool_))?;
+            if a.truth()? == (o == token::OR_OR) {
                 return Ok(a);
             }
-            return self.eval(file, y, Some(ctx.bool_));
+            let b = self.eval(y, Some(ctx.bool_))?;
+            b.truth()?;
+            return Ok(b);
         }
-        let b = self.eval(file, y, if shift { None } else { a.ty.or(want) })?;
-        if !shift && a.ty.is_none() && b.ty.is_some() {
-            a = self.eval(file, x, b.ty)?;
+        let cmp = is_cmp(o);
+        let shift = o == token::SHL || o == token::SHR;
+        let mut a = self.eval(x, if cmp { None } else { want })?;
+        let b = self.eval(y, if shift { None } else { a.ty.or(want) })?;
+        if !shift && a.ty.is_none() {
+            if let Some(t) = b.ty {
+                a = self.typed(a, t, x.pos())?;
+                self.settle(x, t);
+            }
         }
         if !shift {
             if let (Some(t), Some(u)) = (a.ty, b.ty) {
@@ -372,165 +688,392 @@ impl Collector {
                         format!("mismatched types: expected {}, found {}", t, u),
                     ));
                 }
+            } else if let Some(t) = a.ty {
+                self.settle(y, t);
             }
         }
         self.compute(o, pos, a, b)
     }
 
+    // Local variable x, whose value has no type yet, is of type t.
+    fn settle(&mut self, x: Ref<Expr>, t: Ref<Type>) {
+        let ExprKind::Path(p) = &x.kind else {
+            return;
+        };
+        let Some(l) = self.info.res.get_path(p.id).and_then(|r| r.local) else {
+            return;
+        };
+        let Some(mut p) = self.const_frame.and_then(|f| f.locals.get(&l.id).copied()) else {
+            return;
+        };
+        if p.ty.is_none() && t.kind != K_ERROR {
+            if let Ok(v) = self.typed(p.r().clone(), t, x.pos()) {
+                *p = v;
+            }
+        }
+    }
+
     /// The value of a o b (operands of one type but for a shift's).
-    pub(crate) fn compute(
-        &mut self,
-        o: token::Kind,
-        pos: Pos,
-        a: Value,
-        b: Value,
-    ) -> Result<Value, Fail> {
+    pub(crate) fn compute(&mut self, o: token::Kind, pos: Pos, a: Value, b: Value) -> Eval<Value> {
         let ctx = self.info.ctx;
         let shift = o == token::SHL || o == token::SHR;
+        if let (Val::Float(x), Val::Float(y)) = (&a.v, &b.v) {
+            return self.compute_float(o, a.ty.or(b.ty), *x, *y);
+        }
+        if let (Val::Num(_), Val::Num(_)) = (&a.v, &b.v) {
+        } else if is_unit(&a) && is_unit(&b) && is_cmp(o) {
+            return known(
+                ctx.bool_,
+                (o != token::NE && o != token::LT && o != token::GT) as i128,
+            );
+        } else {
+            return at(
+                pos,
+                "the operator of a trait impl cannot be called in a constant a type needs",
+            );
+        }
+        let (p, q) = (a.num()?, b.num()?);
         if is_cmp(o) {
-            let r = match o {
-                token::EQ_EQ => a.v == b.v,
-                token::NE => a.v != b.v,
-                token::LT => a.v < b.v,
-                token::LE => a.v <= b.v,
-                token::GT => a.v > b.v,
-                _ => a.v >= b.v,
+            let r = if a.ty.is_some_and(is_u128) {
+                compares(o, p as u128, q as u128)
+            } else {
+                compares(o, p, q)
             };
             return known(ctx.bool_, r as i128);
         }
         let bits = match a.ty {
             Some(t) if t.kind == K_BOOL => {
                 return match o {
-                    token::AND => known(t, a.v & b.v),
-                    token::OR => known(t, a.v | b.v),
-                    token::CARET => known(t, a.v ^ b.v),
+                    token::AND => known(t, p & q),
+                    token::OR => known(t, p | q),
+                    token::CARET => known(t, p ^ q),
                     _ => Err(Fail::Unknown),
                 };
             }
             Some(t) if t.kind == K_INT => int_bits(t.int) as i128,
-            None if self.const_frame.is_none() || !shift => 32,
+            None if self.literals_only() => 32,
+            None => 64,
             _ => return Err(Fail::Unknown),
         };
-        if (o == token::SLASH || o == token::PERCENT) && b.v == 0 {
-            return Err(Fail::At(
-                pos,
-                "division by zero in a constant expression".to_string(),
-            ));
+        if (o == token::SLASH || o == token::PERCENT) && q == 0 {
+            return at(pos, "division by zero in a constant expression");
         }
-        if shift && (b.v < 0 || b.v >= bits) {
-            return Err(Fail::At(
+        let wide = b.ty.is_some_and(is_u128) && q < 0;
+        if shift && (q < 0 || q >= bits || wide) {
+            return at(
                 pos,
-                "attempt to shift with overflow in a constant expression".to_string(),
-            ));
+                "attempt to shift with overflow in a constant expression",
+            );
+        }
+        match int_op(a.ty, o, p, q) {
+            Some(v) => Ok(Value {
+                ty: a.ty,
+                v: Val::Num(v),
+            }),
+            None => at(
+                pos,
+                "attempt to compute a constant expression with overflow",
+            ),
+        }
+    }
+
+    fn compute_float(
+        &mut self,
+        o: token::Kind,
+        ty: Option<Ref<Type>>,
+        x: f64,
+        y: f64,
+    ) -> Eval<Value> {
+        if is_cmp(o) {
+            return known(self.info.ctx.bool_, compares(o, x, y) as i128);
         }
         let r = match o {
-            token::PLUS => a.v.checked_add(b.v),
-            token::MINUS => a.v.checked_sub(b.v),
-            token::STAR => a.v.checked_mul(b.v),
-            token::SLASH => a.v.checked_div(b.v),
-            token::PERCENT => a.v.checked_rem(b.v),
-            token::SHL => match a.ty {
-                Some(t) if t.int == U128 => return Err(Fail::Unknown),
-                Some(t) => Some(wrap(t, a.v << b.v)),
-                None => Some(a.v << b.v),
-            },
-            token::SHR => Some(a.v >> b.v),
-            token::AND => Some(a.v & b.v),
-            token::OR => Some(a.v | b.v),
-            token::CARET => Some(a.v ^ b.v),
+            token::PLUS => x + y,
+            token::MINUS => x - y,
+            token::STAR => x * y,
+            token::SLASH => x / y,
+            token::PERCENT => x % y,
             _ => return Err(Fail::Unknown),
         };
-        fit(
-            a.ty,
-            r,
-            pos,
-            "attempt to compute a constant expression with overflow",
-        )
+        // (An f32's operations, done in f64 and rounded, are exact to it.)
+        let r = match ty {
+            Some(t) if !t.f64 => (r as f32) as f64,
+            _ => r,
+        };
+        Ok(Value {
+            ty,
+            v: Val::Float(r),
+        })
     }
 
-    // The integer, bool or char type a cast names (an alias's too).
-    pub(crate) fn cast_type(&mut self, t: Ref<ast::Type>) -> Option<Ref<Type>> {
-        let ast::TypeKind::Path(p) = &t.kind else {
-            return None;
+    // A path used as a value.
+    fn eval_path(
+        &mut self,
+        x: Ref<Expr>,
+        p: Ref<ast::Path>,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Value> {
+        let Some(res) = self.info.res.get_path(p.id) else {
+            return Err(Fail::Unknown);
         };
-        let res = self.info.res.get_path(p.id)?;
-        let r = if res.kind == resolve::RES_PRIM {
-            self.prim(res.prim.as_str())
-        } else if res.kind == resolve::RES_DEF && res.def?.kind == resolve::DEF_TYPE_ALIAS {
-            self.alias(res.def.unwrap())?.ty
-        } else {
-            return None;
-        };
-        if res.rest.len() == 0 && (r.kind == K_INT || r.kind == K_BOOL || r.kind == K_CHAR) {
-            Some(r)
-        } else {
-            None
+        // i32::MAX, u8::BITS.
+        if res.kind == resolve::RES_PRIM && res.rest.len() == 1 {
+            let t = self.prim(res.prim.as_str());
+            if let Some(v) = self.std_const(t, res.rest[0].name.value.as_str()) {
+                return Ok(v);
+            }
+        }
+        if res.kind == resolve::RES_LOCAL {
+            let l = res.local.unwrap();
+            let Some(mut p) = self.const_frame.and_then(|f| f.locals.get(&l.id).copied()) else {
+                return at(x.pos(), "attempt to use a non-constant value in a constant");
+            };
+            let v = self.read(p, x.pos())?;
+            // (let mut n = 0: of the type it is used as.)
+            if v.ty.is_none() {
+                let num = matches!(v.v, Val::Num(_));
+                if let Some(t) = want.filter(|t| t.kind == K_INT && num) {
+                    let v = self.typed(v, t, x.pos())?;
+                    *p = v.clone();
+                    return Ok(v);
+                }
+            }
+            if self.moves(&v) {
+                p.v = Val::Uninit;
+            }
+            return Ok(v);
+        }
+        let v = self.path_value(x, p, res, want)?;
+        self.copy_of(&v, x.pos())
+    }
+
+    /// The value, not to be written, that path p (no local) names.
+    pub(crate) fn path_value(
+        &mut self,
+        x: Ref<Expr>,
+        p: Ref<ast::Path>,
+        res: resolve::Res,
+        want: Option<Ref<Type>>,
+    ) -> Eval<Value> {
+        if res.rest.len() > 0 || res.kind == resolve::RES_QUALIFIED {
+            return self.assoc_value(x, p, res, want);
+        }
+        if res.kind == resolve::RES_SELF_TY {
+            let t = self.self_type(x.pos())?;
+            return self.construct(t, None, Vec::new(), x.pos());
+        }
+        if res.kind != resolve::RES_DEF {
+            return Err(Fail::Unknown);
+        }
+        let d = res.def.unwrap();
+        match d.kind {
+            resolve::DEF_CONST => {
+                let c = self.const_place(d, x.pos())?;
+                Ok(c.r().clone())
+            }
+            resolve::DEF_STATIC => {
+                let is_mut = self.const_info(d).is_mut;
+                if is_mut {
+                    return at(x.pos(), "a constant cannot read a mutable static");
+                }
+                let c = self.const_place(d, x.pos())?;
+                Ok(c.r().clone())
+            }
+            resolve::DEF_TYPE_PARAM if resolve::body::is_const_param(Some(d)) => {
+                let v = self.const_frame.and_then(|f| f.map.get(&d.id).copied());
+                match v {
+                    Some(c) if c.kind == K_CONST => {
+                        let t = self.const_param_type(d);
+                        // (Its 64 bits.)
+                        let v = if t.kind == K_INT && !int_signed(t.int) {
+                            c.len as u64 as i128
+                        } else {
+                            c.len as i128
+                        };
+                        known(t, v)
+                    }
+                    Some(c) if c.kind == K_ERROR => Err(Fail::Unknown),
+                    _ => at(
+                        x.pos(),
+                        "generic parameters may not be used in const operations",
+                    ),
+                }
+            }
+            resolve::DEF_FN | resolve::DEF_EXTERN_FN => Ok(Value {
+                ty: None,
+                v: Val::Opaque,
+            }),
+            resolve::DEF_STRUCT | resolve::DEF_VARIANT => {
+                let t = self.ctor_adt(p, &res, want)?;
+                let vd = if d.kind == resolve::DEF_VARIANT {
+                    Some(d)
+                } else {
+                    None
+                };
+                self.construct(t, vd, Vec::new(), x.pos())
+            }
+            _ => Err(Fail::Unknown),
         }
     }
 
-    /// Constant d's value (an integer, bool or char): false if this
-    /// evaluator does not know it.
+    /// Constant d's value (an integer, bool or char; a u128's bits): false
+    /// if this evaluator does not know it.
     pub fn const_value(&mut self, d: Mut<Def>) -> (i128, bool) {
         // Every copy of the Collector (workers, a query's solver, the main
-        // one checking a std body lazily) shares the cache: one evaluates
-        // at a time. (Evaluation calls nothing but itself: no other lock is
-        // taken under this one.)
-        if self.const_depth > 0 {
-            self.const_depth += 1;
-            let r = self.const_value_now(d);
-            self.const_depth -= 1;
-            return r;
+        // one checking a std body lazily) shares the values, read and
+        // written under clock; the evaluation, which may ask any query,
+        // holds the query lock.
+        if let Some(v) = self.const_seen(d) {
+            return (v, true);
         }
-        let clock = self.info.clock;
-        let _g = clock.r().lock().unwrap();
-        self.const_depth = 1;
-        let r = self.const_value_now(d);
-        self.const_depth = 0;
-        r
+        let t = self.const_type(d);
+        if t.kind != K_INT && t.kind != K_BOOL && t.kind != K_CHAR {
+            return (0, false);
+        }
+        self.info.enter();
+        let r = self.const_place(d, d.pos);
+        self.info.leave();
+        match r {
+            Ok(p) => match &p.v {
+                Val::Num(v) => (*v, true),
+                _ => (0, false),
+            },
+            _ => (0, false),
+        }
     }
 
-    fn const_value_now(&mut self, d: Mut<Def>) -> (i128, bool) {
-        if let Some(v) = self.consts.get(&d.id) {
-            return (*v, true);
+    // The value of scalar constant d evaluated before, or read from its
+    // crate's export data.
+    fn const_seen(&mut self, d: Mut<Def>) -> Option<i128> {
+        let clock = self.info.clock;
+        let _g = clock.r().lock().unwrap();
+        self.consts.get(&d.id).copied()
+    }
+
+    /// The value of constant or static d, named at pos (shared: not to be
+    /// written).
+    pub(crate) fn const_place(&mut self, d: Mut<Def>, pos: Pos) -> Eval<Place> {
+        if let Some(p) = self.const_places.get(&d.id) {
+            return Ok(*p);
         }
-        resolve::ensure_loaded(self.info.res, d);
-        let value = match &d.node {
-            Node::Item(Item::Const(n)) => match n.value {
-                Some(v) => v,
-                None => return (0, false),
-            },
-            _ => return (0, false),
-        };
+        if let Some(v) = self.const_seen(d) {
+            let t = self.const_type(d);
+            let p = alloc_mut(number(t, v));
+            self.const_places.insert(d.id, p);
+            return Ok(p);
+        }
+        if let Some(m) = self.const_fails.get(&d.id) {
+            return match m {
+                Some(m) => Err(Fail::At(
+                    pos,
+                    format!("constant {} has no value: {}", d.name, m),
+                )),
+                None => Err(Fail::Unknown),
+            };
+        }
         if self.busy.contains_key(&d.id) {
             self.errorf(
                 d.file,
                 d.pos,
                 format!("constant {} refers to itself", d.name),
             );
-            return (0, false);
+            return Err(Fail::Reported);
         }
         self.busy.insert(d.id, true);
-        let t = self.const_type(d);
-        let frame = self.const_frame.take();
-        let v = self.eval(d.file, value, Some(t));
-        self.const_frame = frame;
-        let r = match v {
-            Ok(r) if r.ty.is_some_and(|x| same(x, t)) => {
-                self.consts.insert(d.id, r.v);
-                (r.v, true)
-            }
-            _ => (0, false),
-        };
+        let r = self.const_run(d, HashMap::new(), None);
         self.busy.remove(&d.id);
-        r
+        // (Before every impl is collected, what fails may be known later.)
+        let done = self.inherent.is_some();
+        match r {
+            Ok(p) => {
+                if let Val::Num(v) = &p.v {
+                    let clock = self.info.clock;
+                    let _g = clock.r().lock().unwrap();
+                    self.consts.insert(d.id, *v);
+                }
+                self.const_places.insert(d.id, p);
+                Ok(p)
+            }
+            Err(Fail::At(_, m)) => {
+                if done {
+                    self.const_fails.insert(d.id, Some(m.clone()));
+                }
+                Err(Fail::At(
+                    pos,
+                    format!("constant {} has no value: {}", d.name, m),
+                ))
+            }
+            Err(Fail::Reported) => Err(Fail::Reported),
+            Err(_) => {
+                if done {
+                    self.const_fails.insert(d.id, None);
+                }
+                Err(Fail::Unknown)
+            }
+        }
+    }
+
+    /// Evaluates constant or static d with generic arguments map and Self
+    /// self_ty.
+    pub(crate) fn const_run(
+        &mut self,
+        d: Mut<Def>,
+        map: ParamMap,
+        self_ty: Option<Ref<Type>>,
+    ) -> Eval<Place> {
+        resolve::ensure_loaded(self.info.res, d);
+        let value = match &d.node {
+            Node::Item(Item::Const(n)) => n.value,
+            Node::Item(Item::Static(n)) => n.value,
+            _ => None,
+        };
+        let Some(value) = value else {
+            return Err(Fail::Unknown);
+        };
+        let top = self.const_frame.is_none();
+        if top {
+            self.const_steps = 0;
+        }
+        let old = self.enter_frame(d, map, self_ty, value.pos())?;
+        let t = self.const_type(d);
+        let r = self.instance_type(t).and_then(|t| {
+            let v = self.eval(value, Some(t))?;
+            self.typed(v, t, value.pos())
+        });
+        self.const_frame = old;
+        r.map(alloc_mut)
     }
 
     // (Not const_info of a constant already known: that evaluates it.)
-    fn const_type(&mut self, d: Mut<Def>) -> Ref<Type> {
+    pub(crate) fn const_type(&mut self, d: Mut<Def>) -> Ref<Type> {
         if let Some(ci) = self.info.consts.get(&d.id) {
             return ci.ty;
         }
         self.const_info(d).ty
+    }
+}
+
+// The element type of array or slice type t.
+fn element(t: Option<Ref<Type>>) -> Option<Ref<Type>> {
+    t.filter(|t| t.kind == K_ARRAY || t.kind == K_SLICE)
+        .map(|t| t.el())
+}
+
+fn is_unit(v: &Value) -> bool {
+    match &v.v {
+        Val::Tuple(l) => l.len() == 0,
+        _ => false,
+    }
+}
+
+fn compares<T: PartialOrd>(o: token::Kind, a: T, b: T) -> bool {
+    match o {
+        token::EQ_EQ => a == b,
+        token::NE => a != b,
+        token::LT => a < b,
+        token::LE => a <= b,
+        token::GT => a > b,
+        _ => a >= b,
     }
 }
 
