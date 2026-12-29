@@ -116,6 +116,8 @@ pub struct Gen {
     file_mods: Option<HashMap<String, String>>,
     /// Symbol numbers of locations (by key) and strings, given by merge.
     pub(crate) loc_ids: HashMap<String, u32>,
+    /// The data aligned to more than 8 bytes (IncMeta::aligned).
+    pub(crate) aligned: Vec<(String, u32)>,
     pub(crate) str_ids: HashMap<Vec<u8>, u32>,
     pub(crate) statics: Mut<HashMap<String, String>>,
     /// The extern statics (Plan::c_statics) by key: the C symbol and its
@@ -254,6 +256,7 @@ pub(crate) fn new_gen(
         loc_syms_used: HashMap::new(),
         file_mods: None,
         loc_ids: HashMap::new(),
+        aligned: Vec::new(),
         str_ids: HashMap::new(),
         statics: alloc_mut(HashMap::new()),
         c_statics: HashMap::new(),
@@ -335,6 +338,132 @@ pub fn generate<M: RtRoutines + 'static, F: FnMut() -> Mut<Box<dyn Machine>>>(
     Ok(o)
 }
 
+/// The bodies the next build may skip if they are unchanged
+/// (`plan_frontend_inc`), as `IncMeta::fe_bodies`: not those the statics'
+/// initializers run, which that build evaluates and orders by them (listed
+/// by `crate::mir::inc::init_body_key`, to tell when one changed), nor those
+/// using a static initialized at run time, which only their MIR brings into
+/// the program's plan.
+fn skippable_bodies(p: Mut<Plan>, o: Mut<Object>) -> Vec<(String, u64)> {
+    let mut bodies: HashMap<&str, bool> = HashMap::with_capacity(p.info.fe_bodies.len());
+    for (sym, _) in p.info.fe_bodies.iter() {
+        bodies.insert(sym.as_str(), false);
+    }
+    mark_users(o, &run_time_statics(&p, true), &mut bodies);
+    let mut out: Vec<(String, u64)> = Vec::with_capacity(p.info.fe_bodies.len());
+    for (sym, h) in p.info.fe_bodies.iter() {
+        if p.init_syms.contains_key(sym) {
+            out.push((crate::mir::inc::init_body_key(sym), *h));
+        } else if !bodies[&sym.as_str()] {
+            out.push((sym.clone(), *h));
+        }
+    }
+    out
+}
+
+/// The functions whose code uses a constant initialized at run time (also
+/// one inlined into them): lowered again by every build, as only their
+/// final MIR brings the constant, which each crate using it defines, into
+/// the program's plan.
+fn constant_users(p: Mut<Plan>, o: Mut<Object>) -> HashMap<String, bool> {
+    let mut out: HashMap<String, bool> = HashMap::new();
+    let consts = run_time_statics(&p, false);
+    if consts.is_empty() {
+        return out;
+    }
+    let mut funcs: HashMap<&str, bool> = HashMap::with_capacity(p.groups.len());
+    for grp in p.groups.iter() {
+        if !grp.external {
+            funcs.insert(grp.sym.as_str(), false);
+        }
+    }
+    mark_users(o, &consts, &mut funcs);
+    for (sym, uses) in funcs.iter() {
+        if *uses {
+            out.insert(sym.to_string(), true);
+        }
+    }
+    out
+}
+
+// The symbols of the constants (and, if statics, the statics) initialized
+// at run time.
+fn run_time_statics<'a>(p: &'a Mut<Plan>, statics: bool) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    for st in p.statics.iter() {
+        if st.data.is_none()
+            && st.init.is_some()
+            && (statics || st.def.kind != crate::resolve::DEF_STATIC)
+        {
+            out.push(st.sym.as_str());
+        }
+    }
+    out
+}
+
+// Marks (true) the functions of bodies whose code refers to one of the
+// symbols targets, also through data and through functions not in bodies.
+fn mark_users(o: Mut<Object>, targets: &Vec<&str>, bodies: &mut HashMap<&str, bool>) {
+    if targets.is_empty() || bodies.is_empty() {
+        return;
+    }
+    let o = o.r();
+    // The atoms (a symbol's bytes, up to the next's; a function's inner
+    // labels are in its own), by section and offset.
+    let mut atoms: Vec<(obj::Section, u64, usize)> = Vec::with_capacity(o.syms.len());
+    for i in 0..o.syms.len() {
+        let s = &o.syms[i];
+        if s.sec != obj::TEXT || !(s.name.ends_with(".r") || s.name.ends_with(".c")) {
+            atoms.push((s.sec, s.off, i));
+        }
+    }
+    atoms.sort();
+    let atom_at = |sec: obj::Section, off: u64| -> Option<usize> {
+        let n = atoms.partition_point(|a| (a.0, a.1) <= (sec, off));
+        if n == 0 || atoms[n - 1].0 != sec {
+            return None;
+        }
+        // (Of several symbols at one offset, the first.)
+        let at = atoms[n - 1].1;
+        Some(atoms.partition_point(|a| (a.0, a.1) < (sec, at)))
+    };
+    let mut def: Vec<Option<usize>> = Vec::new();
+    def.resize(o.names.len(), None);
+    for s in o.syms.iter() {
+        def[s.id as usize] = atom_at(s.sec, s.off);
+    }
+    let mut users: Vec<Vec<u32>> = Vec::new();
+    users.resize(atoms.len(), Vec::new());
+    for r in o.relocs.iter() {
+        if let (Some(a), Some(d)) = (atom_at(r.sec, r.off as u64), def[r.sym as usize]) {
+            users[d].push(a as u32);
+        }
+    }
+    let mut seen: Vec<bool> = Vec::new();
+    seen.resize(atoms.len(), false);
+    let mut work: Vec<usize> = Vec::new();
+    for t in targets.iter() {
+        if let Some(d) = o.ids.get(&t.to_string()).and_then(|id| def[*id as usize]) {
+            seen[d] = true;
+            work.push(d);
+        }
+    }
+    while let Some(d) = work.pop() {
+        for u in users[d].iter() {
+            let a = *u as usize;
+            if seen[a] {
+                continue;
+            }
+            seen[a] = true;
+            if let Some(b) = bodies.get_mut(&o.syms[atoms[a].2].name.as_str()) {
+                *b = true;
+            } else {
+                work.push(a);
+            }
+        }
+    }
+}
+
 /// Like `generate`, reusing cached function code from `prev_inc` (`ferolib5`)
 /// for functions that hit incremental fingerprinting.
 pub fn generate_inc<M: RtRoutines + 'static, F: FnMut() -> Mut<Box<dyn Machine>>>(
@@ -384,6 +513,7 @@ fn generate_dyn(
     if p.mir.inc_hashes.len() > 0 || g.extra_inc_funcs.len() > 0 || p.info.fe_sig_hash.len() > 0 {
         let mut meta = crate::inc::IncMeta {
             inc_dwarf: dwarf,
+            aligned: std::mem::take(&mut g.aligned),
             ..crate::inc::IncMeta::default()
         };
         // Belt-and-suspenders soundness guard: if any function treated as a
@@ -396,11 +526,11 @@ fn generate_dyn(
             .any(|(sym, _)| p.mir.inlinable_syms.contains_key(sym));
         if !hole_inlinable {
             meta.fe_sig_hash = p.info.fe_sig_hash.clone();
-            meta.fe_bodies = p.info.fe_bodies.clone();
+            meta.fe_bodies = skippable_bodies(p, g.o);
         }
-        let mut seen_inc: HashMap<String, bool> = HashMap::new();
+        let mut seen_inc = constant_users(p, g.o);
         for grp in p.groups.iter() {
-            if grp.external {
+            if grp.external || seen_inc.contains_key(&grp.sym) {
                 continue;
             }
             if let Some((sym, h1, h2, start_line, file)) = p.mir.inc_hashes.get(&grp.rep.func.id) {
@@ -416,6 +546,12 @@ fn generate_dyn(
                         code_len,
                         has_code_line,
                         file: file.clone(),
+                        inl_files: p
+                            .mir
+                            .inc_inl_files
+                            .get(&grp.rep.func.id)
+                            .cloned()
+                            .unwrap_or_default(),
                     });
                 }
             }
@@ -435,6 +571,10 @@ fn generate_dyn(
                 col: l.col,
                 args: l.args.clone(),
             });
+        }
+        if meta.fe_bodies.len() > 0 {
+            meta.fe_files = p.info.fe_files.clone();
+            meta.fe_deps = fe_line_deps(g.o, &meta);
         }
         inc_meta = Some(meta);
     }
@@ -457,11 +597,142 @@ fn generate_dyn(
         f.inl = Vec::new();
         f.arg_texts = Vec::new();
     }
+    if let Some(e) = g.lay.size_error() {
+        g.errorf(e);
+    }
     if g.errs.len() > 0 {
-        return Err(g.errs.join("\n"));
+        // (Each worker that meets a type that is too big says so.)
+        let mut errs: Vec<String> = Vec::new();
+        for e in g.errs.iter() {
+            if !errs.contains(e) {
+                errs.push(e.clone());
+            }
+        }
+        return Err(errs.join("\n"));
     }
     g.report_ssa();
     Ok((g.o, inc_meta))
+}
+
+/// For each of meta.fe_bodies, the files (indexes into meta.fe_files) whose
+/// lines the code it brings into the object can carry: those of what is
+/// inlined into it, and of the functions it reaches that are not such
+/// bodies themselves (an instance of a generic function, say), with what is
+/// inlined into them. A build that takes the body's code from this object
+/// takes those functions' along, and can only move the lines of the bodies.
+fn fe_line_deps(o: Mut<obj::Object>, meta: &crate::inc::IncMeta) -> Vec<Vec<u32>> {
+    let words = (meta.fe_files.len() + 63) / 64;
+    let mut file_ix: HashMap<&str, usize> = HashMap::new();
+    for (i, (f, _)) in meta.fe_files.iter().enumerate() {
+        file_ix.insert(f.as_str(), i);
+    }
+    let mut by_sym: HashMap<&str, usize> = HashMap::with_capacity(meta.inc_funcs.len());
+    for (i, f) in meta.inc_funcs.iter().enumerate() {
+        by_sym.insert(f.sym.as_str(), i);
+    }
+    let mut body_ix: HashMap<&str, usize> = HashMap::with_capacity(meta.fe_bodies.len());
+    for (i, (s, _)) in meta.fe_bodies.iter().enumerate() {
+        body_ix.insert(s.as_str(), i);
+    }
+    // The nodes are the symbols (a function's other entries, sym.r and
+    // sym.c, are the function).
+    let n = o.names.len();
+    let mut node: Vec<u32> = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = o.names[i].as_str();
+        let mut at = i as u32;
+        if s.ends_with(".r") || s.ends_with(".c") {
+            if let Some(b) = o.ids.get(&s[..s.len() - 2]) {
+                at = *b;
+            }
+        }
+        node.push(at);
+    }
+    let mut sets: Vec<u64> = Vec::new();
+    sets.resize(n * words, 0);
+    let mut is_body: Vec<bool> = Vec::new();
+    is_body.resize(n, false);
+    let mut work: Vec<u32> = Vec::new();
+    for i in 0..n {
+        let s = o.names[i].as_str();
+        is_body[i] = body_ix.contains_key(s);
+        let Some(&fi) = by_sym.get(s) else {
+            continue;
+        };
+        let f = &meta.inc_funcs[fi];
+        let mut any = false;
+        let mut add = |name: &str| {
+            if let Some(&k) = file_ix.get(name) {
+                sets[i * words + k / 64] |= 1u64 << (k % 64) as u32;
+                any = true;
+            }
+        };
+        if !is_body[i] {
+            add(f.file.as_str());
+        }
+        for x in f.inl_files.iter() {
+            add(x.as_str());
+        }
+        if any {
+            work.push(i as u32);
+        }
+    }
+    // The symbols of each section in order, to find the one a relocation
+    // is in.
+    let mut atoms: Vec<(usize, u64, u32)> = Vec::with_capacity(o.syms.len());
+    for s in o.syms.iter() {
+        atoms.push((s.sec as usize, s.off, node[s.id as usize]));
+    }
+    atoms.sort();
+    let mut users: Vec<Vec<u32>> = Vec::with_capacity(n);
+    for _ in 0..n {
+        users.push(Vec::new());
+    }
+    for r in o.relocs.iter() {
+        let key = (r.sec as usize, r.off as u64);
+        let k = atoms.partition_point(|a| (a.0, a.1) <= key);
+        if k == 0 || atoms[k - 1].0 != key.0 {
+            continue;
+        }
+        let from = atoms[k - 1].2;
+        let to = node[r.sym as usize];
+        if from != to && users[to as usize].last() != Some(&from) {
+            users[to as usize].push(from);
+        }
+    }
+    while let Some(i) = work.pop() {
+        let i = i as usize;
+        if is_body[i] {
+            continue;
+        }
+        for u in users[i].iter() {
+            let u = *u as usize;
+            let mut grew = false;
+            for w in 0..words {
+                let add = sets[i * words + w] & !sets[u * words + w];
+                if add != 0 {
+                    sets[u * words + w] |= add;
+                    grew = true;
+                }
+            }
+            if grew {
+                work.push(u as u32);
+            }
+        }
+    }
+    let mut out: Vec<Vec<u32>> = Vec::with_capacity(meta.fe_bodies.len());
+    for (s, _) in meta.fe_bodies.iter() {
+        let mut deps: Vec<u32> = Vec::new();
+        if let Some(&id) = o.ids.get(s) {
+            for k in 0..meta.fe_files.len() {
+                if sets[id as usize * words + k / 64] >> (k % 64) as u32 & 1 != 0 {
+                    deps.push(k as u32);
+                }
+            }
+        }
+        out.push(deps);
+    }
+    out
 }
 
 // The stable names (crate::symbols) of distinct things must differ: a

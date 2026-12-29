@@ -100,6 +100,18 @@ pub(crate) const RUNTIME_SYMS: [&str; 6] = [
 // The functions a worker takes at a time.
 pub(crate) const CHUNK: usize = 4;
 
+// Tells who waits for the workers' functions, by an empty batch, that this
+// one panicked: it would wait for the rest of them forever.
+struct Failed(Sender<Vec<(usize, Box<FuncOut>)>>);
+
+impl Drop for Failed {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let _ = self.0.send(Vec::new());
+        }
+    }
+}
+
 // Lowers jobs until none is left: the largest split jobs one at a time
 // (so the biggest functions never pile onto one worker), then CHUNK at a time.
 pub(crate) fn run_jobs(
@@ -111,6 +123,7 @@ pub(crate) fn run_jobs(
     next_small: Arc<AtomicUsize>,
     tx: Sender<Vec<(usize, Box<FuncOut>)>>,
 ) {
+    let _failed = Failed(tx.clone());
     loop {
         let bi = next_big.fetch_add(1, Ordering::Relaxed);
         if bi < split {
@@ -495,6 +508,11 @@ impl Gen {
                                     code_len: cl,
                                     has_code_line: *hcl,
                                     file: pfile.clone(),
+                                    inl_files: prev_idx
+                                        .inl_files
+                                        .get(&base_sym)
+                                        .cloned()
+                                        .unwrap_or_default(),
                                 }),
                             )
                         }
@@ -598,13 +616,13 @@ impl Gen {
         // The start of the text (the stack map table counts from it).
         self.o.define("_fero_text0", obj::TEXT, 4, false);
         if miss_indices.len() > 0 {
-            let mut want = jobserver::limit();
+            let mut want = jobserver::Jobserver::limit();
             if want > miss_indices.len() / CHUNK {
                 want = miss_indices.len() / CHUNK;
             }
             let mut held_tokens: Vec<jobserver::Tokens> = Vec::new();
             let nw = if want > 1 {
-                let toks = jobserver::acquire_up_to(want - 1);
+                let toks = jobserver::Jobserver::acquire_up_to(want - 1);
                 let n = 1 + toks.count();
                 held_tokens.push(toks);
                 n
@@ -647,7 +665,7 @@ impl Gen {
                     let nb_c = next_big.clone();
                     let ns_c = next_small.clone();
                     let tx_c = tx.clone();
-                    hs.push(thread::spawn(move || {
+                    hs.push(crate::util::spawn(move || {
                         run_jobs(w, jobs_ref, order_ref, split, nb_c, ns_c, tx_c);
                     }));
                 }
@@ -660,7 +678,7 @@ impl Gen {
                     && (next_big.load(Ordering::Relaxed) < split
                         || next_small.load(Ordering::Relaxed) < order.len());
                 if can_scale {
-                    let extra = jobserver::acquire_up_to(want - spawned);
+                    let extra = jobserver::Jobserver::acquire_up_to(want - spawned);
                     let ec = extra.count();
                     if ec > 0 {
                         held_tokens.push(extra);
@@ -670,31 +688,37 @@ impl Gen {
                             let nb_c = next_big.clone();
                             let ns_c = next_small.clone();
                             let tx_c = tx.clone();
-                            hs.push(thread::spawn(move || {
+                            hs.push(crate::util::spawn(move || {
                                 run_jobs(w, jobs_ref, order_ref, split, nb_c, ns_c, tx_c);
                             }));
                             spawned += 1;
                         }
                     }
+                }
+                let batch = if can_scale {
                     match rx.recv_timeout(std::time::Duration::from_millis(15)) {
-                        Ok(batch) => {
-                            for (d, o) in batch.into_iter() {
-                                outs[d] = Some(o);
-                                remaining -= 1;
-                            }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Ok(batch) => batch,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 } else {
-                    for (d, o) in rx.recv().unwrap().into_iter() {
-                        outs[d] = Some(o);
-                        remaining -= 1;
-                    }
+                    rx.recv().unwrap()
+                };
+                if batch.is_empty() {
+                    // (A worker panicked: no job is started anymore.)
+                    next_big.store(split, Ordering::Relaxed);
+                    next_small.store(order.len(), Ordering::Relaxed);
+                    break;
+                }
+                for (d, o) in batch.into_iter() {
+                    outs[d] = Some(o);
+                    remaining -= 1;
                 }
             }
             for h in hs.into_iter() {
-                let _ = h.join();
+                if let Err(p) = h.join() {
+                    std::panic::resume_unwind(p);
+                }
             }
             drop(held_tokens);
             if parallel {
@@ -1165,6 +1189,10 @@ impl Gen {
             failed: false,
             has_code_line,
         });
+        if let Some(e) = self.lay.size_error() {
+            out.errs.push(e);
+            out.failed = true;
+        }
         if c.err.len() > 0 {
             out.errs.push(format!("{}: {}", sym, c.err));
             out.failed = true;
@@ -1190,50 +1218,18 @@ impl Gen {
     /// Emits a single non-TEXT data atom pulled from `prev_inc` for
     /// reconstructed cached functions (vtables, type descriptors, or promoted
     /// constants).
-    pub(crate) fn emit_extra_inc_atom(
-        &mut self,
-        base_sym: &str,
-        sec: obj::Section,
-        atom: usize,
-        is_vtable: bool,
-    ) {
+    pub(crate) fn emit_extra_inc_atom(&mut self, base_sym: &str, sec: obj::Section, atom: usize) {
         let Some((prev_lib, prev_idx)) = self.prev_inc else {
             return;
         };
         let atom_start = prev_lib.atom_start(sec, atom);
-        let mut bytes = prev_lib.atom_bytes(sec, atom).to_vec();
+        let bytes = prev_lib.atom_bytes(sec, atom).to_vec();
         let (ra, rb) = prev_lib.reloc_range(sec, atom);
-        if is_vtable {
-            // `own_vtable` emits an 8-byte zero separator before each vtable,
-            // so a non-last vtable's atom in `prev_lib` includes the next
-            // vtable's leading 8 zero bytes at its tail; trim them before
-            // emitting our own leading separator.
-            if bytes.len() >= 32 {
-                let tail = bytes.len() - 8;
-                let mut all_zero = true;
-                for i in tail..bytes.len() {
-                    if bytes[i] != 0 {
-                        all_zero = false;
-                        break;
-                    }
-                }
-                if all_zero {
-                    let mut has_tail_reloc = false;
-                    for ri in ra..rb {
-                        let (r_off, _, _) = prev_lib.reloc_at(sec, ri);
-                        if (r_off - atom_start as u32) as usize >= tail {
-                            has_tail_reloc = true;
-                            break;
-                        }
-                    }
-                    if !has_tail_reloc {
-                        bytes.truncate(tail);
-                    }
-                }
-            }
-            self.o.zeros(obj::DATA_CONST, 8);
-        }
-        let align = if sec == obj::RO_DATA { 1 } else { 8 };
+        let align = match prev_idx.aligned.get(&base_sym.to_string()) {
+            Some(a) => self.static_align(base_sym, sec, *a as i64),
+            None if sec == obj::RO_DATA => 1,
+            None => 8,
+        };
         let off = self.o.define(base_sym, sec, align, false);
         let (sa, sb) = prev_lib.sym_range(sec, atom);
         for si in sa..sb {
