@@ -8,7 +8,10 @@ use crate::{
     cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
     default::Default,
     fmt,
-    iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator},
+    iter::{
+        DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, FusedIterator, IntoIterator,
+        Iterator,
+    },
     marker::PhantomData,
     mem,
     ops::{Bound, FnMut, FnOnce, Index, RangeBounds},
@@ -257,8 +260,8 @@ impl<K, V> BTreeMap<K, V> {
         if let Some(r) = &self.root {
             let p = (&**r) as *const Node<K, V> as *mut Node<K, V>;
             unsafe {
-                descend_first(&mut it.front, p);
-                descend_last(&mut it.back, p);
+                descend_first(raw_path(&mut it.front), p);
+                descend_last(raw_path(&mut it.back), p);
             }
         }
         it
@@ -419,6 +422,51 @@ impl<K, V> BTreeMap<K, V> {
         }
     }
 
+    /// Removes the entries with keys in range that pred holds for, as an
+    /// iterator makes them, in order; the others stay, also those it is
+    /// dropped before.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let mut map: BTreeMap<i32, i32> = (0..8).map(|x| (x, x)).collect();
+    /// let even: BTreeMap<i32, i32> = map.extract_if(2.., |k, _v| k % 2 == 0).collect();
+    /// assert!(even.into_keys().eq([2, 4, 6]));
+    /// assert!(map.into_keys().eq([0, 1, 3, 5, 7]));
+    /// ```
+    pub fn extract_if<F: FnMut(&K, &mut V) -> bool, R: RangeBounds<K>>(
+        &mut self,
+        range: R,
+        pred: F,
+    ) -> ExtractIf<'_, K, V, R, F>
+    where
+        K: Ord,
+    {
+        ExtractIf {
+            entries: self.extracting(range),
+            pred,
+        }
+    }
+
+    // The entries with keys in range, for an ExtractIf to take some out.
+    pub(crate) fn extracting<R: RangeBounds<K>>(&mut self, range: R) -> Extracting<'_, K, V, R>
+    where
+        K: Ord,
+    {
+        let mut path = Vec::new();
+        if let Some(root) = &mut self.root {
+            let root: &mut Node<K, V> = root;
+            unsafe { descend_lower(&mut path, root as *mut Node<K, V>, range.start_bound()) };
+        }
+        Extracting {
+            map: self,
+            path,
+            range,
+        }
+    }
+
     // Adds an entry whose key is greater than every key there.
     fn insert_last(&mut self, k: K, v: V)
     where
@@ -520,8 +568,8 @@ impl<K: Ord, V> BTreeMap<K, V> {
         None
     }
 
-    // Inserts k (not a key): where its value is.
-    fn insert_new(&mut self, k: K, v: V) -> *mut V {
+    // Inserts k (not a key): the node and index of its entry.
+    fn insert_new(&mut self, k: K, v: V) -> (*mut Node<K, V>, usize) {
         if self.root.is_none() {
             self.root = Some(Box::new(Node::leaf()));
         }
@@ -532,7 +580,7 @@ impl<K: Ord, V> BTreeMap<K, V> {
         self.length += 1;
         match split {
             None => match loc {
-                Loc::At(n, i) => unsafe { &mut (*n).vals[i] as *mut V },
+                Loc::At(n, i) => (n, i),
                 Loc::Up => crate::panic::unreachable!(),
             },
             Some((mk, mv, right)) => {
@@ -548,8 +596,8 @@ impl<K: Ord, V> BTreeMap<K, V> {
                 self.root = Some(Box::new(Node { keys, vals, edges }));
                 let root: &mut Node<K, V> = self.root.as_mut().unwrap();
                 match loc {
-                    Loc::At(n, i) => unsafe { &mut (*n).vals[i] as *mut V },
-                    Loc::Up => &mut root.vals[0] as *mut V,
+                    Loc::At(n, i) => (n, i),
+                    Loc::Up => (root as *mut Node<K, V>, 0),
                 }
             }
         }
@@ -631,8 +679,8 @@ impl<K: Ord, V> BTreeMap<K, V> {
             None => (Vec::new(), Vec::new()),
         };
         Range {
-            front,
-            back,
+            front: shared_path(&front),
+            back: shared_path(&back),
             _a: PhantomData,
         }
     }
@@ -975,12 +1023,25 @@ unsafe fn next_back_in_range<K, V>(
     }
 }
 
+// A shared iterator's path: of const pointers, so that Iter and Range are
+// covariant in K and V, as Rust's.
+type Path<K, V> = Vec<(*const Node<K, V>, usize)>;
+
+// p as the functions above take one.
+unsafe fn raw_path<K, V>(p: &mut Path<K, V>) -> &mut Vec<(*mut Node<K, V>, usize)> {
+    unsafe { &mut *(p as *mut Path<K, V> as *mut Vec<(*mut Node<K, V>, usize)>) }
+}
+
+fn shared_path<K, V>(p: &[(*mut Node<K, V>, usize)]) -> Path<K, V> {
+    p.iter().map(|x| (x.0 as *const Node<K, V>, x.1)).collect()
+}
+
 /// BTreeMap::iter's.
 pub struct Iter<'a, K, V> {
     // Paths of (node, index): front at the next entry, back one past the
     // last.
-    front: Vec<(*mut Node<K, V>, usize)>,
-    back: Vec<(*mut Node<K, V>, usize)>,
+    front: Path<K, V>,
+    back: Path<K, V>,
     left: usize,
     _a: PhantomData<&'a Node<K, V>>,
 }
@@ -998,14 +1059,14 @@ unsafe impl<'a, K: crate::marker::Sync, V: crate::marker::Sync> crate::marker::S
 impl<'a, K, V> Iter<'a, K, V> {
     fn next_front(&mut self) -> Option<(&'a K, &'a V)> {
         unsafe {
-            let (k, v) = next_front_raw(&mut self.front)?;
+            let (k, v) = next_front_raw(raw_path(&mut self.front))?;
             Some((&*k, &*v))
         }
     }
 
     fn next_back_(&mut self) -> Option<(&'a K, &'a V)> {
         unsafe {
-            let (k, v) = next_back_raw(&mut self.back)?;
+            let (k, v) = next_back_raw(raw_path(&mut self.back))?;
             Some((&*k, &*v))
         }
     }
@@ -1038,6 +1099,19 @@ impl<'a, K, V> DoubleEndedIterator for Iter<'a, K, V> {
 }
 
 impl<'a, K, V> ExactSizeIterator for Iter<'a, K, V> {}
+
+impl<'a, K, V> FusedIterator for Iter<'a, K, V> {}
+
+impl<'a, K, V> Default for Iter<'a, K, V> {
+    fn default() -> Iter<'a, K, V> {
+        Iter {
+            front: Vec::new(),
+            back: Vec::new(),
+            left: 0,
+            _a: PhantomData,
+        }
+    }
+}
 
 impl<'a, K, V> Clone for Iter<'a, K, V> {
     fn clone(&self) -> Iter<'a, K, V> {
@@ -1095,6 +1169,19 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 
 impl<'a, K, V> ExactSizeIterator for IterMut<'a, K, V> {}
 
+impl<'a, K, V> FusedIterator for IterMut<'a, K, V> {}
+
+impl<'a, K, V> Default for IterMut<'a, K, V> {
+    fn default() -> IterMut<'a, K, V> {
+        IterMut {
+            front: Vec::new(),
+            back: Vec::new(),
+            left: 0,
+            _a: PhantomData,
+        }
+    }
+}
+
 impl<'a, K, V> DoubleEndedIterator for IterMut<'a, K, V> {
     fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> {
         if self.left == 0 {
@@ -1111,8 +1198,8 @@ impl<'a, K, V> DoubleEndedIterator for IterMut<'a, K, V> {
 impl<'a, K: fmt::Debug, V: fmt::Debug> fmt::Debug for IterMut<'a, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let it: Iter<K, V> = Iter {
-            front: self.front.clone(),
-            back: self.back.clone(),
+            front: shared_path(&self.front),
+            back: shared_path(&self.back),
             left: self.left,
             _a: PhantomData,
         };
@@ -1123,8 +1210,8 @@ impl<'a, K: fmt::Debug, V: fmt::Debug> fmt::Debug for IterMut<'a, K, V> {
 /// BTreeMap::range's.
 pub struct Range<'a, K, V> {
     // Paths as Iter's, both empty once it is spent.
-    front: Vec<(*mut Node<K, V>, usize)>,
-    back: Vec<(*mut Node<K, V>, usize)>,
+    front: Path<K, V>,
+    back: Path<K, V>,
     _a: PhantomData<&'a Node<K, V>>,
 }
 
@@ -1143,8 +1230,20 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
 
     fn next(&mut self) -> Option<(&'a K, &'a V)> {
         unsafe {
-            let (k, v) = next_front_in_range(&mut self.front, &mut self.back)?;
+            let (k, v) = next_front_in_range(raw_path(&mut self.front), raw_path(&mut self.back))?;
             Some((&*k, &*v))
+        }
+    }
+}
+
+impl<'a, K, V> FusedIterator for Range<'a, K, V> {}
+
+impl<'a, K, V> Default for Range<'a, K, V> {
+    fn default() -> Range<'a, K, V> {
+        Range {
+            front: Vec::new(),
+            back: Vec::new(),
+            _a: PhantomData,
         }
     }
 }
@@ -1152,7 +1251,7 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
 impl<'a, K, V> DoubleEndedIterator for Range<'a, K, V> {
     fn next_back(&mut self) -> Option<(&'a K, &'a V)> {
         unsafe {
-            let (k, v) = next_back_in_range(&mut self.front, &mut self.back)?;
+            let (k, v) = next_back_in_range(raw_path(&mut self.front), raw_path(&mut self.back))?;
             Some((&*k, &*v))
         }
     }
@@ -1203,6 +1302,18 @@ impl<'a, K, V> Iterator for RangeMut<'a, K, V> {
     }
 }
 
+impl<'a, K, V> FusedIterator for RangeMut<'a, K, V> {}
+
+impl<'a, K, V> Default for RangeMut<'a, K, V> {
+    fn default() -> RangeMut<'a, K, V> {
+        RangeMut {
+            front: Vec::new(),
+            back: Vec::new(),
+            _a: PhantomData,
+        }
+    }
+}
+
 impl<'a, K, V> DoubleEndedIterator for RangeMut<'a, K, V> {
     fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> {
         unsafe {
@@ -1215,8 +1326,8 @@ impl<'a, K, V> DoubleEndedIterator for RangeMut<'a, K, V> {
 impl<'a, K: fmt::Debug, V: fmt::Debug> fmt::Debug for RangeMut<'a, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let it: Range<K, V> = Range {
-            front: self.front.clone(),
-            back: self.back.clone(),
+            front: shared_path(&self.front),
+            back: shared_path(&self.back),
             _a: PhantomData,
         };
         f.debug_list().entries(it).finish()
@@ -1244,6 +1355,16 @@ impl<'a, K, V> Iterator for Keys<'a, K, V> {
 }
 
 impl<'a, K, V> ExactSizeIterator for Keys<'a, K, V> {}
+
+impl<'a, K, V> FusedIterator for Keys<'a, K, V> {}
+
+impl<'a, K, V> Default for Keys<'a, K, V> {
+    fn default() -> Keys<'a, K, V> {
+        Keys {
+            inner: Iter::default(),
+        }
+    }
+}
 
 impl<'a, K, V> DoubleEndedIterator for Keys<'a, K, V> {
     fn next_back(&mut self) -> Option<&'a K> {
@@ -1290,6 +1411,16 @@ impl<'a, K, V> Iterator for Values<'a, K, V> {
 
 impl<'a, K, V> ExactSizeIterator for Values<'a, K, V> {}
 
+impl<'a, K, V> FusedIterator for Values<'a, K, V> {}
+
+impl<'a, K, V> Default for Values<'a, K, V> {
+    fn default() -> Values<'a, K, V> {
+        Values {
+            inner: Iter::default(),
+        }
+    }
+}
+
 impl<'a, K, V> DoubleEndedIterator for Values<'a, K, V> {
     fn next_back(&mut self) -> Option<&'a V> {
         match self.inner.next_back() {
@@ -1335,11 +1466,30 @@ impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
 
 impl<'a, K, V> ExactSizeIterator for ValuesMut<'a, K, V> {}
 
+impl<'a, K, V> DoubleEndedIterator for ValuesMut<'a, K, V> {
+    fn next_back(&mut self) -> Option<&'a mut V> {
+        match self.inner.next_back() {
+            Some((_, v)) => Some(v),
+            None => None,
+        }
+    }
+}
+
+impl<'a, K, V> FusedIterator for ValuesMut<'a, K, V> {}
+
+impl<'a, K, V> Default for ValuesMut<'a, K, V> {
+    fn default() -> ValuesMut<'a, K, V> {
+        ValuesMut {
+            inner: IterMut::default(),
+        }
+    }
+}
+
 impl<'a, K, V: fmt::Debug> fmt::Debug for ValuesMut<'a, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let it: Iter<K, V> = Iter {
-            front: self.inner.front.clone(),
-            back: self.inner.back.clone(),
+            front: shared_path(&self.inner.front),
+            back: shared_path(&self.inner.back),
             left: self.inner.left,
             _a: PhantomData,
         };
@@ -1407,6 +1557,14 @@ impl<K, V> DoubleEndedIterator for IntoIter<K, V> {
 
 impl<K, V> ExactSizeIterator for IntoIter<K, V> {}
 
+impl<K, V> FusedIterator for IntoIter<K, V> {}
+
+impl<K, V> Default for IntoIter<K, V> {
+    fn default() -> IntoIter<K, V> {
+        BTreeMap::new().into_iter()
+    }
+}
+
 impl<K, V> IntoIter<K, V> {
     // The entries left, by reference.
     pub(crate) fn entries(&self) -> crate::collections::vec_deque::Iter<(K, V)> {
@@ -1443,6 +1601,25 @@ impl<K, V> Iterator for IntoKeys<K, V> {
 }
 
 impl<K, V> ExactSizeIterator for IntoKeys<K, V> {}
+
+impl<K, V> DoubleEndedIterator for IntoKeys<K, V> {
+    fn next_back(&mut self) -> Option<K> {
+        match self.inner.next_back() {
+            Some((k, _)) => Some(k),
+            None => None,
+        }
+    }
+}
+
+impl<K, V> FusedIterator for IntoKeys<K, V> {}
+
+impl<K, V> Default for IntoKeys<K, V> {
+    fn default() -> IntoKeys<K, V> {
+        IntoKeys {
+            inner: IntoIter::default(),
+        }
+    }
+}
 
 impl<K, V> IntoKeys<K, V> {
     // The entries left, by reference (for BTreeSet's IntoIter's Debug).
@@ -1481,6 +1658,25 @@ impl<K, V> Iterator for IntoValues<K, V> {
 
 impl<K, V> ExactSizeIterator for IntoValues<K, V> {}
 
+impl<K, V> DoubleEndedIterator for IntoValues<K, V> {
+    fn next_back(&mut self) -> Option<V> {
+        match self.inner.next_back() {
+            Some((_, v)) => Some(v),
+            None => None,
+        }
+    }
+}
+
+impl<K, V> FusedIterator for IntoValues<K, V> {}
+
+impl<K, V> Default for IntoValues<K, V> {
+    fn default() -> IntoValues<K, V> {
+        IntoValues {
+            inner: IntoIter::default(),
+        }
+    }
+}
+
 impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_list()
@@ -1507,6 +1703,112 @@ impl<'a, K, V> IntoIterator for &'a mut BTreeMap<K, V> {
     }
 }
 
+/// BTreeMap::extract_if's: the entries removed, as pred finds them.
+#[must_use]
+pub struct ExtractIf<'a, K, V, R, F> {
+    entries: Extracting<'a, K, V, R>,
+    pred: F,
+}
+
+impl<'a, K: Ord, V, R: RangeBounds<K>, F: FnMut(&K, &mut V) -> bool> Iterator
+    for ExtractIf<'a, K, V, R, F>
+{
+    type Item = (K, V);
+
+    fn next(&mut self) -> Option<(K, V)> {
+        self.entries.next_if(&mut self.pred)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl<'a, K: Ord, V, R: RangeBounds<K>, F: FnMut(&K, &mut V) -> bool> FusedIterator
+    for ExtractIf<'a, K, V, R, F>
+{
+}
+
+impl<'a, K: fmt::Debug, V: fmt::Debug, R, F> fmt::Debug for ExtractIf<'a, K, V, R, F> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("ExtractIf")
+            .field("peek", &self.entries.peek())
+            .finish_non_exhaustive()
+    }
+}
+
+// A map's entries with keys in range, of which some are taken out.
+pub(crate) struct Extracting<'a, K, V, R> {
+    map: &'a mut BTreeMap<K, V>,
+    // The path to the next entry (empty: no more).
+    path: Vec<(*mut Node<K, V>, usize)>,
+    range: R,
+}
+
+unsafe impl<'a, K: crate::marker::Send, V: crate::marker::Send, R: crate::marker::Send>
+    crate::marker::Send for Extracting<'a, K, V, R>
+{
+}
+
+unsafe impl<'a, K: crate::marker::Sync, V: crate::marker::Sync, R: crate::marker::Sync>
+    crate::marker::Sync for Extracting<'a, K, V, R>
+{
+}
+
+impl<'a, K, V, R> Extracting<'a, K, V, R> {
+    // The next entry to look at.
+    pub(crate) fn peek(&self) -> Option<(&K, &V)> {
+        let (n, i) = self.path.last()?;
+        unsafe { Some((&(**n).keys[*i], &(**n).vals[*i])) }
+    }
+
+    pub(crate) fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.map.length))
+    }
+
+    // The next entry pred holds for, taken out.
+    pub(crate) fn next_if<F: FnMut(&K, &mut V) -> bool>(&mut self, mut pred: F) -> Option<(K, V)>
+    where
+        K: Ord,
+        R: RangeBounds<K>,
+    {
+        // (It ends here if pred or K's cmp panics.)
+        let mut path = mem::replace(&mut self.path, Vec::new());
+        loop {
+            let (n, i) = *path.last()?;
+            let k = unsafe { (&(*n).keys[i]) as *const K };
+            let inside = match self.range.end_bound() {
+                Bound::Included(end) => unsafe { *k <= *end },
+                Bound::Excluded(end) => unsafe { *k < *end },
+                Bound::Unbounded => true,
+            };
+            if !inside {
+                return None;
+            }
+            if unsafe { !pred(&*k, &mut (*n).vals[i]) } {
+                unsafe { next_front_raw(&mut path) };
+                continue;
+            }
+            // (A copy of the key, to find it by; the entry has it.)
+            let key = mem::ManuallyDrop::new(unsafe { ptr::read(k) });
+            path.clear();
+            let entry = self.map.remove_entry(&*key)?;
+            if let Some(root) = &mut self.map.root {
+                let root: &mut Node<K, V> = root;
+                unsafe {
+                    descend_lower(
+                        &mut path,
+                        root as *mut Node<K, V>,
+                        Bound::Excluded(&entry.0),
+                    )
+                };
+            }
+            self.path = path;
+            return Some(entry);
+        }
+    }
+}
+
 /// A key's entry in a map (BTreeMap::entry).
 pub enum Entry<'a, K, V> {
     Vacant(VacantEntry<'a, K, V>),
@@ -1527,6 +1829,27 @@ impl<'a, K: Ord, V> Entry<'a, K, V> {
         match self {
             Entry::Occupied(o) => o.into_mut(),
             Entry::Vacant(v) => v.insert(default()),
+        }
+    }
+
+    /// The entry with value set: inserted, or put in place of the one there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let mut map = BTreeMap::from([("a", 1)]);
+    /// let e = map.entry("a").insert_entry(2);
+    /// assert_eq!((e.key(), e.get()), (&"a", &2));
+    /// ```
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
+        match self {
+            Entry::Occupied(mut o) => {
+                o.insert(value);
+                o
+            }
+            Entry::Vacant(v) => v.insert_entry(value),
         }
     }
 
@@ -1590,9 +1913,31 @@ impl<'a, K: Ord, V> VacantEntry<'a, K, V> {
 
     /// Inserts value: it, mutably.
     pub fn insert(self, value: V) -> &'a mut V {
+        self.insert_entry(value).into_mut()
+    }
+
+    /// Inserts value: the entry.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::btree_map::{BTreeMap, Entry};
+    ///
+    /// let mut map = BTreeMap::new();
+    /// if let Entry::Vacant(v) = map.entry("poneyland") {
+    ///     assert_eq!(v.insert_entry(37).get(), &37);
+    /// }
+    /// assert_eq!(map["poneyland"], 37);
+    /// ```
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
         let VacantEntry { map, key } = self;
-        let p = map.insert_new(key, value);
-        unsafe { &mut *p }
+        let (node, index) = map.insert_new(key, value);
+        OccupiedEntry {
+            map,
+            node,
+            index,
+            key: None,
+        }
     }
 }
 
@@ -1664,6 +2009,30 @@ impl<'a, K: Ord, V> OccupiedEntry<'a, K, V> {
                 map.remove_entry(&*k).unwrap()
             },
         }
+    }
+}
+
+impl<'a, K: fmt::Debug + Ord, V: fmt::Debug> fmt::Debug for Entry<'a, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Entry::Vacant(v) => f.debug_tuple("Entry").field(v).finish(),
+            Entry::Occupied(o) => f.debug_tuple("Entry").field(o).finish(),
+        }
+    }
+}
+
+impl<'a, K: fmt::Debug + Ord, V> fmt::Debug for VacantEntry<'a, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_tuple("VacantEntry").field(self.key()).finish()
+    }
+}
+
+impl<'a, K: fmt::Debug + Ord, V: fmt::Debug> fmt::Debug for OccupiedEntry<'a, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("OccupiedEntry")
+            .field("key", self.key())
+            .field("value", self.get())
+            .finish()
     }
 }
 

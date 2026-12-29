@@ -1,0 +1,590 @@
+//! Owned and borrowed Unix-like file descriptors.
+//!
+//! [`OwnedFd`] closes its descriptor when dropped, [`BorrowedFd`] cannot
+//! outlive the owner it was borrowed from; [`RawFd`] is the bare number a C
+//! function takes. The traits convert between them and the types of `std`
+//! that hold a descriptor: [`AsFd`] and [`AsRawFd`] look at it,
+//! `From`/`Into<OwnedFd>` and [`IntoRawFd`] take it out, `From<OwnedFd>` and
+//! [`FromRawFd`] put it in.
+//!
+//! The asynchronous types (those of [`crate::net`] and a child process's
+//! streams) keep their descriptor non-blocking and registered with the
+//! runtime. Taken out of them it is blocking again. Making one of them from a
+//! descriptor may fail, hence they implement `TryFrom<OwnedFd>` instead of
+//! `From<OwnedFd>` and [`FromRawFd`].
+//!
+//! It exists on Unix only ([`crate::os::unix::io`] is the same module); on
+//! Windows see `os::windows::io`.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::{
+//!     fs::File,
+//!     io::{Read, Write, pipe},
+//!     os::fd::{AsRawFd, OwnedFd},
+//! };
+//!
+//! fn main() -> std::io::Result<()> {
+//!     let (reader, mut writer) = pipe()?;
+//!     let fd: OwnedFd = reader.into();
+//!     assert!(fd.as_raw_fd() > 2);
+//!
+//!     // The same descriptor as a File.
+//!     let mut file = File::from(fd);
+//!     writer.write_all(b"hello")?;
+//!     let mut b = [0u8; 5];
+//!     file.read_exact(&mut b)?;
+//!     assert_eq!(&b, b"hello");
+//!     Ok(())
+//! }
+//! ```
+
+use crate::{
+    boxed::Box,
+    clone::Clone,
+    convert::{From, TryFrom},
+    ffi::c_int,
+    fmt,
+    fs::File,
+    io::{
+        self, IsTerminal, PipeReader, PipeWriter, Stderr, StderrLock, Stdin, StdinLock, Stdout,
+        StdoutLock,
+    },
+    marker::{Copy, PhantomData},
+    mem::ManuallyDrop,
+    net::{TcpListener, TcpStream, UdpSocket},
+    process::{ChildStderr, ChildStdin, ChildStdout, Stdio},
+    rc::Rc,
+    result::Result::Ok,
+    sync::Arc,
+    sys::FileDesc,
+};
+
+/// Raw file descriptors.
+///
+/// # Examples
+///
+/// ```
+/// use std::os::fd::{AsRawFd, RawFd};
+///
+/// let fd: RawFd = std::io::stdout().as_raw_fd();
+/// assert_eq!(fd, 1);
+/// ```
+pub type RawFd = c_int;
+
+/// A borrowed file descriptor.
+///
+/// It has a lifetime parameter to tie it to the lifetime of something that
+/// owns the file descriptor, and is laid out as a [`RawFd`]: it may be used
+/// in the declaration of a C function that takes a descriptor and does not
+/// keep it.
+///
+/// # Examples
+///
+/// ```
+/// use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+///
+/// fn number(fd: BorrowedFd<'_>) -> i32 {
+///     fd.as_raw_fd()
+/// }
+///
+/// assert_eq!(number(std::io::stderr().as_fd()), 2);
+/// ```
+#[repr(transparent)]
+pub struct BorrowedFd<'fd> {
+    fd: RawFd,
+    _p: PhantomData<&'fd OwnedFd>,
+}
+
+/// An owned file descriptor, closed when dropped.
+///
+/// The descriptor is never `-1`. It is laid out as a [`RawFd`].
+///
+/// # Examples
+///
+/// ```
+/// use std::os::fd::{AsRawFd, OwnedFd};
+///
+/// fn main() -> std::io::Result<()> {
+///     let (reader, _writer) = std::io::pipe()?;
+///     let fd = OwnedFd::from(reader);
+///     let other = fd.try_clone()?;
+///     assert_ne!(fd.as_raw_fd(), other.as_raw_fd());
+///     Ok(())
+/// }
+/// ```
+#[repr(transparent)]
+pub struct OwnedFd {
+    fd: RawFd,
+}
+
+impl<'fd> Clone for BorrowedFd<'fd> {
+    fn clone(&self) -> BorrowedFd<'fd> {
+        *self
+    }
+}
+
+impl<'fd> Copy for BorrowedFd<'fd> {}
+
+impl<'fd> BorrowedFd<'fd> {
+    /// Returns a `BorrowedFd` holding the given raw file descriptor.
+    ///
+    /// # Safety
+    ///
+    /// The resource pointed to by `fd` must remain open for the duration of
+    /// the returned `BorrowedFd`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the raw file descriptor has the value `-1`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::{AsRawFd, BorrowedFd};
+    ///
+    /// let stdout = unsafe { BorrowedFd::borrow_raw(1) };
+    /// assert_eq!(stdout.as_raw_fd(), 1);
+    /// ```
+    #[track_caller]
+    pub const unsafe fn borrow_raw(fd: RawFd) -> BorrowedFd<'fd> {
+        crate::panic::assert!(fd != -1, "fd != -1");
+        BorrowedFd {
+            fd,
+            _p: PhantomData,
+        }
+    }
+
+    /// Creates a new `OwnedFd` instance that shares the same underlying file
+    /// description as the existing `BorrowedFd` instance.
+    ///
+    /// The new descriptor is not inherited by child processes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::{AsFd, AsRawFd};
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let (reader, _writer) = std::io::pipe()?;
+    ///     let copy = reader.as_fd().try_clone_to_owned()?;
+    ///     assert_ne!(copy.as_raw_fd(), reader.as_raw_fd());
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn try_clone_to_owned(&self) -> io::Result<OwnedFd> {
+        Ok(OwnedFd {
+            fd: crate::sys::dup(self.fd as i64)? as RawFd,
+        })
+    }
+}
+
+impl OwnedFd {
+    /// Creates a new `OwnedFd` instance that shares the same underlying file
+    /// description as the existing `OwnedFd` instance.
+    ///
+    /// The new descriptor is not inherited by child processes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::OwnedFd;
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let (reader, _writer) = std::io::pipe()?;
+    ///     let a: OwnedFd = reader.into();
+    ///     let _b: OwnedFd = a.try_clone()?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn try_clone(&self) -> io::Result<OwnedFd> {
+        self.as_fd().try_clone_to_owned()
+    }
+
+    fn from_desc(fd: FileDesc) -> OwnedFd {
+        OwnedFd {
+            fd: fd.into_raw() as RawFd,
+        }
+    }
+
+    fn into_desc(self) -> FileDesc {
+        FileDesc::new(self.into_raw_fd() as i64)
+    }
+}
+
+// (An error closing is ignored, as Rust's.)
+impl crate::ops::Drop for OwnedFd {
+    fn drop(&mut self) {
+        let _ = crate::sys::close(self.fd as i64);
+    }
+}
+
+impl<'fd> fmt::Debug for BorrowedFd<'fd> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("BorrowedFd").field("fd", &self.fd).finish()
+    }
+}
+
+impl fmt::Debug for OwnedFd {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("OwnedFd").field("fd", &self.fd).finish()
+    }
+}
+
+impl<'fd> IsTerminal for BorrowedFd<'fd> {
+    fn is_terminal(&self) -> bool {
+        crate::sys::isatty(self.fd as i64)
+    }
+}
+
+impl IsTerminal for OwnedFd {
+    fn is_terminal(&self) -> bool {
+        crate::sys::isatty(self.fd as i64)
+    }
+}
+
+/// A trait to borrow the file descriptor from an underlying object.
+///
+/// # Examples
+///
+/// ```
+/// use std::os::fd::{AsFd, AsRawFd};
+///
+/// fn same<A: AsFd, B: AsFd>(a: A, b: B) -> bool {
+///     a.as_fd().as_raw_fd() == b.as_fd().as_raw_fd()
+/// }
+///
+/// assert!(same(std::io::stdout(), &std::io::stdout()));
+/// ```
+pub trait AsFd {
+    /// Borrows the file descriptor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::{AsFd, BorrowedFd};
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let (reader, _writer) = std::io::pipe()?;
+    ///     let fd: BorrowedFd<'_> = reader.as_fd();
+    ///     println!("{:?}", fd);
+    ///     Ok(())
+    /// }
+    /// ```
+    fn as_fd(&self) -> BorrowedFd<'_>;
+}
+
+/// A trait to extract the raw file descriptor from an underlying object.
+///
+/// Prefer [`AsFd`] where a [`BorrowedFd`] will do: a raw descriptor may be
+/// used after its owner closed it.
+///
+/// # Examples
+///
+/// ```
+/// use std::os::fd::AsRawFd;
+///
+/// assert_eq!(std::io::stdin().as_raw_fd(), 0);
+/// ```
+pub trait AsRawFd {
+    /// Extracts the raw file descriptor. Its ownership is not passed on: the
+    /// object still closes it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::AsRawFd;
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let (reader, writer) = std::io::pipe()?;
+    ///     assert_ne!(reader.as_raw_fd(), writer.as_raw_fd());
+    ///     Ok(())
+    /// }
+    /// ```
+    fn as_raw_fd(&self) -> RawFd;
+}
+
+/// A trait to express the ability to construct an object from a raw file
+/// descriptor.
+///
+/// # Examples
+///
+/// ```
+/// use std::{
+///     fs::File,
+///     os::fd::{FromRawFd, IntoRawFd},
+/// };
+///
+/// fn main() -> std::io::Result<()> {
+///     let (reader, _writer) = std::io::pipe()?;
+///     let raw = reader.into_raw_fd();
+///     let _file = unsafe { File::from_raw_fd(raw) }; // closes it
+///     Ok(())
+/// }
+/// ```
+pub trait FromRawFd: crate::marker::Sized {
+    /// Constructs a new instance of `Self` from the given raw file
+    /// descriptor, which it then owns.
+    ///
+    /// # Safety
+    ///
+    /// `fd` must be open and owned by nothing else: nothing else may close
+    /// it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let raw = std::io::pipe()?.0.into_raw_fd();
+    ///     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    ///     drop(fd);
+    ///     Ok(())
+    /// }
+    /// ```
+    unsafe fn from_raw_fd(fd: RawFd) -> Self;
+}
+
+/// A trait to express the ability to consume an object and acquire ownership
+/// of its raw file descriptor.
+///
+/// # Examples
+///
+/// ```
+/// use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+///
+/// fn main() -> std::io::Result<()> {
+///     let raw = std::io::pipe()?.0.into_raw_fd();
+///     // (Nothing closes raw until it has an owner again.)
+///     drop(unsafe { OwnedFd::from_raw_fd(raw) });
+///     Ok(())
+/// }
+/// ```
+pub trait IntoRawFd {
+    /// Consumes this object, returning the raw underlying file descriptor,
+    /// which the caller must then close.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::os::fd::{FromRawFd, IntoRawFd};
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let raw = std::io::pipe()?.1.into_raw_fd();
+    ///     drop(unsafe { std::fs::File::from_raw_fd(raw) });
+    ///     Ok(())
+    /// }
+    /// ```
+    #[must_use = "losing the raw file descriptor may leak resources"]
+    fn into_raw_fd(self) -> RawFd;
+}
+
+impl AsRawFd for RawFd {
+    fn as_raw_fd(&self) -> RawFd {
+        *self
+    }
+}
+
+impl IntoRawFd for RawFd {
+    fn into_raw_fd(self) -> RawFd {
+        self
+    }
+}
+
+impl FromRawFd for RawFd {
+    unsafe fn from_raw_fd(fd: RawFd) -> RawFd {
+        fd
+    }
+}
+
+impl<'fd> AsFd for BorrowedFd<'fd> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        *self
+    }
+}
+
+impl<'fd> AsRawFd for BorrowedFd<'fd> {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd
+    }
+}
+
+impl AsFd for OwnedFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        BorrowedFd {
+            fd: self.fd,
+            _p: PhantomData,
+        }
+    }
+}
+
+impl AsRawFd for OwnedFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd
+    }
+}
+
+impl IntoRawFd for OwnedFd {
+    fn into_raw_fd(self) -> RawFd {
+        ManuallyDrop::new(self).fd
+    }
+}
+
+impl FromRawFd for OwnedFd {
+    #[track_caller]
+    unsafe fn from_raw_fd(fd: RawFd) -> OwnedFd {
+        crate::panic::assert!(fd != -1, "fd != -1");
+        OwnedFd { fd }
+    }
+}
+
+// AsFd and AsRawFd of what points to a T.
+impl<'a, T: AsFd + ?crate::marker::Sized> AsFd for &'a T {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        T::as_fd(&**self)
+    }
+}
+
+impl<'a, T: AsFd + ?crate::marker::Sized> AsFd for &'a mut T {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        T::as_fd(&**self)
+    }
+}
+
+macro_rules! pointers {
+    ($($p:ident)*) => {
+        $(
+            impl<T: AsFd + ?crate::marker::Sized> AsFd for $p<T> {
+                fn as_fd(&self) -> BorrowedFd<'_> {
+                    T::as_fd(&**self)
+                }
+            }
+
+            impl<T: AsRawFd + ?crate::marker::Sized> AsRawFd for $p<T> {
+                fn as_raw_fd(&self) -> RawFd {
+                    T::as_raw_fd(&**self)
+                }
+            }
+        )*
+    };
+}
+
+pointers! { Box Rc Arc }
+
+// The descriptor of x, borrowed.
+macro_rules! as_fd {
+    ($($([$l:lifetime])? $t:ty, $x:ident => $raw:expr;)*) => {
+        $(
+            impl$(<$l>)? AsRawFd for $t {
+                fn as_raw_fd(&self) -> RawFd {
+                    let $x = self;
+                    $raw as RawFd
+                }
+            }
+
+            impl$(<$l>)? AsFd for $t {
+                fn as_fd(&self) -> BorrowedFd<'_> {
+                    BorrowedFd {
+                        fd: self.as_raw_fd(),
+                        _p: PhantomData,
+                    }
+                }
+            }
+        )*
+    };
+}
+
+as_fd! {
+    Stdin, _x => 0;
+    ['a] StdinLock<'a>, _x => 0;
+    Stdout, _x => 1;
+    ['a] StdoutLock<'a>, _x => 1;
+    Stderr, _x => 2;
+    ['a] StderrLock<'a>, _x => 2;
+    File, x => x.as_inner().raw();
+    PipeReader, x => x.as_inner().raw();
+    PipeWriter, x => x.as_inner().raw();
+    ChildStdin, x => x.raw();
+    ChildStdout, x => x.raw();
+    ChildStderr, x => x.raw();
+    TcpListener, x => x.raw();
+    TcpStream, x => x.raw();
+    UdpSocket, x => x.raw();
+}
+
+// The descriptor of x, taken out.
+macro_rules! into_fd {
+    ($($t:ty, $x:ident => $desc:expr;)*) => {
+        $(
+            impl From<$t> for OwnedFd {
+                fn from($x: $t) -> OwnedFd {
+                    OwnedFd::from_desc($desc)
+                }
+            }
+
+            impl IntoRawFd for $t {
+                fn into_raw_fd(self) -> RawFd {
+                    OwnedFd::from(self).into_raw_fd()
+                }
+            }
+        )*
+    };
+}
+
+into_fd! {
+    File, x => x.into_inner();
+    PipeReader, x => x.into_inner();
+    PipeWriter, x => x.into_inner();
+    ChildStdin, x => x.into_blocking();
+    ChildStdout, x => x.into_blocking();
+    ChildStderr, x => x.into_blocking();
+    TcpListener, x => FileDesc::new(x.into_raw_blocking());
+    TcpStream, x => FileDesc::new(x.into_raw_blocking());
+    UdpSocket, x => FileDesc::new(x.into_raw_blocking());
+}
+
+macro_rules! from_fd {
+    ($($t:ident)*) => {
+        $(
+            impl From<OwnedFd> for $t {
+                fn from(fd: OwnedFd) -> $t {
+                    $t::from_inner(fd.into_desc())
+                }
+            }
+
+            impl FromRawFd for $t {
+                unsafe fn from_raw_fd(fd: RawFd) -> $t {
+                    $t::from(unsafe { OwnedFd::from_raw_fd(fd) })
+                }
+            }
+        )*
+    };
+}
+
+from_fd! { File PipeReader PipeWriter Stdio }
+
+// (Made non-blocking and registered with the runtime, which may fail.)
+macro_rules! try_from_fd {
+    ($($t:ident, $fd:ident => $new:expr;)*) => {
+        $(
+            impl TryFrom<OwnedFd> for $t {
+                type Error = io::Error;
+
+                fn try_from($fd: OwnedFd) -> io::Result<$t> {
+                    $new
+                }
+            }
+        )*
+    };
+}
+
+try_from_fd! {
+    ChildStdin, fd => ChildStdin::from_desc(fd.into_desc());
+    ChildStdout, fd => ChildStdout::from_desc(fd.into_desc());
+    ChildStderr, fd => ChildStderr::from_desc(fd.into_desc());
+    TcpListener, fd => TcpListener::from_raw(fd.into_raw_fd() as i64);
+    TcpStream, fd => TcpStream::from_raw(fd.into_raw_fd() as i64);
+    UdpSocket, fd => UdpSocket::from_raw(fd.into_raw_fd() as i64);
+}

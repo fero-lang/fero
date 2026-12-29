@@ -1,0 +1,319 @@
+//! Support for capturing a stack backtrace of an OS thread.
+//!
+//! This module contains the support necessary to capture a stack backtrace of
+//! a running OS thread from the OS thread itself. The [`Backtrace`] type
+//! supports capturing a stack trace via the [`Backtrace::capture`] and
+//! [`Backtrace::force_capture`] functions.
+//!
+//! A backtrace is typically quite handy to attach to errors (e.g. types
+//! implementing `std::error::Error`) to get a causal chain of where an error
+//! was generated.
+//!
+//! # Platform support
+//!
+//! Backtraces are captured on macOS, Linux and Android. On Windows and in a
+//! browser they are not: [`BacktraceStatus::Unsupported`].
+//!
+//! A frame is printed with the name of its function where the dynamic linker
+//! knows it, without file and line, and calls that were inlined have none:
+//! docs/traceback.md. A backtrace is best effort, so do not rely on what it
+//! says for more than reading it.
+//!
+//! # Environment Variables
+//!
+//! Whether [`Backtrace::capture`] captures one depends on two environment
+//! variables:
+//!
+//! * `RUST_LIB_BACKTRACE` - if this is set to `0` then `Backtrace::capture` will never capture a
+//!   backtrace. Any other value set will enable `Backtrace::capture`.
+//! * `RUST_BACKTRACE` - if `RUST_LIB_BACKTRACE` is not set, then this variable is consulted with
+//!   the same rules.
+//! * If neither of the above env vars are set, then `Backtrace::capture` will be disabled.
+//!
+//! They are read once: changing them after the first capture has no effect.
+
+use crate::{
+    cmp::{Eq, PartialEq},
+    env,
+    fmt::{self, Debug, Display, Formatter},
+    intrinsics,
+    option::Option::{self, None, Some},
+    panicking,
+    result::Result::{Err, Ok},
+    sync::atomic::{AtomicU8, Ordering::Relaxed},
+    vec::Vec,
+};
+
+/// A captured OS thread stack backtrace.
+///
+/// This type represents a stack backtrace for an OS thread captured at a
+/// previous point in time. In some instances the `Backtrace` type may
+/// internally be empty due to configuration. For more information see
+/// [`Backtrace::capture`].
+///
+/// Printed with `{}` it has a line for each frame, the innermost first; with
+/// `{:#}` the addresses too, and the frames of the capture itself.
+///
+/// # Examples
+///
+/// ```
+/// use std::{backtrace::Backtrace, fmt};
+///
+/// #[derive(Debug)]
+/// struct MyError {
+///     backtrace: Backtrace,
+/// }
+///
+/// impl fmt::Display for MyError {
+///     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+///         write!(f, "my error, at:\n{}", self.backtrace)
+///     }
+/// }
+///
+/// impl std::error::Error for MyError {}
+///
+/// let e = MyError {
+///     backtrace: Backtrace::capture(),
+/// };
+/// assert!(e.to_string().starts_with("my error, at:\n"));
+/// ```
+#[must_use]
+pub struct Backtrace {
+    inner: Inner,
+}
+
+/// The current status of a backtrace, indicating whether it was captured or
+/// whether it is empty for some other reason.
+///
+/// # Examples
+///
+/// ```
+/// use std::backtrace::{Backtrace, BacktraceStatus};
+///
+/// let bt = Backtrace::force_capture();
+/// match bt.status() {
+///     BacktraceStatus::Captured => println!("{bt}"),
+///     BacktraceStatus::Unsupported => println!("none on this target"),
+///     _ => unreachable!(),
+/// }
+/// ```
+#[non_exhaustive]
+#[derive(Debug, PartialEq, Eq)]
+pub enum BacktraceStatus {
+    /// Capturing a backtrace is not supported, likely because it's not
+    /// implemented for the current platform.
+    Unsupported,
+    /// Capturing a backtrace has been disabled through either the
+    /// `RUST_LIB_BACKTRACE` or `RUST_BACKTRACE` environment variables.
+    Disabled,
+    /// A backtrace has been captured and the `Backtrace` should print
+    /// reasonable information when rendered.
+    Captured,
+}
+
+enum Inner {
+    Unsupported,
+    Disabled,
+    // The return addresses, the innermost first; the first OWN are in this
+    // module. (Their names are looked up when it is printed.)
+    Captured(Vec<usize>),
+}
+
+const OWN: usize = 1;
+
+// Whether the environment asks for backtraces: 0 not known yet, 1 no, 2 yes.
+static ENABLED: AtomicU8 = AtomicU8::new(0);
+
+fn enabled() -> bool {
+    match ENABLED.load(Relaxed) {
+        0 => {}
+        n => return n == 2,
+    }
+    let on = match env::var("RUST_LIB_BACKTRACE") {
+        Ok(s) => s != "0",
+        Err(_) => env::var("RUST_BACKTRACE").is_ok_and(|s| s != "0"),
+    };
+    ENABLED.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+impl Backtrace {
+    /// Captures a stack backtrace of the current thread.
+    ///
+    /// This function will capture a stack backtrace of the current OS thread
+    /// of execution, returning a `Backtrace` type which can be later used to
+    /// print the entire stack trace or render it to a string.
+    ///
+    /// This function will be a noop if the `RUST_BACKTRACE` or
+    /// `RUST_LIB_BACKTRACE` backtrace variables are both not set. If either
+    /// environment variable is set and enabled then this function will
+    /// actually capture a backtrace: see the [module's
+    /// documentation](crate::backtrace).
+    ///
+    /// To forcibly capture a backtrace regardless of environment variables,
+    /// use the [`Backtrace::force_capture`] function.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::backtrace::{Backtrace, BacktraceStatus};
+    ///
+    /// let bt = Backtrace::capture();
+    /// if bt.status() == BacktraceStatus::Disabled {
+    ///     assert_eq!(bt.to_string(), "disabled backtrace");
+    /// }
+    /// ```
+    #[inline(never)]
+    pub fn capture() -> Backtrace {
+        if !enabled() {
+            return Backtrace::disabled();
+        }
+        create()
+    }
+
+    /// Forcibly captures a full backtrace, regardless of environment variable
+    /// configuration.
+    ///
+    /// This function behaves the same as [`capture`](Backtrace::capture)
+    /// except that it ignores the values of the `RUST_BACKTRACE` and
+    /// `RUST_LIB_BACKTRACE` environment variables, always capturing a
+    /// backtrace.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::backtrace::{Backtrace, BacktraceStatus};
+    ///
+    /// let bt = Backtrace::force_capture();
+    /// assert_ne!(bt.status(), BacktraceStatus::Disabled);
+    /// ```
+    #[inline(never)]
+    pub fn force_capture() -> Backtrace {
+        create()
+    }
+
+    /// Forcibly captures a disabled backtrace, regardless of environment
+    /// variable configuration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::backtrace::{Backtrace, BacktraceStatus};
+    ///
+    /// const NONE: Backtrace = Backtrace::disabled();
+    /// assert_eq!(NONE.status(), BacktraceStatus::Disabled);
+    /// ```
+    pub const fn disabled() -> Backtrace {
+        Backtrace {
+            inner: Inner::Disabled,
+        }
+    }
+
+    /// Returns the status of this backtrace, indicating whether this backtrace
+    /// request was unsupported, disabled, or a stack trace was actually
+    /// captured.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::backtrace::{Backtrace, BacktraceStatus};
+    ///
+    /// assert_eq!(Backtrace::disabled().status(), BacktraceStatus::Disabled);
+    /// ```
+    #[must_use]
+    pub fn status(&self) -> BacktraceStatus {
+        match &self.inner {
+            Inner::Unsupported => BacktraceStatus::Unsupported,
+            Inner::Disabled => BacktraceStatus::Disabled,
+            Inner::Captured(_) => BacktraceStatus::Captured,
+        }
+    }
+}
+
+// (Not inlined: the first frame is its caller's, one of this module's.)
+#[inline(never)]
+fn create() -> Backtrace {
+    let mut frames = Vec::new();
+    panicking::walk(intrinsics::frame_address(), &mut |ret: usize| {
+        frames.push(ret);
+        true
+    });
+    Backtrace {
+        inner: if frames.is_empty() {
+            Inner::Unsupported
+        } else {
+            Inner::Captured(frames)
+        },
+    }
+}
+
+// The frames after the module's own.
+fn outer(frames: &[usize]) -> &[usize] {
+    frames.get(OWN..).unwrap_or(&[])
+}
+
+// A symbol's name as a path.
+struct Name(crate::string::String);
+
+impl Display for Name {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        panicking::put_symbol(f, &self.0);
+        Ok(())
+    }
+}
+
+// A frame in Debug's list.
+struct Frame(Name);
+
+impl Debug for Frame {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        crate::write!(f, "{{ fn: \"{}\" }}", self.0)
+    }
+}
+
+// The name of the function with the call returning to ret.
+fn name(ret: usize) -> Option<Name> {
+    crate::sys::symbol_name(ret - 1).map(Name)
+}
+
+impl Debug for Backtrace {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let frames = match &self.inner {
+            Inner::Unsupported => return f.write_str("<unsupported>"),
+            Inner::Disabled => return f.write_str("<disabled>"),
+            Inner::Captured(c) => outer(c),
+        };
+        f.write_str("Backtrace ")?;
+        let mut list = f.debug_list();
+        for ret in frames {
+            // (Without a name nothing is known of it.)
+            if let Some(n) = name(*ret) {
+                list.entry(&Frame(n));
+            }
+        }
+        list.finish()
+    }
+}
+
+impl Display for Backtrace {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let full = f.alternate();
+        let frames = match &self.inner {
+            Inner::Unsupported => return f.write_str("unsupported backtrace"),
+            Inner::Disabled => return f.write_str("disabled backtrace"),
+            Inner::Captured(c) if full => c.as_slice(),
+            Inner::Captured(c) => outer(c),
+        };
+        for (i, ret) in frames.iter().enumerate() {
+            crate::write!(f, "{i:>4}: ")?;
+            if full {
+                crate::write!(f, "{ret:#18x} - ")?;
+            }
+            match name(*ret) {
+                Some(n) => crate::writeln!(f, "{n}")?,
+                None => f.write_str("<unknown>\n")?,
+            }
+        }
+        Ok(())
+    }
+}

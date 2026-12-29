@@ -10,7 +10,7 @@
 use crate::{
     boxed::Box,
     future::Future,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, IoSlice},
     marker::{Sized, Unpin},
     ops::DerefMut,
     option::Option::{self, None, Some},
@@ -126,6 +126,25 @@ pub trait AsyncWrite {
 
     /// Ends the writing side (a socket's: the peer reads its end).
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>>;
+
+    /// Attempts to write bytes from a slice of buffers, in order, as one
+    /// write (a gather write): how many bytes in all.
+    ///
+    /// The default writes the first buffer that is not empty.
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write(cx, first_buf(bufs))
+    }
+
+    /// Whether this writer has an efficient
+    /// [`poll_write_vectored`](AsyncWrite::poll_write_vectored); if not, a
+    /// caller may prefer to copy into one buffer.
+    fn is_write_vectored(&self) -> bool {
+        false
+    }
 }
 
 /// An AsyncRead with a buffer of its own.
@@ -136,6 +155,14 @@ pub trait AsyncBufRead: AsyncRead {
 
     /// amt of them used.
     fn consume(self: Pin<&mut Self>, amt: usize);
+}
+
+// The first of bufs that is not empty (or nothing).
+fn first_buf<'a>(bufs: &'a [IoSlice<'_>]) -> &'a [u8] {
+    match bufs.iter().find(|b| !b.is_empty()) {
+        Some(b) => b,
+        None => &[],
+    }
 }
 
 // --- Implementations --------------------------------------------------------
@@ -192,6 +219,18 @@ impl<'a, W: AsyncWrite + Unpin + ?Sized> AsyncWrite for &'a mut W {
         Pin::new(&mut **Pin::get_mut(self)).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut **Pin::get_mut(self)).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        (**self).is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         Pin::new(&mut **Pin::get_mut(self)).poll_flush(cx)
     }
@@ -204,6 +243,18 @@ impl<'a, W: AsyncWrite + Unpin + ?Sized> AsyncWrite for &'a mut W {
 impl<W: AsyncWrite + Unpin + ?Sized> AsyncWrite for Box<W> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
         Pin::new(&mut **Pin::get_mut(self)).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut **Pin::get_mut(self)).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        (**self).is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
@@ -223,6 +274,18 @@ where
         Pin::get_mut(self).as_mut().poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::get_mut(self).as_mut().poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        (**self).is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         Pin::get_mut(self).as_mut().poll_flush(cx)
     }
@@ -236,6 +299,23 @@ impl AsyncWrite for Vec<u8> {
     fn poll_write(self: Pin<&mut Self>, _cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
         Pin::get_mut(self).extend_from_slice(buf);
         Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        _cx: &mut Context,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = Pin::get_mut(self);
+        let start = this.len();
+        for b in bufs {
+            this.extend_from_slice(b);
+        }
+        Poll::Ready(Ok(this.len() - start))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
@@ -495,6 +575,22 @@ impl<'a, W: AsyncWrite + Unpin + ?Sized> Future for Write<'a, W> {
     }
 }
 
+/// AsyncWriteExt::write_vectored's.
+#[must_use]
+pub struct WriteVectored<'a, 'b, W: ?Sized> {
+    writer: &'a mut W,
+    bufs: &'a [IoSlice<'b>],
+}
+
+impl<'a, 'b, W: AsyncWrite + Unpin + ?Sized> Future for WriteVectored<'a, 'b, W> {
+    type Output = io::Result<usize>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<usize>> {
+        let this = Pin::get_mut(self);
+        Pin::new(&mut *this.writer).poll_write_vectored(cx, this.bufs)
+    }
+}
+
 /// AsyncWriteExt::write_all's.
 #[must_use]
 pub struct WriteAll<'a, W: ?Sized> {
@@ -559,6 +655,33 @@ pub trait AsyncWriteExt: AsyncWrite {
         Self: Unpin,
     {
         Write { writer: self, buf }
+    }
+
+    /// Like [`write`](AsyncWriteExt::write), except that it writes from a
+    /// slice of buffers, in order: how many bytes in all.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{AsyncWriteExt, IoSlice};
+    ///
+    /// async fn main() -> std::io::Result<()> {
+    ///     let mut out: Vec<u8> = Vec::new();
+    ///     let bufs = [IoSlice::new(b"head "), IoSlice::new(b"body")];
+    ///     let n = AsyncWriteExt::write_vectored(&mut out, &bufs).await?;
+    ///     assert_eq!(n, 9);
+    ///     assert_eq!(&out, b"head body");
+    ///     Ok(())
+    /// }
+    /// ```
+    fn write_vectored<'a, 'b>(
+        &'a mut self,
+        bufs: &'a [IoSlice<'b>],
+    ) -> WriteVectored<'a, 'b, Self>
+    where
+        Self: Unpin,
+    {
+        WriteVectored { writer: self, bufs }
     }
 
     /// Writes all of buf.

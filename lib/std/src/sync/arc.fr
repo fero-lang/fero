@@ -5,14 +5,16 @@
 //! in Rust: an `Arc<T>` coerces to `Arc<dyn Trait>` when T implements it.
 
 use crate::{
+    any::Any,
     boxed::Box,
     cmp::{Eq, Ord, Ordering as Cmp, PartialEq, PartialOrd},
     fmt,
     marker::{Send, Sync},
-    mem,
+    mem::{self, MaybeUninit},
     option::Option::{self, None, Some},
+    pin::Pin,
     ptr,
-    rc::{alloc_counted, value_offset},
+    rc::{CloneShared, alloc_counted, value_offset},
     result::Result::{self, Err, Ok},
     string::String,
     sync::atomic::{self, AtomicUsize, Ordering},
@@ -52,42 +54,132 @@ impl<T> Arc<T> {
         }
     }
 
-    /// The Arc of a pointer into_raw gave.
+    /// Creates a new `Arc` while giving you a [`Weak`] to the allocation, to
+    /// allow you to construct a `T` which holds a weak pointer to itself.
     ///
-    /// # Safety
+    /// While `data_fn` runs, [`upgrade`](Weak::upgrade) of the `Weak` gives
+    /// `None`. It can be cloned and stored for use after that.
     ///
-    /// p must be from Arc::into_raw, and given back once.
-    pub unsafe fn from_raw(p: *const T) -> Arc<T> {
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::{Arc, Weak};
+    ///
+    /// struct Gadget {
+    ///     me: Weak<Gadget>,
+    /// }
+    ///
+    /// impl Gadget {
+    ///     /// Constructs a reference counted Gadget.
+    ///     fn new() -> Arc<Self> {
+    ///         Arc::new_cyclic(|me| Gadget { me: me.clone() })
+    ///     }
+    ///
+    ///     /// Returns a reference counted pointer to Self.
+    ///     fn me(&self) -> Arc<Self> {
+    ///         self.me.upgrade().unwrap()
+    ///     }
+    /// }
+    ///
+    /// let g = Gadget::new();
+    /// assert!(Arc::ptr_eq(&g, &g.me()));
+    /// ```
+    pub fn new_cyclic<F: crate::ops::FnOnce(&Weak<T>) -> T>(data_fn: F) -> Arc<T> {
         unsafe {
-            // (data is the last field, at its alignment after the counts.)
-            let off = value_offset(mem::align_of::<T>());
+            let u = Arc::<T>::new_uninit();
+            let p = u.ptr as *mut ArcInner<T>;
+            mem::forget(u);
+            // (No strong one yet; the weak one is all the Arcs'. A panic in
+            // data_fn drops it, and with it the box.)
+            (*p).strong.store(0, Ordering::Relaxed);
+            let weak = Weak { ptr: p };
+            let v = data_fn(&weak);
+            ptr::write(&mut (*p).data as *mut T, v);
+            (*p).strong.store(1, Ordering::Release);
+            mem::forget(weak);
+            Arc { ptr: p }
+        }
+    }
+
+    /// Constructs a new `Arc` with uninitialized contents.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// let mut five = Arc::<u32>::new_uninit();
+    /// Arc::get_mut(&mut five).unwrap().write(5);
+    /// let five = unsafe { five.assume_init() };
+    /// assert_eq!(*five, 5);
+    /// ```
+    pub fn new_uninit() -> Arc<MaybeUninit<T>> {
+        unsafe {
+            let (base, _) = alloc_counted(mem::size_of::<T>(), mem::align_of::<T>());
             Arc {
-                ptr: (p as *const u8).sub(off) as *mut ArcInner<T>,
+                ptr: base as *mut ArcInner<MaybeUninit<T>>,
             }
         }
     }
 
-    /// One more owner of the value p (from Arc::into_raw) points to.
+    /// Constructs a new `Arc` with uninitialized contents, with the memory
+    /// being filled with `0` bytes.
     ///
-    /// # Safety
+    /// # Examples
     ///
-    /// p must be from Arc::into_raw, its Arc still owning the value.
-    pub unsafe fn increment_strong_count(p: *const T) {
-        unsafe {
-            let a = mem::ManuallyDrop::new(Arc::from_raw(p));
-            let b: mem::ManuallyDrop<Arc<T>> = mem::ManuallyDrop::new(Arc::clone(&a));
-            let _ = b;
-        }
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// let zero = Arc::<u32>::new_zeroed();
+    /// let zero = unsafe { zero.assume_init() };
+    /// assert_eq!(*zero, 0);
+    /// ```
+    pub fn new_zeroed() -> Arc<MaybeUninit<T>> {
+        let u = Arc::<T>::new_uninit();
+        unsafe { ptr::write_bytes(Arc::as_ptr(&u) as *mut u8, 0, mem::size_of::<T>()) };
+        u
     }
 
-    /// One owner fewer of the value p points to (dropped with the last).
+    /// Constructs a new `Pin<Arc<T>>`. If `T` does not implement `Unpin`, then
+    /// `data` will be pinned in memory and unable to be moved.
     ///
-    /// # Safety
+    /// # Examples
     ///
-    /// p must be from Arc::into_raw, its count at least one.
-    pub unsafe fn decrement_strong_count(p: *const T) {
-        unsafe {
-            drop(Arc::from_raw(p));
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// let p = Arc::pin(5);
+    /// assert_eq!(*p, 5);
+    /// ```
+    pub fn pin(data: T) -> Pin<Arc<T>> {
+        unsafe { Pin::new_unchecked(Arc::new(data)) }
+    }
+
+    /// An Arc of what f makes of the value, in the same memory if this is its
+    /// only owner and it fits there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// let r = Arc::map(Arc::new(7), |i| *i as u64 + 7);
+    /// assert_eq!(*r, 14);
+    /// ```
+    pub fn map<U>(this: Arc<T>, f: impl crate::ops::FnOnce(&T) -> U) -> Arc<U> {
+        let mut this = this;
+        if crate::alloc::Layout::new::<T>() == crate::alloc::Layout::new::<U>()
+            && Arc::is_unique(&mut this)
+        {
+            unsafe {
+                let p = Arc::into_raw(this);
+                let value = ptr::read(p);
+                let r = Arc::from_raw(p as *const MaybeUninit<U>);
+                (*r.ptr).data.write(f(&value));
+                r.assume_init()
+            }
+        } else {
+            Arc::new(f(&*this))
         }
     }
 
@@ -127,6 +219,21 @@ impl<T> Arc<T> {
 }
 
 impl<T: ?Sized> Arc<T> {
+    /// The Arc of a pointer into_raw gave.
+    ///
+    /// # Safety
+    ///
+    /// p must be from Arc::into_raw, and given back once.
+    pub unsafe fn from_raw(p: *const T) -> Arc<T> {
+        unsafe {
+            // (data is the last field, at its alignment after the counts.)
+            let off = value_offset(crate::alloc::Layout::for_value(&*p).align());
+            Arc {
+                ptr: ptr::with_addr(p as *mut ArcInner<T>, (p as *mut u8).sub(off)),
+            }
+        }
+    }
+
     fn inner(&self) -> &ArcInner<T> {
         unsafe { &*self.ptr }
     }
@@ -185,6 +292,27 @@ impl<T: ?Sized> Arc<T> {
         p
     }
 
+    /// One more owner of the value p points to.
+    ///
+    /// # Safety
+    ///
+    /// p must be from Arc::into_raw, its count at least one.
+    pub unsafe fn increment_strong_count(p: *const T) {
+        unsafe {
+            let r = mem::ManuallyDrop::new(Arc::from_raw(p));
+            mem::forget(Arc::clone(&r));
+        }
+    }
+
+    /// One owner fewer of the value p points to (dropped with the last).
+    ///
+    /// # Safety
+    ///
+    /// p must be from Arc::into_raw, its count at least one.
+    pub unsafe fn decrement_strong_count(p: *const T) {
+        unsafe { drop(Arc::from_raw(p)) }
+    }
+
     fn is_unique(this: &mut Arc<T>) -> bool {
         // Lock the weak count (1 -> usize::MAX) so no concurrent `downgrade`
         // or `Weak::upgrade` can race with our strong-count check.
@@ -212,16 +340,166 @@ impl<T: ?Sized> Arc<T> {
     }
 }
 
-impl<T: crate::clone::Clone> Arc<T> {
-    /// The value, mutably: cloned first if it has other owners (or Weaks).
+impl<T> Arc<[T]> {
+    /// Constructs a new reference-counted slice with uninitialized contents.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// let mut values = Arc::<[u32]>::new_uninit_slice(3);
+    /// for (i, v) in Arc::get_mut(&mut values).unwrap().iter_mut().enumerate() {
+    ///     v.write(i as u32);
+    /// }
+    /// let values = unsafe { values.assume_init() };
+    /// assert_eq!(*values, [0, 1, 2]);
+    /// ```
+    pub fn new_uninit_slice(len: usize) -> Arc<[MaybeUninit<T>]> {
+        unsafe {
+            // (Panics if it is too large.)
+            let l = crate::alloc::Layout::array::<T>(len).unwrap();
+            let (base, _) = alloc_counted(l.size(), l.align());
+            Arc {
+                ptr: ptr::slice_from_raw_parts_mut(base as *mut MaybeUninit<T>, len)
+                    as *mut ArcInner<[MaybeUninit<T>]>,
+            }
+        }
+    }
+
+    /// Constructs a new reference-counted slice with uninitialized contents,
+    /// with the memory being filled with `0` bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// let values = Arc::<[u32]>::new_zeroed_slice(3);
+    /// let values = unsafe { values.assume_init() };
+    /// assert_eq!(*values, [0, 0, 0]);
+    /// ```
+    pub fn new_zeroed_slice(len: usize) -> Arc<[MaybeUninit<T>]> {
+        let u = Arc::<[T]>::new_uninit_slice(len);
+        unsafe {
+            ptr::write_bytes(Arc::as_ptr(&u) as *mut u8, 0, mem::size_of::<T>() * len);
+        }
+        u
+    }
+}
+
+impl<T> Arc<MaybeUninit<T>> {
+    /// Converts to `Arc<T>`.
+    ///
+    /// # Safety
+    ///
+    /// The value must really be initialized: see
+    /// [`MaybeUninit::assume_init`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// let mut five = Arc::<u32>::new_uninit();
+    /// Arc::get_mut(&mut five).unwrap().write(5);
+    /// assert_eq!(*unsafe { five.assume_init() }, 5);
+    /// ```
+    pub unsafe fn assume_init(self) -> Arc<T> {
+        let p = self.ptr;
+        mem::forget(self);
+        Arc {
+            ptr: p as *mut ArcInner<T>,
+        }
+    }
+}
+
+impl<T> Arc<[MaybeUninit<T>]> {
+    /// Converts to `Arc<[T]>`.
+    ///
+    /// # Safety
+    ///
+    /// The values must really be initialized: see
+    /// [`MaybeUninit::assume_init`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// let values = Arc::<[u8]>::new_zeroed_slice(2);
+    /// assert_eq!(*unsafe { values.assume_init() }, [0, 0]);
+    /// ```
+    pub unsafe fn assume_init(self) -> Arc<[T]> {
+        let p = self.ptr;
+        mem::forget(self);
+        Arc {
+            ptr: p as *mut ArcInner<[T]>,
+        }
+    }
+}
+
+impl Arc<dyn Any + Send + Sync> {
+    /// Attempts to downcast the `Arc<dyn Any>` to a concrete type.
+    ///
+    /// # Errors
+    ///
+    /// The `Arc` itself if its value is of another type.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{any::Any, sync::Arc};
+    ///
+    /// fn string_len(value: Arc<dyn Any + Send + Sync>) -> Option<usize> {
+    ///     value.downcast::<String>().ok().map(|s| s.len())
+    /// }
+    ///
+    /// assert_eq!(string_len(Arc::new("Hello".to_string())), Some(5));
+    /// assert_eq!(string_len(Arc::new(0i8)), None);
+    /// ```
+    pub fn downcast<T: Any + Send + Sync>(self) -> Result<Arc<T>, Arc<dyn Any + Send + Sync>> {
+        if !(*self).is::<T>() {
+            return Err(self);
+        }
+        let p = self.ptr;
+        mem::forget(self);
+        Ok(Arc {
+            ptr: p as *mut u8 as *mut ArcInner<T>,
+        })
+    }
+}
+
+impl<T: ?Sized + CloneShared> Arc<T> {
+    /// The value, mutably: cloned first if it has other owners (moved to a
+    /// new box if it has Weaks only, which point to nothing then).
     pub fn make_mut(this: &mut Arc<T>) -> &mut T {
-        if !Arc::is_unique(this) {
-            let v: &T = this;
-            *this = Arc::new(v.clone());
+        if this
+            .inner()
+            .strong
+            .compare_exchange(1, 0, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            let new = (**this).clone_arc();
+            *this = new;
+        } else if this.inner().weak.load(Ordering::Relaxed) != 1 {
+            // (No Weak can make another owner any more.)
+            unsafe {
+                let old = this.ptr;
+                let l = crate::alloc::Layout::for_value(&(*old).data);
+                let (base, v) = alloc_counted(l.size(), l.align());
+                ptr::copy_nonoverlapping(&(*old).data as *const T as *const u8, v, l.size());
+                this.ptr = ptr::with_addr(old, base);
+                drop(Weak { ptr: old });
+            }
+        } else {
+            this.inner().strong.store(1, Ordering::Release);
         }
         unsafe { &mut (*this.ptr).data }
     }
+}
 
+impl<T: crate::clone::Clone> Arc<T> {
     /// The value: moved out if this is the only owner, else cloned.
     pub fn unwrap_or_clone(this: Arc<T>) -> T {
         match Arc::try_unwrap(this) {
@@ -424,6 +702,64 @@ impl<T: ?Sized> crate::convert::From<Box<T>> for Arc<T> {
     }
 }
 
+impl<T: crate::clone::Clone> crate::convert::From<&mut [T]> for Arc<[T]> {
+    fn from(s: &mut [T]) -> Arc<[T]> {
+        Arc::from(&*s)
+    }
+}
+
+impl crate::convert::From<&mut str> for Arc<str> {
+    fn from(s: &mut str) -> Arc<str> {
+        Arc::from(&*s)
+    }
+}
+
+impl<'a, B: crate::borrow::ToOwned + ?Sized> crate::convert::From<crate::borrow::Cow<'a, B>>
+    for Arc<B>
+where
+    Arc<B>: crate::convert::From<&'a B> + crate::convert::From<B::Owned>,
+{
+    fn from(s: crate::borrow::Cow<'a, B>) -> Arc<B> {
+        match s {
+            crate::borrow::Cow::Borrowed(s) => Arc::from(s),
+            crate::borrow::Cow::Owned(s) => Arc::from(s),
+        }
+    }
+}
+
+impl<T, const N: usize> crate::convert::TryFrom<Arc<[T]>> for Arc<[T; N]> {
+    type Error = Arc<[T]>;
+
+    fn try_from(s: Arc<[T]>) -> Result<Arc<[T; N]>, Arc<[T]>> {
+        if s.len() != N {
+            return Err(s);
+        }
+        let p = s.ptr;
+        mem::forget(s);
+        Ok(Arc {
+            ptr: p as *mut u8 as *mut ArcInner<[T; N]>,
+        })
+    }
+}
+
+impl<T> crate::default::Default for Arc<[T]> {
+    fn default() -> Arc<[T]> {
+        Arc::from([])
+    }
+}
+
+impl crate::default::Default for Arc<str> {
+    fn default() -> Arc<str> {
+        Arc::from("")
+    }
+}
+
+impl<T: crate::default::Default> crate::default::Default for Pin<Arc<T>> {
+    fn default() -> Pin<Arc<T>> {
+        Arc::pin(T::default())
+    }
+}
+
 impl<T> crate::iter::FromIterator<T> for Arc<[T]> {
     fn from_iter<I: crate::iter::IntoIterator<Item = T>>(it: I) -> Arc<[T]> {
         let v: Vec<T> = it.into_iter().collect();
@@ -454,6 +790,84 @@ impl<T> Weak<T> {
 impl<T: ?Sized> Weak<T> {
     fn dangling(&self) -> bool {
         self.ptr as *const u8 as usize == usize::MAX
+    }
+
+    /// Returns a raw pointer to the object `T` pointed to by this `Weak<T>`.
+    ///
+    /// The pointer is valid only if there are some strong references. The
+    /// pointer may be dangling, unaligned or even null otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{ptr, sync::Arc};
+    ///
+    /// let strong = Arc::new("hello".to_owned());
+    /// let weak = Arc::downgrade(&strong);
+    /// assert!(ptr::eq(&*strong, weak.as_ptr()));
+    /// ```
+    pub fn as_ptr(&self) -> *const T {
+        if self.dangling() {
+            // (Dangling too: from_raw knows it.)
+            return self.ptr as *const T;
+        }
+        let v: &T = unsafe { &(*self.ptr).data };
+        v as *const T
+    }
+
+    /// Consumes the `Weak<T>` and turns it into a raw pointer, which keeps the
+    /// weak count: turn it back with [`Weak::from_raw`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::{Arc, Weak};
+    ///
+    /// let strong = Arc::new("hello".to_owned());
+    /// let raw = Arc::downgrade(&strong).into_raw();
+    /// assert_eq!(1, Arc::weak_count(&strong));
+    /// assert_eq!("hello", unsafe { &*raw });
+    ///
+    /// drop(unsafe { Weak::from_raw(raw) });
+    /// assert_eq!(0, Arc::weak_count(&strong));
+    /// ```
+    pub fn into_raw(self) -> *const T {
+        let p = self.as_ptr();
+        mem::forget(self);
+        p
+    }
+
+    /// Converts a raw pointer previously created by [`into_raw`](Weak::into_raw)
+    /// back into `Weak<T>`.
+    ///
+    /// # Safety
+    ///
+    /// The pointer must have originated from `into_raw` and must still own its
+    /// potential weak reference. The strong count may be 0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::{Arc, Weak};
+    ///
+    /// let strong = Arc::new("hello".to_owned());
+    /// let raw = Arc::downgrade(&strong).into_raw();
+    /// let weak = unsafe { Weak::from_raw(raw) };
+    /// drop(strong);
+    /// assert!(weak.upgrade().is_none());
+    /// ```
+    pub unsafe fn from_raw(ptr: *const T) -> Weak<T> {
+        unsafe {
+            if ptr as *const u8 as usize == usize::MAX {
+                return Weak {
+                    ptr: ptr as *mut ArcInner<T>,
+                };
+            }
+            let off = value_offset(crate::alloc::Layout::for_value(&*ptr).align());
+            Weak {
+                ptr: ptr::with_addr(ptr as *mut ArcInner<T>, (ptr as *mut u8).sub(off)),
+            }
+        }
     }
 
     /// An Arc owning the value, if an Arc still does.

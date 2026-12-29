@@ -9,7 +9,7 @@
 set -e
 fero=${1:-fero}
 cd "$(dirname "$0")/.."
-skip=" asm async_runtime atomic atomics c_abi c_callback c_link c_many_args c_narrow c_variadic catch chan_many cli cli_more env_process fs_ops hpack http http2 http2_abuse http_client_pool http_server_panic http_timeout io_adapters log_builder net net_deadline never_fallback os panics rand_os static_data std_edges sync_prims syntax_forms threads timers tls tls_server unicode_os url windows_ext "
+skip=" asm async_runtime atomic atomics c_abi c_callback c_link c_many_args c_narrow c_variadic catch chan_many cli cli_more env_process fs_ops hpack http http2 http2_abuse http_client_pool http_server_panic http_timeout io_adapters log_builder net net_deadline never_fallback os os_unix panics rand_os static_data std_edges sync_prims syntax_forms threads timers tls tls_server unicode_os url windows_ext "
 files=""
 for f in tests/test/*.fr; do
 	n=$(basename "$f" .fr)

@@ -6,11 +6,13 @@
 
 use crate::{
     cmp,
+    collections::VecDeque,
     fmt::{self, Display},
     iter::Iterator,
     option::Option::{self, None, Some},
     result::Result::{Err, Ok},
     string::String,
+    sync::Arc,
     vec::Vec,
 };
 
@@ -20,7 +22,9 @@ pub(crate) mod blocking;
 mod buffered;
 mod cursor;
 mod error;
+mod pipe;
 pub mod prelude;
+mod slice;
 mod stdio;
 mod util;
 
@@ -31,10 +35,14 @@ pub use self::{
     async_io::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,
     },
-    buffered::{BufReader, BufWriter, IntoInnerError, LineWriter},
+    buffered::{BufReader, BufWriter, IntoInnerError, LineWriter, WriterPanicked},
     cursor::Cursor,
     error::{Error, ErrorKind, Result},
-    stdio::{IsTerminal, Stderr, StderrLock, Stdin, Stdout, StdoutLock, stderr, stdin, stdout},
+    pipe::{PipeReader, PipeWriter, pipe},
+    slice::{IoSlice, IoSliceMut},
+    stdio::{
+        IsTerminal, Stderr, StderrLock, Stdin, StdinLock, Stdout, StdoutLock, stderr, stdin, stdout,
+    },
     util::{Empty, Repeat, Sink, copy, empty, repeat, sink},
 };
 
@@ -88,6 +96,44 @@ pub macro_rules! eprintln {
     };
     ($($arg:tt)*) => {
         $crate::io::_eprint($crate::format_args_nl!($($arg)*))
+    };
+}
+
+/// Prints the value of an expression to the standard error, with where it is
+/// and its source text, and returns the value (moved, if its type is not
+/// `Copy`). Without an argument it prints where it is only; of several it
+/// prints each and returns a tuple.
+///
+/// # Examples
+///
+/// ```
+/// let a = 2;
+/// let b = dbg!(a * 2) + 1;
+/// // [src/main.fr:2:9] a * 2 = 4
+/// assert_eq!(b, 5);
+/// assert_eq!(dbg!(a, b), (2, 5));
+/// ```
+pub macro_rules! dbg {
+    () => {
+        $crate::eprintln!("[{}:{}:{}]", $crate::file!(), $crate::line!(), $crate::column!())
+    };
+    ($val:expr $(,)?) => {
+        match $val {
+            tmp => {
+                $crate::eprintln!(
+                    "[{}:{}:{}] {} = {:#?}",
+                    $crate::file!(),
+                    $crate::line!(),
+                    $crate::column!(),
+                    $crate::stringify!($val),
+                    &&tmp as &dyn $crate::fmt::Debug,
+                );
+                tmp
+            }
+        }
+    };
+    ($($val:expr),+ $(,)?) => {
+        ($($crate::dbg!($val)),+,)
     };
 }
 
@@ -172,6 +218,41 @@ pub(crate) fn default_read_to_string<R: Read + ?crate::marker::Sized>(
     }
 }
 
+// read_vectored's by read: the first buffer that is not empty.
+pub(crate) fn default_read_vectored<R: Read + ?crate::marker::Sized>(
+    r: &mut R,
+    bufs: &mut [IoSliceMut],
+) -> Result<usize> {
+    for b in bufs.iter_mut() {
+        if !b.is_empty() {
+            return r.read(b);
+        }
+    }
+    r.read(&mut [])
+}
+
+// write_vectored's by write: the first buffer that is not empty.
+pub(crate) fn default_write_vectored<W: Write + ?crate::marker::Sized>(
+    w: &mut W,
+    bufs: &[IoSlice],
+) -> Result<usize> {
+    for b in bufs {
+        if !b.is_empty() {
+            return w.write(b);
+        }
+    }
+    w.write(&[])
+}
+
+// How many bytes the buffers hold.
+pub(crate) fn total_len(bufs: &[IoSlice]) -> usize {
+    let mut n = 0usize;
+    for b in bufs {
+        n = n.saturating_add(b.len());
+    }
+    n
+}
+
 fn invalid_utf8() -> Error {
     Error::from_static(ErrorKind::InvalidData, "stream did not contain valid UTF-8")
 }
@@ -180,6 +261,33 @@ fn invalid_utf8() -> Error {
 pub trait Read {
     /// Reads into buf: how many bytes (0: the end, or buf is empty).
     fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+
+    /// Like `read`, except that it reads into a slice of buffers.
+    ///
+    /// Data is copied to fill each buffer in order, with the final buffer
+    /// written to possibly being only partially filled. This method must
+    /// behave equivalently to a single call to `read` with concatenated
+    /// buffers.
+    ///
+    /// The default implementation calls `read` with either the first
+    /// nonempty buffer provided, or an empty one if none exists.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{IoSliceMut, Read};
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let (mut a, mut b) = ([0u8; 2], [0u8; 2]);
+    ///     let mut input = &b"abcd"[..];
+    ///     let n = input.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)])?;
+    ///     assert_eq!((n, a, b), (4, *b"ab", *b"cd"));
+    ///     Ok(())
+    /// }
+    /// ```
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        default_read_vectored(self, bufs)
+    }
 
     /// Reads everything to the end, appended to buf: how many bytes.
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
@@ -246,7 +354,11 @@ pub trait Read {
     where
         Self: crate::marker::Sized,
     {
-        Take { inner: self, limit }
+        Take {
+            inner: self,
+            limit,
+            len: limit,
+        }
     }
 }
 
@@ -254,6 +366,39 @@ pub trait Read {
 pub trait Write {
     /// Writes from buf: how many bytes it took.
     fn write(&mut self, buf: &[u8]) -> Result<usize>;
+
+    /// Like `write`, except that it writes from a slice of buffers.
+    ///
+    /// Data is copied from each buffer in order, with the final buffer read
+    /// from possibly being only partially consumed. This method must behave
+    /// as a call to `write` with the buffers concatenated would.
+    ///
+    /// The default implementation calls `write` with either the first
+    /// nonempty buffer provided, or an empty one if none exists.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{IoSlice, Write};
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let mut out = Vec::new();
+    ///     let n = out.write_vectored(&[IoSlice::new(b"head "), IoSlice::new(b"body")])?;
+    ///     assert_eq!(n, 9);
+    ///     assert_eq!(out, b"head body");
+    ///     Ok(())
+    /// }
+    /// ```
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        default_write_vectored(self, bufs)
+    }
+
+    // Whether write_vectored is better than writes of a buffer the parts are
+    // copied to (unstable in Rust).
+    #[doc(hidden)]
+    fn is_write_vectored(&self) -> bool {
+        false
+    }
 
     /// Sends what is buffered on.
     fn flush(&mut self) -> Result<()>;
@@ -449,6 +594,22 @@ impl<'a, R: Read + ?crate::marker::Sized> Read for &'a mut R {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         (**self).read(buf)
     }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        (**self).read_vectored(bufs)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+        (**self).read_to_end(buf)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
+        (**self).read_to_string(buf)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        (**self).read_exact(buf)
+    }
 }
 
 impl<'a, W: Write + ?crate::marker::Sized> Write for &'a mut W {
@@ -458,6 +619,22 @@ impl<'a, W: Write + ?crate::marker::Sized> Write for &'a mut W {
 
     fn flush(&mut self) -> Result<()> {
         (**self).flush()
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        (**self).write_vectored(bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        (**self).is_write_vectored()
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        (**self).write_all(buf)
+    }
+
+    fn write_fmt(&mut self, args: fmt::Arguments) -> Result<()> {
+        (**self).write_fmt(args)
     }
 }
 
@@ -469,17 +646,61 @@ impl<'a, B: BufRead + ?crate::marker::Sized> BufRead for &'a mut B {
     fn consume(&mut self, amt: usize) {
         (**self).consume(amt)
     }
+
+    fn has_data_left(&mut self) -> Result<bool> {
+        (**self).has_data_left()
+    }
+
+    fn read_until(&mut self, delim: u8, buf: &mut Vec<u8>) -> Result<usize> {
+        (**self).read_until(delim, buf)
+    }
+
+    fn skip_until(&mut self, delim: u8) -> Result<usize> {
+        (**self).skip_until(delim)
+    }
+
+    fn read_line(&mut self, buf: &mut String) -> Result<usize> {
+        (**self).read_line(buf)
+    }
 }
 
 impl<'a, S: Seek + ?crate::marker::Sized> Seek for &'a mut S {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
         (**self).seek(pos)
     }
+
+    fn rewind(&mut self) -> Result<()> {
+        (**self).rewind()
+    }
+
+    fn stream_position(&mut self) -> Result<u64> {
+        (**self).stream_position()
+    }
+
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        (**self).seek_relative(offset)
+    }
 }
 
 impl<R: Read + ?crate::marker::Sized> Read for crate::boxed::Box<R> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         (**self).read(buf)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        (**self).read_vectored(bufs)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+        (**self).read_to_end(buf)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
+        (**self).read_to_string(buf)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        (**self).read_exact(buf)
     }
 }
 
@@ -491,6 +712,198 @@ impl<W: Write + ?crate::marker::Sized> Write for crate::boxed::Box<W> {
     fn flush(&mut self) -> Result<()> {
         (**self).flush()
     }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        (**self).write_vectored(bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        (**self).is_write_vectored()
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        (**self).write_all(buf)
+    }
+
+    fn write_fmt(&mut self, args: fmt::Arguments) -> Result<()> {
+        (**self).write_fmt(args)
+    }
+}
+
+impl<B: BufRead + ?crate::marker::Sized> BufRead for crate::boxed::Box<B> {
+    fn fill_buf(&mut self) -> Result<&[u8]> {
+        (**self).fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        (**self).consume(amt)
+    }
+
+    fn has_data_left(&mut self) -> Result<bool> {
+        (**self).has_data_left()
+    }
+
+    fn read_until(&mut self, delim: u8, buf: &mut Vec<u8>) -> Result<usize> {
+        (**self).read_until(delim, buf)
+    }
+
+    fn skip_until(&mut self, delim: u8) -> Result<usize> {
+        (**self).skip_until(delim)
+    }
+
+    fn read_line(&mut self, buf: &mut String) -> Result<usize> {
+        (**self).read_line(buf)
+    }
+}
+
+impl<S: Seek + ?crate::marker::Sized> Seek for crate::boxed::Box<S> {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+        (**self).seek(pos)
+    }
+
+    fn rewind(&mut self) -> Result<()> {
+        (**self).rewind()
+    }
+
+    fn stream_position(&mut self) -> Result<u64> {
+        (**self).stream_position()
+    }
+
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        (**self).seek_relative(offset)
+    }
+}
+
+// (A shared reader, as a file: each owner reads.)
+impl<R: Read + ?crate::marker::Sized> Read for Arc<R>
+where
+    for<'a> &'a R: Read,
+{
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        (&**self).read(buf)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        (&**self).read_vectored(bufs)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+        (&**self).read_to_end(buf)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
+        (&**self).read_to_string(buf)
+    }
+}
+
+impl<W: Write + ?crate::marker::Sized> Write for Arc<W>
+where
+    for<'a> &'a W: Write,
+{
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        (&**self).write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        (&**self).write_vectored(bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        (&**self).is_write_vectored()
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        (&**self).flush()
+    }
+}
+
+impl<S: Seek + ?crate::marker::Sized> Seek for Arc<S>
+where
+    for<'a> &'a S: Seek,
+{
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+        (&**self).seek(pos)
+    }
+}
+
+impl Read for VecDeque<u8> {
+    // (From the front slice only, as Rust's.)
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let n = {
+            let (front, _) = self.as_slices();
+            let n = cmp::min(front.len(), buf.len());
+            buf[..n].copy_from_slice(&front[..n]);
+            n
+        };
+        self.drain(..n);
+        Ok(n)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        if self.len() < buf.len() {
+            self.clear();
+            return Err(Error::from_static(
+                ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        {
+            let (front, back) = self.as_slices();
+            let n = cmp::min(front.len(), buf.len());
+            buf[..n].copy_from_slice(&front[..n]);
+            let rest = buf.len() - n;
+            buf[n..].copy_from_slice(&back[..rest]);
+        }
+        self.drain(..buf.len());
+        Ok(())
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+        let n = self.len();
+        {
+            let (front, back) = self.as_slices();
+            buf.reserve(n);
+            buf.extend_from_slice(front);
+            buf.extend_from_slice(back);
+        }
+        self.clear();
+        Ok(n)
+    }
+}
+
+impl BufRead for VecDeque<u8> {
+    fn fill_buf(&mut self) -> Result<&[u8]> {
+        let (front, _) = self.as_slices();
+        Ok(front)
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.drain(..amt);
+    }
+}
+
+impl Write for VecDeque<u8> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        self.extend(buf);
+        Ok(buf.len())
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        let n = total_len(bufs);
+        self.reserve(n);
+        for b in bufs {
+            self.extend(&**b);
+        }
+        Ok(n)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<'a> Read for &'a [u8] {
@@ -498,6 +911,17 @@ impl<'a> Read for &'a [u8] {
         let n = cmp::min(buf.len(), self.len());
         buf[..n].copy_from_slice(&self[..n]);
         *self = &self[n..];
+        Ok(n)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        let mut n = 0;
+        for b in bufs {
+            n += Read::read(self, b)?;
+            if self.is_empty() {
+                break;
+            }
+        }
         Ok(n)
     }
 }
@@ -518,6 +942,19 @@ impl Write for Vec<u8> {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        let n = total_len(bufs);
+        self.reserve(n);
+        for b in bufs {
+            self.extend_from_slice(b);
+        }
+        Ok(n)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
@@ -531,6 +968,21 @@ impl<'a> Write for &'a mut [u8] {
         a.copy_from_slice(&buf[..n]);
         *self = b;
         Ok(n)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        let mut n = 0;
+        for b in bufs {
+            n += self.write(b)?;
+            if self.is_empty() {
+                break;
+            }
+        }
+        Ok(n)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -564,6 +1016,7 @@ impl<R: Read> Iterator for Bytes<R> {
 }
 
 /// Read::chain's.
+#[non_exhaustive]
 pub struct Chain<T, U> {
     first: T,
     second: U,
@@ -578,6 +1031,23 @@ impl<T, U> Chain<T, U> {
     pub fn get_ref(&self) -> (&T, &U) {
         (&self.first, &self.second)
     }
+
+    /// Gets mutable references to the underlying readers in this `Chain`.
+    ///
+    /// Reading from them directly may corrupt the state of the `Chain`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    ///
+    /// let mut c = (&b"ab"[..]).chain(&b"cd"[..]);
+    /// *c.get_mut().1 = b"xy";
+    /// assert_eq!(std::io::read_to_string(c).unwrap(), "abxy");
+    /// ```
+    pub fn get_mut(&mut self) -> (&mut T, &mut U) {
+        (&mut self.first, &mut self.second)
+    }
 }
 
 impl<T: Read, U: Read> Read for Chain<T, U> {
@@ -589,6 +1059,17 @@ impl<T: Read, U: Read> Read for Chain<T, U> {
             }
         }
         self.second.read(buf)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        if !self.done_first {
+            let empty = bufs.iter().all(|b| b.is_empty());
+            match self.first.read_vectored(bufs)? {
+                0 if !empty => self.done_first = true,
+                n => return Ok(n),
+            }
+        }
+        self.second.read_vectored(bufs)
     }
 }
 
@@ -614,9 +1095,13 @@ impl<T: BufRead, U: BufRead> BufRead for Chain<T, U> {
 }
 
 /// Read::take's.
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct Take<T> {
     inner: T,
+    // What it may still give, and what it could when limit was set.
     limit: u64,
+    len: u64,
 }
 
 impl<T> Take<T> {
@@ -627,6 +1112,7 @@ impl<T> Take<T> {
 
     pub fn set_limit(&mut self, limit: u64) {
         self.limit = limit;
+        self.len = limit;
     }
 
     pub fn into_inner(self) -> T {
@@ -669,6 +1155,58 @@ impl<T: BufRead> BufRead for Take<T> {
         let amt = cmp::min(amt as u64, self.limit) as usize;
         self.limit -= amt as u64;
         self.inner.consume(amt);
+    }
+}
+
+// p moved by d, None below 0 or above u64::MAX.
+fn offset_by(p: u64, d: i64) -> Option<u64> {
+    if d >= 0 {
+        p.checked_add(d as u64)
+    } else {
+        p.checked_sub(d.unsigned_abs())
+    }
+}
+
+fn invalid_seek() -> Error {
+    Error::from(ErrorKind::InvalidInput)
+}
+
+// (Within what was taken: from the position the reader had then.)
+impl<T: Seek> Seek for Take<T> {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+        let to = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(n) => offset_by(self.len - self.limit, n),
+            SeekFrom::End(n) => offset_by(self.len, n),
+        };
+        let to = match to {
+            Some(n) if n <= self.len => n,
+            _ => return Err(invalid_seek()),
+        };
+        loop {
+            // (At most i64's range at a time.)
+            let d = to as i128 - (self.len - self.limit) as i128;
+            if d == 0 {
+                return Ok(to);
+            }
+            let step = d.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            self.inner.seek_relative(step)?;
+            self.limit = self.limit.wrapping_sub(step as u64);
+        }
+    }
+
+    fn stream_position(&mut self) -> Result<u64> {
+        Ok(self.len - self.limit)
+    }
+
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        match offset_by(self.len - self.limit, offset) {
+            Some(p) if p <= self.len => {}
+            _ => return Err(invalid_seek()),
+        }
+        self.inner.seek_relative(offset)?;
+        self.limit = self.limit.wrapping_sub(offset as u64);
+        Ok(())
     }
 }
 

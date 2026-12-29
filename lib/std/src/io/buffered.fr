@@ -3,9 +3,12 @@
 
 use crate::{
     cmp, error, fmt,
-    io::{BufRead, DEFAULT_BUF_SIZE, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write},
+    io::{
+        BufRead, DEFAULT_BUF_SIZE, Error, ErrorKind, IoSlice, IoSliceMut, Read, Result, Seek,
+        SeekFrom, Write, total_len,
+    },
     mem,
-    option::Option::{self, Some},
+    option::Option::{self, None, Some},
     result::Result::{Err, Ok},
     vec::Vec,
 };
@@ -77,6 +80,26 @@ impl<R: Read> Read for BufReader<R> {
         self.consume(n);
         Ok(n)
     }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        let mut total = 0usize;
+        for b in bufs.iter() {
+            total = total.saturating_add(b.len());
+        }
+        if self.pos == self.filled && total >= self.buf.len() {
+            return self.inner.read_vectored(bufs);
+        }
+        let n = Read::read_vectored(&mut self.fill_buf()?, bufs)?;
+        self.consume(n);
+        Ok(n)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+        let n = self.filled - self.pos;
+        buf.extend_from_slice(&self.buf[self.pos..self.filled]);
+        self.pos = self.filled;
+        Ok(n + self.inner.read_to_end(buf)?)
+    }
 }
 
 impl<R: Read> BufRead for BufReader<R> {
@@ -94,12 +117,58 @@ impl<R: Read> BufRead for BufReader<R> {
     }
 }
 
+impl<R: Seek> BufReader<R> {
+    /// Seeks relative to the current position. If the new position lies
+    /// within the buffer, the buffer will not be flushed, allowing for more
+    /// efficient seeks.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{BufReader, Cursor, Read};
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let mut r = BufReader::new(Cursor::new(b"abcdef"));
+    ///     let mut b = [0u8; 1];
+    ///     r.read_exact(&mut b)?;
+    ///     r.seek_relative(2)?;
+    ///     r.read_exact(&mut b)?;
+    ///     assert_eq!(&b, b"d");
+    ///     assert_eq!(r.buffer(), b"ef");
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        let pos = self.pos as i64;
+        match pos.checked_add(offset) {
+            Some(p) if p >= 0 && p <= self.filled as i64 => {
+                self.pos = p as usize;
+                Ok(())
+            }
+            _ => {
+                Seek::seek(self, SeekFrom::Current(offset))?;
+                Ok(())
+            }
+        }
+    }
+}
+
 impl<R: Seek> Seek for BufReader<R> {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
         let r = match pos {
             SeekFrom::Current(n) => {
                 let rem = (self.filled - self.pos) as i64;
-                self.inner.seek(SeekFrom::Current(n - rem))?
+                match n.checked_sub(rem) {
+                    Some(k) => self.inner.seek(SeekFrom::Current(k))?,
+                    None => {
+                        // (Two steps, the offset less the buffered part
+                        // below i64::MIN.)
+                        self.inner.seek(SeekFrom::Current(-rem))?;
+                        self.pos = 0;
+                        self.filled = 0;
+                        self.inner.seek(SeekFrom::Current(n))?
+                    }
+                }
             }
             other => self.inner.seek(other)?,
         };
@@ -107,13 +176,33 @@ impl<R: Seek> Seek for BufReader<R> {
         self.filled = 0;
         Ok(r)
     }
+
+    // (The buffer kept.)
+    fn stream_position(&mut self) -> Result<u64> {
+        let rem = (self.filled - self.pos) as u64;
+        match self.inner.stream_position()?.checked_sub(rem) {
+            Some(p) => Ok(p),
+            None => {
+                crate::panic::panic!(
+                "overflow when subtracting remaining buffer size from inner stream position"
+            )
+            }
+        }
+    }
+
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        BufReader::seek_relative(self, offset)
+    }
 }
 
 impl<R: fmt::Debug> fmt::Debug for BufReader<R> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("BufReader")
             .field("reader", &self.inner)
-            .field("buffer", &(self.filled - self.pos))
+            .field(
+                "buffer",
+                &crate::format_args!("{}/{}", self.filled - self.pos, self.buf.len()),
+            )
             .finish()
     }
 }
@@ -128,34 +217,69 @@ pub struct BufWriter<W: Write> {
 }
 
 /// into_inner's error: the flush failed; the writer back.
-pub struct IntoInnerError<W> {
-    w: W,
-    e: Error,
-}
+#[derive(Debug)]
+pub struct IntoInnerError<W>(W, Error);
 
 impl<W> IntoInnerError<W> {
     pub fn error(&self) -> &Error {
-        &self.e
+        &self.1
     }
 
     pub fn into_inner(self) -> W {
-        self.w
+        self.0
     }
-}
 
-impl<W> fmt::Debug for IntoInnerError<W> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        fmt::Debug::fmt(&self.e, f)
+    /// Consumes the `IntoInnerError` and returns the error which caused the
+    /// call to `into_inner` to fail.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{BufWriter, ErrorKind, Write};
+    ///
+    /// let mut room = [0u8; 1];
+    /// let mut w = BufWriter::new(&mut room[..]);
+    /// w.write_all(b"abc").unwrap();
+    /// let e = w.into_inner().unwrap_err();
+    /// assert_eq!(e.into_error().kind(), ErrorKind::WriteZero);
+    /// ```
+    pub fn into_error(self) -> Error {
+        self.1
+    }
+
+    /// Consumes the `IntoInnerError` and returns the error which caused the
+    /// call to `into_inner` to fail, and the underlying writer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{BufWriter, ErrorKind, Write};
+    ///
+    /// let mut room = [0u8; 1];
+    /// let mut w = BufWriter::new(&mut room[..]);
+    /// w.write_all(b"abc").unwrap();
+    /// let (e, w) = w.into_inner().unwrap_err().into_parts();
+    /// assert_eq!(e.kind(), ErrorKind::WriteZero);
+    /// assert_eq!(w.buffer(), b"bc");
+    /// ```
+    pub fn into_parts(self) -> (Error, W) {
+        (self.1, self.0)
     }
 }
 
 impl<W> fmt::Display for IntoInnerError<W> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        fmt::Display::fmt(&self.e, f)
+        fmt::Display::fmt(&self.1, f)
     }
 }
 
-impl<W> error::Error for IntoInnerError<W> {}
+impl<W: crate::marker::Send + fmt::Debug> error::Error for IntoInnerError<W> {}
+
+impl<W> crate::convert::From<IntoInnerError<W>> for Error {
+    fn from(e: IntoInnerError<W>) -> Error {
+        e.1
+    }
+}
 
 impl<W: Write> BufWriter<W> {
     /// inner with an 8 KiB buffer.
@@ -229,7 +353,7 @@ impl<W: Write> BufWriter<W> {
     /// The inner writer, the buffer flushed first.
     pub fn into_inner(mut self) -> crate::result::Result<W, IntoInnerError<BufWriter<W>>> {
         match self.flush_buf() {
-            Err(e) => Err(IntoInnerError { w: self, e }),
+            Err(e) => Err(IntoInnerError(self, e)),
             Ok(()) => Ok(self.inner.take().unwrap()),
         }
     }
@@ -247,20 +371,80 @@ impl<W: Write> BufWriter<W> {
     }
 }
 
-/// into_parts's: the writer panicked in a write; the buffer.
-pub(crate) struct WriterPanicked {
+/// Error returned for the buffered data from
+/// [`BufWriter::into_parts`](super::BufWriter::into_parts), when the
+/// underlying writer has previously panicked. Contains the (possibly partly
+/// written) buffered data.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::{BufWriter, Result, Write};
+///
+/// struct Panics;
+/// impl Write for Panics {
+///     fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+///         panic!()
+///     }
+///     fn flush(&mut self) -> Result<()> {
+///         panic!()
+///     }
+/// }
+///
+/// let mut w = BufWriter::new(Panics);
+/// w.write_all(b"some data").unwrap();
+/// let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+///     w.flush().unwrap();
+/// }));
+/// assert!(r.is_err());
+/// let (_, data) = w.into_parts();
+/// assert_eq!(data.unwrap_err().into_inner(), b"some data");
+/// ```
+pub struct WriterPanicked {
     buf: Vec<u8>,
 }
 
 impl WriterPanicked {
-    pub(crate) fn into_inner(self) -> Vec<u8> {
+    /// Returns the perhaps-unwritten data. Some of this data may have been
+    /// written by the panicking call(s) to the underlying writer, so simply
+    /// writing it again is not a good idea.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::{BufWriter, Write};
+    ///
+    /// // (No panic: the data itself.)
+    /// let mut w = BufWriter::new(Vec::new());
+    /// w.write_all(b"a").unwrap();
+    /// let data = match w.into_parts().1 {
+    ///     Ok(data) => data,
+    ///     Err(panicked) => panicked.into_inner(),
+    /// };
+    /// assert_eq!(data, b"a");
+    /// ```
+    #[must_use]
+    pub fn into_inner(self) -> Vec<u8> {
         self.buf
+    }
+}
+
+impl error::Error for WriterPanicked {}
+
+impl fmt::Display for WriterPanicked {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("BufWriter inner writer panicked, what data remains unwritten is not known")
     }
 }
 
 impl fmt::Debug for WriterPanicked {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("WriterPanicked { .. }")
+        f.debug_struct("WriterPanicked")
+            .field(
+                "buffer",
+                &crate::format_args!("{}/{}", self.buf.len(), self.buf.capacity()),
+            )
+            .finish()
     }
 }
 
@@ -295,6 +479,50 @@ impl<W: Write> Write for BufWriter<W> {
         }
     }
 
+    // (As Rust's: buffered as a whole if it fits, else given to a writer
+    // that takes many buffers at once, or the first that fit are buffered.)
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        if self.get_ref().is_write_vectored() {
+            let total = total_len(bufs);
+            if total > self.buf.capacity() - self.buf.len() {
+                self.flush_buf()?;
+            }
+            if total >= self.buf.capacity() {
+                self.panicked = true;
+                let r = self.inner_mut().write_vectored(bufs);
+                self.panicked = false;
+                return r;
+            }
+            for b in bufs {
+                self.buf.extend_from_slice(b);
+            }
+            return Ok(total);
+        }
+        let mut n = 0;
+        for b in bufs {
+            if b.is_empty() {
+                continue;
+            }
+            if n == 0 {
+                let direct = b.len() >= self.buf.capacity();
+                n = Write::write(self, b)?;
+                if direct {
+                    return Ok(n);
+                }
+            } else if b.len() <= self.buf.capacity() - self.buf.len() {
+                self.buf.extend_from_slice(b);
+                n += b.len();
+            } else {
+                break;
+            }
+        }
+        Ok(n)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
     fn flush(&mut self) -> Result<()> {
         self.flush_buf()?;
         self.inner_mut().flush()
@@ -320,7 +548,10 @@ impl<W: Write + fmt::Debug> fmt::Debug for BufWriter<W> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("BufWriter")
             .field("writer", self.inner.as_ref().unwrap())
-            .field("buffer", &self.buf.len())
+            .field(
+                "buffer",
+                &crate::format_args!("{}/{}", self.buf.len(), self.buf.capacity()),
+            )
             .finish()
     }
 }
@@ -354,15 +585,7 @@ impl<W: Write> LineWriter<W> {
         let LineWriter { inner } = self;
         match inner.into_inner() {
             Ok(w) => Ok(w),
-            Err(e) => {
-                let err = Error::from(e.error().kind());
-                Err(IntoInnerError {
-                    w: LineWriter {
-                        inner: e.into_inner(),
-                    },
-                    e: err,
-                })
-            }
+            Err(e) => Err(IntoInnerError(LineWriter { inner: e.0 }, e.1)),
         }
     }
 }
@@ -393,6 +616,43 @@ impl<W: Write> Write for LineWriter<W> {
         Ok(nl + m)
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        if !self.is_write_vectored() {
+            return crate::io::default_write_vectored(self, bufs);
+        }
+        let mut last = bufs.len();
+        while last > 0 && !bufs[last - 1].contains(&b'\n') {
+            last -= 1;
+        }
+        if last == 0 {
+            if self.inner.buffer().last() == Some(&b'\n') {
+                self.inner.flush_buf()?;
+            }
+            return self.inner.write_vectored(bufs);
+        }
+        // Through the last buffer with a newline: flushed.
+        self.inner.flush_buf()?;
+        let (lines, tail) = bufs.split_at(last);
+        let n = self.inner.get_mut().write_vectored(lines)?;
+        if n < total_len(lines) {
+            return Ok(n);
+        }
+        let mut buffered = 0;
+        for b in tail {
+            let m = cmp::min(b.len(), self.inner.capacity() - self.inner.buf.len());
+            self.inner.buf.extend_from_slice(&b[..m]);
+            buffered += m;
+            if m < b.len() {
+                break;
+            }
+        }
+        Ok(n + buffered)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.get_ref().is_write_vectored()
+    }
+
     fn flush(&mut self) -> Result<()> {
         self.inner.flush()
     }
@@ -402,6 +662,10 @@ impl<W: Write + fmt::Debug> fmt::Debug for LineWriter<W> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("LineWriter")
             .field("writer", self.get_ref())
-            .finish()
+            .field(
+                "buffer",
+                &crate::format_args!("{}/{}", self.inner.buf.len(), self.inner.capacity()),
+            )
+            .finish_non_exhaustive()
     }
 }

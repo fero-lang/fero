@@ -4,17 +4,22 @@
 
 use crate::{
     borrow::{Borrow, Cow, ToOwned},
+    boxed::Box,
+    clone::Clone,
     cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
-    convert::{AsRef, From},
+    convert::{AsRef, From, Infallible},
     error,
     ffi::{OsStr, OsString},
     fmt,
     hash::{Hash, Hasher},
-    iter::{DoubleEndedIterator, Extend, FromIterator, IntoIterator, Iterator},
-    ops::Deref,
+    iter::{DoubleEndedIterator, Extend, FromIterator, FusedIterator, IntoIterator, Iterator},
+    ops::{Deref, DerefMut},
     option::Option::{self, None, Some},
+    rc::Rc,
     result::Result::{self, Err, Ok},
+    str::FromStr,
     string::String,
+    sync::Arc,
     vec::Vec,
 };
 
@@ -41,69 +46,229 @@ fn is_sep_byte(b: u8) -> bool {
     b == b'/' || WINDOWS && b == b'\\'
 }
 
-// The length of a Windows prefix, 0 if none (or not Windows), as Rust's:
-// \\?\UNC\server\share, \\?\C:, \\?\x (verbatim), \\.\device,
-// \\server\share, C:.
-fn prefix_len(b: &[u8]) -> usize {
-    prefix_of(b).0
+// (A verbatim path's.)
+fn is_verbatim_sep(b: u8) -> bool {
+    b == b'\\'
 }
 
-// The prefix's length and whether it implies a root (all but C:).
-fn prefix_of(b: &[u8]) -> (usize, bool) {
-    if !WINDOWS {
-        return (0, false);
-    }
-    let sep = |c: u8| c == b'\\' || c == b'/';
-    // The end of the part starting at i (to the next separator).
-    let part = |i: usize, verbatim: bool| -> usize {
-        let mut j = i;
-        while j < b.len() && !(b[j] == b'\\' || !verbatim && b[j] == b'/') {
-            j += 1;
+/// Windows path prefixes, e.g., `C:` or `\\server\share`.
+///
+/// Windows uses a variety of path prefix styles, including references to drive
+/// volumes (like `C:`), network shared folders (like `\\server\share`), and
+/// others. In addition, some path prefixes are "verbatim" (i.e., prefixed with
+/// `\\?\`), in which case `/` is *not* treated as a separator and essentially
+/// no normalization is performed.
+///
+/// Paths have a prefix on Windows only: elsewhere no function gives one.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::{Component, Path, Prefix};
+///
+/// // The drive of a path (none except on Windows).
+/// fn drive(p: &Path) -> Option<char> {
+///     match p.components().next() {
+///         Some(Component::Prefix(p)) => match p.kind() {
+///             Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d as char),
+///             _ => None,
+///         },
+///         _ => None,
+///     }
+/// }
+///
+/// let d = drive(Path::new(r"c:\Users"));
+/// assert_eq!(d, if cfg_windows() { Some('C') } else { None });
+/// # fn cfg_windows() -> bool { std::path::MAIN_SEPARATOR == '\\' }
+/// ```
+#[derive(Copy, Clone, Debug, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub enum Prefix<'a> {
+    /// Verbatim prefix, e.g., `\\?\cat_pics`.
+    ///
+    /// Verbatim prefixes consist of `\\?\` immediately followed by the given
+    /// component.
+    Verbatim(&'a OsStr),
+    /// Verbatim prefix using Windows' _**U**niform **N**aming
+    /// **C**onvention_, e.g., `\\?\UNC\server\share`: the server's hostname
+    /// and a share name.
+    VerbatimUNC(&'a OsStr, &'a OsStr),
+    /// Verbatim disk prefix, e.g., `\\?\C:`: the drive letter.
+    VerbatimDisk(u8),
+    /// Device namespace prefix, e.g., `\\.\COM42`: the device name.
+    DeviceNS(&'a OsStr),
+    /// Prefix using Windows' _**U**niform **N**aming **C**onvention_, e.g.
+    /// `\\server\share`: the server's hostname and a share name.
+    UNC(&'a OsStr, &'a OsStr),
+    /// Prefix `C:` for the given disk drive.
+    Disk(u8),
+}
+
+impl<'a> Prefix<'a> {
+    // Its length in the path.
+    fn len(&self) -> usize {
+        let with_share =
+            |x: &OsStr, y: &OsStr| x.len() + if y.is_empty() { 0 } else { 1 + y.len() };
+        match self {
+            Prefix::Verbatim(x) => 4 + x.len(),
+            Prefix::VerbatimUNC(x, y) => 8 + with_share(x, y),
+            Prefix::VerbatimDisk(_) => 6,
+            Prefix::UNC(x, y) => 2 + with_share(x, y),
+            Prefix::DeviceNS(x) => 4 + x.len(),
+            Prefix::Disk(_) => 2,
         }
-        j
-    };
-    if b.len() >= 4 && b[0] == b'\\' && b[1] == b'\\' && b[2] == b'?' && b[3] == b'\\' {
-        // Verbatim: only \ separates.
+    }
+
+    /// Determines if the prefix is verbatim, i.e., begins with `\\?\`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{ffi::OsStr, path::Prefix::*};
+    ///
+    /// assert!(Verbatim(OsStr::new("pictures")).is_verbatim());
+    /// assert!(VerbatimUNC(OsStr::new("server"), OsStr::new("share")).is_verbatim());
+    /// assert!(VerbatimDisk(b'C').is_verbatim());
+    /// assert!(!DeviceNS(OsStr::new("BrainInterface")).is_verbatim());
+    /// assert!(!UNC(OsStr::new("server"), OsStr::new("share")).is_verbatim());
+    /// assert!(!Disk(b'C').is_verbatim());
+    /// ```
+    pub fn is_verbatim(&self) -> bool {
+        matches!(
+            self,
+            Prefix::Verbatim(_) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _)
+        )
+    }
+
+    fn is_drive(&self) -> bool {
+        matches!(self, Prefix::Disk(_))
+    }
+}
+
+// b up to its first separator, and what follows it.
+fn next_part(b: &[u8], verbatim: bool) -> (&OsStr, &[u8]) {
+    let i = b.iter().position(|c| {
+        if verbatim {
+            is_verbatim_sep(*c)
+        } else {
+            is_sep_byte(*c)
+        }
+    });
+    match i {
+        Some(i) => (os(&b[..i]), &b[i + 1..]),
+        None => (os(b), b""),
+    }
+}
+
+// (Cut at a separator: well-formed as the whole is.)
+fn os(b: &[u8]) -> &OsStr {
+    unsafe { OsStr::from_encoded_bytes_unchecked(b) }
+}
+
+fn drive(b: &[u8]) -> Option<u8> {
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some(b[0].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+// The prefix of the path b, as Rust's.
+fn parse_prefix(b: &[u8]) -> Option<Prefix<'_>> {
+    if !WINDOWS || b.len() < 2 {
+        return None;
+    }
+    if !is_sep_byte(b[0]) || !is_sep_byte(b[1]) {
+        return drive(b).map(Prefix::Disk);
+    }
+    // (Verbatim with \ only.)
+    if b.starts_with(br"\\?\") {
         let rest = &b[4..];
-        if rest.len() >= 4 && rest[..3].eq_ignore_ascii_case(b"UNC") && rest[3] == b'\\' {
-            let server = part(8, true);
-            let share = if server < b.len() {
-                part(server + 1, true)
-            } else {
-                server
-            };
-            return (share, true);
+        if rest.starts_with(b"UNC") && rest.len() > 3 && is_sep_byte(rest[3]) {
+            let (server, rest) = next_part(&rest[4..], true);
+            let (share, _) = next_part(rest, true);
+            return Some(Prefix::VerbatimUNC(server, share));
         }
-        if rest.len() >= 2 && rest[1] == b':' && (rest[0] as char).is_ascii_alphabetic() {
-            return (6, true);
+        // (A drive only if nothing but a separator follows it.)
+        if rest.len() <= 2 || is_verbatim_sep(rest[2]) {
+            if let Some(d) = drive(rest) {
+                return Some(Prefix::VerbatimDisk(d));
+            }
         }
-        return (part(4, true), true);
+        return Some(Prefix::Verbatim(next_part(rest, true).0));
     }
-    if b.len() >= 4 && sep(b[0]) && sep(b[1]) && b[2] == b'.' && sep(b[3]) {
-        return (part(4, false), true);
+    if b.len() >= 4 && b[2] == b'.' && is_sep_byte(b[3]) {
+        return Some(Prefix::DeviceNS(next_part(&b[4..], false).0));
     }
-    if b.len() >= 3 && sep(b[0]) && sep(b[1]) && !sep(b[2]) {
-        let server = part(2, false);
-        if server < b.len() {
-            return (part(server + 1, false), true);
-        }
-        return (server, true);
+    let (server, rest) = next_part(&b[2..], false);
+    let (share, _) = next_part(rest, false);
+    if server.is_empty() || share.is_empty() {
+        None
+    } else {
+        Some(Prefix::UNC(server, share))
     }
-    if b.len() >= 2 && b[1] == b':' && (b[0] as char).is_ascii_alphabetic() {
-        return (2, false);
-    }
-    (0, false)
 }
 
-/// A Windows path prefix (such as a drive letter or UNC share).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+/// A Windows path prefix as it is in a path: the prefix component of
+/// [`Component::Prefix`].
+///
+/// Two are the same if their [`kind`](PrefixComponent::kind) is: `c:` and `C:`
+/// are.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::{Component, Path};
+///
+/// if let Some(Component::Prefix(p)) = Path::new(r"c:\you\").components().next() {
+///     // (Windows.)
+///     assert_eq!(p.as_os_str(), "c:");
+///     assert_eq!(p.kind(), std::path::Prefix::Disk(b'C'));
+/// }
+/// ```
+#[derive(Clone, Copy, Debug)]
 pub struct PrefixComponent<'a> {
     raw: &'a OsStr,
+    parsed: Prefix<'a>,
 }
 
 impl<'a> PrefixComponent<'a> {
+    /// Returns the parsed prefix data.
+    ///
+    /// See [`Prefix`]'s documentation for more information on the different
+    /// kinds of prefixes.
+    pub fn kind(&self) -> Prefix<'a> {
+        self.parsed
+    }
+
+    /// Returns the raw [`OsStr`] slice for this prefix.
     pub fn as_os_str(&self) -> &'a OsStr {
         self.raw
+    }
+}
+
+impl<'a> PartialEq for PrefixComponent<'a> {
+    fn eq(&self, other: &PrefixComponent<'a>) -> bool {
+        self.parsed == other.parsed
+    }
+}
+
+impl<'a> Eq for PrefixComponent<'a> {}
+
+impl<'a> PartialOrd for PrefixComponent<'a> {
+    fn partial_cmp(&self, other: &PrefixComponent<'a>) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<'a> Ord for PrefixComponent<'a> {
+    fn cmp(&self, other: &PrefixComponent<'a>) -> Ordering {
+        self.parsed.cmp(&other.parsed)
+    }
+}
+
+impl<'a> Hash for PrefixComponent<'a> {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.parsed.hash(h);
     }
 }
 
@@ -202,7 +367,7 @@ impl Path {
     /// Whether it starts at a root (Windows: with a prefix too).
     pub fn is_absolute(&self) -> bool {
         if WINDOWS {
-            self.has_root() && prefix_len(self.bytes()) > 0
+            self.has_root() && parse_prefix(self.bytes()).is_some()
         } else {
             self.has_root()
         }
@@ -214,9 +379,7 @@ impl Path {
 
     /// Whether it has a root (/ after any prefix).
     pub fn has_root(&self) -> bool {
-        let b = self.bytes();
-        let (p, implicit) = prefix_of(b);
-        implicit || b.len() > p && is_sep_byte(b[p])
+        self.components().has_root()
     }
 
     /// The components.
@@ -329,6 +492,112 @@ impl Path {
         }
     }
 
+    /// Extracts the prefix of the file name: what is before its first dot
+    /// (not one at the start).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    ///
+    /// assert_eq!(Path::new("foo.tar.gz").file_prefix().unwrap(), "foo");
+    /// assert_eq!(Path::new(".config.toml").file_prefix().unwrap(), ".config");
+    /// assert_eq!(Path::new("foo.tar.gz").file_stem().unwrap(), "foo.tar");
+    /// assert_eq!(Path::new("/").file_prefix(), None);
+    /// ```
+    pub fn file_prefix(&self) -> Option<&OsStr> {
+        let name = self.file_name()?;
+        let b = name.as_encoded_bytes();
+        if b == b".." {
+            return Some(name);
+        }
+        match b[1..].iter().position(|c| *c == b'.') {
+            Some(i) => Some(os(&b[..i + 1])),
+            None => Some(name),
+        }
+    }
+
+    /// Whether the path is empty: [`OsStr::is_empty`] of it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    ///
+    /// assert!(Path::new("").is_empty());
+    /// assert!(!Path::new(".").is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Yields a mutable reference to the underlying [`OsStr`] slice.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::{Path, PathBuf};
+    ///
+    /// let mut path = PathBuf::from("Foo.TXT");
+    /// path.as_mut_os_str().make_ascii_lowercase();
+    /// assert_eq!(path, Path::new("foo.txt"));
+    /// ```
+    pub fn as_mut_os_str(&mut self) -> &mut OsStr {
+        &mut self.inner
+    }
+
+    /// Returns the path without `base` at its start, or the path itself if it
+    /// does not start with it: [`strip_prefix`](Path::strip_prefix) otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    ///
+    /// let path = Path::new("/test/haha/foo.txt");
+    /// assert_eq!(path.trim_prefix("/test/"), Path::new("haha/foo.txt"));
+    /// assert_eq!(path.trim_prefix("test"), path);
+    /// ```
+    pub fn trim_prefix<P: AsRef<Path>>(&self, base: P) -> &Path {
+        self.strip_prefix(base).unwrap_or(self)
+    }
+
+    /// Creates an owned [`PathBuf`] like `self` but with the extension added:
+    /// see [`PathBuf::add_extension`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::{Path, PathBuf};
+    ///
+    /// let path = Path::new("foo.rs");
+    /// assert_eq!(path.with_added_extension("txt"), PathBuf::from("foo.rs.txt"));
+    /// assert_eq!(path.with_added_extension(""), PathBuf::from("foo.rs"));
+    /// ```
+    pub fn with_added_extension<S: AsRef<OsStr>>(&self, extension: S) -> PathBuf {
+        let mut b = self.to_path_buf();
+        b.add_extension(extension);
+        b
+    }
+
+    /// Converts a `Box<Path>` into a [`PathBuf`] without copying or
+    /// allocating.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::{Path, PathBuf};
+    ///
+    /// let boxed: Box<Path> = PathBuf::from("a/b").into_boxed_path();
+    /// assert_eq!(boxed.into_path_buf(), PathBuf::from("a/b"));
+    /// ```
+    pub fn into_path_buf(self: Box<Self>) -> PathBuf {
+        let b = unsafe { Box::from_raw(Box::into_raw(self) as *mut OsStr) };
+        PathBuf {
+            inner: b.into_os_string(),
+        }
+    }
+
     /// The file name's extension (after its last dot).
     pub fn extension(&self) -> Option<&OsStr> {
         match self.split_name() {
@@ -351,7 +620,14 @@ impl Path {
     }
 
     pub fn with_extension<S: AsRef<OsStr>>(&self, extension: S) -> PathBuf {
-        let mut b = self.to_path_buf();
+        // (As Rust's: without the old one first, so "..a" is "..", which has
+        // no name to extend.)
+        let b = self.bytes();
+        let n = match self.extension() {
+            Some(e) => b.len() - e.len(),
+            None => b.len(),
+        };
+        let mut b = PathBuf::from(os(&b[..n]));
         b.set_extension(extension);
         b
     }
@@ -429,82 +705,209 @@ impl fmt::Debug for Path {
     }
 }
 
+// How far an end of Components got.
+#[derive(Copy, Clone, PartialEq, PartialOrd, Debug)]
+enum State {
+    // c:
+    Prefix = 0,
+    // / or . or nothing
+    StartDir = 1,
+    // foo/bar/baz
+    Body = 2,
+    Done = 3,
+}
+
 /// Path::components's: the parts, in order (a root, . only at the start,
 /// separators and trailing ones skipped).
 #[derive(Clone)]
 pub struct Components<'a> {
-    path: &'a Path,
-    // Each part and its byte range.
-    parts: Vec<(Component<'a>, usize, usize)>,
-    front: usize,
-    back: usize,
+    // What is left.
+    path: &'a [u8],
+    // The whole path's.
+    prefix: Option<Prefix<'a>>,
+    // Whether a separator follows the prefix.
+    has_physical_root: bool,
+    // (Both ends' states: finished once they have met.)
+    front: State,
+    back: State,
 }
 
 impl<'a> Components<'a> {
     fn new(path: &'a Path) -> Components<'a> {
         let b = path.bytes();
-        let mut parts: Vec<(Component<'a>, usize, usize)> = Vec::new();
-        let p = prefix_len(b);
-        let mut i = 0;
-        if p > 0 {
-            parts.push((
-                Component::Prefix(PrefixComponent {
-                    raw: unsafe { OsStr::from_encoded_bytes_unchecked(&b[..p]) },
-                }),
-                0,
-                p,
-            ));
-            i = p;
-        }
-        if i < b.len() && is_sep_byte(b[i]) {
-            parts.push((Component::RootDir, i, i + 1));
-            i += 1;
-        }
-        let mut first = true;
-        while i < b.len() {
-            let start = i;
-            while i < b.len() && !is_sep_byte(b[i]) {
-                i += 1;
-            }
-            let part = &b[start..i];
-            if !part.is_empty() {
-                if part == b"." {
-                    // (Only a relative path's first: ./a.)
-                    if first && parts.is_empty() {
-                        parts.push((Component::CurDir, start, i));
-                    }
-                } else if part == b".." {
-                    parts.push((Component::ParentDir, start, i));
-                } else {
-                    parts.push((
-                        Component::Normal(unsafe { OsStr::from_encoded_bytes_unchecked(part) }),
-                        start,
-                        i,
-                    ));
-                }
-                first = false;
-            }
-            while i < b.len() && is_sep_byte(b[i]) {
-                i += 1;
-            }
-        }
-        let n = parts.len();
+        let prefix = parse_prefix(b);
+        let n = match &prefix {
+            Some(p) => p.len(),
+            None => 0,
+        };
         Components {
-            path,
-            parts,
-            front: 0,
-            back: n,
+            path: b,
+            prefix,
+            has_physical_root: b.len() > n && is_sep_byte(b[n]),
+            front: State::Prefix,
+            back: State::Body,
         }
     }
 
-    /// What is left of the path.
-    pub fn as_path(&self) -> &'a Path {
-        if self.front >= self.back {
-            return Path::from_bytes(b"");
+    fn prefix_len(&self) -> usize {
+        match &self.prefix {
+            Some(p) => p.len(),
+            None => 0,
         }
-        let start = self.parts[self.front].1;
-        let end = self.parts[self.back - 1].2;
-        Path::from_bytes(&self.path.bytes()[start..end])
+    }
+
+    fn prefix_verbatim(&self) -> bool {
+        match &self.prefix {
+            Some(p) => p.is_verbatim(),
+            None => false,
+        }
+    }
+
+    // How much of the prefix is left.
+    fn prefix_remaining(&self) -> usize {
+        if self.front == State::Prefix {
+            self.prefix_len()
+        } else {
+            0
+        }
+    }
+
+    // How much is left before the body.
+    fn len_before_body(&self) -> usize {
+        let start =
+            self.front <= State::StartDir && (self.has_physical_root || self.include_cur_dir());
+        self.prefix_remaining() + if start { 1 } else { 0 }
+    }
+
+    fn finished(&self) -> bool {
+        self.front == State::Done || self.back == State::Done || self.front > self.back
+    }
+
+    fn is_sep(&self, b: u8) -> bool {
+        if self.prefix_verbatim() {
+            is_verbatim_sep(b)
+        } else {
+            is_sep_byte(b)
+        }
+    }
+
+    /// Extracts a slice corresponding to the portion of the path remaining
+    /// for iteration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    ///
+    /// let mut components = Path::new("/tmp/foo/bar.txt").components();
+    /// components.next();
+    /// components.next();
+    /// assert_eq!(Path::new("foo/bar.txt"), components.as_path());
+    /// ```
+    pub fn as_path(&self) -> &'a Path {
+        let mut c = self.clone();
+        if c.front == State::Body {
+            c.trim_left();
+        }
+        if c.back == State::Body {
+            c.trim_right();
+        }
+        Path::from_bytes(c.path)
+    }
+
+    // (All prefixes but a drive's have a root, written or not.)
+    fn has_root(&self) -> bool {
+        self.has_physical_root || self.implicit_root()
+    }
+
+    fn implicit_root(&self) -> bool {
+        match &self.prefix {
+            Some(p) => !p.is_drive(),
+            None => false,
+        }
+    }
+
+    // Whether the path starts with a . to give (./a or . alone).
+    fn include_cur_dir(&self) -> bool {
+        if self.has_root() {
+            return false;
+        }
+        let s = &self.path[self.prefix_remaining()..];
+        !s.is_empty() && s[0] == b'.' && (s.len() == 1 || self.is_sep(s[1]))
+    }
+
+    fn parse(&self, comp: &'a [u8]) -> Option<Component<'a>> {
+        if comp.is_empty() {
+            None
+        } else if comp == b"." {
+            // (Left out, except at the start, which is StartDir's, and in
+            // verbatim paths.)
+            if self.prefix_verbatim() {
+                Some(Component::CurDir)
+            } else {
+                None
+            }
+        } else if comp == b".." {
+            Some(Component::ParentDir)
+        } else {
+            Some(Component::Normal(os(comp)))
+        }
+    }
+
+    // The body's first part (none: to leave out), and how much it takes.
+    fn parse_front(&self) -> (usize, Option<Component<'a>>) {
+        let b = self.path;
+        match b.iter().position(|c| self.is_sep(*c)) {
+            Some(i) => (i + 1, self.parse(&b[..i])),
+            None => (b.len(), self.parse(b)),
+        }
+    }
+
+    // Its last part.
+    fn parse_back(&self) -> (usize, Option<Component<'a>>) {
+        let b = &self.path[self.len_before_body()..];
+        match b.iter().rposition(|c| self.is_sep(*c)) {
+            Some(i) => (b.len() - i, self.parse(&b[i + 1..])),
+            None => (b.len(), self.parse(b)),
+        }
+    }
+
+    // Takes away what gives no part.
+    fn trim_left(&mut self) {
+        while !self.path.is_empty() {
+            let (n, c) = self.parse_front();
+            if c.is_some() {
+                return;
+            }
+            self.path = &self.path[n..];
+        }
+    }
+
+    fn trim_right(&mut self) {
+        while self.path.len() > self.len_before_body() {
+            let (n, c) = self.parse_back();
+            if c.is_some() {
+                return;
+            }
+            self.path = &self.path[..self.path.len() - n];
+        }
+    }
+
+    // StartDir's part, if any, and how many bytes it takes.
+    fn start(&self) -> Option<(usize, Component<'a>)> {
+        if self.has_physical_root {
+            Some((1, Component::RootDir))
+        } else if self.implicit_root() {
+            if self.prefix_verbatim() {
+                None
+            } else {
+                Some((0, Component::RootDir))
+            }
+        } else if self.include_cur_dir() {
+            Some((1, Component::CurDir))
+        } else {
+            None
+        }
     }
 }
 
@@ -512,21 +915,113 @@ impl<'a> Iterator for Components<'a> {
     type Item = Component<'a>;
 
     fn next(&mut self) -> Option<Component<'a>> {
-        if self.front >= self.back {
-            return None;
+        while !self.finished() {
+            match self.front {
+                State::Prefix => {
+                    self.front = State::StartDir;
+                    if let Some(parsed) = self.prefix {
+                        let (raw, rest) = self.path.split_at(parsed.len());
+                        self.path = rest;
+                        return Some(Component::Prefix(PrefixComponent {
+                            raw: os(raw),
+                            parsed,
+                        }));
+                    }
+                }
+                State::StartDir => {
+                    let c = self.start();
+                    self.front = State::Body;
+                    if let Some((n, c)) = c {
+                        self.path = &self.path[n..];
+                        return Some(c);
+                    }
+                }
+                _ if !self.path.is_empty() => {
+                    let (n, c) = self.parse_front();
+                    self.path = &self.path[n..];
+                    if c.is_some() {
+                        return c;
+                    }
+                }
+                _ => self.front = State::Done,
+            }
         }
-        self.front += 1;
-        Some(self.parts[self.front - 1].0)
+        None
     }
 }
 
 impl<'a> DoubleEndedIterator for Components<'a> {
     fn next_back(&mut self) -> Option<Component<'a>> {
-        if self.front >= self.back {
-            return None;
+        while !self.finished() {
+            match self.back {
+                State::Body if self.path.len() > self.len_before_body() => {
+                    let (n, c) = self.parse_back();
+                    self.path = &self.path[..self.path.len() - n];
+                    if c.is_some() {
+                        return c;
+                    }
+                }
+                State::Body => self.back = State::StartDir,
+                State::StartDir => {
+                    let c = self.start();
+                    self.back = State::Prefix;
+                    if let Some((n, c)) = c {
+                        self.path = &self.path[..self.path.len() - n];
+                        return Some(c);
+                    }
+                }
+                _ => {
+                    self.back = State::Done;
+                    return self.prefix.map(|parsed| {
+                        Component::Prefix(PrefixComponent {
+                            raw: os(self.path),
+                            parsed,
+                        })
+                    });
+                }
+            }
         }
-        self.back -= 1;
-        Some(self.parts[self.back].0)
+        None
+    }
+}
+
+impl<'a> FusedIterator for Components<'a> {}
+
+impl<'a> AsRef<Path> for Components<'a> {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl<'a> AsRef<OsStr> for Components<'a> {
+    fn as_ref(&self) -> &OsStr {
+        self.as_path().as_os_str()
+    }
+}
+
+impl<'a> PartialEq for Components<'a> {
+    fn eq(&self, other: &Components<'a>) -> bool {
+        // (The same bytes are the same parts.)
+        self.path == other.path
+            && self.front == other.front
+            && self.back == other.back
+            && self.prefix_verbatim() == other.prefix_verbatim()
+            && self.has_physical_root == other.has_physical_root
+            || Iterator::eq(self.clone(), other.clone())
+    }
+}
+
+impl<'a> Eq for Components<'a> {}
+
+impl<'a> PartialOrd for Components<'a> {
+    fn partial_cmp(&self, other: &Components<'a>) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<'a> Ord for Components<'a> {
+    fn cmp(&self, other: &Components<'a>) -> Ordering {
+        Iterator::cmp(self.clone(), other.clone())
     }
 }
 
@@ -549,6 +1044,39 @@ impl<'a> fmt::Debug for Components<'a> {
 #[derive(Clone)]
 pub struct Iter<'a> {
     inner: Components<'a>,
+}
+
+impl<'a> Iter<'a> {
+    /// Extracts a slice corresponding to the portion of the path remaining
+    /// for iteration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    ///
+    /// let mut iter = Path::new("/tmp/foo/bar.txt").iter();
+    /// iter.next();
+    /// iter.next();
+    /// assert_eq!(Path::new("foo/bar.txt"), iter.as_path());
+    /// ```
+    pub fn as_path(&self) -> &'a Path {
+        self.inner.as_path()
+    }
+}
+
+impl<'a> FusedIterator for Iter<'a> {}
+
+impl<'a> AsRef<Path> for Iter<'a> {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl<'a> AsRef<OsStr> for Iter<'a> {
+    fn as_ref(&self) -> &OsStr {
+        self.as_path().as_os_str()
+    }
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -579,10 +1107,12 @@ impl<'a> fmt::Debug for Iter<'a> {
 }
 
 /// Path::ancestors's.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Ancestors<'a> {
     next: Option<&'a Path>,
 }
+
+impl<'a> FusedIterator for Ancestors<'a> {}
 
 impl<'a> Iterator for Ancestors<'a> {
     type Item = &'a Path;
@@ -591,6 +1121,47 @@ impl<'a> Iterator for Ancestors<'a> {
         let p = self.next?;
         self.next = p.parent();
         Some(p)
+    }
+}
+
+// comps, verbatim, with path's parts after them.
+fn join_verbatim(comps: Components<'_>, path: &Path) -> OsString {
+    let mut parts: Vec<Component<'_>> = comps.collect();
+    for c in path.components() {
+        match c {
+            Component::RootDir => {
+                parts.truncate(1);
+                parts.push(c);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(Component::Normal(_)) = parts.last() {
+                    parts.pop();
+                }
+            }
+            _ => parts.push(c),
+        }
+    }
+    let mut out = OsString::new();
+    let mut need_sep = false;
+    for c in parts {
+        if need_sep && c != Component::RootDir {
+            out.push(MAIN_SEPARATOR_STR);
+        }
+        out.push(c.as_os_str());
+        need_sep = match c {
+            Component::RootDir => false,
+            Component::Prefix(p) => !p.parsed.is_drive() && p.parsed.len() > 0,
+            _ => true,
+        };
+    }
+    out
+}
+
+// (Rust's validate_extension.)
+fn check_extension(e: &OsStr) {
+    if e.as_encoded_bytes().iter().any(|b| is_sep_byte(*b)) {
+        crate::panic::panic!("extension cannot contain path separators: {:?}", e);
     }
 }
 
@@ -613,24 +1184,33 @@ impl PathBuf {
 
     /// Appends path (replacing self if path is absolute).
     pub fn push<P: AsRef<Path>>(&mut self, path: P) {
-        let p: &Path = path.as_ref();
-        // (As Rust's: an absolute path, or one with a prefix (C:), replaces
-        // it; on Windows one with only a root (\x) keeps its prefix.)
-        if p.is_absolute() || p.has_root() && !WINDOWS || WINDOWS && prefix_len(p.bytes()) > 0 {
-            self.inner = p.inner.to_os_string();
+        // (As Rust's.)
+        let path: &Path = path.as_ref();
+        let comps = self.components();
+        let buf = self.inner.as_encoded_bytes();
+        let mut need_sep = !buf.is_empty() && !is_sep_byte(buf[buf.len() - 1]);
+        // (Nor after C: alone.)
+        if let Some(p) = &comps.prefix {
+            if p.is_drive() && p.len() == buf.len() {
+                need_sep = false;
+            }
+        }
+        if path.is_absolute() || parse_prefix(path.bytes()).is_some() {
+            // It replaces self.
+            self.inner.clear();
+        } else if comps.prefix_verbatim() && !path.is_empty() {
+            // Verbatim paths need . and .. removed.
+            let joined = join_verbatim(comps, path);
+            self.inner = joined;
             return;
+        } else if path.has_root() {
+            // (Windows: \windows keeps the prefix.)
+            let n = comps.prefix_len();
+            self.inner.as_mut_vec().truncate(n);
+        } else if need_sep {
+            self.inner.push(MAIN_SEPARATOR_STR);
         }
-        let v = self.inner.as_mut_vec();
-        if WINDOWS && p.has_root() {
-            let n = prefix_len(v);
-            v.truncate(n);
-            v.extend_from_slice(p.bytes());
-            return;
-        }
-        if !v.is_empty() && !is_sep_byte(v[v.len() - 1]) {
-            v.push(MAIN_SEPARATOR as u8);
-        }
-        v.extend_from_slice(p.bytes());
+        self.inner.push(&path.inner);
     }
 
     /// Truncates to its parent: whether there was one.
@@ -655,6 +1235,8 @@ impl PathBuf {
     /// Replaces the extension (empty: removes it): whether there was a
     /// file name.
     pub fn set_extension<S: AsRef<OsStr>>(&mut self, extension: S) -> bool {
+        let e: &OsStr = extension.as_ref();
+        check_extension(e);
         let stem_end = {
             let Some(stem) = self.file_stem() else {
                 return false;
@@ -664,12 +1246,180 @@ impl PathBuf {
         };
         let v = self.inner.as_mut_vec();
         v.truncate(stem_end);
-        let e: &OsStr = extension.as_ref();
         if !e.is_empty() {
             v.push(b'.');
             v.extend_from_slice(e.as_encoded_bytes());
         }
         true
+    }
+
+    /// Appends `extension` to [`self.file_name`](Path::file_name), after a dot:
+    /// whether there is a file name. An empty extension changes nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the passed extension contains a path separator.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::{Path, PathBuf};
+    ///
+    /// let mut p = PathBuf::from("/feel/the");
+    /// assert!(p.add_extension("formatted"));
+    /// assert_eq!(Path::new("/feel/the.formatted"), p.as_path());
+    /// p.add_extension("dark.side");
+    /// assert_eq!(Path::new("/feel/the.formatted.dark.side"), p.as_path());
+    /// ```
+    pub fn add_extension<S: AsRef<OsStr>>(&mut self, extension: S) -> bool {
+        let e: &OsStr = extension.as_ref();
+        check_extension(e);
+        let end = {
+            let Some(name) = self.file_name() else {
+                return false;
+            };
+            // (A separator may follow it.)
+            let base = self.inner.as_encoded_bytes().as_ptr() as usize;
+            name.as_encoded_bytes().as_ptr() as usize - base + name.len()
+        };
+        if !e.is_empty() {
+            self.inner.as_mut_vec().truncate(end);
+            self.inner.push(".");
+            self.inner.push(e);
+        }
+        true
+    }
+
+    /// Consumes the `PathBuf` into a [`String`], if it is valid Unicode.
+    ///
+    /// # Errors
+    ///
+    /// The `PathBuf` itself if it is not.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    ///
+    /// assert_eq!(PathBuf::from("foo").into_string(), Ok(String::from("foo")));
+    /// ```
+    pub fn into_string(self) -> Result<String, PathBuf> {
+        self.inner.into_string().map_err(PathBuf::from)
+    }
+
+    /// Consumes and leaks the `PathBuf`, returning a mutable reference to its
+    /// contents, which stays valid to the end of the program.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::{Path, PathBuf};
+    ///
+    /// let p: &'static mut Path = PathBuf::from("/a/b").leak();
+    /// assert_eq!(p, Path::new("/a/b"));
+    /// ```
+    pub fn leak<'a>(self) -> &'a mut Path {
+        unsafe { &mut *(self.inner.leak() as *mut OsStr as *mut Path) }
+    }
+
+    /// Invokes [`OsString::reserve`] on the underlying [`OsString`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    ///
+    /// let mut p = PathBuf::new();
+    /// p.reserve(100);
+    /// assert!(p.capacity() >= 100);
+    /// ```
+    pub fn reserve(&mut self, additional: usize) {
+        self.inner.reserve(additional)
+    }
+
+    /// Invokes [`OsString::reserve_exact`] on the underlying [`OsString`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    ///
+    /// let mut p = PathBuf::new();
+    /// p.reserve_exact(100);
+    /// assert!(p.capacity() >= 100);
+    /// ```
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.inner.reserve_exact(additional)
+    }
+
+    /// Room for additional more bytes, or an error if there is none to be had
+    /// (the path is as it was then).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    ///
+    /// let mut p = PathBuf::from("a");
+    /// assert!(p.try_reserve(10).is_ok());
+    /// assert!(p.capacity() >= 11);
+    /// assert!(p.try_reserve(usize::MAX).is_err());
+    /// ```
+    pub fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), crate::collections::TryReserveError> {
+        self.inner.try_reserve(additional)
+    }
+
+    /// Room for exactly additional more bytes, or an error if there is none
+    /// to be had.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    ///
+    /// let mut p = PathBuf::from("a");
+    /// assert!(p.try_reserve_exact(10).is_ok());
+    /// assert!(p.capacity() >= 11);
+    /// ```
+    pub fn try_reserve_exact(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), crate::collections::TryReserveError> {
+        self.inner.try_reserve_exact(additional)
+    }
+
+    /// Invokes [`OsString::shrink_to_fit`] on the underlying [`OsString`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    ///
+    /// let mut p = PathBuf::with_capacity(100);
+    /// p.push("ab");
+    /// p.shrink_to_fit();
+    /// assert!(p.capacity() < 100);
+    /// ```
+    pub fn shrink_to_fit(&mut self) {
+        self.inner.shrink_to_fit()
+    }
+
+    /// Invokes [`OsString::shrink_to`] on the underlying [`OsString`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    ///
+    /// let mut p = PathBuf::with_capacity(100);
+    /// p.shrink_to(10);
+    /// assert!(p.capacity() >= 10 && p.capacity() < 100);
+    /// ```
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        self.inner.shrink_to(min_capacity)
     }
 
     pub fn into_os_string(self) -> OsString {
@@ -716,10 +1466,10 @@ impl From<String> for PathBuf {
     }
 }
 
-impl<'a> From<&'a str> for PathBuf {
-    fn from(s: &'a str) -> PathBuf {
+impl<'a, T: AsRef<OsStr> + ?crate::marker::Sized> From<&'a T> for PathBuf {
+    fn from(s: &'a T) -> PathBuf {
         PathBuf {
-            inner: OsString::from(s),
+            inner: s.as_ref().to_os_string(),
         }
     }
 }
@@ -730,9 +1480,116 @@ impl From<OsString> for PathBuf {
     }
 }
 
-impl<'a> From<&'a Path> for PathBuf {
-    fn from(p: &'a Path) -> PathBuf {
-        p.to_path_buf()
+impl From<Box<Path>> for PathBuf {
+    fn from(p: Box<Path>) -> PathBuf {
+        p.into_path_buf()
+    }
+}
+
+impl<'a> From<Cow<'a, Path>> for PathBuf {
+    fn from(p: Cow<'a, Path>) -> PathBuf {
+        p.into_owned()
+    }
+}
+
+impl FromStr for PathBuf {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<PathBuf, Infallible> {
+        Ok(PathBuf::from(s))
+    }
+}
+
+impl DerefMut for PathBuf {
+    fn deref_mut(&mut self) -> &mut Path {
+        let o: &mut OsStr = &mut self.inner;
+        unsafe { &mut *(o as *mut OsStr as *mut Path) }
+    }
+}
+
+impl<'a> From<&'a Path> for Box<Path> {
+    fn from(p: &'a Path) -> Box<Path> {
+        p.to_path_buf().into_boxed_path()
+    }
+}
+
+impl<'a> From<&'a mut Path> for Box<Path> {
+    fn from(p: &'a mut Path) -> Box<Path> {
+        p.to_path_buf().into_boxed_path()
+    }
+}
+
+impl From<PathBuf> for Box<Path> {
+    fn from(p: PathBuf) -> Box<Path> {
+        p.into_boxed_path()
+    }
+}
+
+impl<'a> From<Cow<'a, Path>> for Box<Path> {
+    fn from(p: Cow<'a, Path>) -> Box<Path> {
+        p.into_owned().into_boxed_path()
+    }
+}
+
+impl Clone for Box<Path> {
+    fn clone(&self) -> Box<Path> {
+        self.to_path_buf().into_boxed_path()
+    }
+}
+
+impl<'a> From<&'a Path> for Cow<'a, Path> {
+    fn from(p: &'a Path) -> Cow<'a, Path> {
+        Cow::Borrowed(p)
+    }
+}
+
+impl<'a> From<PathBuf> for Cow<'a, Path> {
+    fn from(p: PathBuf) -> Cow<'a, Path> {
+        Cow::Owned(p)
+    }
+}
+
+impl<'a> From<&'a PathBuf> for Cow<'a, Path> {
+    fn from(p: &'a PathBuf) -> Cow<'a, Path> {
+        Cow::Borrowed(p.as_path())
+    }
+}
+
+impl From<PathBuf> for Arc<Path> {
+    fn from(p: PathBuf) -> Arc<Path> {
+        Arc::from(p.as_path())
+    }
+}
+
+impl<'a> From<&'a Path> for Arc<Path> {
+    fn from(p: &'a Path) -> Arc<Path> {
+        let a: Arc<OsStr> = Arc::from(&p.inner);
+        unsafe { Arc::from_raw(Arc::into_raw(a) as *const Path) }
+    }
+}
+
+impl<'a> From<&'a mut Path> for Arc<Path> {
+    fn from(p: &'a mut Path) -> Arc<Path> {
+        Arc::from(&*p)
+    }
+}
+
+impl From<PathBuf> for Rc<Path> {
+    fn from(p: PathBuf) -> Rc<Path> {
+        Rc::from(p.as_path())
+    }
+}
+
+impl<'a> From<&'a Path> for Rc<Path> {
+    fn from(p: &'a Path) -> Rc<Path> {
+        let a: Rc<OsStr> = Rc::from(&p.inner);
+        unsafe { Rc::from_raw(Rc::into_raw(a) as *const Path) }
+    }
+}
+
+impl<'a> From<&'a mut Path> for Rc<Path> {
+    fn from(p: &'a mut Path) -> Rc<Path> {
+        Rc::from(&*p)
     }
 }
 
@@ -831,12 +1688,110 @@ impl Ord for Path {
     }
 }
 
+// (The parts' bytes, without what components() leaves out; what separates
+// them goes into bits.)
 impl Hash for Path {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for c in self.components() {
-            c.as_os_str().hash(state);
+        let b = self.bytes();
+        let (mut start, verbatim) = match parse_prefix(b) {
+            Some(p) => {
+                p.hash(state);
+                (p.len(), p.is_verbatim())
+            }
+            None => (0, false),
+        };
+        let mut bits = 0usize;
+        for i in start..b.len() + 1 {
+            let sep = i == b.len()
+                || if verbatim {
+                    is_verbatim_sep(b[i])
+                } else {
+                    is_sep_byte(b[i])
+                };
+            if !sep || i < start {
+                continue;
+            }
+            if i > start {
+                bits = bits.wrapping_add(i - start).rotate_right(2);
+                state.write(&b[start..i]);
+            }
+            // (A . after a separator is left out.)
+            start = i + 1;
+            if !verbatim
+                && start < b.len()
+                && b[start] == b'.'
+                && (start + 1 == b.len() || is_sep_byte(b[start + 1]))
+            {
+                start += 1;
+            }
         }
+        state.write_usize(bits);
     }
+}
+
+// a == b, and with ord also a < b, both ways round.
+macro_rules! compare {
+    ($([$($g:tt)*] $lhs:ty, $rhs:ty, $ord:ident;)*) => {
+        $(
+            impl<$($g)*> PartialEq<$rhs> for $lhs {
+                fn eq(&self, other: &$rhs) -> bool {
+                    let (a, b): (&Path, &Path) = (self.as_ref(), other.as_ref());
+                    a == b
+                }
+            }
+
+            impl<$($g)*> PartialEq<$lhs> for $rhs {
+                fn eq(&self, other: &$lhs) -> bool {
+                    let (a, b): (&Path, &Path) = (self.as_ref(), other.as_ref());
+                    a == b
+                }
+            }
+
+            compare!(@$ord [$($g)*] $lhs, $rhs);
+        )*
+    };
+    (@eq [$($g:tt)*] $lhs:ty, $rhs:ty) => {};
+    (@ord [$($g:tt)*] $lhs:ty, $rhs:ty) => {
+        impl<$($g)*> PartialOrd<$rhs> for $lhs {
+            fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                let (a, b): (&Path, &Path) = (self.as_ref(), other.as_ref());
+                a.partial_cmp(b)
+            }
+        }
+
+        impl<$($g)*> PartialOrd<$lhs> for $rhs {
+            fn partial_cmp(&self, other: &$lhs) -> Option<Ordering> {
+                let (a, b): (&Path, &Path) = (self.as_ref(), other.as_ref());
+                a.partial_cmp(b)
+            }
+        }
+    };
+}
+
+compare! {
+    [] PathBuf, Path, ord;
+    ['a] PathBuf, &'a Path, ord;
+    ['a] Cow<'a, Path>, Path, ord;
+    ['a, 'b] Cow<'a, Path>, &'b Path, ord;
+    ['a] Cow<'a, Path>, PathBuf, ord;
+    [] PathBuf, OsStr, ord;
+    ['a] PathBuf, &'a OsStr, ord;
+    ['a] PathBuf, Cow<'a, OsStr>, ord;
+    [] PathBuf, OsString, ord;
+    [] Path, OsStr, ord;
+    ['a] Path, &'a OsStr, ord;
+    ['a] Path, Cow<'a, OsStr>, ord;
+    [] Path, OsString, ord;
+    ['a] &'a Path, OsStr, ord;
+    ['a, 'b] &'a Path, Cow<'b, OsStr>, ord;
+    ['a] &'a Path, OsString, ord;
+    ['a] Cow<'a, Path>, OsStr, ord;
+    ['a, 'b] Cow<'a, Path>, &'b OsStr, ord;
+    ['a] Cow<'a, Path>, OsString, ord;
+    [] Path, str, eq;
+    [] Path, String, eq;
+    [] PathBuf, str, eq;
+    [] PathBuf, String, eq;
 }
 
 impl PartialEq for PathBuf {
@@ -897,4 +1852,89 @@ impl<'a> IntoIterator for &'a PathBuf {
     fn into_iter(self) -> Iter<'a> {
         self.iter()
     }
+}
+
+/// Makes the path absolute without accessing the filesystem.
+///
+/// If the path is relative, the current directory is used as the base
+/// directory. All intermediate components will be resolved according to
+/// platform-specific rules, but unlike
+/// [`canonicalize`](crate::fs::canonicalize), this does not resolve symlinks
+/// and may succeed even if the path does not exist.
+///
+/// On Unix `.` components and repeated separators are left out and `..` kept
+/// (what precedes it may be a symbolic link), and a separator at the end
+/// stays. On Windows it is what `GetFullPathNameW` gives, or the path itself if
+/// it is verbatim (`\\?\`).
+///
+/// # Errors
+///
+/// If the path is empty ([`InvalidInput`](crate::io::ErrorKind::InvalidInput)),
+/// or the current directory cannot be read.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::{self, Path};
+///
+/// fn main() -> std::io::Result<()> {
+///     // Relative to absolute
+///     let absolute = path::absolute("foo/./bar")?;
+///     assert!(absolute.ends_with("foo/bar"));
+///
+///     // Absolute to absolute (not on Windows, where `..` is resolved)
+///     if path::MAIN_SEPARATOR == '/' {
+///         let absolute = path::absolute("/foo//test/.././bar.rs")?;
+///         assert_eq!(absolute, Path::new("/foo/test/../bar.rs"));
+///     }
+///     Ok(())
+/// }
+/// ```
+pub fn absolute<P: AsRef<Path>>(path: P) -> crate::io::Result<PathBuf> {
+    let path: &Path = path.as_ref();
+    if path.is_empty() {
+        return Err(crate::io::Error::from_static(
+            crate::io::ErrorKind::InvalidInput,
+            "cannot make an empty path absolute",
+        ));
+    }
+    sys_absolute(path)
+}
+
+#[cfg(target_os = "windows")]
+fn sys_absolute(path: &Path) -> crate::io::Result<PathBuf> {
+    if path.components().prefix_verbatim() {
+        // (Nothing to resolve.)
+        if path.bytes().contains(&0) {
+            return Err(crate::io::Error::from_static(
+                crate::io::ErrorKind::InvalidInput,
+                "strings passed to WinAPI cannot contain NULs",
+            ));
+        }
+        return Ok(path.to_path_buf());
+    }
+    Ok(PathBuf::from(crate::sys::full_path(&path.inner)?))
+}
+
+// (As Rust's: POSIX's pathname resolution, but for symbolic links.)
+#[cfg(not(target_os = "windows"))]
+fn sys_absolute(path: &Path) -> crate::io::Result<PathBuf> {
+    let b = path.bytes();
+    let mut components = path.trim_prefix(".").components();
+    let mut out = if path.is_absolute() {
+        // (Two slashes, not more, may mean something else.)
+        if b.starts_with(b"//") && !b.starts_with(b"///") {
+            components.next();
+            PathBuf::from("//")
+        } else {
+            PathBuf::new()
+        }
+    } else {
+        crate::env::current_dir()?
+    };
+    out.extend(components);
+    if b.ends_with(b"/") {
+        out.push("");
+    }
+    Ok(out)
 }

@@ -1,0 +1,971 @@
+//! Windows-specific extensions to general I/O primitives: owned and borrowed
+//! handles and sockets.
+//!
+//! [`OwnedHandle`] and [`OwnedSocket`] close what they have when dropped,
+//! [`BorrowedHandle`] and [`BorrowedSocket`] cannot outlive the owner;
+//! [`RawHandle`] and [`RawSocket`] are the bare values of the Windows API. The
+//! traits convert between them and the types of `std`: [`AsHandle`] and
+//! [`AsRawHandle`] look at a handle, `From`/`Into<OwnedHandle>` and
+//! [`IntoRawHandle`] take it out, `From<OwnedHandle>` and [`FromRawHandle`] put
+//! it in; for sockets likewise.
+//!
+//! The asynchronous types keep their socket non-blocking and registered with
+//! the runtime, or read a pipe on another thread. Taken out of them a socket is
+//! blocking again. What may fail is a `TryFrom` instead of Rust's `From` and
+//! `FromRawSocket`: to make a [`TcpStream`], [`TcpListener`] or [`UdpSocket`]
+//! from an [`OwnedSocket`], to make a [`ChildStdin`], [`ChildStdout`] or
+//! [`ChildStderr`] from an [`OwnedHandle`], and to take the handle out of one of
+//! these three (an error while a read or write of it goes on).
+//!
+//! # Examples
+//!
+//! ```ignore
+//! use std::{fs::File, os::windows::io::{AsRawHandle, OwnedHandle}};
+//!
+//! fn main() -> std::io::Result<()> {
+//!     let file = File::open("foo.txt")?;
+//!     let raw = file.as_raw_handle();
+//!     let handle: OwnedHandle = file.into();
+//!     assert_eq!(handle.as_raw_handle(), raw);
+//!     Ok(())
+//! }
+//! ```
+
+use crate::{
+    boxed::Box,
+    clone::Clone,
+    convert::{From, TryFrom},
+    ffi::c_void,
+    fmt,
+    fs::File,
+    io::{
+        self, IsTerminal, PipeReader, PipeWriter, Stderr, StderrLock, Stdin, StdinLock, Stdout,
+        StdoutLock,
+    },
+    marker::{Copy, PhantomData, Send, Sync},
+    mem::ManuallyDrop,
+    net::{TcpListener, TcpStream, UdpSocket},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio},
+    rc::Rc,
+    result::Result::{self, Err, Ok},
+    sync::Arc,
+    sys::FileDesc,
+    thread::JoinHandle,
+};
+
+/// Raw HANDLEs.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{AsRawHandle, RawHandle};
+///
+/// let h: RawHandle = std::io::stdout().as_raw_handle();
+/// ```
+pub type RawHandle = *mut c_void;
+
+/// Raw SOCKETs.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::RawSocket;
+///
+/// const INVALID_SOCKET: RawSocket = !0;
+/// ```
+pub type RawSocket = u64;
+
+const INVALID_HANDLE_VALUE: RawHandle = -1isize as usize as RawHandle;
+
+// --- Handles ----------------------------------------------------------------
+
+/// A borrowed handle.
+///
+/// It has a lifetime parameter to tie it to the lifetime of something that
+/// owns the handle, and is laid out as a [`RawHandle`].
+///
+/// It may be null, which some functions take, or -1, which is the current
+/// process: see [`HandleOrNull`] and [`HandleOrInvalid`] for functions that
+/// return these for an error.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{AsHandle, BorrowedHandle};
+///
+/// let out = std::io::stdout();
+/// let h: BorrowedHandle<'_> = out.as_handle();
+/// ```
+#[repr(transparent)]
+pub struct BorrowedHandle<'handle> {
+    handle: RawHandle,
+    _p: PhantomData<&'handle OwnedHandle>,
+}
+
+/// An owned handle, closed (`CloseHandle`) when dropped.
+///
+/// Not for what another function closes, such as a registry key
+/// (`RegCloseKey`). It is laid out as a [`RawHandle`].
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::{fs::File, os::windows::io::OwnedHandle};
+///
+/// fn main() -> std::io::Result<()> {
+///     let h = OwnedHandle::from(File::open("foo.txt")?);
+///     let _other = h.try_clone()?;
+///     Ok(())
+/// }
+/// ```
+#[repr(transparent)]
+pub struct OwnedHandle {
+    handle: RawHandle,
+}
+
+unsafe impl<'h> Send for BorrowedHandle<'h> {}
+
+unsafe impl<'h> Sync for BorrowedHandle<'h> {}
+
+unsafe impl Send for OwnedHandle {}
+
+unsafe impl Sync for OwnedHandle {}
+
+impl<'handle> BorrowedHandle<'handle> {
+    /// Returns a `BorrowedHandle` holding the given raw handle.
+    ///
+    /// # Safety
+    ///
+    /// The resource pointed to by `handle` must be a valid open handle, and
+    /// must remain open for the duration of the returned `BorrowedHandle`.
+    pub const unsafe fn borrow_raw(handle: RawHandle) -> BorrowedHandle<'handle> {
+        BorrowedHandle {
+            handle,
+            _p: PhantomData,
+        }
+    }
+
+    /// Creates a new `OwnedHandle` instance that shares the same underlying
+    /// object as the existing `BorrowedHandle` instance.
+    pub fn try_clone_to_owned(&self) -> io::Result<OwnedHandle> {
+        // (None stays none: DuplicateHandle would fail.)
+        if self.handle.is_null() {
+            return Ok(OwnedHandle {
+                handle: self.handle,
+            });
+        }
+        Ok(OwnedHandle {
+            handle: crate::sys::dup(self.handle as i64)? as RawHandle,
+        })
+    }
+}
+
+impl OwnedHandle {
+    /// Creates a new `OwnedHandle` instance that shares the same underlying
+    /// object as the existing `OwnedHandle` instance.
+    pub fn try_clone(&self) -> io::Result<OwnedHandle> {
+        self.as_handle().try_clone_to_owned()
+    }
+
+    fn from_desc(fd: FileDesc) -> OwnedHandle {
+        OwnedHandle {
+            handle: fd.into_raw() as RawHandle,
+        }
+    }
+
+    fn into_desc(self) -> FileDesc {
+        FileDesc::new(self.into_raw_handle() as i64)
+    }
+}
+
+// (An error closing is ignored, as Rust's.)
+impl crate::ops::Drop for OwnedHandle {
+    fn drop(&mut self) {
+        let _ = crate::sys::close(self.handle as i64);
+    }
+}
+
+impl FromRawHandle for OwnedHandle {
+    unsafe fn from_raw_handle(handle: RawHandle) -> OwnedHandle {
+        OwnedHandle { handle }
+    }
+}
+
+impl<'h> IsTerminal for BorrowedHandle<'h> {
+    fn is_terminal(&self) -> bool {
+        crate::sys::isatty(self.handle as i64)
+    }
+}
+
+impl IsTerminal for OwnedHandle {
+    fn is_terminal(&self) -> bool {
+        crate::sys::isatty(self.handle as i64)
+    }
+}
+
+/// A trait to borrow the handle from an underlying object.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{AsHandle, AsRawHandle};
+///
+/// fn is_null<T: AsHandle>(x: T) -> bool {
+///     x.as_handle().as_raw_handle() as usize == 0
+/// }
+/// ```
+pub trait AsHandle {
+    /// Borrows the handle.
+    fn as_handle(&self) -> BorrowedHandle<'_>;
+}
+
+/// Extracts raw handles. Prefer [`AsHandle`] where a [`BorrowedHandle`] will
+/// do.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{AsRawHandle, RawHandle};
+///
+/// fn raw<T: AsRawHandle>(x: &T) -> RawHandle {
+///     x.as_raw_handle()
+/// }
+/// ```
+pub trait AsRawHandle {
+    /// Extracts the raw handle. Its ownership is not passed on: the object
+    /// still closes it.
+    fn as_raw_handle(&self) -> RawHandle;
+}
+
+/// Constructs I/O objects from raw handles.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+///
+/// unsafe fn own(raw: RawHandle) -> OwnedHandle {
+///     unsafe { OwnedHandle::from_raw_handle(raw) }
+/// }
+/// ```
+pub trait FromRawHandle: crate::marker::Sized {
+    /// Constructs a new I/O object from the specified raw handle, which it
+    /// then owns.
+    ///
+    /// # Safety
+    ///
+    /// The handle must be open and owned by nothing else.
+    unsafe fn from_raw_handle(handle: RawHandle) -> Self;
+}
+
+/// A trait to express the ability to consume an object and acquire ownership
+/// of its raw handle.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{IntoRawHandle, OwnedHandle, RawHandle};
+///
+/// fn release(x: OwnedHandle) -> RawHandle {
+///     x.into_raw_handle() // nothing closes it now
+/// }
+/// ```
+pub trait IntoRawHandle {
+    /// Consumes this object, returning the raw underlying handle, which the
+    /// caller must then close.
+    #[must_use = "losing the raw handle may leak resources"]
+    fn into_raw_handle(self) -> RawHandle;
+}
+
+impl<'a, T: AsHandle + ?crate::marker::Sized> AsHandle for &'a T {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        T::as_handle(&**self)
+    }
+}
+
+impl<'a, T: AsHandle + ?crate::marker::Sized> AsHandle for &'a mut T {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        T::as_handle(&**self)
+    }
+}
+
+macro_rules! handle_pointers {
+    ($($p:ident)*) => {
+        $(
+            impl<T: AsHandle + ?crate::marker::Sized> AsHandle for $p<T> {
+                fn as_handle(&self) -> BorrowedHandle<'_> {
+                    T::as_handle(&**self)
+                }
+            }
+        )*
+    };
+}
+
+handle_pointers! { Box Rc Arc }
+
+impl<'h> AsHandle for BorrowedHandle<'h> {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        *self
+    }
+}
+
+impl<'h> AsRawHandle for BorrowedHandle<'h> {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.handle
+    }
+}
+
+impl AsHandle for OwnedHandle {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        BorrowedHandle {
+            handle: self.handle,
+            _p: PhantomData,
+        }
+    }
+}
+
+impl AsRawHandle for OwnedHandle {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.handle
+    }
+}
+
+impl IntoRawHandle for OwnedHandle {
+    fn into_raw_handle(self) -> RawHandle {
+        ManuallyDrop::new(self).handle
+    }
+}
+
+impl<'h> Clone for BorrowedHandle<'h> {
+    fn clone(&self) -> BorrowedHandle<'h> {
+        *self
+    }
+}
+
+impl<'h> Copy for BorrowedHandle<'h> {}
+
+impl<'h> fmt::Debug for BorrowedHandle<'h> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("BorrowedHandle")
+            .field("handle", &self.handle)
+            .finish()
+    }
+}
+
+impl fmt::Debug for OwnedHandle {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("OwnedHandle")
+            .field("handle", &self.handle)
+            .finish()
+    }
+}
+
+/// FFI type for handles in return values or out parameters, where null
+/// is used as a sentry value to indicate errors.
+///
+/// This uses `repr(transparent)` and has the representation of a host handle,
+/// so that it can be used in such FFI declarations. Convert it with
+/// `OwnedHandle::try_from`.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{HandleOrNull, OwnedHandle};
+///
+/// let h = unsafe { HandleOrNull::from_raw_handle(std::ptr::null_mut()) };
+/// assert!(OwnedHandle::try_from(h).is_err());
+/// ```
+#[repr(transparent)]
+#[derive(Debug)]
+pub struct HandleOrNull(RawHandle);
+
+unsafe impl Send for HandleOrNull {}
+
+unsafe impl Sync for HandleOrNull {}
+
+impl HandleOrNull {
+    /// Constructs a new instance of `Self` from the given `RawHandle` returned
+    /// from a Windows API that uses null to indicate failure.
+    ///
+    /// # Safety
+    ///
+    /// The passed `handle` value must either satisfy the safety requirements
+    /// of [`FromRawHandle::from_raw_handle`], or be null.
+    pub unsafe fn from_raw_handle(handle: RawHandle) -> HandleOrNull {
+        HandleOrNull(handle)
+    }
+
+    fn is_valid(&self) -> bool {
+        !self.0.is_null()
+    }
+}
+
+impl crate::ops::Drop for HandleOrNull {
+    fn drop(&mut self) {
+        if self.is_valid() {
+            let _ = crate::sys::close(self.0 as i64);
+        }
+    }
+}
+
+impl TryFrom<HandleOrNull> for OwnedHandle {
+    type Error = NullHandleError;
+
+    fn try_from(h: HandleOrNull) -> Result<OwnedHandle, NullHandleError> {
+        let h = ManuallyDrop::new(h);
+        if h.is_valid() {
+            Ok(OwnedHandle { handle: h.0 })
+        } else {
+            Err(NullHandleError(()))
+        }
+    }
+}
+
+/// This is the error type used by [`HandleOrNull`] when attempting to convert
+/// into a handle, to indicate that the value is null.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{HandleOrNull, NullHandleError, OwnedHandle};
+///
+/// let h = unsafe { HandleOrNull::from_raw_handle(std::ptr::null_mut()) };
+/// let e: NullHandleError = OwnedHandle::try_from(h).unwrap_err();
+/// println!("{}", e);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NullHandleError(());
+
+impl fmt::Display for NullHandleError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad("A HandleOrNull could not be converted to a handle because it was null")
+    }
+}
+
+impl crate::error::Error for NullHandleError {}
+
+/// FFI type for handles in return values or out parameters, where `INVALID_HANDLE_VALUE`
+/// is used as a sentry value to indicate errors.
+///
+/// This uses `repr(transparent)` and has the representation of a host handle,
+/// so that it can be used in such FFI declarations. Convert it with
+/// `OwnedHandle::try_from`.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{HandleOrInvalid, OwnedHandle};
+///
+/// let h = unsafe { HandleOrInvalid::from_raw_handle(-1isize as _) };
+/// assert!(OwnedHandle::try_from(h).is_err());
+/// ```
+#[repr(transparent)]
+#[derive(Debug)]
+pub struct HandleOrInvalid(RawHandle);
+
+unsafe impl Send for HandleOrInvalid {}
+
+unsafe impl Sync for HandleOrInvalid {}
+
+impl HandleOrInvalid {
+    /// Constructs a new instance of `Self` from the given `RawHandle` returned
+    /// from a Windows API that uses `INVALID_HANDLE_VALUE` to indicate failure.
+    ///
+    /// # Safety
+    ///
+    /// The passed `handle` value must either satisfy the safety requirements
+    /// of [`FromRawHandle::from_raw_handle`], or be `INVALID_HANDLE_VALUE`.
+    pub unsafe fn from_raw_handle(handle: RawHandle) -> HandleOrInvalid {
+        HandleOrInvalid(handle)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.0 != INVALID_HANDLE_VALUE
+    }
+}
+
+impl crate::ops::Drop for HandleOrInvalid {
+    fn drop(&mut self) {
+        if self.is_valid() {
+            let _ = crate::sys::close(self.0 as i64);
+        }
+    }
+}
+
+impl TryFrom<HandleOrInvalid> for OwnedHandle {
+    type Error = InvalidHandleError;
+
+    fn try_from(h: HandleOrInvalid) -> Result<OwnedHandle, InvalidHandleError> {
+        let h = ManuallyDrop::new(h);
+        if h.is_valid() {
+            Ok(OwnedHandle { handle: h.0 })
+        } else {
+            Err(InvalidHandleError(()))
+        }
+    }
+}
+
+/// This is the error type used by [`HandleOrInvalid`] when attempting to convert
+/// into a handle, to indicate that the value is `INVALID_HANDLE_VALUE`.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{HandleOrInvalid, InvalidHandleError, OwnedHandle};
+///
+/// let h = unsafe { HandleOrInvalid::from_raw_handle(-1isize as _) };
+/// let e: InvalidHandleError = OwnedHandle::try_from(h).unwrap_err();
+/// println!("{}", e);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidHandleError(());
+
+impl fmt::Display for InvalidHandleError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad("A HandleOrInvalid could not be converted to a handle because it was INVALID_HANDLE_VALUE")
+    }
+}
+
+impl crate::error::Error for InvalidHandleError {}
+
+// The handle of x, borrowed.
+macro_rules! as_handle {
+    ($($([$l:lifetime])? $t:ty, $x:ident => $raw:expr;)*) => {
+        $(
+            impl$(<$l>)? AsRawHandle for $t {
+                fn as_raw_handle(&self) -> RawHandle {
+                    let $x = self;
+                    $raw as RawHandle
+                }
+            }
+
+            impl$(<$l>)? AsHandle for $t {
+                fn as_handle(&self) -> BorrowedHandle<'_> {
+                    BorrowedHandle {
+                        handle: self.as_raw_handle(),
+                        _p: PhantomData,
+                    }
+                }
+            }
+        )*
+    };
+}
+
+// (Null for a stream that is not there, as Rust's.)
+fn stdio_handle(n: i32) -> RawHandle {
+    let h = crate::sys::stdio_fd(n) as RawHandle;
+    if h == INVALID_HANDLE_VALUE {
+        crate::ptr::null_mut()
+    } else {
+        h
+    }
+}
+
+as_handle! {
+    Stdin, _x => stdio_handle(0);
+    ['a] StdinLock<'a>, _x => stdio_handle(0);
+    Stdout, _x => stdio_handle(1);
+    ['a] StdoutLock<'a>, _x => stdio_handle(1);
+    Stderr, _x => stdio_handle(2);
+    ['a] StderrLock<'a>, _x => stdio_handle(2);
+    File, x => x.as_inner().raw();
+    PipeReader, x => x.as_inner().raw();
+    PipeWriter, x => x.as_inner().raw();
+    Child, x => x.raw_handle();
+    ChildStdin, x => x.raw();
+    ChildStdout, x => x.raw();
+    ChildStderr, x => x.raw();
+}
+
+impl<T> AsRawHandle for JoinHandle<T> {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.native() as RawHandle
+    }
+}
+
+impl<T> AsHandle for JoinHandle<T> {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        BorrowedHandle {
+            handle: self.as_raw_handle(),
+            _p: PhantomData,
+        }
+    }
+}
+
+impl<T> IntoRawHandle for JoinHandle<T> {
+    fn into_raw_handle(self) -> RawHandle {
+        self.into_native() as RawHandle
+    }
+}
+
+impl<T> From<JoinHandle<T>> for OwnedHandle {
+    fn from(h: JoinHandle<T>) -> OwnedHandle {
+        OwnedHandle {
+            handle: h.into_raw_handle(),
+        }
+    }
+}
+
+// The handle of x, taken out.
+macro_rules! into_handle {
+    ($($t:ty, $x:ident => $h:expr;)*) => {
+        $(
+            impl From<$t> for OwnedHandle {
+                fn from($x: $t) -> OwnedHandle {
+                    $h
+                }
+            }
+
+            impl IntoRawHandle for $t {
+                fn into_raw_handle(self) -> RawHandle {
+                    OwnedHandle::from(self).into_raw_handle()
+                }
+            }
+        )*
+    };
+}
+
+into_handle! {
+    File, x => OwnedHandle::from_desc(x.into_inner());
+    PipeReader, x => OwnedHandle::from_desc(x.into_inner());
+    PipeWriter, x => OwnedHandle::from_desc(x.into_inner());
+    Child, x => OwnedHandle { handle: x.into_raw_process() as RawHandle };
+}
+
+macro_rules! from_handle {
+    ($($t:ident)*) => {
+        $(
+            impl From<OwnedHandle> for $t {
+                fn from(h: OwnedHandle) -> $t {
+                    $t::from_inner(h.into_desc())
+                }
+            }
+
+            impl FromRawHandle for $t {
+                unsafe fn from_raw_handle(h: RawHandle) -> $t {
+                    $t::from(OwnedHandle { handle: h })
+                }
+            }
+        )*
+    };
+}
+
+from_handle! { File PipeReader PipeWriter Stdio }
+
+macro_rules! child_pipes {
+    ($($t:ident)*) => {
+        $(
+            impl TryFrom<$t> for OwnedHandle {
+                type Error = io::Error;
+
+                fn try_from(p: $t) -> io::Result<OwnedHandle> {
+                    Ok(OwnedHandle::from_desc(p.into_desc()?))
+                }
+            }
+
+            impl TryFrom<OwnedHandle> for $t {
+                type Error = io::Error;
+
+                fn try_from(h: OwnedHandle) -> io::Result<$t> {
+                    $t::from_desc(h.into_desc())
+                }
+            }
+        )*
+    };
+}
+
+child_pipes! { ChildStdin ChildStdout ChildStderr }
+
+// --- Sockets ----------------------------------------------------------------
+
+/// A borrowed socket.
+///
+/// It has a lifetime parameter to tie it to the lifetime of something that
+/// owns the socket, and is laid out as a [`RawSocket`]. It is never
+/// `INVALID_SOCKET`.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::{net::TcpStream, os::windows::io::{AsSocket, BorrowedSocket}};
+///
+/// fn socket(s: &TcpStream) -> BorrowedSocket<'_> {
+///     s.as_socket()
+/// }
+/// ```
+#[repr(transparent)]
+pub struct BorrowedSocket<'socket> {
+    socket: RawSocket,
+    _p: PhantomData<&'socket OwnedSocket>,
+}
+
+/// An owned socket, closed (`closesocket`) when dropped.
+///
+/// It is laid out as a [`RawSocket`] and never `INVALID_SOCKET`.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::{net::TcpStream, os::windows::io::OwnedSocket};
+///
+/// fn detach(s: TcpStream) -> OwnedSocket {
+///     s.into() // blocking, no longer the runtime's
+/// }
+/// ```
+#[repr(transparent)]
+pub struct OwnedSocket {
+    socket: RawSocket,
+}
+
+impl<'socket> BorrowedSocket<'socket> {
+    /// Returns a `BorrowedSocket` holding the given raw socket.
+    ///
+    /// # Safety
+    ///
+    /// The resource pointed to by `socket` must remain open for the duration
+    /// of the returned `BorrowedSocket`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the raw socket has the value `INVALID_SOCKET`.
+    #[track_caller]
+    pub const unsafe fn borrow_raw(socket: RawSocket) -> BorrowedSocket<'socket> {
+        crate::panic::assert!(socket != u64::MAX, "socket != -1");
+        BorrowedSocket {
+            socket,
+            _p: PhantomData,
+        }
+    }
+
+    /// Creates a new `OwnedSocket` instance that shares the same underlying
+    /// object as the existing `BorrowedSocket` instance.
+    pub fn try_clone_to_owned(&self) -> io::Result<OwnedSocket> {
+        Ok(OwnedSocket {
+            socket: crate::net::duplicate_socket(self.socket)?,
+        })
+    }
+}
+
+impl OwnedSocket {
+    /// Creates a new `OwnedSocket` instance that shares the same underlying
+    /// object as the existing `OwnedSocket` instance.
+    pub fn try_clone(&self) -> io::Result<OwnedSocket> {
+        self.as_socket().try_clone_to_owned()
+    }
+}
+
+impl crate::ops::Drop for OwnedSocket {
+    fn drop(&mut self) {
+        crate::net::close_socket(self.socket);
+    }
+}
+
+impl FromRawSocket for OwnedSocket {
+    #[track_caller]
+    unsafe fn from_raw_socket(socket: RawSocket) -> OwnedSocket {
+        crate::panic::assert!(socket != u64::MAX, "socket != -1");
+        OwnedSocket { socket }
+    }
+}
+
+/// A trait to borrow the socket from an underlying object.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{AsSocket, AsRawSocket};
+///
+/// fn is_null<T: AsSocket>(x: T) -> bool {
+///     x.as_socket().as_raw_socket() as usize == 0
+/// }
+/// ```
+pub trait AsSocket {
+    /// Borrows the socket.
+    fn as_socket(&self) -> BorrowedSocket<'_>;
+}
+
+/// Extracts raw sockets. Prefer [`AsSocket`] where a [`BorrowedSocket`] will
+/// do.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{AsRawSocket, RawSocket};
+///
+/// fn raw<T: AsRawSocket>(x: &T) -> RawSocket {
+///     x.as_raw_socket()
+/// }
+/// ```
+pub trait AsRawSocket {
+    /// Extracts the raw socket. Its ownership is not passed on: the object
+    /// still closes it.
+    fn as_raw_socket(&self) -> RawSocket;
+}
+
+/// Constructs I/O objects from raw sockets.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{FromRawSocket, OwnedSocket, RawSocket};
+///
+/// unsafe fn own(raw: RawSocket) -> OwnedSocket {
+///     unsafe { OwnedSocket::from_raw_socket(raw) }
+/// }
+/// ```
+pub trait FromRawSocket: crate::marker::Sized {
+    /// Constructs a new I/O object from the specified raw socket, which it
+    /// then owns.
+    ///
+    /// # Safety
+    ///
+    /// The socket must be open and owned by nothing else.
+    unsafe fn from_raw_socket(socket: RawSocket) -> Self;
+}
+
+/// A trait to express the ability to consume an object and acquire ownership
+/// of its raw socket.
+///
+/// # Examples
+///
+/// ```ignore
+/// use std::os::windows::io::{IntoRawSocket, OwnedSocket, RawSocket};
+///
+/// fn release(x: OwnedSocket) -> RawSocket {
+///     x.into_raw_socket() // nothing closes it now
+/// }
+/// ```
+pub trait IntoRawSocket {
+    /// Consumes this object, returning the raw underlying socket, which the
+    /// caller must then close.
+    #[must_use = "losing the raw socket may leak resources"]
+    fn into_raw_socket(self) -> RawSocket;
+}
+
+impl<'a, T: AsSocket + ?crate::marker::Sized> AsSocket for &'a T {
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        T::as_socket(&**self)
+    }
+}
+
+impl<'a, T: AsSocket + ?crate::marker::Sized> AsSocket for &'a mut T {
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        T::as_socket(&**self)
+    }
+}
+
+macro_rules! socket_pointers {
+    ($($p:ident)*) => {
+        $(
+            impl<T: AsSocket + ?crate::marker::Sized> AsSocket for $p<T> {
+                fn as_socket(&self) -> BorrowedSocket<'_> {
+                    T::as_socket(&**self)
+                }
+            }
+        )*
+    };
+}
+
+socket_pointers! { Box Rc Arc }
+
+impl<'h> AsSocket for BorrowedSocket<'h> {
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        *self
+    }
+}
+
+impl<'h> AsRawSocket for BorrowedSocket<'h> {
+    fn as_raw_socket(&self) -> RawSocket {
+        self.socket
+    }
+}
+
+impl AsSocket for OwnedSocket {
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        BorrowedSocket {
+            socket: self.socket,
+            _p: PhantomData,
+        }
+    }
+}
+
+impl AsRawSocket for OwnedSocket {
+    fn as_raw_socket(&self) -> RawSocket {
+        self.socket
+    }
+}
+
+impl IntoRawSocket for OwnedSocket {
+    fn into_raw_socket(self) -> RawSocket {
+        ManuallyDrop::new(self).socket
+    }
+}
+
+impl<'h> Clone for BorrowedSocket<'h> {
+    fn clone(&self) -> BorrowedSocket<'h> {
+        *self
+    }
+}
+
+impl<'h> Copy for BorrowedSocket<'h> {}
+
+impl<'h> fmt::Debug for BorrowedSocket<'h> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("BorrowedSocket")
+            .field("socket", &self.socket)
+            .finish()
+    }
+}
+
+impl fmt::Debug for OwnedSocket {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("OwnedSocket")
+            .field("socket", &self.socket)
+            .finish()
+    }
+}
+
+macro_rules! sockets {
+    ($($t:ident)*) => {
+        $(
+            impl AsRawSocket for $t {
+                fn as_raw_socket(&self) -> RawSocket {
+                    self.raw() as RawSocket
+                }
+            }
+
+            impl AsSocket for $t {
+                fn as_socket(&self) -> BorrowedSocket<'_> {
+                    BorrowedSocket {
+                        socket: self.as_raw_socket(),
+                        _p: PhantomData,
+                    }
+                }
+            }
+
+            impl From<$t> for OwnedSocket {
+                fn from(s: $t) -> OwnedSocket {
+                    OwnedSocket {
+                        socket: s.into_raw_blocking() as RawSocket,
+                    }
+                }
+            }
+
+            impl IntoRawSocket for $t {
+                fn into_raw_socket(self) -> RawSocket {
+                    self.into_raw_blocking() as RawSocket
+                }
+            }
+
+            impl TryFrom<OwnedSocket> for $t {
+                type Error = io::Error;
+
+                fn try_from(s: OwnedSocket) -> io::Result<$t> {
+                    $t::from_raw(s.into_raw_socket() as i64)
+                }
+            }
+        )*
+    };
+}
+
+sockets! { TcpListener TcpStream UdpSocket }

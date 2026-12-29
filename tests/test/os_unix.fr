@@ -1,0 +1,362 @@
+// std::os::{fd, unix}, io::pipe, file locks and times, vectored files, and
+// the Unix side of processes: descriptors are close-on-exec, closed once, and
+// go between std's blocking and async types with their mode set right.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs::{self, File, FileTimes, OpenOptions, TryLockError},
+    io::{
+        self, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, ErrorKind, IoSlice, IoSliceMut,
+        IsTerminal, PipeWriter, Read, Seek, Write,
+    },
+    net::{Shutdown, TcpListener, TcpStream, UdpSocket},
+    os::{
+        fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::{FileExt, MetadataExt, OpenOptionsExt},
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
+    path::PathBuf,
+    process::{ChildStderr, Command, ExitStatus, Stdio},
+    task::block_on,
+    time::{Duration, SystemTime},
+};
+
+extern "C" {
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+}
+
+const F_GETFD: i32 = 1;
+const F_GETFL: i32 = 3;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 4;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+
+fn close_on_exec(fd: RawFd) -> bool {
+    unsafe { fcntl(fd, F_GETFD) & 1 == 1 }
+}
+
+fn is_nonblocking(fd: RawFd) -> bool {
+    unsafe { fcntl(fd, F_GETFL) & O_NONBLOCK != 0 }
+}
+
+fn temp(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("fero-os-unix-{}-{}", std::process::id(), name))
+}
+
+fn sh(script: &str) -> Command {
+    let mut c = Command::new("sh");
+    c.arg("-c").arg(script);
+    c
+}
+
+#[test]
+fn os_strings_of_bytes() {
+    let s = OsStr::from_bytes(b"a\xffb");
+    assert_eq!(s.as_bytes(), b"a\xffb");
+    assert_eq!(s.to_str(), None);
+    let o = OsString::from_vec(vec![0xff, b'x']);
+    assert_eq!(o.into_vec(), [0xff, b'x']);
+}
+
+#[test]
+fn pipes_and_descriptors() {
+    let (mut r, mut w) = io::pipe().unwrap();
+    assert!(close_on_exec(r.as_raw_fd()) && close_on_exec(w.as_raw_fd()));
+    let r2 = r.try_clone().unwrap();
+    assert!(close_on_exec(r2.as_raw_fd()) && r2.as_raw_fd() != r.as_raw_fd());
+    drop(r2);
+    w.write_all(b"1234").unwrap();
+    let bufs = [IoSlice::new(b"5"), IoSlice::new(b""), IoSlice::new(b"67")];
+    assert_eq!(w.write_vectored(&bufs).unwrap(), 3);
+    let (mut a, mut b) = ([0u8; 2], [0u8; 9]);
+    let mut bufs = [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)];
+    assert_eq!(r.read_vectored(&mut bufs).unwrap(), 7);
+    assert_eq!((&a, &b[..5]), (b"12", &b"34567"[..]));
+
+    // The number is kept from type to type, and closed with the last.
+    let raw = r.as_raw_fd();
+    let fd = OwnedFd::from(r);
+    assert_eq!((fd.as_raw_fd(), fd.as_fd().as_raw_fd()), (raw, raw));
+    assert!(!fd.is_terminal());
+    let file = File::from(fd);
+    assert_eq!(file.into_raw_fd(), raw);
+    drop(unsafe { OwnedFd::from_raw_fd(raw) });
+    // (No reader left; SIGPIPE is ignored.)
+    assert_eq!(w.write(b"x").unwrap_err().kind(), ErrorKind::BrokenPipe);
+    let raw = w.into_raw_fd();
+    assert!(close_on_exec(raw));
+    drop(unsafe { PipeWriter::from_raw_fd(raw) });
+    let r = std::panic::catch_unwind(|| drop(unsafe { OwnedFd::from_raw_fd(-1) }));
+    assert!(r.is_err());
+}
+
+#[test]
+fn file_locks() {
+    let p = temp("lock");
+    let (a, b) = (File::create(&p).unwrap(), File::create(&p).unwrap());
+    a.lock_shared().unwrap();
+    b.lock_shared().unwrap();
+    assert!(matches!(a.try_lock(), Err(TryLockError::WouldBlock)));
+    b.unlock().unwrap();
+    a.try_lock().unwrap();
+    let e = b.try_lock_shared().unwrap_err();
+    assert_eq!(io::Error::from(e).kind(), ErrorKind::WouldBlock);
+    // (Of the open file: a clone keeps it.)
+    let c = a.try_clone().unwrap();
+    drop(a);
+    assert!(b.try_lock().is_err());
+    drop(c);
+    // (A child another test starts holds a's file until its exec.)
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while let Err(e) = b.try_lock() {
+        assert!(matches!(e, TryLockError::WouldBlock) && std::time::Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    fs::remove_file(&p).unwrap();
+}
+
+#[test]
+fn file_times() {
+    let p = temp("times");
+    let link = temp("times-link");
+    fs::write(&p, "x").unwrap();
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(&p, &link).unwrap();
+    let at = |secs| SystemTime::UNIX_EPOCH + Duration::new(secs, 123_456_000);
+    let before = SystemTime::UNIX_EPOCH - Duration::new(100, 500_000_000);
+    let modified = |p: &PathBuf| fs::symlink_metadata(p).unwrap().modified().unwrap();
+    fs::set_times(&p, FileTimes::new().set_modified(at(5)).set_accessed(at(7))).unwrap();
+    assert_eq!(modified(&p), at(5));
+    // The one that is not set stays.
+    fs::set_times(&link, FileTimes::new().set_modified(before)).unwrap();
+    assert_eq!(modified(&p), before);
+    assert_eq!(fs::metadata(&p).unwrap().accessed().unwrap(), at(7));
+    fs::set_times_nofollow(&link, FileTimes::new().set_modified(at(9))).unwrap();
+    assert_eq!((modified(&link), modified(&p)), (at(9), before));
+    File::open(&p).unwrap().set_modified(at(11)).unwrap();
+    assert_eq!(modified(&p), at(11));
+    let e = fs::set_times(temp("none"), FileTimes::new()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound);
+    fs::remove_file(&link).unwrap();
+    fs::remove_file(&p).unwrap();
+}
+
+#[test]
+fn files_at_offsets_and_vectored() {
+    let p = temp("vectored");
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&p)
+        .unwrap();
+    let bufs = [
+        IoSlice::new(b""),
+        IoSlice::new(b"abc"),
+        IoSlice::new(b"defg"),
+    ];
+    assert_eq!(f.write_vectored(&bufs).unwrap(), 7);
+    f.rewind().unwrap();
+    let (mut a, mut b) = ([0u8; 2], [0u8; 10]);
+    let mut bufs = [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)];
+    assert_eq!(f.read_vectored(&mut bufs).unwrap(), 7);
+    assert_eq!((&a, &b[..5]), (b"ab", &b"cdefg"[..]));
+    // (These do not move the position.)
+    assert_eq!(f.read_at(&mut a, 3).unwrap(), 2);
+    assert_eq!(&a, b"de");
+    let e = f.read_exact_at(&mut b, 0).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::UnexpectedEof);
+    f.write_all_at(b"ZZ", 1).unwrap();
+    assert_eq!(f.stream_position().unwrap(), 7);
+    assert_eq!(fs::read(&p).unwrap(), b"aZZdefg");
+    // open's own flags, but for how it is opened (O_WRONLY).
+    let mut r = OpenOptions::new()
+        .read(true)
+        .custom_flags(1)
+        .open(&p)
+        .unwrap();
+    assert!(r.write(b"q").is_err());
+    let uid = fs::metadata(&p).unwrap().uid();
+    std::os::unix::fs::chown(&p, Some(uid), None).unwrap();
+    std::os::unix::fs::fchown(&f, None, None).unwrap();
+    fs::remove_file(&p).unwrap();
+}
+
+#[test]
+fn wait_statuses() {
+    let s = ExitStatus::from_raw;
+    assert_eq!((s(3 << 8).code(), s(3 << 8).signal()), (Some(3), None));
+    assert_eq!((s(9).code(), s(9).signal()), (None, Some(9)));
+    assert!(s(0x86).core_dumped());
+    assert_eq!(s(0x117f).stopped_signal(), Some(0x11));
+    assert!(ExitStatus::default().success());
+}
+
+#[test]
+fn command_extensions() {
+    block_on(async {
+        let out = sh("echo $0 $V; exit 3")
+            .arg("zero")
+            .env("V", "7")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!((out.status.code(), &out.stdout[..]), (Some(3), &b"zero 7\n"[..]));
+        // A group of its own, which the child leads.
+        let k = sh("ps -o pgid= -p $$")
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let id = k.id().unwrap().to_string();
+        let out = k.wait_with_output().await.unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), id);
+        // pre_exec's error is spawn's.
+        let mut c = Command::new("true");
+        unsafe { c.pre_exec(|| Err(io::Error::from_raw_os_error(4))) };
+        assert_eq!(c.spawn().unwrap_err().raw_os_error(), Some(4));
+        let mut c = sh("exit 5");
+        unsafe { c.pre_exec(|| Ok(())) };
+        assert_eq!(c.status().await.unwrap().code(), Some(5));
+        let e = Command::new("/no/such/program").exec();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+    });
+}
+
+#[test]
+fn children_with_pipes() {
+    block_on(async {
+        // Both streams into one pipe; its end read once the child's are
+        // closed, as the parent keeps none.
+        let (r, w) = io::pipe().unwrap();
+        let st = sh("echo out; echo err >&2")
+            .stdout(w.try_clone().unwrap())
+            .stderr(w)
+            .status()
+            .await
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(io::read_to_string(r).unwrap(), "out\nerr\n");
+        // A pipe as the child's stdin; its stdout taken out of the runtime
+        // is a blocking file, and its stderr is made async again.
+        let (r, w) = io::pipe().unwrap();
+        let mut k = sh("cat; echo err >&2")
+            .stdin(r)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        (&w).write_all(b"through\n").unwrap();
+        drop(w);
+        let fd = OwnedFd::from(k.stdout.take().unwrap());
+        assert!(!is_nonblocking(fd.as_raw_fd()));
+        assert_eq!(io::read_to_string(File::from(fd)).unwrap(), "through\n");
+        let fd = OwnedFd::from(k.stderr.take().unwrap());
+        let mut e = ChildStderr::try_from(fd).unwrap();
+        let mut s = String::new();
+        e.read_to_string(&mut s).await.unwrap();
+        assert_eq!(s, "err\n");
+        assert!(k.wait().await.unwrap().success());
+    });
+}
+
+#[test]
+fn sockets_and_descriptors() {
+    block_on(async {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (mut s, _) = l.accept().await.unwrap();
+        assert!(is_nonblocking(c.as_raw_fd()) && close_on_exec(c.as_raw_fd()));
+        // Out of the runtime (blocking), and back into it.
+        let fd = OwnedFd::from(c);
+        let raw = fd.as_raw_fd();
+        assert!(!is_nonblocking(raw));
+        let mut c = TcpStream::try_from(fd).unwrap();
+        assert!(c.as_raw_fd() == raw && is_nonblocking(raw));
+        let bufs = [IoSlice::new(b"ab"), IoSlice::new(b""), IoSlice::new(b"cd")];
+        assert_eq!(c.write_vectored(&bufs).await.unwrap(), 4);
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"abcd");
+        // One more of the same socket, dropped: the first still wakes.
+        let dup = c.as_fd().try_clone_to_owned().unwrap();
+        drop(TcpStream::try_from(dup).unwrap());
+        let t = std::task::spawn(async move {
+            std::time::sleep(Duration::from_millis(10)).await;
+            s.write_all(b"wxyz").await.unwrap();
+            s
+        });
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"wxyz");
+        let mut s = t.await.unwrap();
+        c.shutdown_std(Shutdown::Write).unwrap();
+        assert_eq!(s.read(&mut b).await.unwrap(), 0);
+        s.write_all(b"last").await.unwrap();
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"last");
+
+        let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fd = OwnedFd::from(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let v = UdpSocket::try_from(fd).unwrap();
+        v.send_to(b"dg", u.local_addr().unwrap()).await.unwrap();
+        u.connect(v.local_addr().unwrap()).await.unwrap();
+        assert_eq!(u.try_clone().unwrap().peek(&mut b).await.unwrap(), 2);
+        assert_eq!(u.recv(&mut b).await.unwrap(), 2);
+    });
+}
+
+// The child of stdin_is_one_buffer: FERO_OS_UNIX_CHILD set.
+#[test]
+fn stdin_child() {
+    if std::env::var_os("FERO_OS_UNIX_CHILD").is_none() {
+        return;
+    }
+    block_on(async {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).await.unwrap();
+        assert_eq!(line, "one\n");
+        // (The same buffer, by another handle.)
+        let mut b = [0u8; 2];
+        io::stdin().read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"tw");
+        let lock = io::stdin().lock().await;
+        let rest = std::task::spawn(async {
+            let mut s = String::new();
+            io::stdin().read_to_string(&mut s).await.unwrap();
+            s
+        });
+        std::time::sleep(Duration::from_millis(20)).await;
+        assert!(!rest.is_finished());
+        let mut lines = lock.lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("o"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("three"));
+        drop(lines);
+        assert_eq!(rest.await.unwrap(), "four\nfive");
+    });
+    println!("child done");
+}
+
+#[test]
+fn stdin_is_one_buffer() {
+    block_on(async {
+        let mut k = Command::new(std::env::current_exe().unwrap())
+            .args(["--nocapture", "stdin_child"])
+            .env("FERO_OS_UNIX_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut i = k.stdin.take().unwrap();
+        i.write_all(b"one\ntwo\nthree\nfour\nfive").await.unwrap();
+        drop(i);
+        let out = k.wait_with_output().await.unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("child done"));
+        assert!(out.status.success());
+    });
+}

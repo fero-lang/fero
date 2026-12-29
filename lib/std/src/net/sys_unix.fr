@@ -3,7 +3,7 @@
 //! (the runtime's driver waits for readiness: crate::task::driver).
 
 use crate::{
-    io,
+    io::{self, IoSlice, IoSliceMut},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     option::Option::{self, None, Some},
     result::Result::{Err, Ok},
@@ -20,6 +20,7 @@ extern "C" {
     fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
     fn recv(fd: i32, buf: *mut u8, n: usize, flags: i32) -> isize;
     fn send(fd: i32, buf: *const u8, n: usize, flags: i32) -> isize;
+    fn sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> isize;
     fn recvfrom(fd: i32, buf: *mut u8, n: usize, flags: i32, addr: *mut u8, len: *mut u32)
     -> isize;
     fn sendto(fd: i32, buf: *const u8, n: usize, flags: i32, addr: *const u8, len: u32) -> isize;
@@ -63,6 +64,40 @@ pub(crate) const IPPROTO_IP: i32 = 0;
 pub(crate) const IP_TTL: i32 = 4;
 #[cfg(target_os = "linux")]
 pub(crate) const IP_TTL: i32 = 2;
+pub(crate) const IPPROTO_IPV6: i32 = 41;
+#[cfg(target_os = "macos")]
+pub(crate) const IPV6_V6ONLY: i32 = 27;
+#[cfg(target_os = "linux")]
+pub(crate) const IPV6_V6ONLY: i32 = 26;
+#[cfg(target_os = "macos")]
+pub(crate) const IP_MULTICAST_TTL: i32 = 10;
+#[cfg(target_os = "linux")]
+pub(crate) const IP_MULTICAST_TTL: i32 = 33;
+#[cfg(target_os = "macos")]
+pub(crate) const IP_MULTICAST_LOOP: i32 = 11;
+#[cfg(target_os = "linux")]
+pub(crate) const IP_MULTICAST_LOOP: i32 = 34;
+#[cfg(target_os = "macos")]
+pub(crate) const IP_ADD_MEMBERSHIP: i32 = 12;
+#[cfg(target_os = "linux")]
+pub(crate) const IP_ADD_MEMBERSHIP: i32 = 35;
+#[cfg(target_os = "macos")]
+pub(crate) const IP_DROP_MEMBERSHIP: i32 = 13;
+#[cfg(target_os = "linux")]
+pub(crate) const IP_DROP_MEMBERSHIP: i32 = 36;
+#[cfg(target_os = "macos")]
+pub(crate) const IPV6_MULTICAST_LOOP: i32 = 11;
+#[cfg(target_os = "linux")]
+pub(crate) const IPV6_MULTICAST_LOOP: i32 = 19;
+// IPV6_ADD_MEMBERSHIP, IPV6_JOIN_GROUP.
+#[cfg(target_os = "macos")]
+pub(crate) const IPV6_ADD_MEMBERSHIP: i32 = 12;
+#[cfg(target_os = "linux")]
+pub(crate) const IPV6_ADD_MEMBERSHIP: i32 = 20;
+#[cfg(target_os = "macos")]
+pub(crate) const IPV6_DROP_MEMBERSHIP: i32 = 13;
+#[cfg(target_os = "linux")]
+pub(crate) const IPV6_DROP_MEMBERSHIP: i32 = 21;
 // MSG_NOSIGNAL (Linux): a closed peer is an error, not SIGPIPE.
 #[cfg(target_os = "macos")]
 const SEND_FLAGS: i32 = 0;
@@ -83,6 +118,35 @@ fn last_error() -> io::Error {
 }
 
 /// A socket (closed when dropped).
+// struct msghdr. (Linux: the kernel's and bionic's; musl's has padding where
+// the lengths' upper halves are.)
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct MsgHdr {
+    name: *const u8,
+    namelen: u32,
+    iov: *const u8,
+    iovlen: usize,
+    control: *const u8,
+    controllen: usize,
+    flags: i32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MsgHdr {
+    name: *const u8,
+    namelen: u32,
+    iov: *const u8,
+    iovlen: i32,
+    control: *const u8,
+    controllen: u32,
+    flags: i32,
+}
+
+// How many buffers a sendmsg takes (UIO_MAXIOV).
+const IOV_MAX: usize = 1024;
+
 pub(crate) struct Socket {
     fd: i32,
 }
@@ -92,6 +156,11 @@ impl crate::ops::Drop for Socket {
         unsafe { close(self.fd) };
     }
 }
+
+/// shutdown's how: SHUT_RD, SHUT_WR and SHUT_RDWR.
+pub(crate) const SHUT_RD: i32 = 0;
+pub(crate) const SHUT_WR: i32 = 1;
+pub(crate) const SHUT_RDWR: i32 = 2;
 
 // Non-blocking, closed on exec, no SIGPIPE.
 fn setup(fd: i32) -> io::Result<()> {
@@ -162,12 +231,43 @@ impl Socket {
         self.fd as i64
     }
 
+    /// The socket fd, which it then owns (also on an error), for the
+    /// runtime: non-blocking.
+    pub(crate) fn from_raw(fd: i64) -> io::Result<Socket> {
+        let s = Socket { fd: fd as i32 };
+        crate::sys::set_nonblocking(fd)?;
+        no_sigpipe(s.fd);
+        Ok(s)
+    }
+
+    /// The descriptor, which the caller then owns: blocking.
+    pub(crate) fn into_blocking(self) -> i64 {
+        let fd = self.raw();
+        crate::mem::forget(self);
+        let _ = crate::sys::set_blocking(fd);
+        fd
+    }
+
     pub(crate) fn set_int(&self, level: i32, name: i32, v: i32) -> io::Result<()> {
         set_int(self.fd, level, name, v)
     }
 
     pub(crate) fn get_int(&self, level: i32, name: i32) -> io::Result<i32> {
         get_int(self.fd, level, name)
+    }
+
+    /// Sets an option whose value is a structure, given as its bytes.
+    pub(crate) fn set_bytes(&self, level: i32, name: i32, v: &[u8]) -> io::Result<()> {
+        if unsafe { setsockopt(self.fd, level, name, v.as_ptr(), v.len() as u32) } < 0 {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_clone(&self) -> io::Result<Socket> {
+        Ok(Socket {
+            fd: crate::sys::dup(self.raw())? as i32,
+        })
     }
 
     pub(crate) fn bind(&self, a: &SocketAddr) -> io::Result<()> {
@@ -277,6 +377,28 @@ impl Socket {
 
     pub(crate) fn send(&self, buf: &[u8]) -> io::Result<usize> {
         let n = unsafe { send(self.fd, buf.as_ptr(), buf.len(), SEND_FLAGS) };
+        if n < 0 {
+            return Err(last_error());
+        }
+        Ok(n as usize)
+    }
+
+    pub(crate) fn recv_vectored(&self, bufs: &mut [IoSliceMut]) -> io::Result<usize> {
+        crate::sys::readv(self.raw(), bufs)
+    }
+
+    pub(crate) fn send_vectored(&self, bufs: &[IoSlice]) -> io::Result<usize> {
+        // (Not writev, which has no MSG_NOSIGNAL.)
+        let msg = MsgHdr {
+            name: 0usize as *const u8,
+            namelen: 0,
+            iov: bufs.as_ptr() as *const u8,
+            iovlen: crate::cmp::min(bufs.len(), IOV_MAX) as _,
+            control: 0usize as *const u8,
+            controllen: 0,
+            flags: 0,
+        };
+        let n = unsafe { sendmsg(self.fd, &msg, SEND_FLAGS) };
         if n < 0 {
             return Err(last_error());
         }

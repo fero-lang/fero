@@ -3,7 +3,7 @@
 //! runtime's driver waits for readiness: AFD polling, crate::sys::poller).
 
 use crate::{
-    io,
+    io::{self, IoSlice, IoSliceMut},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     option::Option::{self, None, Some},
     result::Result::{Err, Ok},
@@ -36,6 +36,25 @@ extern "C" {
     fn setsockopt(s: usize, level: i32, name: i32, val: *const u8, len: i32) -> i32;
     fn getsockopt(s: usize, level: i32, name: i32, val: *mut u8, len: *mut i32) -> i32;
     fn ioctlsocket(s: usize, cmd: i32, arg: *mut u32) -> i32;
+    fn WSASend(
+        s: usize,
+        bufs: *const u8,
+        count: u32,
+        sent: *mut u32,
+        flags: u32,
+        overlapped: *const u8,
+        done: *const u8,
+    ) -> i32;
+    fn WSARecv(
+        s: usize,
+        bufs: *const u8,
+        count: u32,
+        got: *mut u32,
+        flags: *mut u32,
+        overlapped: *const u8,
+        done: *const u8,
+    ) -> i32;
+    fn WSADuplicateSocketW(s: usize, pid: u32, info: *mut u8) -> i32;
     fn WSAGetLastError() -> i32;
     fn getaddrinfo(node: *const u8, service: *const u8, hints: *const u8, res: *mut usize) -> i32;
     fn freeaddrinfo(res: usize);
@@ -53,6 +72,19 @@ pub(crate) const IPPROTO_TCP: i32 = 6;
 pub(crate) const TCP_NODELAY: i32 = 1;
 pub(crate) const IPPROTO_IP: i32 = 0;
 pub(crate) const IP_TTL: i32 = 4;
+pub(crate) const IPPROTO_IPV6: i32 = 41;
+pub(crate) const IPV6_V6ONLY: i32 = 27;
+pub(crate) const IP_MULTICAST_TTL: i32 = 10;
+pub(crate) const IP_MULTICAST_LOOP: i32 = 11;
+pub(crate) const IP_ADD_MEMBERSHIP: i32 = 12;
+pub(crate) const IP_DROP_MEMBERSHIP: i32 = 13;
+pub(crate) const IPV6_MULTICAST_LOOP: i32 = 11;
+pub(crate) const IPV6_ADD_MEMBERSHIP: i32 = 12;
+pub(crate) const IPV6_DROP_MEMBERSHIP: i32 = 13;
+/// shutdown's how: SD_RECEIVE, SD_SEND and SD_BOTH.
+pub(crate) const SHUT_RD: i32 = 0;
+pub(crate) const SHUT_WR: i32 = 1;
+pub(crate) const SHUT_RDWR: i32 = 2;
 const INVALID_SOCKET: usize = usize::MAX;
 // WSAEWOULDBLOCK: a connect going on.
 const WSAEWOULDBLOCK: i32 = 10035;
@@ -96,7 +128,11 @@ impl crate::ops::Drop for Socket {
 
 // Non-blocking.
 fn setup(s: usize) -> io::Result<()> {
-    let mut on: u32 = 1;
+    set_nonblocking(s, true)
+}
+
+fn set_nonblocking(s: usize, on: bool) -> io::Result<()> {
+    let mut on: u32 = if on { 1 } else { 0 };
     if unsafe { ioctlsocket(s, FIONBIO, &mut on as *mut u32) } != 0 {
         return Err(last_error());
     }
@@ -129,6 +165,27 @@ fn get_int(s: usize, level: i32, name: i32) -> io::Result<i32> {
     Ok(x)
 }
 
+/// Another descriptor of the socket s (not inheritable).
+pub(crate) fn duplicate(s: usize) -> io::Result<usize> {
+    // WSAPROTOCOL_INFOW: 628 bytes, 4 aligned.
+    let mut info = [0u32; 157];
+    let p = &mut info as *mut [u32; 157] as *mut u8;
+    if unsafe { WSADuplicateSocketW(s, crate::sys::getpid(), p) } != 0 {
+        return Err(last_error());
+    }
+    // (FROM_PROTOCOL_INFO.)
+    let fd = unsafe { WSASocketW(-1, -1, -1, p, 0, SOCKET_FLAGS) };
+    if fd == INVALID_SOCKET {
+        return Err(last_error());
+    }
+    Ok(fd)
+}
+
+/// Closes the socket s.
+pub(crate) fn close(s: usize) {
+    unsafe { closesocket(s) };
+}
+
 impl Socket {
     /// A new socket for addresses like a, of type ty.
     pub(crate) fn new(a: &SocketAddr, ty: i32) -> io::Result<Socket> {
@@ -146,6 +203,37 @@ impl Socket {
     /// The descriptor (to register).
     pub(crate) fn raw(&self) -> i64 {
         self.fd as i64
+    }
+
+    /// The socket fd, which it then owns (also on an error), for the
+    /// runtime: non-blocking.
+    pub(crate) fn from_raw(fd: i64) -> io::Result<Socket> {
+        start();
+        let s = Socket { fd: fd as usize };
+        setup(s.fd)?;
+        Ok(s)
+    }
+
+    /// The socket, which the caller then owns: blocking.
+    pub(crate) fn into_blocking(self) -> i64 {
+        let fd = self.raw();
+        crate::mem::forget(self);
+        let _ = set_nonblocking(fd as usize, false);
+        fd
+    }
+
+    /// Sets an option whose value is a structure, given as its bytes.
+    pub(crate) fn set_bytes(&self, level: i32, name: i32, v: &[u8]) -> io::Result<()> {
+        if unsafe { setsockopt(self.fd, level, name, v.as_ptr(), v.len() as i32) } != 0 {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_clone(&self) -> io::Result<Socket> {
+        Ok(Socket {
+            fd: duplicate(self.fd)?,
+        })
     }
 
     pub(crate) fn set_int(&self, level: i32, name: i32, v: i32) -> io::Result<()> {
@@ -282,6 +370,49 @@ impl Socket {
         };
         let n = unsafe { send(self.fd, buf.as_ptr(), k, 0) };
         if n < 0 {
+            return Err(last_error());
+        }
+        Ok(n as usize)
+    }
+
+    pub(crate) fn recv_vectored(&self, bufs: &mut [IoSliceMut]) -> io::Result<usize> {
+        let mut n = 0u32;
+        let mut flags = 0u32;
+        let r = unsafe {
+            WSARecv(
+                self.fd,
+                bufs.as_ptr() as *const u8,
+                bufs.len() as u32,
+                &mut n,
+                &mut flags,
+                0usize as *const u8,
+                0usize as *const u8,
+            )
+        };
+        if r != 0 {
+            let e = last_error();
+            if e.raw_os_error() == Some(WSAESHUTDOWN) {
+                return Ok(0);
+            }
+            return Err(e);
+        }
+        Ok(n as usize)
+    }
+
+    pub(crate) fn send_vectored(&self, bufs: &[IoSlice]) -> io::Result<usize> {
+        let mut n = 0u32;
+        let r = unsafe {
+            WSASend(
+                self.fd,
+                bufs.as_ptr() as *const u8,
+                bufs.len() as u32,
+                &mut n,
+                0,
+                0usize as *const u8,
+                0usize as *const u8,
+            )
+        };
+        if r != 0 {
             return Err(last_error());
         }
         Ok(n as usize)

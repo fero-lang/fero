@@ -9,6 +9,7 @@
 use crate::{
     alloc::{self, Layout},
     clone::Clone,
+    collections::try_reserve::{TryReserveError, try_alloc},
     marker::PhantomData,
     mem,
     ops::{Drop, Fn, FnMut},
@@ -65,18 +66,17 @@ fn lowest(bits: u64) -> usize {
 }
 
 // The buckets for at least cap values (a power of two; 7/8 full at most).
-fn buckets_for(cap: usize) -> usize {
+fn buckets_for(cap: usize) -> Result<usize, TryReserveError> {
     if cap < 4 {
-        return 4;
+        return Ok(4);
     }
     if cap < 8 {
-        return 8;
+        return Ok(8);
     }
-    let adjusted = match cap.checked_mul(8) {
-        Some(n) => n / 7,
-        None => crate::panic::panic!("capacity overflow"),
-    };
-    adjusted.next_power_of_two()
+    match cap.checked_mul(8) {
+        Some(n) => Ok((n / 7).next_power_of_two()),
+        None => Err(TryReserveError::overflow()),
+    }
 }
 
 // How many values a table of mask + 1 buckets holds.
@@ -116,17 +116,24 @@ impl<T> RawTable<T> {
         if cap == 0 {
             return RawTable::new();
         }
-        RawTable::with_buckets(buckets_for(cap))
+        match RawTable::for_values(cap) {
+            Ok(t) => t,
+            Err(e) => e.fail(),
+        }
+    }
+
+    // A table with room for cap values.
+    fn for_values(cap: usize) -> Result<RawTable<T>, TryReserveError> {
+        RawTable::with_buckets(buckets_for(cap)?)
     }
 
     // A table of n buckets, all EMPTY, in one contiguous allocation:
     // `[data: T; n]` (aligned) followed by `[ctrl: u8; n + GROUP]`.
-    fn with_buckets(n: usize) -> RawTable<T> {
-        let (lay, ctrl_off) = table_layout::<T>(n);
-        let base = unsafe { alloc::alloc(lay) };
-        if base.is_null() {
-            alloc::handle_alloc_error(lay);
-        }
+    fn with_buckets(n: usize) -> Result<RawTable<T>, TryReserveError> {
+        let Some((lay, ctrl_off)) = table_layout::<T>(n) else {
+            return Err(TryReserveError::overflow());
+        };
+        let base = try_alloc(lay)?;
         let ctrl = unsafe { base.add(ctrl_off) };
         unsafe { ptr::write_bytes(ctrl, EMPTY, n + GROUP) };
         let data = if mem::size_of::<T>() == 0 {
@@ -134,7 +141,7 @@ impl<T> RawTable<T> {
         } else {
             base as *mut T
         };
-        RawTable {
+        Ok(RawTable {
             ctrl,
             data,
             mask: n - 1,
@@ -142,7 +149,7 @@ impl<T> RawTable<T> {
             items: 0,
             growth_left: capacity_of(n - 1),
             _owns: PhantomData,
-        }
+        })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -353,11 +360,23 @@ impl<T> RawTable<T> {
 
     /// Room for additional more values.
     pub(crate) fn reserve<H: Fn(&T) -> u64>(&mut self, additional: usize, hasher: &H) {
+        if let Err(e) = self.try_reserve(additional, hasher) {
+            e.fail();
+        }
+    }
+
+    /// Room for additional more values, or an error (the table is as it was
+    /// then).
+    pub(crate) fn try_reserve<H: Fn(&T) -> u64>(
+        &mut self,
+        additional: usize,
+        hasher: &H,
+    ) -> Result<(), TryReserveError> {
         if additional <= self.growth_left {
-            return;
+            return Ok(());
         }
         let Some(need) = self.items.checked_add(additional) else {
-            crate::panic::panic!("capacity overflow");
+            return Err(TryReserveError::overflow());
         };
         let full = capacity_of(self.mask);
         // Many tombstones: the same size again clears them.
@@ -368,7 +387,7 @@ impl<T> RawTable<T> {
         } else {
             full + 1
         };
-        self.resize(cap, hasher);
+        self.resize(cap, hasher)
     }
 
     /// As little room as holds the values and min_cap.
@@ -383,14 +402,19 @@ impl<T> RawTable<T> {
             drop(old);
             return;
         }
-        if buckets_for(cap) < self.buckets {
-            self.resize(cap, hasher);
+        // (No smaller table to be had: it stays as it is.)
+        if let Ok(n) = buckets_for(cap)
+            && n < self.buckets
+            && let Err(e) = self.resize(cap, hasher)
+        {
+            e.fail();
         }
     }
 
-    // Moves the values into a table for cap values.
-    fn resize<H: Fn(&T) -> u64>(&mut self, cap: usize, hasher: &H) {
-        let mut new: RawTable<T> = RawTable::with_buckets(buckets_for(cap));
+    // Moves the values into a table for cap values, if there is one to be
+    // had.
+    fn resize<H: Fn(&T) -> u64>(&mut self, cap: usize, hasher: &H) -> Result<(), TryReserveError> {
+        let mut new: RawTable<T> = RawTable::for_values(cap)?;
         // (The values are the old table's until all are copied: if the
         // hasher panics, it still has them, and the new table, of no items,
         // drops none.)
@@ -409,6 +433,7 @@ impl<T> RawTable<T> {
         self.items = 0;
         let old = mem::replace(self, new);
         drop(old);
+        Ok(())
     }
 
     /// Drops every value (keeping the buckets).
@@ -456,27 +481,24 @@ impl<T> RawTable<T> {
 }
 
 // Single-allocation layout for `n` buckets: `[T; n]` followed by `n + GROUP`
-// control bytes aligned to `GROUP`. Returns `(layout, ctrl_offset)`.
-fn table_layout<T>(n: usize) -> (Layout, usize) {
+// control bytes aligned to `GROUP`. Returns `(layout, ctrl_offset)`, or None
+// if it would have more than isize::MAX bytes.
+fn table_layout<T>(n: usize) -> Option<(Layout, usize)> {
     let align = if mem::align_of::<T>() > GROUP {
         mem::align_of::<T>()
     } else {
         GROUP
     };
-    let Some(data_bytes) = mem::size_of::<T>().checked_mul(n) else {
-        crate::panic::panic!("capacity overflow");
-    };
-    let ctrl_off = match data_bytes.checked_add(GROUP - 1) {
-        Some(s) => s & !(GROUP - 1),
-        None => crate::panic::panic!("capacity overflow"),
-    };
-    let Some(total) = ctrl_off.checked_add(n + GROUP) else {
-        crate::panic::panic!("capacity overflow");
-    };
-    (
+    let data_bytes = mem::size_of::<T>().checked_mul(n)?;
+    let ctrl_off = data_bytes.checked_add(GROUP - 1)? & !(GROUP - 1);
+    let total = ctrl_off.checked_add(n + GROUP)?;
+    if total > isize::MAX as usize - (align - 1) {
+        return None;
+    }
+    Some((
         unsafe { Layout::from_size_align_unchecked(total, align) },
         ctrl_off,
-    )
+    ))
 }
 
 // Gives back a table's memory (its values dropped or moved out).
@@ -484,9 +506,8 @@ fn free<T>(ctrl: *mut u8, _data: *mut T, buckets: usize) {
     if buckets == 0 {
         return;
     }
-    let (lay, ctrl_off) = table_layout::<T>(buckets);
-    unsafe {
-        alloc::dealloc(ctrl.sub(ctrl_off), lay);
+    if let Some((lay, ctrl_off)) = table_layout::<T>(buckets) {
+        unsafe { alloc::dealloc(ctrl.sub(ctrl_off), lay) };
     }
 }
 
@@ -593,7 +614,10 @@ impl<T: Clone> Clone for RawTable<T> {
         // set once it is there (a clone that panics leaves a table that
         // drops what was cloned). A tombstone stays one: probe sequences
         // pass over it.
-        let mut t = RawTable::with_buckets(self.buckets);
+        let mut t: RawTable<T> = match RawTable::with_buckets(self.buckets) {
+            Ok(t) => t,
+            Err(e) => e.fail(),
+        };
         for i in 0..self.buckets {
             let c = self.ctrl_at(i);
             if c & 0x80 == 0 {

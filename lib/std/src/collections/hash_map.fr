@@ -7,15 +7,19 @@ use crate::{
     borrow::Borrow,
     clone::Clone,
     cmp::{Eq, PartialEq},
-    collections::table::{RawIntoIter, RawTable},
+    collections::{
+        table::{RawIntoIter, RawTable},
+        try_reserve::TryReserveError,
+    },
     default::Default,
     fmt,
     hash::{BuildHasher, Hash, Hasher},
-    iter::{Extend, FromIterator, IntoIterator, Iterator},
+    iter::{Extend, FromIterator, FusedIterator, IntoIterator, Iterator},
     marker::PhantomData,
     mem,
     ops::{FnMut, FnOnce, Index},
     option::Option::{self, None, Some},
+    ptr::NonNull,
 };
 
 /// A map from keys to values, by hash: K must be Eq and Hash (keys equal
@@ -85,7 +89,7 @@ impl<K, V, S> HashMap<K, V, S> {
     /// The entries, in no particular order.
     pub fn iter(&self) -> Iter<K, V> {
         Iter {
-            table: &self.table,
+            table: Some(&self.table),
             next: 0,
             left: self.table.len(),
         }
@@ -95,7 +99,7 @@ impl<K, V, S> HashMap<K, V, S> {
     pub fn iter_mut(&mut self) -> IterMut<K, V> {
         let left = self.table.len();
         IterMut {
-            table: &mut self.table as *mut RawTable<(K, V)>,
+            table: NonNull::from(&mut self.table),
             next: 0,
             left,
             _a: PhantomData,
@@ -138,7 +142,8 @@ impl<K, V, S> HashMap<K, V, S> {
         let t = mem::replace(&mut self.table, RawTable::new());
         Drain {
             inner: t.into_iter(),
-            table: &mut self.table,
+            table: NonNull::from(&mut self.table),
+            _a: PhantomData,
         }
     }
 
@@ -154,6 +159,36 @@ impl<K, V, S> HashMap<K, V, S> {
                     drop(self.table.remove(i));
                 }
             }
+        }
+    }
+
+    /// Removes the entries pred holds for, as an iterator makes them; the
+    /// others stay, also those it is dropped before.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// let mut map: HashMap<i32, i32> = (0..8).map(|x| (x, x)).collect();
+    /// let mut even: Vec<i32> = map.extract_if(|k, _| k % 2 == 0).map(|(k, _)| k).collect();
+    /// even.sort();
+    /// assert_eq!(even, [0, 2, 4, 6]);
+    /// assert_eq!(map.len(), 4);
+    /// ```
+    pub fn extract_if<F: FnMut(&K, &mut V) -> bool>(&mut self, pred: F) -> ExtractIf<'_, K, V, F> {
+        ExtractIf {
+            entries: self.extracting(),
+            pred,
+        }
+    }
+
+    // The entries, for an ExtractIf to take some out.
+    pub(crate) fn extracting(&mut self) -> Extracting<'_, K, V> {
+        Extracting {
+            next: 0,
+            left: self.table.len(),
+            table: &mut self.table,
         }
     }
 
@@ -177,6 +212,25 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
         self.table.reserve(additional, &|e: &(K, V)| h.hash(&e.0));
     }
 
+    /// Room for additional more entries, or an error if there is none to be
+    /// had (the map is as it was then).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// let mut map: HashMap<&str, isize> = HashMap::new();
+    /// assert!(map.try_reserve(10).is_ok());
+    /// assert!(map.capacity() >= 10);
+    /// assert!(map.try_reserve(usize::MAX).is_err());
+    /// ```
+    pub fn try_reserve(&mut self, additional: usize) -> crate::result::Result<(), TryReserveError> {
+        let h = self.hasher_fn();
+        self.table
+            .try_reserve(additional, &|e: &(K, V)| h.hash(&e.0))
+    }
+
     /// As little room as holds the entries.
     pub fn shrink_to_fit(&mut self) {
         let h = self.hasher_fn();
@@ -198,6 +252,77 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     {
         let hash = make_hash(&self.hash_builder, k);
         self.table.find_key(hash, k)
+    }
+
+    /// The values of ks (None where a key is not in the map), mutably and at
+    /// once.
+    ///
+    /// # Panics
+    ///
+    /// Panics if two of ks are the same key of the map.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// let mut ages = HashMap::from([("ann", 30), ("bob", 40)]);
+    /// let [Some(a), Some(b), None] = ages.get_disjoint_mut(["ann", "bob", "cy"]) else {
+    ///     panic!()
+    /// };
+    /// std::mem::swap(a, b);
+    /// assert_eq!(ages["ann"], 40);
+    /// ```
+    #[track_caller]
+    pub fn get_disjoint_mut<Q: Hash + Eq + ?Sized, const N: usize>(
+        &mut self,
+        ks: [&Q; N],
+    ) -> [Option<&'_ mut V>; N]
+    where
+        K: Borrow<Q>,
+    {
+        let at: [Option<usize>; N] = ks.map(|k: &Q| self.find(k));
+        for i in 1..N {
+            if at[i].is_some() && at[..i].contains(&at[i]) {
+                crate::panicking::panic_at(
+                    "duplicate keys found",
+                    crate::panic::Location::caller(),
+                );
+            }
+        }
+        unsafe { self.values_at(at) }
+    }
+
+    /// get_disjoint_mut with no check that the keys differ.
+    ///
+    /// # Safety
+    ///
+    /// No two of ks may be the same key of the map, even if the references
+    /// are not used.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// let mut map = HashMap::from([(1, 'a'), (2, 'b')]);
+    /// let [a, b] = unsafe { map.get_disjoint_unchecked_mut([&1, &3]) };
+    /// assert_eq!((a, b), (Some(&mut 'a'), None));
+    /// ```
+    pub unsafe fn get_disjoint_unchecked_mut<Q: Hash + Eq + ?Sized, const N: usize>(
+        &mut self,
+        ks: [&Q; N],
+    ) -> [Option<&'_ mut V>; N]
+    where
+        K: Borrow<Q>,
+    {
+        let at: [Option<usize>; N] = ks.map(|k: &Q| self.find(k));
+        unsafe { self.values_at(at) }
+    }
+
+    // The values in the buckets at (all different), mutably.
+    unsafe fn values_at<const N: usize>(&mut self, at: [Option<usize>; N]) -> [Option<&mut V>; N] {
+        at.map(|i: Option<usize>| i.map(|i| unsafe { &mut (*self.table.bucket_ptr(i)).1 }))
     }
 
     /// The entry of key, to look at, insert or change in place.
@@ -437,7 +562,8 @@ impl<'a, K, V, S> IntoIterator for &'a mut HashMap<K, V, S> {
 
 /// HashMap::iter's.
 pub struct Iter<'a, K, V> {
-    table: &'a RawTable<(K, V)>,
+    // (None only if left is 0.)
+    table: Option<&'a RawTable<(K, V)>>,
     next: usize,
     left: usize,
 }
@@ -449,10 +575,11 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
         if self.left == 0 {
             return None;
         }
-        let i = self.table.next_full(self.next)?;
+        let table = self.table?;
+        let i = table.next_full(self.next)?;
         self.next = i + 1;
         self.left -= 1;
-        let e = self.table.bucket(i);
+        let e = table.bucket(i);
         Some((&e.0, &e.1))
     }
 
@@ -462,6 +589,18 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 }
 
 impl<'a, K, V> crate::iter::ExactSizeIterator for Iter<'a, K, V> {}
+
+impl<'a, K, V> FusedIterator for Iter<'a, K, V> {}
+
+impl<'a, K, V> Default for Iter<'a, K, V> {
+    fn default() -> Iter<'a, K, V> {
+        Iter {
+            table: None,
+            next: 0,
+            left: 0,
+        }
+    }
+}
 
 impl<'a, K: fmt::Debug, V: fmt::Debug> fmt::Debug for Iter<'a, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -481,7 +620,8 @@ impl<'a, K, V> Clone for Iter<'a, K, V> {
 
 /// HashMap::iter_mut's.
 pub struct IterMut<'a, K, V> {
-    table: *mut RawTable<(K, V)>,
+    // (Dangling only if left is 0. Not a *mut: covariant in K, as Rust's.)
+    table: NonNull<RawTable<(K, V)>>,
     next: usize,
     left: usize,
     _a: PhantomData<&'a mut V>,
@@ -504,7 +644,7 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
         if self.left == 0 {
             return None;
         }
-        let t = unsafe { &mut *self.table };
+        let t = unsafe { &mut *self.table.as_ptr() };
         let i = t.next_full(self.next)?;
         self.next = i + 1;
         self.left -= 1;
@@ -519,11 +659,28 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 
 impl<'a, K, V> crate::iter::ExactSizeIterator for IterMut<'a, K, V> {}
 
+impl<'a, K, V> FusedIterator for IterMut<'a, K, V> {}
+
+impl<'a, K, V> Default for IterMut<'a, K, V> {
+    fn default() -> IterMut<'a, K, V> {
+        IterMut {
+            table: NonNull::dangling(),
+            next: 0,
+            left: 0,
+            _a: PhantomData,
+        }
+    }
+}
+
 impl<'a, K, V> IterMut<'a, K, V> {
     // The entries left, shared.
     fn iter(&self) -> Iter<K, V> {
         Iter {
-            table: unsafe { &*self.table },
+            table: if self.left == 0 {
+                None
+            } else {
+                Some(unsafe { &*self.table.as_ptr() })
+            },
             next: self.next,
             left: self.left,
         }
@@ -557,6 +714,16 @@ impl<'a, K, V> Iterator for Keys<'a, K, V> {
 }
 
 impl<'a, K, V> crate::iter::ExactSizeIterator for Keys<'a, K, V> {}
+
+impl<'a, K, V> FusedIterator for Keys<'a, K, V> {}
+
+impl<'a, K, V> Default for Keys<'a, K, V> {
+    fn default() -> Keys<'a, K, V> {
+        Keys {
+            inner: Iter::default(),
+        }
+    }
+}
 
 impl<'a, K, V> Clone for Keys<'a, K, V> {
     fn clone(&self) -> Keys<'a, K, V> {
@@ -594,6 +761,16 @@ impl<'a, K, V> Iterator for Values<'a, K, V> {
 
 impl<'a, K, V> crate::iter::ExactSizeIterator for Values<'a, K, V> {}
 
+impl<'a, K, V> FusedIterator for Values<'a, K, V> {}
+
+impl<'a, K, V> Default for Values<'a, K, V> {
+    fn default() -> Values<'a, K, V> {
+        Values {
+            inner: Iter::default(),
+        }
+    }
+}
+
 impl<'a, K, V> Clone for Values<'a, K, V> {
     fn clone(&self) -> Values<'a, K, V> {
         Values {
@@ -630,6 +807,16 @@ impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
 
 impl<'a, K, V> crate::iter::ExactSizeIterator for ValuesMut<'a, K, V> {}
 
+impl<'a, K, V> FusedIterator for ValuesMut<'a, K, V> {}
+
+impl<'a, K, V> Default for ValuesMut<'a, K, V> {
+    fn default() -> ValuesMut<'a, K, V> {
+        ValuesMut {
+            inner: IterMut::default(),
+        }
+    }
+}
+
 impl<'a, K, V: fmt::Debug> fmt::Debug for ValuesMut<'a, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_list()
@@ -657,6 +844,16 @@ impl<K, V> Iterator for IntoIter<K, V> {
 }
 
 impl<K, V> crate::iter::ExactSizeIterator for IntoIter<K, V> {}
+
+impl<K, V> FusedIterator for IntoIter<K, V> {}
+
+impl<K, V> Default for IntoIter<K, V> {
+    fn default() -> IntoIter<K, V> {
+        IntoIter {
+            inner: RawTable::new().into_iter(),
+        }
+    }
+}
 
 // An entry's key and value, by reference.
 fn entry_refs<K, V>(e: &(K, V)) -> (&K, &V) {
@@ -693,6 +890,16 @@ impl<K, V> Iterator for IntoKeys<K, V> {
 
 impl<K, V> crate::iter::ExactSizeIterator for IntoKeys<K, V> {}
 
+impl<K, V> FusedIterator for IntoKeys<K, V> {}
+
+impl<K, V> Default for IntoKeys<K, V> {
+    fn default() -> IntoKeys<K, V> {
+        IntoKeys {
+            inner: IntoIter::default(),
+        }
+    }
+}
+
 impl<K: fmt::Debug, V> fmt::Debug for IntoKeys<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_list()
@@ -723,6 +930,16 @@ impl<K, V> Iterator for IntoValues<K, V> {
 
 impl<K, V> crate::iter::ExactSizeIterator for IntoValues<K, V> {}
 
+impl<K, V> FusedIterator for IntoValues<K, V> {}
+
+impl<K, V> Default for IntoValues<K, V> {
+    fn default() -> IntoValues<K, V> {
+        IntoValues {
+            inner: IntoIter::default(),
+        }
+    }
+}
+
 impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_list()
@@ -735,12 +952,24 @@ impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
 pub struct Drain<'a, K, V> {
     inner: RawIntoIter<(K, V)>,
     // The map's, empty until the Drain's drop gives the buckets back.
-    table: &'a mut RawTable<(K, V)>,
+    table: NonNull<RawTable<(K, V)>>,
+    _a: PhantomData<&'a RawTable<(K, V)>>,
+}
+
+unsafe impl<'a, K: crate::marker::Send, V: crate::marker::Send> crate::marker::Send
+    for Drain<'a, K, V>
+{
+}
+
+unsafe impl<'a, K: crate::marker::Sync, V: crate::marker::Sync> crate::marker::Sync
+    for Drain<'a, K, V>
+{
 }
 
 impl<'a, K, V> Drop for Drain<'a, K, V> {
     fn drop(&mut self) {
-        *self.table = self.inner.take_table();
+        let t = self.inner.take_table();
+        unsafe { *self.table.as_ptr() = t };
     }
 }
 
@@ -759,6 +988,8 @@ impl<'a, K, V> Iterator for Drain<'a, K, V> {
 
 impl<'a, K, V> crate::iter::ExactSizeIterator for Drain<'a, K, V> {}
 
+impl<'a, K, V> FusedIterator for Drain<'a, K, V> {}
+
 impl<'a, K, V> Drain<'a, K, V> {
     // The entries left, by reference (for HashSet's Drain's Debug).
     pub(crate) fn left(&self) -> crate::collections::table::RawLeft<(K, V)> {
@@ -771,6 +1002,57 @@ impl<'a, K: fmt::Debug, V: fmt::Debug> fmt::Debug for Drain<'a, K, V> {
         f.debug_list()
             .entries(self.inner.left().map(entry_refs))
             .finish()
+    }
+}
+
+/// HashMap::extract_if's: the entries removed, as pred finds them.
+#[must_use]
+pub struct ExtractIf<'a, K, V, F> {
+    entries: Extracting<'a, K, V>,
+    pred: F,
+}
+
+impl<'a, K, V, F: FnMut(&K, &mut V) -> bool> Iterator for ExtractIf<'a, K, V, F> {
+    type Item = (K, V);
+
+    fn next(&mut self) -> Option<(K, V)> {
+        self.entries.next_if(&mut self.pred)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.entries.left))
+    }
+}
+
+impl<'a, K, V, F: FnMut(&K, &mut V) -> bool> FusedIterator for ExtractIf<'a, K, V, F> {}
+
+impl<'a, K: fmt::Debug, V: fmt::Debug, F> fmt::Debug for ExtractIf<'a, K, V, F> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("ExtractIf").finish_non_exhaustive()
+    }
+}
+
+// A map's entries of which some are taken out.
+pub(crate) struct Extracting<'a, K, V> {
+    table: &'a mut RawTable<(K, V)>,
+    // The bucket to look at next, and how many entries there are from it on.
+    next: usize,
+    pub(crate) left: usize,
+}
+
+impl<'a, K, V> Extracting<'a, K, V> {
+    // The next entry pred holds for, taken out.
+    pub(crate) fn next_if<F: FnMut(&K, &mut V) -> bool>(&mut self, mut pred: F) -> Option<(K, V)> {
+        while self.left > 0 {
+            let i = self.table.next_full(self.next)?;
+            self.next = i + 1;
+            self.left -= 1;
+            let e = self.table.bucket_mut(i);
+            if pred(&e.0, &mut e.1) {
+                return Some(self.table.remove(i));
+            }
+        }
+        None
     }
 }
 

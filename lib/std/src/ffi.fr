@@ -1,20 +1,57 @@
 //! Utilities for FFI and OS strings: `OsStr` and `OsString` (arbitrary bytes
 //! on Unix; WTF-8 on Windows, converted to UTF-16 at system interfaces), and
-//! `CStr` and `CString` (NUL-terminated byte strings).
+//! `CStr` and `CString` (NUL-terminated byte strings), and the C types
+//! ([`c_int`], [`c_char`], [`c_void`], ...) for declaring C functions.
 
 use crate::{
     borrow::{Borrow, Cow, ToOwned},
     boxed::Box,
     cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
-    convert::{AsRef, From},
+    convert::{AsRef, From, Infallible, Into, TryFrom},
+    default::Default,
     error, fmt,
     hash::{Hash, Hasher},
-    ops::Deref,
-    option::Option,
+    iter::{Extend, FromIterator, IntoIterator},
+    num::NonZeroU8,
+    ops::{Deref, DerefMut, Drop, Index, IndexMut, RangeFrom, RangeFull},
+    option::Option::{self, None, Some},
+    rc::Rc,
     result::Result::{self, Err, Ok},
+    str::FromStr,
     string::String,
+    sync::Arc,
     vec::Vec,
 };
+
+#[cfg(target_os = "windows")]
+const WINDOWS: bool = true;
+#[cfg(not(target_os = "windows"))]
+const WINDOWS: bool = false;
+
+// Appends b to a if a ends in a high surrogate and b starts with a low one:
+// in WTF-8 the two are one char.
+fn join_surrogates(a: &mut Vec<u8>, b: &[u8]) -> bool {
+    let n = a.len();
+    if n < 3
+        || b.len() < 3
+        || a[n - 3] != 0xed
+        || a[n - 2] & 0xf0 != 0xa0
+        || b[0] != 0xed
+        || b[1] & 0xf0 != 0xb0
+    {
+        return false;
+    }
+    let hi = (a[n - 2] as u32 & 0x0f) << 6 | (a[n - 1] as u32 & 0x3f);
+    let lo = (b[1] as u32 & 0x0f) << 6 | (b[2] as u32 & 0x3f);
+    let c = 0x10000 + (hi << 10 | lo);
+    a.truncate(n - 3);
+    a.push(0xf0 | (c >> 18) as u8);
+    a.push(0x80 | (c >> 12 & 0x3f) as u8);
+    a.push(0x80 | (c >> 6 & 0x3f) as u8);
+    a.push(0x80 | (c & 0x3f) as u8);
+    a.extend_from_slice(&b[3..]);
+    true
+}
 
 /// A borrowed string of the operating system.
 #[repr(transparent)]
@@ -34,7 +71,7 @@ impl OsStr {
         s.as_ref()
     }
 
-    pub(crate) fn from_bytes(b: &[u8]) -> &OsStr {
+    pub(crate) fn of_bytes(b: &[u8]) -> &OsStr {
         unsafe { &*(b as *const [u8] as *const OsStr) }
     }
 
@@ -45,7 +82,7 @@ impl OsStr {
 
     /// The OsStr of bytes as_encoded_bytes gave.
     pub unsafe fn from_encoded_bytes_unchecked(bytes: &[u8]) -> &OsStr {
-        OsStr::from_bytes(bytes)
+        OsStr::of_bytes(bytes)
     }
 
     /// As a str, if it is UTF-8.
@@ -97,6 +134,51 @@ impl OsStr {
     pub fn is_ascii(&self) -> bool {
         self.inner.is_ascii()
     }
+
+    /// Converts this string to its ASCII lower case equivalent in-place.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::OsString;
+    ///
+    /// let mut s = OsString::from("GRÜSSE, 1");
+    /// s.make_ascii_lowercase();
+    /// assert_eq!(s, "grÜsse, 1");
+    /// ```
+    pub fn make_ascii_lowercase(&mut self) {
+        self.inner.make_ascii_lowercase()
+    }
+
+    /// Converts this string to its ASCII upper case equivalent in-place.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::OsString;
+    ///
+    /// let mut s = OsString::from("Grüsse, 1");
+    /// s.make_ascii_uppercase();
+    /// assert_eq!(s, "GRüSSE, 1");
+    /// ```
+    pub fn make_ascii_uppercase(&mut self) {
+        self.inner.make_ascii_uppercase()
+    }
+
+    /// Converts a `Box<OsStr>` into an [`OsString`] without copying or
+    /// allocating.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::{OsStr, OsString};
+    ///
+    /// let boxed: Box<OsStr> = OsString::from("foo").into_boxed_os_str();
+    /// assert_eq!(boxed.into_os_string(), "foo");
+    /// ```
+    pub fn into_os_string(self: Box<OsStr>) -> OsString {
+        OsString::from(self)
+    }
 }
 
 /// OsStr::display's.
@@ -110,9 +192,43 @@ impl<'a> fmt::Display for Display<'a> {
     }
 }
 
+impl<'a> fmt::Debug for Display<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(self.s, f)
+    }
+}
+
 impl fmt::Debug for OsStr {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        fmt::Debug::fmt(&*self.to_string_lossy(), f)
+        use crate::fmt::Write;
+        f.write_char('"')?;
+        for_chunks(
+            &self.inner,
+            f,
+            WINDOWS,
+            |f, s| {
+                for c in s.chars() {
+                    // (In double quotes, unlike char::escape_debug.)
+                    if c == '\'' {
+                        f.write_char(c)?;
+                    } else {
+                        f.write_fmt(crate::format_args!("{}", c.escape_debug()))?;
+                    }
+                }
+                Ok(())
+            },
+            |f, b| {
+                if b.len() == 3 && b[0] == 0xed && b[1] >= 0xa0 && WINDOWS {
+                    let u = 0xd000 | (b[1] as u32 & 0x3f) << 6 | (b[2] as u32 & 0x3f);
+                    return f.write_fmt(crate::format_args!("\\u{{{:x}}}", u));
+                }
+                for x in b {
+                    f.write_fmt(crate::format_args!("\\x{:02X}", *x))?;
+                }
+                Ok(())
+            },
+        )?;
+        f.write_char('"')
     }
 }
 
@@ -128,7 +244,7 @@ impl OsString {
     }
 
     pub fn as_os_str(&self) -> &OsStr {
-        OsStr::from_bytes(&self.inner)
+        OsStr::of_bytes(&self.inner)
     }
 
     /// As a String, if it is UTF-8 (else itself back).
@@ -144,6 +260,9 @@ impl OsString {
     /// Appends s.
     pub fn push<T: AsRef<OsStr>>(&mut self, s: T) {
         let o: &OsStr = s.as_ref();
+        if WINDOWS && join_surrogates(&mut self.inner, &o.inner) {
+            return;
+        }
         self.inner.extend_from_slice(&o.inner);
     }
 
@@ -167,12 +286,106 @@ impl OsString {
         self.inner.reserve(additional);
     }
 
+    /// Reserves the minimum capacity for at least `additional` more bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut s = std::ffi::OsString::new();
+    /// s.reserve_exact(10);
+    /// assert!(s.capacity() >= 10);
+    /// ```
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.inner.reserve_exact(additional);
+    }
+
+    /// Room for additional more bytes, or an error if there is none to be had
+    /// (the string is as it was then).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::OsString;
+    ///
+    /// let mut s = OsString::from("a");
+    /// assert!(s.try_reserve(10).is_ok());
+    /// assert!(s.capacity() >= 11);
+    /// assert!(s.try_reserve(usize::MAX).is_err());
+    /// ```
+    pub fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), crate::collections::TryReserveError> {
+        self.inner.try_reserve(additional)
+    }
+
+    /// Room for exactly additional more bytes, or an error if there is none
+    /// to be had.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::OsString;
+    ///
+    /// let mut s = OsString::from("a");
+    /// assert!(s.try_reserve_exact(10).is_ok());
+    /// assert!(s.capacity() >= 11);
+    /// ```
+    pub fn try_reserve_exact(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), crate::collections::TryReserveError> {
+        self.inner.try_reserve_exact(additional)
+    }
+
+    /// Shrinks the capacity of the `OsString` to match its length.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut s = std::ffi::OsString::with_capacity(100);
+    /// s.push("abc");
+    /// s.shrink_to_fit();
+    /// assert!(s.capacity() < 100);
+    /// ```
+    pub fn shrink_to_fit(&mut self) {
+        self.inner.shrink_to_fit();
+    }
+
+    /// Shrinks the capacity of the `OsString` with a lower bound.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut s = std::ffi::OsString::with_capacity(100);
+    /// s.shrink_to(10);
+    /// assert!(s.capacity() >= 10 && s.capacity() < 100);
+    /// ```
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        self.inner.shrink_to(min_capacity);
+    }
+
+    /// Consumes and leaks the `OsString`, returning a mutable reference to
+    /// its contents.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::{OsStr, OsString};
+    ///
+    /// let s: &'static mut OsStr = OsString::from("leaked").leak();
+    /// assert_eq!(s, "leaked");
+    /// ```
+    pub fn leak<'a>(self) -> &'a mut OsStr {
+        unsafe { &mut *(self.inner.leak() as *mut [u8] as *mut OsStr) }
+    }
+
     pub fn into_boxed_os_str(self) -> Box<OsStr> {
         let b = self.inner.into_boxed_slice();
         unsafe { Box::from_raw(Box::into_raw(b) as *mut OsStr) }
     }
 
-    pub(crate) fn from_vec(v: Vec<u8>) -> OsString {
+    pub(crate) fn of_vec(v: Vec<u8>) -> OsString {
         OsString { inner: v }
     }
 
@@ -203,17 +416,290 @@ impl From<String> for OsString {
     }
 }
 
-impl<'a> From<&'a str> for OsString {
-    fn from(s: &'a str) -> OsString {
+impl<'a, T: AsRef<OsStr> + ?crate::marker::Sized> From<&'a T> for OsString {
+    /// Copies any value implementing `AsRef<OsStr>` into a newly allocated
+    /// [`OsString`].
+    fn from(s: &'a T) -> OsString {
+        s.as_ref().to_os_string()
+    }
+}
+
+impl From<Box<OsStr>> for OsString {
+    fn from(s: Box<OsStr>) -> OsString {
+        let b: Box<[u8]> = unsafe { Box::from_raw(Box::into_raw(s) as *mut [u8]) };
         OsString {
-            inner: s.as_bytes().to_vec(),
+            inner: b.into_vec(),
         }
     }
 }
 
-impl<'a> From<&'a OsStr> for OsString {
-    fn from(s: &'a OsStr) -> OsString {
-        s.to_os_string()
+impl<'a> From<Cow<'a, OsStr>> for OsString {
+    fn from(s: Cow<'a, OsStr>) -> OsString {
+        s.into_owned()
+    }
+}
+
+impl<'a> From<&'a OsStr> for Box<OsStr> {
+    fn from(s: &'a OsStr) -> Box<OsStr> {
+        s.to_os_string().into_boxed_os_str()
+    }
+}
+
+impl<'a> From<&'a mut OsStr> for Box<OsStr> {
+    fn from(s: &'a mut OsStr) -> Box<OsStr> {
+        s.to_os_string().into_boxed_os_str()
+    }
+}
+
+impl From<OsString> for Box<OsStr> {
+    fn from(s: OsString) -> Box<OsStr> {
+        s.into_boxed_os_str()
+    }
+}
+
+impl<'a> From<Cow<'a, OsStr>> for Box<OsStr> {
+    fn from(s: Cow<'a, OsStr>) -> Box<OsStr> {
+        s.into_owned().into_boxed_os_str()
+    }
+}
+
+impl<'a> From<OsString> for Cow<'a, OsStr> {
+    fn from(s: OsString) -> Cow<'a, OsStr> {
+        Cow::Owned(s)
+    }
+}
+
+impl<'a> From<&'a OsStr> for Cow<'a, OsStr> {
+    fn from(s: &'a OsStr) -> Cow<'a, OsStr> {
+        Cow::Borrowed(s)
+    }
+}
+
+impl<'a> From<&'a OsString> for Cow<'a, OsStr> {
+    fn from(s: &'a OsString) -> Cow<'a, OsStr> {
+        Cow::Borrowed(s.as_os_str())
+    }
+}
+
+impl From<OsString> for Arc<OsStr> {
+    fn from(s: OsString) -> Arc<OsStr> {
+        Arc::from(s.as_os_str())
+    }
+}
+
+impl<'a> From<&'a OsStr> for Arc<OsStr> {
+    fn from(s: &'a OsStr) -> Arc<OsStr> {
+        let a: Arc<[u8]> = Arc::from(&s.inner);
+        unsafe { Arc::from_raw(Arc::into_raw(a) as *const OsStr) }
+    }
+}
+
+impl<'a> From<&'a mut OsStr> for Arc<OsStr> {
+    fn from(s: &'a mut OsStr) -> Arc<OsStr> {
+        Arc::from(&*s)
+    }
+}
+
+impl From<OsString> for Rc<OsStr> {
+    fn from(s: OsString) -> Rc<OsStr> {
+        Rc::from(s.as_os_str())
+    }
+}
+
+impl<'a> From<&'a OsStr> for Rc<OsStr> {
+    fn from(s: &'a OsStr) -> Rc<OsStr> {
+        let a: Rc<[u8]> = Rc::from(&s.inner);
+        unsafe { Rc::from_raw(Rc::into_raw(a) as *const OsStr) }
+    }
+}
+
+impl<'a> From<&'a mut OsStr> for Rc<OsStr> {
+    fn from(s: &'a mut OsStr) -> Rc<OsStr> {
+        Rc::from(&*s)
+    }
+}
+
+impl Clone for Box<OsStr> {
+    fn clone(&self) -> Box<OsStr> {
+        let s: &OsStr = self;
+        Box::from(s)
+    }
+}
+
+impl Default for Box<OsStr> {
+    fn default() -> Box<OsStr> {
+        OsString::new().into_boxed_os_str()
+    }
+}
+
+impl<'a> Default for &'a OsStr {
+    fn default() -> &'a OsStr {
+        OsStr::of_bytes(b"")
+    }
+}
+
+impl<'a> TryFrom<&'a OsStr> for &'a str {
+    type Error = crate::str::Utf8Error;
+
+    fn try_from(s: &'a OsStr) -> Result<&'a str, crate::str::Utf8Error> {
+        crate::str::from_utf8(&s.inner)
+    }
+}
+
+impl FromStr for OsString {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<OsString, Infallible> {
+        Ok(OsString::from(s))
+    }
+}
+
+impl DerefMut for OsString {
+    fn deref_mut(&mut self) -> &mut OsStr {
+        unsafe { &mut *(self.inner.as_mut_slice() as *mut [u8] as *mut OsStr) }
+    }
+}
+
+impl Index<RangeFull> for OsString {
+    type Output = OsStr;
+
+    fn index(&self, _index: RangeFull) -> &OsStr {
+        self.as_os_str()
+    }
+}
+
+impl IndexMut<RangeFull> for OsString {
+    fn index_mut(&mut self, _index: RangeFull) -> &mut OsStr {
+        self
+    }
+}
+
+impl fmt::Write for OsString {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push(s);
+        Ok(())
+    }
+}
+
+impl Extend<OsString> for OsString {
+    fn extend<I: IntoIterator<Item = OsString>>(&mut self, iter: I) {
+        for s in iter {
+            self.push(&s);
+        }
+    }
+}
+
+impl<'a> Extend<&'a OsStr> for OsString {
+    fn extend<I: IntoIterator<Item = &'a OsStr>>(&mut self, iter: I) {
+        for s in iter {
+            self.push(s);
+        }
+    }
+}
+
+impl<'a> Extend<Cow<'a, OsStr>> for OsString {
+    fn extend<I: IntoIterator<Item = Cow<'a, OsStr>>>(&mut self, iter: I) {
+        for s in iter {
+            self.push(&*s);
+        }
+    }
+}
+
+impl FromIterator<OsString> for OsString {
+    fn from_iter<I: IntoIterator<Item = OsString>>(iter: I) -> OsString {
+        let mut o = OsString::new();
+        o.extend(iter);
+        o
+    }
+}
+
+impl<'a> FromIterator<&'a OsStr> for OsString {
+    fn from_iter<I: IntoIterator<Item = &'a OsStr>>(iter: I) -> OsString {
+        let mut o = OsString::new();
+        o.extend(iter);
+        o
+    }
+}
+
+impl<'a> FromIterator<Cow<'a, OsStr>> for OsString {
+    fn from_iter<I: IntoIterator<Item = Cow<'a, OsStr>>>(iter: I) -> OsString {
+        let mut o = OsString::new();
+        o.extend(iter);
+        o
+    }
+}
+
+// PartialEq and PartialOrd of two of OsStr, OsString and Cow<OsStr>, both
+// ways.
+macro_rules! os_str_cmp {
+    ($([$($g:tt)*] $lhs:ty, $rhs:ty;)*) => {
+        $(
+            impl<$($g)*> PartialEq<$rhs> for $lhs {
+                fn eq(&self, other: &$rhs) -> bool {
+                    let (a, b): (&OsStr, &OsStr) = (self, other);
+                    a.inner == b.inner
+                }
+            }
+
+            impl<$($g)*> PartialEq<$lhs> for $rhs {
+                fn eq(&self, other: &$lhs) -> bool {
+                    let (a, b): (&OsStr, &OsStr) = (self, other);
+                    a.inner == b.inner
+                }
+            }
+
+            impl<$($g)*> PartialOrd<$rhs> for $lhs {
+                fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                    let (a, b): (&OsStr, &OsStr) = (self, other);
+                    a.inner.partial_cmp(&b.inner)
+                }
+            }
+
+            impl<$($g)*> PartialOrd<$lhs> for $rhs {
+                fn partial_cmp(&self, other: &$lhs) -> Option<Ordering> {
+                    let (a, b): (&OsStr, &OsStr) = (self, other);
+                    a.inner.partial_cmp(&b.inner)
+                }
+            }
+        )*
+    };
+}
+
+os_str_cmp! {
+    [] OsString, OsStr;
+    ['a] OsString, &'a OsStr;
+    ['a] Cow<'a, OsStr>, OsStr;
+    ['a, 'b] Cow<'a, OsStr>, &'b OsStr;
+    ['a] Cow<'a, OsStr>, OsString;
+}
+
+impl PartialEq<OsStr> for str {
+    fn eq(&self, other: &OsStr) -> bool {
+        other == self
+    }
+}
+
+impl PartialEq<OsString> for str {
+    fn eq(&self, other: &OsString) -> bool {
+        other == self
+    }
+}
+
+impl<'a> PartialEq<OsString> for &'a str {
+    fn eq(&self, other: &OsString) -> bool {
+        other == *self
+    }
+}
+
+impl PartialOrd<str> for OsStr {
+    fn partial_cmp(&self, other: &str) -> Option<Ordering> {
+        self.inner.partial_cmp(other.as_bytes())
+    }
+}
+
+impl PartialOrd<str> for OsString {
+    fn partial_cmp(&self, other: &str) -> Option<Ordering> {
+        self.inner.as_slice().partial_cmp(other.as_bytes())
     }
 }
 
@@ -231,13 +717,13 @@ impl AsRef<OsStr> for OsString {
 
 impl AsRef<OsStr> for str {
     fn as_ref(&self) -> &OsStr {
-        OsStr::from_bytes(self.as_bytes())
+        OsStr::of_bytes(self.as_bytes())
     }
 }
 
 impl AsRef<OsStr> for String {
     fn as_ref(&self) -> &OsStr {
-        OsStr::from_bytes(self.as_bytes())
+        OsStr::of_bytes(self.as_bytes())
     }
 }
 
@@ -325,28 +811,282 @@ impl Hash for OsString {
     }
 }
 
-/// A borrowed C string: bytes ending in a nul (the nul not in to_bytes).
+/// Equivalent to C's `void` type when used as a pointer.
+///
+/// `*const c_void` is C's `const void*` and `*mut c_void` its `void*`. A
+/// function returning `void` in C has no return type in Fero.
+///
+/// # Examples
+///
+/// ```
+/// use std::ffi::c_void;
+///
+/// let n = 5i32;
+/// let p = &n as *const i32 as *const c_void;
+/// assert_eq!(unsafe { *(p as *const i32) }, 5);
+/// ```
+#[allow(non_camel_case_types)]
+#[repr(u8)]
+pub enum c_void {
+    #[doc(hidden)]
+    __variant1,
+    #[doc(hidden)]
+    __variant2,
+}
+
+impl fmt::Debug for c_void {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("c_void").finish()
+    }
+}
+
+/// Equivalent to C's `char` type: a byte of a C string.
+///
+/// It is `u8` on every target (Rust's is `i8` where C's `char` is signed):
+/// [`CStr::as_ptr`] and [`CStr::from_ptr`] are the same everywhere.
+///
+/// # Examples
+///
+/// ```
+/// use std::ffi::{CString, c_char};
+///
+/// let s = CString::new("hi").unwrap();
+/// let p: *const c_char = s.as_ptr();
+/// assert_eq!(unsafe { *p } as u8, b'h');
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_char = u8;
+
+/// Equivalent to C's `signed char` type (`i8`).
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(std::ffi::c_schar::MIN, -128);
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_schar = i8;
+
+/// Equivalent to C's `unsigned char` type (`u8`).
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(std::ffi::c_uchar::MAX, 255);
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_uchar = u8;
+
+/// Equivalent to C's `signed short` (`short`) type (`i16`).
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(std::mem::size_of::<std::ffi::c_short>(), 2);
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_short = i16;
+
+/// Equivalent to C's `unsigned short` type (`u16`).
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(std::mem::size_of::<std::ffi::c_ushort>(), 2);
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_ushort = u16;
+
+/// Equivalent to C's `signed int` (`int`) type (`i32`).
+///
+/// # Examples
+///
+/// ```
+/// use std::ffi::c_int;
+///
+/// extern "C" {
+///     fn abs(n: c_int) -> c_int;
+/// }
+///
+/// fn main() {
+///     assert_eq!(unsafe { abs(-3) }, 3);
+/// }
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_int = i32;
+
+/// Equivalent to C's `unsigned int` type (`u32`).
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(std::mem::size_of::<std::ffi::c_uint>(), 4);
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_uint = u32;
+
+/// Equivalent to C's `signed long` (`long`) type: `i32` on Windows, `i64`
+/// elsewhere.
+///
+/// # Examples
+///
+/// ```
+/// let size = std::mem::size_of::<std::ffi::c_long>();
+/// assert!(size == 4 || size == 8);
+/// ```
+#[cfg(target_os = "windows")]
+#[allow(non_camel_case_types)]
+pub type c_long = i32;
+/// Equivalent to C's `signed long` (`long`) type: `i32` on Windows, `i64`
+/// elsewhere.
+///
+/// # Examples
+///
+/// ```
+/// let size = std::mem::size_of::<std::ffi::c_long>();
+/// assert!(size == 4 || size == 8);
+/// ```
+#[cfg(not(target_os = "windows"))]
+#[allow(non_camel_case_types)]
+pub type c_long = i64;
+
+/// Equivalent to C's `unsigned long` type: `u32` on Windows, `u64`
+/// elsewhere.
+///
+/// # Examples
+///
+/// ```
+/// let size = std::mem::size_of::<std::ffi::c_ulong>();
+/// assert!(size == 4 || size == 8);
+/// ```
+#[cfg(target_os = "windows")]
+#[allow(non_camel_case_types)]
+pub type c_ulong = u32;
+/// Equivalent to C's `unsigned long` type: `u32` on Windows, `u64`
+/// elsewhere.
+///
+/// # Examples
+///
+/// ```
+/// let size = std::mem::size_of::<std::ffi::c_ulong>();
+/// assert!(size == 4 || size == 8);
+/// ```
+#[cfg(not(target_os = "windows"))]
+#[allow(non_camel_case_types)]
+pub type c_ulong = u64;
+
+/// Equivalent to C's `signed long long` (`long long`) type (`i64`).
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(std::mem::size_of::<std::ffi::c_longlong>(), 8);
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_longlong = i64;
+
+/// Equivalent to C's `unsigned long long` type (`u64`).
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(std::mem::size_of::<std::ffi::c_ulonglong>(), 8);
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_ulonglong = u64;
+
+/// Equivalent to C's `float` type (`f32`).
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(std::mem::size_of::<std::ffi::c_float>(), 4);
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_float = f32;
+
+/// Equivalent to C's `double` type (`f64`).
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(std::mem::size_of::<std::ffi::c_double>(), 8);
+/// ```
+#[allow(non_camel_case_types)]
+pub type c_double = f64;
+
+/// Representation of a borrowed C string: bytes ending in their only nul.
+///
+/// # Examples
+///
+/// ```
+/// use std::ffi::CStr;
+///
+/// let s = CStr::from_bytes_with_nul(b"hello\0").unwrap();
+/// assert_eq!(s.to_bytes(), b"hello");
+/// assert_eq!(s.to_str(), Ok("hello"));
+/// ```
 #[repr(transparent)]
 pub struct CStr {
     inner: [u8],
 }
 
-/// An owned C string.
+/// A type representing an owned, C-compatible, nul-terminated string with no
+/// nul bytes in the middle.
+///
+/// # Examples
+///
+/// ```
+/// use std::ffi::CString;
+///
+/// let s = CString::new("hello").unwrap();
+/// assert_eq!(s.as_bytes_with_nul(), b"hello\0");
+/// ```
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CString {
-    // With the nul.
-    inner: Vec<u8>,
+    // With the nul; never empty.
+    inner: Box<[u8]>,
 }
 
-/// CString::new's error: a nul inside, at nul_position.
+/// An error indicating that an interior nul byte was found.
+///
+/// Returned by [`CString::new`].
+///
+/// # Examples
+///
+/// ```
+/// use std::ffi::CString;
+///
+/// let e = CString::new("a\0b").unwrap_err();
+/// assert_eq!(e.nul_position(), 1);
+/// assert_eq!(e.into_vec(), b"a\0b");
+/// ```
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NulError(usize, Vec<u8>);
 
 impl NulError {
+    /// Returns the position of the nul byte in the slice that caused
+    /// [`CString::new`] to fail.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let e = std::ffi::CString::new("foo bar\0").unwrap_err();
+    /// assert_eq!(e.nul_position(), 7);
+    /// ```
     pub fn nul_position(&self) -> usize {
         self.0
     }
 
+    /// Consumes this error, returning the underlying vector of bytes which
+    /// generated the error in the first place.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let e = std::ffi::CString::new("foo\0bar").unwrap_err();
+    /// assert_eq!(e.into_vec(), b"foo\0bar");
+    /// ```
     pub fn into_vec(self) -> Vec<u8> {
         self.1
     }
@@ -360,122 +1100,693 @@ impl fmt::Display for NulError {
 
 impl error::Error for NulError {}
 
-impl CStr {
-    /// The C string at p (up to its nul).
-    pub unsafe fn from_ptr<'a>(p: *const u8) -> &'a CStr {
-        unsafe {
-            let mut n = 0;
-            while *p.add(n) != 0 {
-                n += 1;
-            }
-            let b = crate::intrinsics::slice_from_raw(p, n + 1);
-            &*(b as *const [u8] as *const CStr)
-        }
-    }
-
-    /// bytes (ending in its only nul) as a CStr.
-    pub fn from_bytes_with_nul(bytes: &[u8]) -> Result<&CStr, FromBytesWithNulError> {
-        let mut i = 0;
-        while i < bytes.len() && bytes[i] != 0 {
-            i += 1;
-        }
-        if i + 1 != bytes.len() {
-            return Err(FromBytesWithNulError { _p: () });
-        }
-        Ok(unsafe { &*(bytes as *const [u8] as *const CStr) })
-    }
-
-    pub fn as_ptr(&self) -> *const u8 {
-        self.inner.as_ptr()
-    }
-
-    /// The bytes without the nul.
-    pub fn to_bytes(&self) -> &[u8] {
-        &self.inner[..self.inner.len() - 1]
-    }
-
-    pub fn to_bytes_with_nul(&self) -> &[u8] {
-        &self.inner
-    }
-
-    pub fn to_str(&self) -> Result<&str, crate::str::Utf8Error> {
-        crate::str::from_utf8(self.to_bytes())
-    }
-
-    pub fn to_string_lossy(&self) -> Cow<str> {
-        String::from_utf8_lossy(self.to_bytes())
-    }
-
-    pub fn count_bytes(&self) -> usize {
-        self.inner.len() - 1
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.len() == 1
-    }
-
-    pub fn to_owned(&self) -> CString {
-        CString {
-            inner: self.inner.to_vec(),
-        }
-    }
-}
-
-/// CStr::from_bytes_with_nul's error.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct FromBytesWithNulError {
-    _p: (),
+/// An error indicating that a nul byte was not in the expected position.
+///
+/// Returned by [`CStr::from_bytes_with_nul`].
+///
+/// # Examples
+///
+/// ```
+/// use std::ffi::{CStr, FromBytesWithNulError};
+///
+/// assert_eq!(
+///     CStr::from_bytes_with_nul(b"a\0b\0"),
+///     Err(FromBytesWithNulError::InteriorNul { position: 1 })
+/// );
+/// assert_eq!(
+///     CStr::from_bytes_with_nul(b"ab"),
+///     Err(FromBytesWithNulError::NotNulTerminated)
+/// );
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FromBytesWithNulError {
+    /// Data provided contains an interior nul byte at byte `position`.
+    InteriorNul {
+        /// The position of the interior nul byte.
+        position: usize,
+    },
+    /// Data provided is not nul terminated.
+    NotNulTerminated,
 }
 
 impl fmt::Display for FromBytesWithNulError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("data provided is not nul terminated or contains an interior nul byte")
+        match self {
+            FromBytesWithNulError::InteriorNul { position } => f.write_fmt(
+                crate::format_args!(
+                "data provided contains an interior nul byte at byte position {}",
+                position
+            ),
+            ),
+            FromBytesWithNulError::NotNulTerminated => {
+                f.write_str("data provided is not nul terminated")
+            }
+        }
+    }
+}
+
+impl error::Error for FromBytesWithNulError {}
+
+/// An error indicating that no nul byte was present.
+///
+/// Returned by [`CStr::from_bytes_until_nul`].
+///
+/// # Examples
+///
+/// ```
+/// let e = std::ffi::CStr::from_bytes_until_nul(b"ab").unwrap_err();
+/// assert_eq!(e.to_string(), "data provided does not contain a nul");
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FromBytesUntilNulError(());
+
+impl fmt::Display for FromBytesUntilNulError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("data provided does not contain a nul")
+    }
+}
+
+impl error::Error for FromBytesUntilNulError {}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum FromBytesWithNulErrorKind {
+    InteriorNul(usize),
+    NotNulTerminated,
+}
+
+/// An error indicating that a nul byte was not in the expected position.
+///
+/// Returned by [`CString::from_vec_with_nul`].
+///
+/// # Examples
+///
+/// ```
+/// use std::ffi::CString;
+///
+/// let e = CString::from_vec_with_nul(b"f\0oo".to_vec()).unwrap_err();
+/// assert_eq!(e.as_bytes(), b"f\0oo");
+/// ```
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FromVecWithNulError {
+    error_kind: FromBytesWithNulErrorKind,
+    bytes: Vec<u8>,
+}
+
+impl FromVecWithNulError {
+    /// Returns the bytes that were attempted to convert to a [`CString`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let e = CString::from_vec_with_nul(b"foo".to_vec()).unwrap_err();
+    /// assert_eq!(e.as_bytes(), b"foo");
+    /// ```
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Consumes this error, returning the bytes that were attempted to
+    /// convert to a [`CString`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let e = CString::from_vec_with_nul(b"foo".to_vec()).unwrap_err();
+    /// assert_eq!(e.into_bytes(), b"foo".to_vec());
+    /// ```
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl fmt::Display for FromVecWithNulError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.error_kind {
+            FromBytesWithNulErrorKind::InteriorNul(pos) => f.write_fmt(
+                crate::format_args!(
+                "data provided contains an interior nul byte at pos {}",
+                pos
+            ),
+            ),
+            FromBytesWithNulErrorKind::NotNulTerminated => {
+                f.write_str("data provided is not nul terminated")
+            }
+        }
+    }
+}
+
+impl error::Error for FromVecWithNulError {}
+
+/// An error indicating invalid UTF-8 when converting a [`CString`] into a
+/// [`String`].
+///
+/// Returned by [`CString::into_string`].
+///
+/// # Examples
+///
+/// ```
+/// use std::ffi::CString;
+///
+/// let s = CString::new(b"a\xff".to_vec()).unwrap();
+/// let e = s.into_string().unwrap_err();
+/// assert_eq!(e.utf8_error().valid_up_to(), 1);
+/// ```
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct IntoStringError {
+    inner: CString,
+    error: crate::str::Utf8Error,
+}
+
+impl IntoStringError {
+    /// Consumes this error, returning the original [`CString`] which
+    /// generated the error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let s = CString::new(b"\xff".to_vec()).unwrap();
+    /// assert_eq!(s.clone().into_string().unwrap_err().into_cstring(), s);
+    /// ```
+    pub fn into_cstring(self) -> CString {
+        self.inner
+    }
+
+    /// Access the underlying UTF-8 error that was the cause of this error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let s = CString::new(b"ab\xff".to_vec()).unwrap();
+    /// let e = s.into_string().unwrap_err();
+    /// assert_eq!(e.utf8_error().valid_up_to(), 2);
+    /// ```
+    pub fn utf8_error(&self) -> crate::str::Utf8Error {
+        self.error
+    }
+}
+
+impl fmt::Display for IntoStringError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad("C string contained non-utf8 bytes")
+    }
+}
+
+impl error::Error for IntoStringError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+fn nul_position(b: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+impl CStr {
+    /// Wraps a raw C string with a safe C string wrapper: the bytes at `ptr`
+    /// up to and with their first nul.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to a nul-terminated string that is readable, and not
+    /// modified, for the lifetime `'a`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// let s = unsafe { CStr::from_ptr(b"ab\0cd\0".as_ptr()) };
+    /// assert_eq!(s.to_bytes(), b"ab");
+    /// ```
+    pub unsafe fn from_ptr<'a>(ptr: *const c_char) -> &'a CStr {
+        unsafe {
+            let mut n = 0;
+            while *ptr.add(n) != 0 {
+                n += 1;
+            }
+            let b = crate::intrinsics::slice_from_raw(ptr as *const u8, n + 1);
+            &*(b as *const [u8] as *const CStr)
+        }
+    }
+
+    /// Creates a C string wrapper from a byte slice with any number of nuls:
+    /// the bytes up to and with the first.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// let mut buffer = [0u8; 16];
+    /// buffer[..2].copy_from_slice(b"ab");
+    /// let s = CStr::from_bytes_until_nul(&buffer).unwrap();
+    /// assert_eq!(s.to_str(), Ok("ab"));
+    /// assert!(CStr::from_bytes_until_nul(b"ab").is_err());
+    /// ```
+    pub fn from_bytes_until_nul(bytes: &[u8]) -> Result<&CStr, FromBytesUntilNulError> {
+        match nul_position(bytes) {
+            Some(i) => Ok(unsafe { CStr::from_bytes_with_nul_unchecked(&bytes[..i + 1]) }),
+            None => Err(FromBytesUntilNulError(())),
+        }
+    }
+
+    /// Creates a C string wrapper from a byte slice with exactly one nul
+    /// terminator.
+    ///
+    /// # Errors
+    ///
+    /// If the slice has a nul before its end, or none at its end.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// assert!(CStr::from_bytes_with_nul(b"hello\0").is_ok());
+    /// assert!(CStr::from_bytes_with_nul(b"hello").is_err());
+    /// assert!(CStr::from_bytes_with_nul(b"he\0llo\0").is_err());
+    /// ```
+    pub fn from_bytes_with_nul(bytes: &[u8]) -> Result<&CStr, FromBytesWithNulError> {
+        match nul_position(bytes) {
+            Some(i) if i + 1 == bytes.len() => {
+                Ok(unsafe { CStr::from_bytes_with_nul_unchecked(bytes) })
+            }
+            Some(position) => Err(FromBytesWithNulError::InteriorNul { position }),
+            None => Err(FromBytesWithNulError::NotNulTerminated),
+        }
+    }
+
+    /// Unsafely creates a C string wrapper from a byte slice.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must end in a nul and have no other.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// let s = unsafe { CStr::from_bytes_with_nul_unchecked(b"a\0") };
+    /// assert_eq!(s.count_bytes(), 1);
+    /// ```
+    pub const unsafe fn from_bytes_with_nul_unchecked(bytes: &[u8]) -> &CStr {
+        unsafe { &*(bytes as *const [u8] as *const CStr) }
+    }
+
+    /// Returns the inner pointer to this C string, valid as long as `self`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// let s = CStr::from_bytes_with_nul(b"x\0").unwrap();
+    /// assert_eq!(unsafe { *s.as_ptr() } as u8, b'x');
+    /// ```
+    pub const fn as_ptr(&self) -> *const c_char {
+        self.inner.as_ptr()
+    }
+
+    /// Converts this C string to a byte slice, without its nul terminator.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// let s = CStr::from_bytes_with_nul(b"foo\0").unwrap();
+    /// assert_eq!(s.to_bytes(), b"foo");
+    /// ```
+    pub fn to_bytes(&self) -> &[u8] {
+        &self.inner[..self.inner.len() - 1]
+    }
+
+    /// Converts this C string to a byte slice containing the trailing nul.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// let s = CStr::from_bytes_with_nul(b"foo\0").unwrap();
+    /// assert_eq!(s.to_bytes_with_nul(), b"foo\0");
+    /// ```
+    pub const fn to_bytes_with_nul(&self) -> &[u8] {
+        &self.inner
+    }
+
+    /// Yields a `&str` if the C string is valid UTF-8.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// let s = CStr::from_bytes_with_nul(b"foo\0").unwrap();
+    /// assert_eq!(s.to_str(), Ok("foo"));
+    /// ```
+    pub fn to_str(&self) -> Result<&str, crate::str::Utf8Error> {
+        crate::str::from_utf8(self.to_bytes())
+    }
+
+    /// Converts this C string to text, invalid UTF-8 replaced by U+FFFD.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// let s = CStr::from_bytes_with_nul(b"a\xffb\0").unwrap();
+    /// assert_eq!(s.to_string_lossy(), "a\u{fffd}b");
+    /// ```
+    pub fn to_string_lossy(&self) -> Cow<str> {
+        String::from_utf8_lossy(self.to_bytes())
+    }
+
+    /// Returns the length of `self`, without its nul (C's `strlen`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// assert_eq!(CStr::from_bytes_with_nul(b"foo\0").unwrap().count_bytes(), 3);
+    /// ```
+    pub const fn count_bytes(&self) -> usize {
+        self.inner.len() - 1
+    }
+
+    /// Returns `true` if `self.to_bytes()` has a length of 0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CStr;
+    ///
+    /// assert!(CStr::from_bytes_with_nul(b"\0").unwrap().is_empty());
+    /// ```
+    pub const fn is_empty(&self) -> bool {
+        self.inner.len() == 1
+    }
+
+    /// Converts a `Box<CStr>` into a [`CString`] without copying or
+    /// allocating.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let boxed = CString::new("foo").unwrap().into_boxed_c_str();
+    /// assert_eq!(boxed.into_c_string(), CString::new("foo").unwrap());
+    /// ```
+    pub fn into_c_string(self: Box<CStr>) -> CString {
+        CString::from(self)
     }
 }
 
 impl CString {
-    /// The C string of t's bytes (Err if one is a nul).
-    pub fn new<T: crate::convert::Into<Vec<u8>>>(t: T) -> Result<CString, NulError> {
-        let mut v: Vec<u8> = t.into();
-        for i in 0..v.len() {
-            if v[i] == 0 {
-                return Err(NulError(i, v));
+    /// Creates a new C-compatible string from a container of bytes.
+    ///
+    /// # Errors
+    ///
+    /// If the bytes contain a nul.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// assert_eq!(CString::new("ab").unwrap().as_bytes(), b"ab");
+    /// assert!(CString::new(vec![1, 0]).is_err());
+    /// ```
+    pub fn new<T: Into<Vec<u8>>>(t: T) -> Result<CString, NulError> {
+        let v: Vec<u8> = t.into();
+        match nul_position(&v) {
+            Some(i) => Err(NulError(i, v)),
+            None => Ok(unsafe { CString::from_vec_unchecked(v) }),
+        }
+    }
+
+    /// Creates a C-compatible string by consuming a byte vector, without
+    /// checking for interior nul bytes. (The terminator is added.)
+    ///
+    /// # Safety
+    ///
+    /// `v` must have no nul.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let s = unsafe { CString::from_vec_unchecked(b"abc".to_vec()) };
+    /// assert_eq!(s.as_bytes_with_nul(), b"abc\0");
+    /// ```
+    pub unsafe fn from_vec_unchecked(v: Vec<u8>) -> CString {
+        let mut v = v;
+        v.reserve_exact(1);
+        v.push(0);
+        CString {
+            inner: v.into_boxed_slice(),
+        }
+    }
+
+    /// Converts a vector ending in its only nul to a [`CString`], without
+    /// checking.
+    ///
+    /// # Safety
+    ///
+    /// `v` must end in a nul and have no other.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let s = unsafe { CString::from_vec_with_nul_unchecked(b"abc\0".to_vec()) };
+    /// assert_eq!(s.as_bytes(), b"abc");
+    /// ```
+    pub unsafe fn from_vec_with_nul_unchecked(v: Vec<u8>) -> CString {
+        CString {
+            inner: v.into_boxed_slice(),
+        }
+    }
+
+    /// Attempts to convert a vector ending in its only nul to a [`CString`].
+    ///
+    /// # Errors
+    ///
+    /// If the vector has a nul before its end, or none at its end.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let s = CString::from_vec_with_nul(b"abc\0".to_vec()).unwrap();
+    /// assert_eq!(s.as_bytes(), b"abc");
+    /// assert!(CString::from_vec_with_nul(b"abc".to_vec()).is_err());
+    /// ```
+    pub fn from_vec_with_nul(v: Vec<u8>) -> Result<CString, FromVecWithNulError> {
+        let error_kind = match nul_position(&v) {
+            Some(i) if i + 1 == v.len() => {
+                return Ok(unsafe { CString::from_vec_with_nul_unchecked(v) });
+            }
+            Some(i) => FromBytesWithNulErrorKind::InteriorNul(i),
+            None => FromBytesWithNulErrorKind::NotNulTerminated,
+        };
+        Err(FromVecWithNulError {
+            error_kind,
+            bytes: v,
+        })
+    }
+
+    /// Retakes ownership of a `CString` that was transferred to C via
+    /// [`CString::into_raw`].
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must come from [`CString::into_raw`], be given back once, and
+    /// the string must have its length then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let raw = CString::new("foo").unwrap().into_raw();
+    /// let s = unsafe { CString::from_raw(raw) };
+    /// assert_eq!(s.as_bytes(), b"foo");
+    /// ```
+    pub unsafe fn from_raw(ptr: *mut c_char) -> CString {
+        unsafe {
+            let mut n = 0;
+            while *ptr.add(n) != 0 {
+                n += 1;
+            }
+            let b = crate::ptr::slice_from_raw_parts_mut(ptr as *mut u8, n + 1);
+            CString {
+                inner: Box::from_raw(b),
             }
         }
-        v.push(0);
-        Ok(CString { inner: v })
     }
 
-    pub fn as_c_str(&self) -> &CStr {
-        unsafe { &*(self.inner.as_slice() as *const [u8] as *const CStr) }
+    /// Consumes the `CString` and transfers ownership of the string to a C
+    /// caller, who must give it back to [`CString::from_raw`] to free it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let raw = CString::new("foo").unwrap().into_raw();
+    /// unsafe {
+    ///     *raw = b'F' as _;
+    ///     assert_eq!(CString::from_raw(raw).as_bytes(), b"Foo");
+    /// }
+    /// ```
+    pub fn into_raw(self) -> *mut c_char {
+        Box::into_raw(self.into_inner()) as *mut c_char
     }
 
-    pub fn as_ptr(&self) -> *const u8 {
-        self.inner.as_ptr()
+    /// Converts the `CString` into a [`String`] if it contains valid UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// If it does not; the error has the string back.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// assert_eq!(CString::new("foo").unwrap().into_string().unwrap(), "foo");
+    /// ```
+    pub fn into_string(self) -> Result<String, IntoStringError> {
+        match String::from_utf8(self.into_bytes()) {
+            Ok(s) => Ok(s),
+            Err(e) => Err(IntoStringError {
+                error: e.utf8_error(),
+                inner: unsafe { CString::from_vec_unchecked(e.into_bytes()) },
+            }),
+        }
     }
 
+    /// Consumes the `CString` and returns the underlying byte buffer,
+    /// without the nul terminator.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// assert_eq!(CString::new("foo").unwrap().into_bytes(), b"foo");
+    /// ```
     pub fn into_bytes(self) -> Vec<u8> {
-        let mut v = self.inner;
+        let mut v = self.into_inner().into_vec();
         v.pop();
         v
     }
 
+    /// Equivalent to [`CString::into_bytes`] with the nul terminator.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let s = CString::new("foo").unwrap();
+    /// assert_eq!(s.into_bytes_with_nul(), b"foo\0");
+    /// ```
     pub fn into_bytes_with_nul(self) -> Vec<u8> {
-        self.inner
+        self.into_inner().into_vec()
     }
 
-    pub fn into_string(self) -> Result<String, IntoStringError> {
-        match String::from_utf8(self.into_bytes()) {
-            Ok(s) => Ok(s),
-            Err(_) => Err(IntoStringError { _p: () }),
-        }
+    /// Returns the contents of this `CString` as a slice of bytes, without
+    /// the nul terminator.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// assert_eq!(CString::new("foo").unwrap().as_bytes(), b"foo");
+    /// ```
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.inner[..self.inner.len() - 1]
+    }
+
+    /// Equivalent to [`CString::as_bytes`] with the nul terminator.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// assert_eq!(CString::new("foo").unwrap().as_bytes_with_nul(), b"foo\0");
+    /// ```
+    pub fn as_bytes_with_nul(&self) -> &[u8] {
+        &self.inner
+    }
+
+    /// Extracts a [`CStr`] slice containing the entire string.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::{CStr, CString};
+    ///
+    /// let s = CString::new("foo").unwrap();
+    /// assert_eq!(s.as_c_str(), CStr::from_bytes_with_nul(b"foo\0").unwrap());
+    /// ```
+    pub fn as_c_str(&self) -> &CStr {
+        unsafe { CStr::from_bytes_with_nul_unchecked(&self.inner) }
+    }
+
+    /// Converts this `CString` into a boxed [`CStr`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::ffi::CString;
+    ///
+    /// let boxed = CString::new("foo").unwrap().into_boxed_c_str();
+    /// assert_eq!(boxed.to_bytes(), b"foo");
+    /// ```
+    pub fn into_boxed_c_str(self) -> Box<CStr> {
+        unsafe { Box::from_raw(Box::into_raw(self.into_inner()) as *mut CStr) }
+    }
+
+    // (Its bytes without its Drop.)
+    fn into_inner(self) -> Box<[u8]> {
+        let this = crate::mem::ManuallyDrop::new(self);
+        unsafe { crate::ptr::read(&this.inner) }
     }
 }
 
-/// CString::into_string's error.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct IntoStringError {
-    _p: (),
+// Turns the string empty, so that memory-unsafe code using its pointer after
+// its end more likely works by accident (as Rust's).
+impl Drop for CString {
+    fn drop(&mut self) {
+        self.inner[0] = 0;
+    }
 }
 
 impl Deref for CString {
@@ -488,12 +1799,365 @@ impl Deref for CString {
 
 impl fmt::Debug for CStr {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        fmt::Debug::fmt(&*self.to_string_lossy(), f)
+        use crate::fmt::Write;
+        f.write_char('"')?;
+        for_chunks(
+            self.to_bytes(),
+            f,
+            false,
+            |f, s| {
+                for c in s.chars() {
+                    match c {
+                        '\'' => f.write_str("\\'")?,
+                        '\t' | '\n' | '\r' | '"' | '\\' => {
+                            f.write_fmt(crate::format_args!("{}", c.escape_debug()))?
+                        }
+                        c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                            f.write_fmt(crate::format_args!("\\x{:02x}", c as u32))?
+                        }
+                        c => f.write_fmt(crate::format_args!("{}", c.escape_debug()))?,
+                    }
+                }
+                Ok(())
+            },
+            |f, b| {
+                for x in b {
+                    f.write_fmt(crate::format_args!("\\x{:02x}", *x))?;
+                }
+                Ok(())
+            },
+        )?;
+        f.write_char('"')
+    }
+}
+
+// Calls valid with each longest part of b that is UTF-8 and invalid with
+// each part between, as `[u8]::utf8_chunks` splits it (with wtf8, a lone
+// surrogate's three bytes as one part).
+fn for_chunks(
+    b: &[u8],
+    f: &mut fmt::Formatter,
+    wtf8: bool,
+    valid: impl Fn(&mut fmt::Formatter, &str) -> fmt::Result,
+    invalid: impl Fn(&mut fmt::Formatter, &[u8]) -> fmt::Result,
+) -> fmt::Result {
+    let mut b = b;
+    loop {
+        match crate::str::from_utf8(b) {
+            Ok(s) => return valid(f, s),
+            Err(e) => {
+                let n = e.valid_up_to();
+                valid(f, unsafe { crate::str::from_utf8_unchecked(&b[..n]) })?;
+                let bad = match e.error_len() {
+                    Some(_) if wtf8 && b[n] == 0xed && n + 3 <= b.len() => 3,
+                    Some(k) => k,
+                    None => b.len() - n,
+                };
+                invalid(f, &b[n..n + bad])?;
+                b = &b[n + bad..];
+            }
+        }
     }
 }
 
 impl fmt::Debug for CString {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         fmt::Debug::fmt(self.as_c_str(), f)
+    }
+}
+
+impl<'a> Default for &'a CStr {
+    fn default() -> &'a CStr {
+        unsafe { CStr::from_bytes_with_nul_unchecked(b"\0") }
+    }
+}
+
+impl Default for CString {
+    fn default() -> CString {
+        let s: &CStr = Default::default();
+        s.to_owned()
+    }
+}
+
+impl Default for Box<CStr> {
+    fn default() -> Box<CStr> {
+        CString::default().into_boxed_c_str()
+    }
+}
+
+impl Default for Rc<CStr> {
+    fn default() -> Rc<CStr> {
+        let s: &CStr = Default::default();
+        Rc::from(s)
+    }
+}
+
+impl PartialEq for CStr {
+    fn eq(&self, other: &CStr) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl Eq for CStr {}
+
+impl PartialOrd for CStr {
+    fn partial_cmp(&self, other: &CStr) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CStr {
+    fn cmp(&self, other: &CStr) -> Ordering {
+        self.to_bytes().cmp(other.to_bytes())
+    }
+}
+
+impl Hash for CStr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.inner.hash(state)
+    }
+}
+
+impl AsRef<CStr> for CStr {
+    fn as_ref(&self) -> &CStr {
+        self
+    }
+}
+
+impl AsRef<CStr> for CString {
+    fn as_ref(&self) -> &CStr {
+        self.as_c_str()
+    }
+}
+
+impl Borrow<CStr> for CString {
+    fn borrow(&self) -> &CStr {
+        self.as_c_str()
+    }
+}
+
+impl ToOwned for CStr {
+    type Owned = CString;
+
+    fn to_owned(&self) -> CString {
+        CString {
+            inner: Box::from(&self.inner),
+        }
+    }
+}
+
+impl Index<RangeFull> for CString {
+    type Output = CStr;
+
+    fn index(&self, _index: RangeFull) -> &CStr {
+        self.as_c_str()
+    }
+}
+
+impl Index<RangeFrom<usize>> for CStr {
+    type Output = CStr;
+
+    fn index(&self, index: RangeFrom<usize>) -> &CStr {
+        if index.start >= self.inner.len() {
+            crate::panic::panic!(
+                "index out of bounds: the len is {} but the index is {}",
+                self.inner.len(),
+                index.start
+            );
+        }
+        unsafe { CStr::from_bytes_with_nul_unchecked(&self.inner[index.start..]) }
+    }
+}
+
+impl<'a> PartialEq<&'a CStr> for CStr {
+    fn eq(&self, other: &&'a CStr) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl PartialEq<CString> for CStr {
+    fn eq(&self, other: &CString) -> bool {
+        self.inner == *other.inner
+    }
+}
+
+impl<'a> PartialEq<Cow<'a, CStr>> for CStr {
+    fn eq(&self, other: &Cow<'a, CStr>) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl PartialEq<CStr> for CString {
+    fn eq(&self, other: &CStr) -> bool {
+        *self.inner == other.inner
+    }
+}
+
+impl<'a> PartialEq<&'a CStr> for CString {
+    fn eq(&self, other: &&'a CStr) -> bool {
+        *self.inner == other.inner
+    }
+}
+
+impl<'a> PartialEq<Cow<'a, CStr>> for CString {
+    fn eq(&self, other: &Cow<'a, CStr>) -> bool {
+        **self == **other
+    }
+}
+
+impl<'a> PartialEq<CStr> for Cow<'a, CStr> {
+    fn eq(&self, other: &CStr) -> bool {
+        **self == *other
+    }
+}
+
+impl<'a, 'b> PartialEq<&'b CStr> for Cow<'a, CStr> {
+    fn eq(&self, other: &&'b CStr) -> bool {
+        **self == **other
+    }
+}
+
+impl<'a> PartialEq<CString> for Cow<'a, CStr> {
+    fn eq(&self, other: &CString) -> bool {
+        **self == **other
+    }
+}
+
+impl From<CString> for Vec<u8> {
+    fn from(s: CString) -> Vec<u8> {
+        s.into_bytes()
+    }
+}
+
+impl<'a> From<&'a CStr> for CString {
+    fn from(s: &'a CStr) -> CString {
+        s.to_owned()
+    }
+}
+
+impl<'a> From<Cow<'a, CStr>> for CString {
+    fn from(s: Cow<'a, CStr>) -> CString {
+        s.into_owned()
+    }
+}
+
+impl From<Box<CStr>> for CString {
+    fn from(s: Box<CStr>) -> CString {
+        CString {
+            inner: unsafe { Box::from_raw(Box::into_raw(s) as *mut [u8]) },
+        }
+    }
+}
+
+impl From<Vec<NonZeroU8>> for CString {
+    fn from(v: Vec<NonZeroU8>) -> CString {
+        let mut b: Vec<u8> = Vec::with_capacity(v.len() + 1);
+        for x in v.iter() {
+            b.push(x.get());
+        }
+        unsafe { CString::from_vec_unchecked(b) }
+    }
+}
+
+impl FromStr for CString {
+    type Err = NulError;
+
+    fn from_str(s: &str) -> Result<CString, NulError> {
+        CString::new(s)
+    }
+}
+
+impl TryFrom<CString> for String {
+    type Error = IntoStringError;
+
+    fn try_from(s: CString) -> Result<String, IntoStringError> {
+        s.into_string()
+    }
+}
+
+impl Clone for Box<CStr> {
+    fn clone(&self) -> Box<CStr> {
+        let s: &CStr = self;
+        Box::from(s)
+    }
+}
+
+impl<'a> From<&'a CStr> for Box<CStr> {
+    fn from(s: &'a CStr) -> Box<CStr> {
+        s.to_owned().into_boxed_c_str()
+    }
+}
+
+impl<'a> From<&'a mut CStr> for Box<CStr> {
+    fn from(s: &'a mut CStr) -> Box<CStr> {
+        s.to_owned().into_boxed_c_str()
+    }
+}
+
+impl From<CString> for Box<CStr> {
+    fn from(s: CString) -> Box<CStr> {
+        s.into_boxed_c_str()
+    }
+}
+
+impl<'a> From<Cow<'a, CStr>> for Box<CStr> {
+    fn from(s: Cow<'a, CStr>) -> Box<CStr> {
+        s.into_owned().into_boxed_c_str()
+    }
+}
+
+impl<'a> From<CString> for Cow<'a, CStr> {
+    fn from(s: CString) -> Cow<'a, CStr> {
+        Cow::Owned(s)
+    }
+}
+
+impl<'a> From<&'a CStr> for Cow<'a, CStr> {
+    fn from(s: &'a CStr) -> Cow<'a, CStr> {
+        Cow::Borrowed(s)
+    }
+}
+
+impl<'a> From<&'a CString> for Cow<'a, CStr> {
+    fn from(s: &'a CString) -> Cow<'a, CStr> {
+        Cow::Borrowed(s.as_c_str())
+    }
+}
+
+impl From<CString> for Arc<CStr> {
+    fn from(s: CString) -> Arc<CStr> {
+        Arc::from(s.as_c_str())
+    }
+}
+
+impl<'a> From<&'a CStr> for Arc<CStr> {
+    fn from(s: &'a CStr) -> Arc<CStr> {
+        let a: Arc<[u8]> = Arc::from(&s.inner);
+        unsafe { Arc::from_raw(Arc::into_raw(a) as *const CStr) }
+    }
+}
+
+impl<'a> From<&'a mut CStr> for Arc<CStr> {
+    fn from(s: &'a mut CStr) -> Arc<CStr> {
+        Arc::from(&*s)
+    }
+}
+
+impl From<CString> for Rc<CStr> {
+    fn from(s: CString) -> Rc<CStr> {
+        Rc::from(s.as_c_str())
+    }
+}
+
+impl<'a> From<&'a CStr> for Rc<CStr> {
+    fn from(s: &'a CStr) -> Rc<CStr> {
+        let a: Rc<[u8]> = Rc::from(&s.inner);
+        unsafe { Rc::from_raw(Rc::into_raw(a) as *const CStr) }
+    }
+}
+
+impl<'a> From<&'a mut CStr> for Rc<CStr> {
+    fn from(s: &'a mut CStr) -> Rc<CStr> {
+        Rc::from(&*s)
     }
 }

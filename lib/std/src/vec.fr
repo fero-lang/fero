@@ -5,15 +5,17 @@ use crate::{
     alloc::{self, Layout},
     clone::Clone,
     cmp::{Ordering, PartialEq, PartialOrd},
+    collections::try_reserve::{TryReserveError, grow_block, grow_error},
     fmt, intrinsics,
     iter::{
         DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, FusedIterator, IntoIterator,
         Iterator,
     },
     marker::PhantomData,
-    ops::{Deref, DerefMut, Index, IndexMut},
+    ops::{Deref, DerefMut, FnMut, Index, IndexMut},
     option::Option::{self, None, Some},
-    ptr,
+    ptr::{self, NonNull},
+    result::Result::{self, Err, Ok},
     slice::SliceIndex,
 };
 
@@ -109,36 +111,88 @@ impl<T> Vec<T> {
         }
     }
 
+    /// Room for additional more elements, as reserve makes it, or an error if
+    /// there is none to be had (the vector is as it was then).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::TryReserveError;
+    ///
+    /// fn doubled(data: &[u32]) -> Result<Vec<u32>, TryReserveError> {
+    ///     let mut out = Vec::new();
+    ///     out.try_reserve(data.len())?;
+    ///     out.extend(data.iter().map(|x| x * 2));
+    ///     Ok(out)
+    /// }
+    /// assert_eq!(doubled(&[1, 2]), Ok(vec![2, 4]));
+    /// ```
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        if additional <= self.capacity() - self.len {
+            return Ok(());
+        }
+        match self.len.checked_add(additional) {
+            Some(need) => self.try_grow_to(need.max(self.cap.saturating_mul(2)).max(4)),
+            None => Err(TryReserveError::overflow()),
+        }
+    }
+
+    /// Room for exactly additional more elements, or an error if there is
+    /// none to be had (the vector is as it was then).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut v = vec![1];
+    /// assert!(v.try_reserve_exact(10).is_ok());
+    /// assert!(v.capacity() >= 11);
+    /// assert!(v.try_reserve_exact(usize::MAX).is_err());
+    /// ```
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        if additional <= self.capacity() - self.len {
+            return Ok(());
+        }
+        match self.len.checked_add(additional) {
+            Some(need) => self.try_grow_to(need),
+            None => Err(TryReserveError::overflow()),
+        }
+    }
+
     fn grow_to(&mut self, cap: usize) {
-        let es = intrinsics::size_of::<T>();
-        if es == 0 {
-            crate::panicking::panic_str("capacity overflow", crate::panic::Location::caller());
+        if !self.grow_block_to(cap) {
+            grow_error(cap, intrinsics::size_of::<T>(), intrinsics::align_of::<T>()).fail();
         }
-        let align = intrinsics::align_of::<T>();
-        let Some(new_size) = cap.checked_mul(es) else {
-            crate::panicking::panic_str("capacity overflow", crate::panic::Location::caller());
-        };
-        if new_size > (isize::MAX as usize) {
-            crate::panicking::panic_str("capacity overflow", crate::panic::Location::caller());
+    }
+
+    fn try_grow_to(&mut self, cap: usize) -> Result<(), TryReserveError> {
+        if self.grow_block_to(cap) {
+            Ok(())
+        } else {
+            Err(grow_error(
+                cap,
+                intrinsics::size_of::<T>(),
+                intrinsics::align_of::<T>(),
+            ))
         }
-        let p = unsafe {
-            if self.cap == 0 {
-                alloc::alloc(Layout::from_size_align_unchecked(new_size, align))
-            } else {
-                alloc::realloc(
-                    self.ptr as *mut u8,
-                    Layout::from_size_align_unchecked(self.cap * es, align),
-                    new_size,
-                )
-            }
-        };
+    }
+
+    // Grows the buffer to cap elements (more than it has room for): false if
+    // it could not.
+    #[inline]
+    fn grow_block_to(&mut self, cap: usize) -> bool {
+        let p = grow_block(
+            self.ptr as *mut u8,
+            self.cap,
+            cap,
+            intrinsics::size_of::<T>(),
+            intrinsics::align_of::<T>(),
+        );
         if p.is_null() {
-            alloc::handle_alloc_error(unsafe {
-                Layout::from_size_align_unchecked(new_size, align)
-            });
+            return false;
         }
         self.ptr = p as *mut T;
         self.cap = cap;
+        true
     }
 
     /// Gives back the room not used.
@@ -187,6 +241,23 @@ impl<T> Vec<T> {
         self.len += 1;
     }
 
+    /// Adds value at the end, a reference to it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut v = vec![1, 2];
+    /// let last = v.push_mut(6);
+    /// *last += 1;
+    /// assert_eq!(v, [1, 2, 7]);
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn push_mut(&mut self, value: T) -> &mut T {
+        self.push(value);
+        unsafe { &mut *self.ptr.add(self.len - 1) }
+    }
+
     /// The last element, removed.
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
@@ -215,6 +286,27 @@ impl<T> Vec<T> {
             ptr::write(p, element);
         }
         self.len += 1;
+    }
+
+    /// Puts element at index, those after it moved on: a reference to it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if index is greater than the length.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut v = vec![1, 3, 5];
+    /// let x = v.insert_mut(1, 6);
+    /// *x += 1;
+    /// assert_eq!(v, [1, 7, 3, 5]);
+    /// ```
+    #[must_use]
+    #[track_caller]
+    pub fn insert_mut(&mut self, index: usize, element: T) -> &mut T {
+        self.insert(index, element);
+        unsafe { &mut *self.ptr.add(index) }
     }
 
     /// The element at index, removed (those after it moved back).
@@ -387,6 +479,42 @@ impl<T> Vec<T> {
         other
     }
 
+    /// Removes the elements in range that filter holds for, as an iterator
+    /// makes them; the others stay, in order, also those it is dropped
+    /// before.
+    ///
+    /// # Panics
+    ///
+    /// Panics if range is not in the vector.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut n = vec![1, 2, 3, 4, 5, 6, 8];
+    /// let even: Vec<_> = n.extract_if(.., |x| *x % 2 == 0).collect();
+    /// assert_eq!(even, [2, 4, 6, 8]);
+    /// assert_eq!(n, [1, 3, 5]);
+    /// ```
+    #[track_caller]
+    pub fn extract_if<F: FnMut(&mut T) -> bool, R: crate::ops::RangeBounds<usize>>(
+        &mut self,
+        range: R,
+        filter: F,
+    ) -> ExtractIf<'_, T, F> {
+        let (start, end) = bounds(&range, self.len);
+        let old_len = self.len;
+        // (Nothing is dropped twice if the iterator is leaked.)
+        self.len = 0;
+        ExtractIf {
+            vec: self,
+            next: start,
+            end,
+            removed: 0,
+            old_len,
+            filter,
+        }
+    }
+
     /// The elements in range (start..end) removed, as an iterator.
     #[track_caller]
     pub fn drain<'a, R: crate::ops::RangeBounds<usize>>(&'a mut self, range: R) -> Drain<'a, T> {
@@ -394,7 +522,7 @@ impl<T> Vec<T> {
         let len = self.len;
         self.len = start;
         Drain {
-            vec: self as *mut Vec<T>,
+            vec: NonNull::from(self),
             cur: start,
             end,
             tail: end,
@@ -445,6 +573,75 @@ impl<T> Vec<T> {
             },
             len: length,
         }
+    }
+
+    /// from_raw_parts of a non-null pointer.
+    ///
+    /// # Safety
+    ///
+    /// They must be the pointer, length and capacity of a Vec given up
+    /// (into_parts), each used once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let (ptr, len, cap) = vec![1, 2, 3].into_parts();
+    /// let v = unsafe { Vec::from_parts(ptr, len, cap) };
+    /// assert_eq!(v, [1, 2, 3]);
+    /// ```
+    pub unsafe fn from_parts(
+        ptr: crate::ptr::NonNull<T>,
+        length: usize,
+        capacity: usize,
+    ) -> Vec<T> {
+        unsafe { Vec::from_raw_parts(ptr.as_ptr(), length, capacity) }
+    }
+
+    /// The pointer, length and capacity, for from_raw_parts to make the
+    /// vector of again (it is leaked otherwise).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let v = vec![-1i32, 0, 1];
+    /// let (ptr, len, cap) = v.into_raw_parts();
+    /// let v = unsafe { Vec::from_raw_parts(ptr as *mut u32, len, cap) };
+    /// assert_eq!(v, [4294967295, 0, 1]);
+    /// ```
+    #[must_use]
+    pub fn into_raw_parts(self) -> (*mut T, usize, usize) {
+        let v = crate::mem::ManuallyDrop::new(self);
+        (v.ptr, v.len, v.capacity())
+    }
+
+    /// into_raw_parts, the pointer a NonNull.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let (ptr, len, cap) = vec![5u8].into_parts();
+    /// assert_eq!(unsafe { *ptr.as_ref() }, 5);
+    /// drop(unsafe { Vec::from_parts(ptr, len, cap) });
+    /// ```
+    #[must_use]
+    pub fn into_parts(self) -> (crate::ptr::NonNull<T>, usize, usize) {
+        let (p, len, cap) = self.into_raw_parts();
+        (unsafe { crate::ptr::NonNull::new_unchecked(p) }, len, cap)
+    }
+
+    /// The vector of length elements that f makes of their indexes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(Vec::from_fn(5, |i| i * i), [0, 1, 4, 9, 16]);
+    /// ```
+    pub fn from_fn<F: FnMut(usize) -> T>(length: usize, mut f: F) -> Vec<T> {
+        let mut v = Vec::with_capacity(length);
+        for i in 0..length {
+            v.push(f(i));
+        }
+        v
     }
 
     /// The vector as a boxed slice (its room given back first).
@@ -1078,12 +1275,13 @@ impl<T> crate::ops::Drop for IntoIter<T> {
 /// Vec::drain's: the elements removed; the rest closes up when it is
 /// dropped.
 pub struct Drain<'a, T> {
-    vec: *mut Vec<T>,
+    // (Not a *mut: a Drain is covariant in T, as Rust's.)
+    vec: NonNull<Vec<T>>,
     cur: usize,
     end: usize,
     tail: usize,
     old_len: usize,
-    _a: PhantomData<&'a mut Vec<T>>,
+    _a: PhantomData<&'a Vec<T>>,
 }
 
 unsafe impl<'a, T: crate::marker::Send> crate::marker::Send for Drain<'a, T> {}
@@ -1093,7 +1291,12 @@ unsafe impl<'a, T: crate::marker::Sync> crate::marker::Sync for Drain<'a, T> {}
 impl<'a, T> Drain<'a, T> {
     /// The elements not taken yet.
     pub fn as_slice(&self) -> &[T] {
-        unsafe { crate::slice::from_raw_parts((*self.vec).ptr.add(self.cur), self.end - self.cur) }
+        unsafe {
+            crate::slice::from_raw_parts(
+                (*self.vec.as_ptr()).ptr.add(self.cur),
+                self.end - self.cur,
+            )
+        }
     }
 }
 
@@ -1110,7 +1313,7 @@ impl<'a, T> Iterator for Drain<'a, T> {
         if self.cur == self.end {
             return None;
         }
-        let v = unsafe { ptr::read((*self.vec).ptr.add(self.cur)) };
+        let v = unsafe { ptr::read((*self.vec.as_ptr()).ptr.add(self.cur)) };
         self.cur += 1;
         Some(v)
     }
@@ -1126,7 +1329,7 @@ impl<'a, T> DoubleEndedIterator for Drain<'a, T> {
             return None;
         }
         self.end -= 1;
-        Some(unsafe { ptr::read((*self.vec).ptr.add(self.end)) })
+        Some(unsafe { ptr::read((*self.vec.as_ptr()).ptr.add(self.end)) })
     }
 }
 
@@ -1156,13 +1359,79 @@ impl<T> crate::ops::Drop for DrainTail<T> {
 impl<'a, T> crate::ops::Drop for Drain<'a, T> {
     fn drop(&mut self) {
         let _tail = DrainTail {
-            vec: self.vec,
+            vec: self.vec.as_ptr(),
             tail: self.tail,
             n: self.old_len - self.tail,
         };
         if crate::mem::needs_drop::<T>() {
-            unsafe { drop_range((*self.vec).ptr.add(self.cur), self.end - self.cur) };
+            unsafe { drop_range((*self.vec.as_ptr()).ptr.add(self.cur), self.end - self.cur) };
         }
+    }
+}
+
+/// Vec::extract_if's: the elements removed, as filter finds them.
+#[must_use]
+pub struct ExtractIf<'a, T, F> {
+    // (Its length is 0 until the drop.)
+    vec: &'a mut Vec<T>,
+    // The element to look at next, and the end of the range.
+    next: usize,
+    end: usize,
+    // How many before next are taken out: those kept have moved up by it.
+    removed: usize,
+    old_len: usize,
+    filter: F,
+}
+
+impl<'a, T, F: FnMut(&mut T) -> bool> Iterator for ExtractIf<'a, T, F> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        while self.next < self.end {
+            unsafe {
+                let p = self.vec.ptr.add(self.next);
+                let out = (self.filter)(&mut *p);
+                // (After the call: the element stays if it panics.)
+                self.next += 1;
+                if out {
+                    self.removed += 1;
+                    return Some(ptr::read(p));
+                }
+                if self.removed > 0 {
+                    ptr::copy_nonoverlapping(p as *const T, p.sub(self.removed), 1);
+                }
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.end - self.next))
+    }
+}
+
+impl<'a, T, F> crate::ops::Drop for ExtractIf<'a, T, F> {
+    fn drop(&mut self) {
+        if self.removed > 0 {
+            unsafe {
+                let p = self.vec.ptr.add(self.next);
+                ptr::copy(p as *const T, p.sub(self.removed), self.old_len - self.next);
+            }
+        }
+        self.vec.len = self.old_len - self.removed;
+    }
+}
+
+impl<'a, T: fmt::Debug, F> fmt::Debug for ExtractIf<'a, T, F> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let part = |start: usize, end: usize| unsafe {
+            crate::slice::from_raw_parts(self.vec.ptr.add(start) as *const T, end - start)
+        };
+        f.debug_struct("ExtractIf")
+            .field("retained", &part(0, self.next - self.removed))
+            .field("remainder", &part(self.next, self.end))
+            .field("skipped_tail", &part(self.end, self.old_len))
+            .finish_non_exhaustive()
     }
 }
 
@@ -1216,7 +1485,7 @@ impl<'a, I: Iterator> crate::ops::Drop for Splice<'a, I> {
         let mut add: Vec<I::Item> = Vec::new();
         add.extend(self.replace_with.by_ref());
         unsafe {
-            let v = &mut *self.drain.vec;
+            let v = &mut *self.drain.vec.as_ptr();
             let start = v.len;
             let n = self.drain.old_len - self.drain.tail;
             let k = add.len;
@@ -1296,4 +1565,16 @@ pub macro_rules! vec {
     ($($x:expr),+ $(,)?) => {
         $crate::vec::from_array([$($x),+])
     };
+}
+
+impl<T> crate::convert::AsRef<[T]> for IntoIter<T> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<'a, T> crate::convert::AsRef<[T]> for Drain<'a, T> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
 }
