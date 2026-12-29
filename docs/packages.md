@@ -189,7 +189,7 @@ serde = "0.1"
 
 [bin-dependencies]
 # Shared by all binaries (src/main.fr and src/bin/*), ignored by library consumers
-cli = "0.1"
+cli = "0.2"
 term = "0.1"
 
 [bin.server.dependencies]
