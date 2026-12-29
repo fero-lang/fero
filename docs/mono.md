@@ -13,7 +13,7 @@ Doing both together turns generic trait calls and closure calls into direct call
 
 ## MIR-Level Monomorphization
 
-Monomorphization runs in [`compiler/src/mir/mono.fr`](../compiler/src/mir/mono.fr) after MIR construction and before MIR optimization passes (`inlining`, `builtin` lowering, `copyprop`, `refprop`, `sroa`, etc.):
+Monomorphization runs in [`compiler/crates/fero-frontend/src/mir/mono.fr`](../compiler/crates/fero-frontend/src/mir/mono.fr) after MIR construction and before MIR optimization passes (`inlining`, `builtin` lowering, `copyprop`, `refprop`, `sroa`, etc.):
 
 1. **Reachability walk**: starting from program roots (`main`, test harnesses, library roots, and runtime entry points), the pass discovers every reachable concrete instantiation `(Def, type_args, Self)`.
 2. **Concrete instantiation**: each generic instantiation produces a concrete `Func` with:
@@ -29,9 +29,9 @@ Because every concrete instance maps one-to-one to generated code, the backend e
 
 ### Separate Compilation
 
-- Generic function bodies exported in `.feroh` metadata (`compiler/src/feroh.fr`) are stored as pre-optimization MIR templates so downstream crates can instantiate them cleanly.
+- Generic function bodies exported in `.feroh` metadata (`compiler/crates/fero-frontend/src/feroh.fr`) are stored as pre-optimization MIR templates so downstream crates can instantiate them cleanly.
 - Instances using only types from the defining crate (such as `Vec<u8>` in `std`) are compiled into that crate's object file. Instances parameterized by downstream types are instantiated in the downstream crate.
-- Duplicate instantiations produced across separate compilation units share canonical instance symbol names and are deduplicated during object merging (`compiler/src/merge.fr`).
+- Duplicate instantiations produced across separate compilation units share canonical instance symbol names and are deduplicated during object merging (`codegen/src/merge.fr`).
 
 ## Function Traits and Closures
 
@@ -69,6 +69,7 @@ Parenthesized trait bounds such as `F: Fn(&T) -> bool` are syntax sugar for `F: 
   - Function items and non-capturing closures coerce to `fn(A) -> B` (with a reification thunk when adapting a closure body's signature). Capturing closures cannot coerce to `fn(A) -> B`; use a generic bound `F: Fn(...)` or type erasure via `&dyn Fn(...)` / `Box<dyn Fn(...)>`.
 - **Type erasure and `impl Trait`**:
   - Heterogeneous collections or runtime-selected callbacks use `&dyn Fn(A) -> B`, `&mut dyn FnMut(A) -> B`, or `Box<dyn FnOnce(A) -> B>` via standard vtable dispatch.
+  - `Box<F>`, `&F` and `&mut F` implement the `Fn*` traits `F` does, unsized `F` included, so a `Box<dyn FnOnce(A) -> B>` or `&mut dyn FnMut(A)` can be passed as an `impl FnOnce`/`FnMut`. A `Box<dyn FnOnce>` is called by its vtable's `FnOnce::call_moved` (hidden), which takes the value through a pointer; the box then frees its memory without dropping it.
   - Returning unboxed closures uses `impl Fn(A) -> B`, `impl FnMut(A) -> B`, or `impl FnOnce(A) -> B`.
 - **Call dispatch for `f(x)`**:
   - known closure or function item → direct call;

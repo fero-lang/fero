@@ -11,7 +11,7 @@ use std::{
 use compress::read::GzDecoder;
 use http::Client;
 
-use crate::{cli::UpgradeArgs, sha256, util};
+use crate::{cli::UpgradeArgs, registry::SemVer, sha256, util};
 
 const DEFAULT_REPO_URL: &'static str = "https://github.com/fero-lang/fero";
 
@@ -52,6 +52,27 @@ fn run_upgrade(a: &UpgradeArgs) -> Result<(), String> {
     let target_ver = tag.strip_prefix('v').unwrap_or_else(|| tag.as_str());
     let same_version = current == target_ver;
 
+    // A build newer than the latest release (a development version) has
+    // nothing to upgrade to.
+    let newer = a.version.is_none()
+        && match (SemVer::parse(current), SemVer::parse(target_ver)) {
+            (Ok(c), Ok(t)) => c.precedence(&t) == std::cmp::Ordering::Greater,
+            _ => false,
+        };
+    if newer && (a.check || !a.force) {
+        println!(
+            "fero {} is newer than the latest release, {}{}",
+            current,
+            tag,
+            if a.check {
+                ""
+            } else {
+                " (use --force to install that)"
+            }
+        );
+        return Ok(());
+    }
+
     if a.check {
         if same_version {
             println!("fero {} is up to date", tag);
@@ -64,7 +85,10 @@ fn run_upgrade(a: &UpgradeArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    if same_version && !a.force {
+    // (This fero's version says nothing of a --root without one.)
+    let is_there = a.root.is_none()
+        || Path::new(util::path_join(bin_dir.as_str(), fero_exe_name()).as_str()).exists();
+    if same_version && is_there && !a.force {
         println!("fero {} is already installed (use --force to reinstall)", tag);
         return Ok(());
     }
@@ -169,40 +193,93 @@ fn extract_and_install(
         ));
     }
 
-    // 1. Atomically swap `lib` (with rollback on failure).
+    // 1. Swap what the release has in `lib` (`std`), each part atomically,
+    // with rollback on failure. The root may be a prefix whose `lib` holds
+    // other programs' files (/usr/local).
     let dst_lib = util::path_join(t.root, "lib");
     let old_lib = util::path_join(t.root, format!(".lib.old.{}", t.pid).as_str());
     let _ = fs::remove_dir_all(old_lib.as_str());
-    let had_old_lib = Path::new(dst_lib.as_str()).exists();
-    if had_old_lib {
-        fs::rename(dst_lib.as_str(), old_lib.as_str())
-            .map_err(|e| format!("backup {}: {}", dst_lib.as_str(), e))?;
+    for d in [&dst_lib, &old_lib].iter() {
+        fs::create_dir_all(d.as_str()).map_err(|e| format!("{}: {}", d, e))?;
     }
-    if let Err(e) = fs::rename(new_lib_src.as_str(), dst_lib.as_str()) {
-        if had_old_lib {
-            let _ = fs::rename(old_lib.as_str(), dst_lib.as_str());
-        }
-        return Err(format!("install {}: {}", dst_lib.as_str(), e));
-    }
+    let mut swapped: Vec<SwappedPart> = Vec::new();
+    let mut res = swap_parts(
+        new_lib_src.as_str(),
+        dst_lib.as_str(),
+        old_lib.as_str(),
+        &mut swapped,
+    );
 
     // 2. Replace `bin/fero` (or `bin/fero.exe`) atomically; roll back `lib` on failure.
-    let dst_bin = util::path_join(t.bin_dir, exe_name);
-    if let Err(e) = replace_binary(
-        new_bin_src.as_str(),
-        dst_bin.as_str(),
-        t.bin_dir,
-        exe_name,
-        t.pid,
-    ) {
-        let _ = fs::remove_dir_all(dst_lib.as_str());
-        if had_old_lib {
-            let _ = fs::rename(old_lib.as_str(), dst_lib.as_str());
-        }
-        return Err(e);
+    if res.is_ok() {
+        let dst_bin = util::path_join(t.bin_dir, exe_name);
+        res = replace_binary(
+            new_bin_src.as_str(),
+            dst_bin.as_str(),
+            t.bin_dir,
+            exe_name,
+            t.pid,
+        );
     }
+    if res.is_err() {
+        for p in swapped.iter().rev() {
+            if p.installed {
+                let _ = fs::remove_dir_all(p.dst.as_str());
+            }
+            if let Some(old) = &p.old {
+                let _ = fs::rename(old.as_str(), p.dst.as_str());
+            }
+        }
+        // (Only when empty: it keeps what could not be moved back.)
+        let _ = fs::remove_dir(old_lib.as_str());
+        return res;
+    }
+    let _ = fs::remove_dir_all(old_lib.as_str());
+    Ok(())
+}
 
-    if had_old_lib {
-        let _ = fs::remove_dir_all(old_lib.as_str());
+// A part of `lib` being replaced: where it goes, where what was there is now
+// (if anything was), and whether the new one is there.
+struct SwappedPart {
+    dst: String,
+    old: Option<String>,
+    installed: bool,
+}
+
+// Moves each entry of new_lib to dst_lib, and what is there to old_lib.
+fn swap_parts(
+    new_lib: &str,
+    dst_lib: &str,
+    old_lib: &str,
+    swapped: &mut Vec<SwappedPart>,
+) -> Result<(), String> {
+    for ent in fs::read_dir(new_lib).map_err(|e| format!("{}: {}", new_lib, e))? {
+        let ent = ent.map_err(|e| format!("{}: {}", new_lib, e))?;
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let dst = util::path_join(dst_lib, name.as_str());
+        // (A link itself, not what it names.)
+        let old = if fs::symlink_metadata(dst.as_str()).is_ok() {
+            let old = util::path_join(old_lib, name.as_str());
+            if let Err(e) = fs::rename(dst.as_str(), old.as_str()) {
+                return Err(format!("backup {}: {}", dst, e));
+            }
+            Some(old)
+        } else {
+            None
+        };
+        swapped.push(SwappedPart {
+            dst: dst.clone(),
+            old,
+            installed: false,
+        });
+        fs::rename(
+            util::path_join(new_lib, name.as_str()).as_str(),
+            dst.as_str(),
+        )
+        .map_err(|e| format!("install {}: {}", dst, e))?;
+        if let Some(p) = swapped.last_mut() {
+            p.installed = true;
+        }
     }
     Ok(())
 }
@@ -776,17 +853,14 @@ fn parse_pax_path(data: &[u8]) -> Option<String> {
     let s = std::str::from_utf8(data).ok()?;
     let mut rest = s;
     while !rest.is_empty() {
-        let (len_str, after_sp) = rest.split_once(' ')?;
+        let (len_str, _) = rest.split_once(' ')?;
         let rec_len = len_str.parse::<usize>().ok()?;
-        if rec_len == 0 || rec_len > rest.len() {
-            break;
-        }
-        let record = &rest[len_str.len() + 1..rec_len];
+        // (None: a length that is none of a record.)
+        let record = rest.get(len_str.len() + 1..rec_len)?;
         let trimmed = record.strip_suffix('\n').unwrap_or(record);
         if let Some(val) = trimmed.strip_prefix("path=") {
             return Some(val.to_string());
         }
-        let _ = after_sp;
         rest = &rest[rec_len..];
     }
     None
@@ -1027,6 +1101,19 @@ mod tests {
         assert_eq!(fs::read(bin_p.as_str()).unwrap(), b"#!/bin/sh\n");
         assert_eq!(fs::read(std_p.as_str()).unwrap(), b"// std\n");
         let _ = fs::remove_dir_all(tmp.as_str());
+
+        assert_eq!(parse_pax_path(b"8 a=\xc3\xa9b\n10 path=x\n"), Some("x".to_string()));
+        for bad in [
+            &b"1 path=x\n"[..],
+            b"99 path=x\n",
+            b"5 a=\xc3\xa9b\n",
+            b"0 a\n",
+            b"x",
+        ]
+        .iter()
+        {
+            assert_eq!(parse_pax_path(*bad), None);
+        }
 
         assert!(sanitize_archive_path("../evil").is_err());
         assert!(sanitize_archive_path("/etc/passwd").is_err());

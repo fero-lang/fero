@@ -11,6 +11,7 @@ pub(crate) use crate::env::{
 };
 use crate::{
     arena::{Mut, Ref, alloc, alloc_mut},
+    cleanup,
     diag::{Error, Sink},
     resolve::{self, Config, CrateSpec},
     types, util,
@@ -543,6 +544,8 @@ pub(crate) fn compile_crate_command(args: &Vec<String>) -> i32 {
                 .as_ref()
                 .is_some_and(|(_, idx)| idx.r().has_warnings),
             prev_fe_bodies: prev_inc.as_ref().map(|(_, idx)| &idx.r().fe_bodies),
+            prev_fe_files: prev_inc.as_ref().map(|(_, idx)| &idx.r().fe_files),
+            prev_fe_deps: prev_inc.as_ref().map(|(_, idx)| &idx.r().fe_deps),
             prev_funcs: prev_inc.as_ref().map(|(_, idx)| &idx.r().funcs),
         })
     } else {
@@ -653,6 +656,8 @@ pub(crate) fn compile_crate_in_process(
                 .as_ref()
                 .is_some_and(|(_, idx)| idx.r().has_warnings),
             prev_fe_bodies: prev_inc.as_ref().map(|(_, idx)| &idx.r().fe_bodies),
+            prev_fe_files: prev_inc.as_ref().map(|(_, idx)| &idx.r().fe_files),
+            prev_fe_deps: prev_inc.as_ref().map(|(_, idx)| &idx.r().fe_deps),
             prev_funcs: prev_inc.as_ref().map(|(_, idx)| &idx.r().funcs),
         })
     } else {
@@ -2634,11 +2639,11 @@ fn set_jobs(cmd: &str, jobs: Option<usize>) -> Result<(), i32> {
             Err(2)
         }
         Some(n) => {
-            jobserver::init(Some(n));
+            jobserver::Jobserver::init(Some(n));
             Ok(())
         }
         None => {
-            jobserver::init(None);
+            jobserver::Jobserver::init(None);
             Ok(())
         }
     }
@@ -3601,8 +3606,8 @@ fn build_unit_inner(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
                             }
                         }
                     }
-                    if load_ok {
-                        let cached_w = crate::libcache::read_warnings(tk.as_str());
+                    let warned = crate::libcache::read_warnings(tk.as_str());
+                    if let (true, Some(cached_w)) = (load_ok, warned) {
                         if cached_w.len() > 0 {
                             print_above(format!("{}\n", cached_w.as_str()).as_str());
                         }
@@ -3670,6 +3675,8 @@ fn build_unit_inner(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
                     .as_ref()
                     .is_some_and(|(_, idx)| idx.r().has_warnings),
                 prev_fe_bodies: top_prev_inc.as_ref().map(|(_, idx)| &idx.r().fe_bodies),
+                prev_fe_files: top_prev_inc.as_ref().map(|(_, idx)| &idx.r().fe_files),
+                prev_fe_deps: top_prev_inc.as_ref().map(|(_, idx)| &idx.r().fe_deps),
                 prev_funcs: top_prev_inc.as_ref().map(|(_, idx)| &idx.r().funcs),
             })
         } else {
@@ -3831,13 +3838,10 @@ pub(crate) fn run_command(a: &crate::cli::RunArgs) -> i32 {
     let mut u_val = bins[0].r().clone();
     // A single file builds in a temporary directory (as go run).
     let file_only = u_val.member.is_none();
-    let tmp = util::path_join(
-        std::env::temp_dir().to_str().unwrap(),
-        format!("fero-run-{}", std::process::id()).as_str(),
-    );
     if file_only {
+        let tmp = cleanup::temp_dir("run");
         let _ = std::fs::create_dir_all(tmp.as_str());
-        u_val.out_dir = tmp.clone();
+        u_val.out_dir = tmp;
     }
     let u = alloc(u_val);
     let out = match build_unit(u, &f) {
@@ -3859,22 +3863,66 @@ pub(crate) fn run_command(a: &crate::cli::RunArgs) -> i32 {
             .as_str(),
     );
     status_line("Running", format!("`{}`", out).as_str());
+    if !file_only {
+        cleanup::finish();
+        replace_process(out.as_str(), &prog_args);
+    }
     let mut cmd = std::process::Command::new(out.as_str());
+    cmd.env_remove(crate::env::OUT_DIRS_ENV);
     for a in prog_args.iter() {
         cmd.arg(a.as_str());
     }
-    let st = std::task::block_on(async { cmd.status().await });
-    if file_only {
-        let _ = std::fs::remove_dir_all(tmp.as_str());
-    }
+    let st = std::task::block_on(async {
+        let (mut child, _running) = cleanup::spawn_leader(&mut cmd)?;
+        child.wait().await
+    });
     match st {
-        Ok(s) => s.code().unwrap_or(1),
+        Ok(s) => match s.code() {
+            Some(c) => c,
+            None => {
+                eprintln!("fero run: `{}` ended by {}", out, s);
+                // (As a shell's status for it.)
+                128 + signal_number(&s)
+            }
+        },
         Err(e) => {
             eprintln!("{}: {}", out, e);
             1
         }
     }
 }
+
+#[cfg(not(target_os = "windows"))]
+fn signal_number(s: &std::process::ExitStatus) -> i32 {
+    s.signal().unwrap_or(0)
+}
+
+#[cfg(target_os = "windows")]
+fn signal_number(_s: &std::process::ExitStatus) -> i32 {
+    0
+}
+
+// Makes this process the program at path with args, as Cargo's run: signals
+// reach the program, and its status is this one's. Returns if it cannot.
+#[cfg(not(target_os = "windows"))]
+fn replace_process(path: &str, args: &Vec<String>) {
+    extern "C" {
+        fn execv(path: *const u8, argv: *const *const u8) -> i32;
+    }
+    let mut texts: Vec<String> = vec![format!("{}\0", path)];
+    for a in args.iter() {
+        texts.push(format!("{}\0", a));
+    }
+    let mut argv: Vec<*const u8> = texts.iter().map(|t| t.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    unsafe {
+        std::env::remove_var(crate::env::OUT_DIRS_ENV);
+        execv(argv[0], argv.as_ptr());
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn replace_process(_path: &str, _args: &Vec<String>) {}
 
 /// While a js-wasm32 library is built (build_wasm_lib): the module's JS
 /// and TypeScript are written next to it.
@@ -3906,7 +3954,7 @@ fn write_wasm_js(out: &str, js: &[u8], dts: &[u8]) -> Result<(), String> {
     m.push_str(glue.as_str());
     let _ = std::fmt::write(
         &mut m,
-        format_args!("\nconst __Fero = globalThis.Fero;\nlet __fero = null;\nlet __started = null;\n\nfunction __call(name, args) {{\n  if (__fero === null) throw new Error({} + \": call init() first\");\n  return __fero.callExport(name, args);\n}}\n\n// A #[wasm_export(promise)] function's call: fero settles the promise.\nfunction __callAsync(name, args) {{\n  return new Promise((resolve, reject) => {{\n    try {{\n      __call(name, [resolve, reject, ...args]);\n    }} catch (e) {{\n      reject(e);\n    }}\n  }});\n}}\n\n// The ES modules #[wasm_import(module = \"...\")] imports, by spec.\nconst __modules = {{}};\n\n// Exported classes (#[wasm_export] on a struct and its impl block): their\n// instances hold a handle; what an impl block adds waits for its class.\nconst __classes = {{}};\nconst __pending = {{}};\nconst __finalizer = new FinalizationRegistry(([name, h]) => {{\n  if (__fero !== null && !__fero.exited) {{\n    try {{\n      __call(name + \".__free\", [h]);\n    }} catch (e) {{}}\n  }}\n}});\n\nfunction __class(name, C) {{\n  C.__wrap = (h) => {{\n    const o = Object.create(C.prototype);\n    o.__fero_class = name;\n    o.__fero_handle = h;\n    __finalizer.register(o, [name, h], o);\n    return o;\n  }};\n  __classes[name] = C;\n  for (const f of __pending[name] || []) f(C);\n  delete __pending[name];\n}}\n\nfunction __on(name, f) {{\n  if (__classes[name]) f(__classes[name]);\n  else (__pending[name] = __pending[name] || []).push(f);\n}}\n\nfunction __method(name, m, f) {{\n  __on(name, (C) => {{ C.prototype[m] = f; }});\n}}\n\nfunction __static(name, m, f) {{\n  __on(name, (C) => {{ C[m] = f; }});\n}}\n\nfunction __property(name, p, get, set) {{\n  __on(name, (C) => {{\n    const d = Object.getOwnPropertyDescriptor(C.prototype, p) || {{ configurable: true }};\n    if (get) d.get = get;\n    if (set) d.set = set;\n    Object.defineProperty(C.prototype, p, d);\n  }});\n}}\n\nfunction __getter(name, p, f) {{\n  __property(name, p, f, null);\n}}\n\nfunction __setter(name, p, f) {{\n  __property(name, p, null, f);\n}}\n\nfunction __construct(name, args) {{\n  return __call(name + \".constructor\", args);\n}}\n\nfunction __free(o, name) {{\n  const h = o.__fero_handle;\n  if (h === undefined) return;\n  o.__fero_handle = undefined;\n  __finalizer.unregister(o);\n  if (__fero !== null && !__fero.exited) __call(name + \".__free\", [h]);\n}}\n\n// Loads and starts the module (input: its URL, a Response, its bytes or a\n// WebAssembly.Module; by default {} next to this file), once.\nexport default function __fero_init(input) {{\n  if (__started === null) {{\n    __started = (async () => {{\n      if (input === undefined) input = new URL({}, import.meta.url);\n      if (typeof input === \"string\" || input instanceof URL) input = fetch(input);\n      input = await input;\n      const n = new __Fero({{ args: [{}], env: {{}}, classes: __classes, modules: __modules }});\n      let instance;\n      if (input instanceof WebAssembly.Module) {{\n        instance = await WebAssembly.instantiate(input, n.importObject());\n      }} else if (typeof Response !== \"undefined\" && input instanceof Response) {{\n        ({{ instance }} = await WebAssembly.instantiateStreaming(input, n.importObject()));\n      }} else {{\n        ({{ instance }} = await WebAssembly.instantiate(input, n.importObject()));\n      }}\n      n.run(instance);\n      __fero = n;\n    }})();\n  }}\n  return __started;\n}}\n\n", tag, base, wasm, tag),
+        format_args!("\nconst __Fero = globalThis.Fero;\nlet __fero = null;\nlet __started = null;\n\nfunction __call(name, args) {{\n  if (__fero === null) throw new Error({} + \": call init() first\");\n  return __fero.callExport(name, args);\n}}\n\n// A #[wasm_export(promise)] function's call: fero settles the promise.\nfunction __callAsync(name, args) {{\n  return new Promise((resolve, reject) => {{\n    try {{\n      __call(name, [resolve, reject, ...args]);\n    }} catch (e) {{\n      reject(e);\n    }}\n  }});\n}}\n\n// The ES modules #[wasm_import(module = \"...\")] imports, by spec.\nconst __modules = {{}};\n\n// Exported classes (#[wasm_export] on a struct and its impl block): their\n// instances hold a handle; what an impl block adds waits for its class.\nconst __classes = {{}};\nconst __pending = {{}};\nconst __finalizer = new FinalizationRegistry(([name, h]) => {{\n  if (__fero !== null && !__fero.exited) {{\n    try {{\n      __call(name + \".__free\", [h]);\n    }} catch (e) {{}}\n  }}\n}});\n\nfunction __class(name, C) {{\n  C.__wrap = (h) => {{\n    const o = Object.create(C.prototype);\n    o.__fero_class = name;\n    o.__fero_handle = h;\n    __finalizer.register(o, [name, h], o);\n    return o;\n  }};\n  __classes[name] = C;\n  for (const f of __pending[name] || []) f(C);\n  delete __pending[name];\n}}\n\nfunction __on(name, f) {{\n  if (__classes[name]) f(__classes[name]);\n  else (__pending[name] = __pending[name] || []).push(f);\n}}\n\nfunction __method(name, m, f) {{\n  __on(name, (C) => {{ C.prototype[m] = f; }});\n}}\n\nfunction __static(name, m, f) {{\n  __on(name, (C) => {{ C[m] = f; }});\n}}\n\nfunction __property(name, p, get, set) {{\n  __on(name, (C) => {{\n    const d = Object.getOwnPropertyDescriptor(C.prototype, p) || {{ configurable: true }};\n    if (get) d.get = get;\n    if (set) d.set = set;\n    Object.defineProperty(C.prototype, p, d);\n  }});\n}}\n\nfunction __getter(name, p, f) {{\n  __property(name, p, f, null);\n}}\n\nfunction __setter(name, p, f) {{\n  __property(name, p, null, f);\n}}\n\nfunction __construct(name, args) {{\n  return __call(name + \".constructor\", args);\n}}\n\nfunction __free(o, name) {{\n  const h = o.__fero_handle;\n  if (h === undefined) return;\n  o.__fero_handle = undefined;\n  __finalizer.unregister(o);\n  if (__fero !== null && !__fero.exited) __call(name + \".__free\", [h, true]);\n}}\n\n// Loads and starts the module (input: its URL, a Response, its bytes or a\n// WebAssembly.Module; by default {} next to this file), once.\nexport default function __fero_init(input) {{\n  if (__started === null) {{\n    __started = (async () => {{\n      if (input === undefined) input = new URL({}, import.meta.url);\n      if (typeof input === \"string\" || input instanceof URL) input = fetch(input);\n      input = await input;\n      const n = new __Fero({{ args: [{}], env: {{}}, classes: __classes, modules: __modules }});\n      let instance;\n      if (input instanceof WebAssembly.Module) {{\n        instance = await WebAssembly.instantiate(input, n.importObject());\n      }} else if (typeof Response !== \"undefined\" && input instanceof Response) {{\n        ({{ instance }} = await WebAssembly.instantiateStreaming(input, n.importObject()));\n      }} else {{\n        ({{ instance }} = await WebAssembly.instantiate(input, n.importObject()));\n      }}\n      n.run(instance);\n      __fero = n;\n    }})();\n  }}\n  return __started;\n}}\n\n", tag, base, wasm, tag),
     );
     m.push_str(String::from_utf8_lossy(js).as_ref());
     let mut d = format!("// Generated by fero build (docs/wasm-bindgen.md): the exports of {}.\n\n/** Loads and starts the module (by default {} next to the JS), once. */\nexport default function init(\n  input?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module,\n): Promise<void>;\n", base, base);
@@ -4263,6 +4311,7 @@ pub(crate) fn test_command(a: &crate::cli::TestArgs, bench: bool) -> i32 {
                 html_dir.as_str(),
                 format!(".raw-{}", std::process::id()).as_str(),
             );
+            cleanup::add_dir(raw_dir.as_str());
             let _ = std::fs::create_dir_all(raw_dir.as_str());
             unsafe {
                 COV_RAW_DIR = raw_dir.clone();
@@ -4387,7 +4436,7 @@ pub(crate) fn test_command(a: &crate::cli::TestArgs, bench: bool) -> i32 {
                 code = 1;
             }
         }
-        let _ = std::fs::remove_dir_all(rcfg.raw_dir.as_str());
+        cleanup::remove_dir(rcfg.raw_dir.as_str());
     }
     code
 }
@@ -4426,14 +4475,14 @@ fn parse_duration(s: &str) -> Option<u64> {
             "h" => 3600000000000,
             _ => return None,
         };
-        total += n * unit;
+        total = total.checked_add(n.checked_mul(unit)?)?;
     }
     Some(total)
 }
 
 // Tests each of paths with "fero test path pass..." in a process of its
-// own, jobs at a time; prints each one's output when it and those before it
-// have ended, as go test: "ok" and its summary, or all of it and "FAIL".
+// own, jobs at a time; prints each one's output when it has ended, much as
+// go test: "ok" and its summary, or all of it and "FAIL".
 fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
     let mut runs: Vec<(String, Vec<String>)> = Vec::new();
     for p in paths.iter() {
@@ -4483,8 +4532,8 @@ fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
 // process of its own, jobs at a time, and shows each one's output (stdout
 // and stderr in one file, in the order written; with apart, its stderr
 // apart, else ""), its exit code, how it ended ("exit N" or the signal)
-// and its seconds, when it and those before it have ended; 1 if one
-// failed.
+// and its seconds: a test's when it has ended, a build's when those before
+// it have too; 1 if one failed.
 fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
     sub: &str,
     runs: &Vec<(String, Vec<String>)>,
@@ -4514,7 +4563,7 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
     let dflag_args = crate::dflags::args();
     let want = if jobs < runs.len() { jobs } else { runs.len() };
     let mut extra = if want > 1 {
-        jobserver::acquire_up_to(want - 1)
+        jobserver::Jobserver::acquire_up_to(want - 1)
     } else {
         jobserver::Tokens::empty()
     };
@@ -4541,7 +4590,7 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
                 }
                 let start = std::time::Instant::now();
                 let mut cmd = std::process::Command::new(me_t.as_str());
-                jobserver::configure_command(&mut cmd);
+                jobserver::Jobserver::configure_command(&mut cmd);
                 cmd.arg(sub_t.as_str()).arg(runs_t[i].0.as_str());
                 // (The -d switches main took out.)
                 for a in dflags_t.iter() {
@@ -4586,7 +4635,11 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
     for _ in 0..runs.len() {
         let (i, c, text, etext, how, secs) = match done_rx.recv() {
             Ok(r) => r,
-            Err(_) => break,
+            // (A worker's own failure: some did not run.)
+            Err(_) => {
+                code = 1;
+                break;
+            }
         };
         if stream_now {
             show(i, c, text.as_str(), etext.as_str(), how.as_str(), secs);
@@ -5217,15 +5270,18 @@ fn run_harness(
     let ext = if target_os() == "windows" { ".exe" } else { "" };
     // The executable's name is the same every time (a Mach-O executable's
     // code signature names it, and a cached one is reused as it is); a
-    // directory of the process's own keeps runs apart.
+    // directory of the process's own keeps runs apart (of the crate's
+    // place, for one that stays: another may have the crate's name).
     let tmp = std::env::temp_dir().to_str().unwrap().to_string();
     let dir = if no_run {
-        tmp.clone()
-    } else {
+        let last = specs[specs.len() - 1];
+        let place = crate::cache::hex(&crate::sha256::sum(last.fs_root.as_bytes()));
         util::path_join(
             tmp.as_str(),
-            format!("fero-{}-{}", attr, std::process::id()).as_str(),
+            format!("fero-{}-{}", attr, &place[..16]).as_str(),
         )
+    } else {
+        cleanup::temp_dir(attr)
     };
     if let Err(e) = std::fs::create_dir_all(dir.as_str()) {
         eprintln!("{}: {}", dir, e);
@@ -5275,6 +5331,11 @@ fn run_harness(
         let c = build_harness(specs, name, bench, exe.as_str(), key);
         clear_pending_status();
         if c != 0 {
+            if no_run {
+                let _ = std::fs::remove_dir(dir.as_str());
+            } else {
+                cleanup::remove_dir(dir.as_str());
+            }
             return c;
         }
     }
@@ -5322,8 +5383,7 @@ fn run_harness(
             0
         };
         let code = crate::wasmrun::run(exe.as_str(), &wargs, &wenv, limit);
-        util::remove_temp_file(exe.as_str());
-        let _ = std::fs::remove_dir(dir.as_str());
+        cleanup::remove_dir(dir.as_str());
         return code;
     }
     let mut cmd = std::process::Command::new(exe.as_str());
@@ -5335,6 +5395,7 @@ fn run_harness(
     }
     // The tests can build programs with fero (as Cargo sets CARGO).
     cmd.env_remove("FERO_PART_BINS");
+    cmd.env_remove(crate::env::OUT_DIRS_ENV);
     for (k, v) in env.iter() {
         cmd.env(k.as_str(), v.as_str());
     }
@@ -5347,8 +5408,7 @@ fn run_harness(
     }
     let code = run_timed(&mut cmd, label);
     // (-d keeptemps: the test program kept, to run again alone.)
-    util::remove_temp_file(exe.as_str());
-    let _ = std::fs::remove_dir(dir.as_str());
+    cleanup::remove_dir(dir.as_str());
     code
 }
 
@@ -5362,7 +5422,12 @@ async fn wait_with_limit(
         match std::time::timeout(std::time::Duration::from_nanos(limit), child.wait()).await {
             Ok(st) => Ok((st?, false)),
             Err(_) => {
-                let _ = child.kill().await;
+                // (A fero ends what it runs and removes its files.)
+                cleanup::ask_to_end(child);
+                let grace = std::time::Duration::from_secs(5);
+                if std::time::timeout(grace, child.wait()).await.is_err() {
+                    let _ = child.kill().await;
+                }
                 let st = child.wait().await?;
                 Ok((st, true))
             }
@@ -5383,7 +5448,7 @@ fn run_timed(cmd: &mut std::process::Command, label: &str) -> i32 {
         0
     };
     let res: std::io::Result<(std::process::ExitStatus, bool)> = std::task::block_on(async {
-        let mut child = cmd.spawn()?;
+        let (mut child, _running) = cleanup::spawn(cmd)?;
         wait_with_limit(&mut child, ns).await
     });
     match res {
@@ -5420,7 +5485,7 @@ fn run_child_output(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     std::task::block_on(async {
-        let mut child = cmd.spawn()?;
+        let (mut child, _running) = cleanup::spawn(cmd)?;
         let out_pipe = child.stdout.take();
         let err_pipe = child.stderr.take();
         let out_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));

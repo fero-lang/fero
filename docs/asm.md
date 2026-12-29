@@ -1,6 +1,6 @@
 # Assembly Functions (`#[asm]` and `.s` Files)
 
-Fero supports standalone assembly functions declared in Fero source files with `#[asm]` and implemented in companion `.s` files. They are assembled by the compiler's built-in assembler (`compiler/src/asm/`), requiring no external assembler or C toolchain.
+Fero supports standalone assembly functions declared in Fero source files with `#[asm]` and implemented in companion `.s` files. They are assembled by the compiler's built-in assembler (`codegen/src/asm/`), requiring no external assembler or C toolchain.
 
 This mechanism is intended for specialized CPU instructions (such as AES, PMULL/PCLMULQDQ, and SIMD routines) and small hand-tuned inner loops. Fero does not use inline assembly: writing whole loops as callable `.s` functions keeps call overhead negligible while avoiding inline-assembly syntax and vector register-allocation complexity in the compiler.
 
@@ -37,11 +37,11 @@ fn encrypt_blocks(rk: *const u8, rounds: usize, src: *const u8, dst: *mut u8, n:
 - **Comments**: `//` line comments.
 - **Data and alignment directives**: `.byte`, `.hword`, `.word`, `.quad`, `.balign n` (bytes), and `.p2align n` (power of two). Place a function's constant pool immediately after its code and before the next function label so object merging can split and dead-strip per function.
 - **Supported instructions**: common general-purpose instructions (moves, arithmetic, logic, shifts, comparisons, conditional selects, addressing-mode loads/stores, branches) plus SIMD and cryptographic extensions (arm64: `ld1`/`st1` multi- and single-element, `aese`/`aesd`/`aesmc`/`aesimc`, `pmull`/`pmull2`, `ext`, `rev64`, vector shifts/logic/select `bsl`/`bit`/`bif`, vector floating point `fadd`/`fsub`/`fmul`/`fdiv`/`fmla`/`fmls`/`faddp`/`fmax`/`fmin`/`fcmeq`/`fcmge`/`fcmgt`/`fabs`/`fneg`/`fsqrt`/`fmov` immediate/element-indexed; amd64: SSE/SSE2/SSE3 packed and scalar floating-point arithmetic, bitwise, shuffle/unpack/lane moves, comparisons, conversions, integer ops, `pshufb`/`pshufd`/`palignr`, AES-NI, `pclmulqdq`, etc.). Unrecognized mnemonics report an assembly error.
-- **Encoding verification**: `tools/asmcheck.py` assembles every instruction in `tests/asm/<arch>.txt` with both Fero's assembler and `clang`, then compares `objdump` disassembly to verify exact encodings.
+- **Encoding verification**: `tests/asm/<arch>.txt` lists instructions and `tests/asm/<arch>.out` their encodings, as `clang` makes them; the test `asm_encodings` (`compiler/crates/fero/tests/cli.fr`) assembles each and compares.
 
 ## Calling Convention
 
-Assembly functions use Fero's standard stack-entry calling convention (`compiler/src/backend/lower.fr`, `compiler/src/backend/abi.fr`):
+Assembly functions use Fero's standard stack-entry calling convention (`compiler/crates/fero-backend/src/backend/lower.fr`, `compiler/crates/fero-backend/src/backend/abi.fr`):
 
 | | arm64 | amd64 |
 |---|---|---|
@@ -66,6 +66,6 @@ Assembly functions are leaf routines:
 
 ## Compiler Implementation
 
-- **Assembler**: [`compiler/src/asm/mod.fr`](../compiler/src/asm/mod.fr) tokenizes statements, processes data directives, and splits functions; [`compiler/src/asm/arm64.fr`](../compiler/src/asm/arm64.fr) and [`compiler/src/asm/amd64.fr`](../compiler/src/asm/amd64.fr) run two passes (computing instruction sizes and label offsets in pass 1, then encoding machine bytes and relocations in pass 2).
-- **Code generation**: calling a `#[asm] fn` stores arguments into the caller's outgoing stack area, sets `RET` to the result buffer (or directly to an unpromoted destination frame local for large results), and calls the canonical assembly symbol (`asm_sym`, stable across separate compilation). All module `.s` files in a crate are assembled into the object file, and unreferenced functions are dead-stripped during object merging (`compiler/src/merge.fr`).
-- **Build caching**: `.s` files are hashed into the crate cache key (`compiler/src/libcache.fr`) and recorded in the build cache's input manifest.
+- **Assembler**: [`codegen/src/asm/mod.fr`](https://github.com/fero-crates/codegen/blob/main/src/asm/mod.fr) tokenizes statements, processes data directives, and splits functions; [`codegen/src/asm/arm64.fr`](https://github.com/fero-crates/codegen/blob/main/src/asm/arm64.fr) and [`codegen/src/asm/amd64.fr`](https://github.com/fero-crates/codegen/blob/main/src/asm/amd64.fr) run two passes (computing instruction sizes and label offsets in pass 1, then encoding machine bytes and relocations in pass 2).
+- **Code generation**: calling a `#[asm] fn` stores arguments into the caller's outgoing stack area, sets `RET` to the result buffer (or directly to an unpromoted destination frame local for large results), and calls the canonical assembly symbol (`asm_sym`, stable across separate compilation). All module `.s` files in a crate are assembled into the object file, and unreferenced functions are dead-stripped during object merging (`codegen/src/merge.fr`).
+- **Build caching**: `.s` files are hashed into the crate cache key (`compiler/crates/fero/src/libcache.fr`) and recorded in the build cache's input manifest.

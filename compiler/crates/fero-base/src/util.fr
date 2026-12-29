@@ -1,5 +1,42 @@
 //! Small helpers shared by the compiler (quoting as Go's strconv.Quote).
 
+/// The stack size of the threads that walk syntax trees and MIR (address
+/// space: memory as it is used). The parser's nesting limit
+/// (syntax::parser::MAX_NESTING) is what fits in it.
+pub const STACK_SIZE: usize = 512 << 20;
+
+/// Starts a thread with a stack of STACK_SIZE.
+pub fn spawn<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(
+    f: F,
+) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new()
+        .stack_size(STACK_SIZE)
+        .spawn(f)
+        .expect("failed to spawn a thread")
+}
+
+/// Runs f(0), ..., f(n - 1) on n threads with stacks of STACK_SIZE and
+/// returns what they return, in order.
+pub fn run_threads<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
+    let f = &f;
+    let mut hs = Vec::new();
+    for k in 0..n {
+        let b = std::thread::Builder::new().stack_size(STACK_SIZE);
+        // SAFETY: every thread is joined before f's borrows end.
+        hs.push(unsafe { b.spawn_unchecked(move || f(k)) });
+    }
+    // (All joined before any failure is a panic here.)
+    let rs: Vec<_> = hs.into_iter().map(|h| h.map(|h| h.join())).collect();
+    let mut out = Vec::new();
+    for r in rs {
+        match r.expect("failed to spawn a thread") {
+            Ok(v) => out.push(v),
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+    out
+}
+
 /// Quotes s like Go's strconv.Quote.
 pub fn quote(s: &str) -> String {
     let mut out = String::from("\"");
@@ -133,23 +170,48 @@ pub fn without_verbatim(p: &str) -> String {
     p.strip_prefix("\\\\?\\").unwrap_or(p).to_string()
 }
 
-/// Removes a directory of files given to processes fero started (unless
-/// -d keeptemps: kept, its path printed, to run one of them again alone).
-pub fn remove_temp_dir(dir: &str) {
-    if crate::dflags::on("keeptemps") {
-        eprintln!("fero: kept {}", dir);
-        return;
-    }
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// The same for a file.
+/// Removes a file given to a process fero started (unless -d keeptemps:
+/// kept, its path printed, to run it again alone).
 pub fn remove_temp_file(file: &str) {
     if crate::dflags::on("keeptemps") {
         eprintln!("fero: kept {}", file);
         return;
     }
     let _ = std::fs::remove_file(file);
+}
+
+/// Replaces the user's file at path (made if there is none) with data,
+/// whole: written beside it, then renamed there, so an interruption or a
+/// full disk leaves the old file. A symbolic link stays one (the file it
+/// names is replaced), and the file keeps its permissions. One that cannot
+/// be replaced (in a directory not to be written to, or mounted by itself)
+/// is written in place.
+pub fn replace_file(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
+    let perm = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    if perm.as_ref().is_some_and(|p| p.readonly()) {
+        // (Its error.)
+        return std::fs::write(&target, data);
+    }
+    let mut tmp = target.clone().into_os_string();
+    tmp.push(format!(".{}.tmp", std::process::id()).as_str());
+    let tmp = std::path::PathBuf::from(tmp);
+    let r = std::fs::write(&tmp, data).and_then(|_| {
+        if let Some(p) = &perm {
+            std::fs::set_permissions(&tmp, p.clone())?;
+        }
+        std::fs::rename(&tmp, &target)
+    });
+    let Err(e) = r else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if e.kind() == ErrorKind::PermissionDenied || e.kind() == ErrorKind::ResourceBusy {
+        return std::fs::write(&target, data);
+    }
+    Err(e)
 }
 
 /// Joins and cleans slash-separated paths like Go's path.Join.
@@ -221,6 +283,19 @@ pub fn path_clean(p0: &str) -> String {
         return ".".to_string();
     }
     body
+}
+
+/// Whether path is a symbolic link to a directory it is in: a walk that
+/// followed it would not end.
+pub fn links_back(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return false;
+    }
+    let (Ok(to), Some(Ok(dir))) = (p.canonicalize(), p.parent().map(|d| d.canonicalize())) else {
+        return false;
+    };
+    dir.starts_with(&to)
 }
 
 /// The directory of a slash-separated path (Go's path.Dir).
@@ -364,7 +439,7 @@ pub fn par_for<F: FnMut(usize)>(n: usize, chunk: usize, mut f: F) {
 /// The number of workers par_for_w may use at most (governed by the global
 /// `-j` jobserver budget).
 pub fn max_workers() -> usize {
-    jobserver::limit()
+    jobserver::Jobserver::limit()
 }
 
 /// par_for passing f also the number of the worker (below max_workers())
@@ -399,7 +474,7 @@ pub fn par_for_w<F: FnMut(usize, usize)>(n: usize, chunk: usize, mut f: F) {
             }
             return;
         }
-        let _tokens = jobserver::acquire_up_to(wave_want - 1);
+        let _tokens = jobserver::Jobserver::acquire_up_to(wave_want - 1);
         let nw = 1 + _tokens.count();
         // If we got fewer tokens than desired (e.g. another crate temporarily
         // held the pool), process a bounded slice so we can re-acquire newly
@@ -422,57 +497,23 @@ pub fn par_for_w<F: FnMut(usize, usize)>(n: usize, chunk: usize, mut f: F) {
             continue;
         }
         let next = std::sync::atomic::AtomicUsize::new(base);
-        std::thread::scope(|s| {
-            let next = &next;
-            for k in 0..nw {
-                let w = k;
-                s.spawn(move || {
-                    let _sg = unsafe { crate::arena::enter_worker_scope(scope) };
-                    loop {
-                        let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
-                        if start >= limit {
-                            return;
-                        }
-                        let mut i = start;
-                        while i < start + chunk && i < limit {
-                            let fp = f_mut.m();
-                            fp(w, i);
-                            i += 1;
-                        }
-                    }
-                });
+        run_threads(nw, |w| {
+            let _sg = unsafe { crate::arena::enter_worker_scope(scope) };
+            loop {
+                let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                if start >= limit {
+                    return;
+                }
+                let mut i = start;
+                while i < start + chunk && i < limit {
+                    let fp = f_mut.m();
+                    fp(w, i);
+                    i += 1;
+                }
             }
         });
         base = limit;
     }
-}
-
-/// The /// comments above the line holding pos (attribute lines skipped).
-pub fn doc_comment(src: &str, pos: usize) -> String {
-    let b = src.as_bytes();
-    let mut ls = if pos > b.len() { b.len() } else { pos };
-    while ls > 0 && b[ls - 1] != b'\n' {
-        ls -= 1;
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut end = ls;
-    while end > 0 {
-        let le = end - 1;
-        let mut st = le;
-        while st > 0 && b[st - 1] != b'\n' {
-            st -= 1;
-        }
-        let line = src[st..le].trim();
-        if line.starts_with("///") {
-            let t = &line[3..];
-            lines.push((if t.starts_with(' ') { &t[1..] } else { t }).to_string());
-        } else if !line.starts_with("#[") {
-            break;
-        }
-        end = st;
-    }
-    lines.reverse();
-    lines.join("\n")
 }
 
 // How the paths of source files appear in the program (panic locations,
@@ -531,6 +572,34 @@ pub fn display_path(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::path_dir;
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn replace_file_keeps_links_and_modes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        use super::replace_file;
+
+        let d =
+            std::env::temp_dir().join(format!("fero-replace-file-{}", std::process::id()).as_str());
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (file, link) = (d.join("file"), d.join("link"));
+        replace_file(file.to_str().unwrap(), b"one").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink("file", &link).unwrap();
+        replace_file(link.to_str().unwrap(), b"two").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        // Nothing else is left there, and a read-only file stays.
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o440)).unwrap();
+        assert!(replace_file(file.to_str().unwrap(), b"three").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn path_dir_roots() {

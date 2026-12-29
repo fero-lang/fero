@@ -9,22 +9,22 @@ The design follows Go's package cache model: **each crate is compiled once on it
 Expected benefits (measured against the same benchmark suite before and after):
 
 - **Small programs**: Previously, even a ten-line program pulled in ~2,100 functions and ~47,000 MIR statements from `std`. With a cached `std`, the compiler only builds user code and the generic instantiations it actually uses.
-- **Incremental rebuilds**: Editing a single function only recompiles the crate containing it.
+- **Incremental rebuilds**: Editing a single function only recompiles the crate containing it (and in it, mostly the function: see [Function-Level Reuse](#function-level-reuse)).
 - **Peak memory**: MIR for `std` and dependencies no longer stays resident in memory. During compiler self-hosting, non-generic `std` functions accounted for ~17% of MIR; the largest wins are on small programs and dependency-heavy projects.
 
 ## Crate Identity and Cache Keys
 
 - **Identity**: Crate name, plus version (for git dependencies, the tag or commit SHA; path dependencies and the root project have no version), plus a content hash of its source files. `fero.toml` does not require a separate version field for git dependencies; the git tag is authoritative.
-- **Cache key**: Compiler identity (hash of the compiler binary), target platform, compilation options (`cfg`, features, codegen-affecting `FERO_*` switches), relative paths and content hashes of all `.fr` (and `.s`) source files in the crate, and the cache keys of its direct dependencies.
+- **Cache key**: Compiler identity (hash of the compiler binary), target platform, compilation options (`cfg`, features, codegen-affecting `FERO_*` switches), relative paths and content hashes of all `.fr` (and `.s`) source files in the crate, and the ABI hashes of its dependencies.
 - Multiple versions of the same crate can coexist in one program: they are distinct crates with distinct types and non-colliding symbols.
 
 ## Per-Crate Compilation Artifacts
 
 Each crate has two entries in the global build cache (`<key>.lib` and `<key>.feroh`):
 
-1. **Compiled object (`<key>.lib`, `ferolib1`)**: The crate's non-generic functions, static variables, generic instantiations using only types from this crate and its dependencies, type descriptors, vtables, frame tables (`_fero_ftab`), and debug info (`compiler/src/libcache.fr`).
-2. **Export data (`<key>.feroh`, `feroh1`)**: Downstream crates read only `.feroh` instead of re-parsing and re-checking the crate's source files (`compiler/src/feroh.fr`). Contents include:
-   - Header: format magic (`feroh1\n`), crate metadata, and file/section indices.
+1. **Compiled object (`<key>.lib`, `ferolib5`)**: The crate's non-generic functions, static variables, generic instantiations using only types from this crate and its dependencies, type descriptors, vtables, frame tables (`_fero_ftab`), and debug info (`compiler/crates/fero/src/libcache.fr`).
+2. **Export data (`<key>.feroh`, `feroh2`)**: Downstream crates read only `.feroh` instead of re-parsing and re-checking the crate's source files (`compiler/crates/fero-frontend/src/feroh.fr`). Contents include:
+   - Header: format magic (`feroh2\n`), crate metadata, and file/section indices.
    - Module tree, `pub use` re-exports, prelude, and downstream-visible items (paths, kinds, visibility, and attributes needed downstream such as `track_caller`, `inline`, `deprecated`, `must_use`, `repr`, `link`, and `export_name`).
    - Type definitions: struct and enum fields, variants, discriminants, `repr`, layout metadata, type aliases, generic parameters and bounds, constant values, and static symbols.
    - Trait definitions and headers/symbols for **all** `impl` blocks (required downstream for method resolution and coherence/orphan checking).
@@ -51,9 +51,9 @@ Global sequential numbering (`_fero_123_name`, `_fero_ty45`, `_fero_vt6`) produc
 
 ## Linking
 
-The built-in linkers (Mach-O, ELF, PE, and WebAssembly) accept multiple object files by first merging them into a single combined object (`compiler/src/merge.fr`) before running the backend linker.
+The built-in linkers (Mach-O, ELF, PE, and WebAssembly) accept multiple object files by first merging them into a single combined object (`codegen/src/merge.fr`) before running the backend linker.
 
-During merging (`compiler/src/merge.fr`), dead code and unused data are stripped:
+During merging (`codegen/src/merge.fr`), dead code and unused data are stripped:
 
 - Each section is split into atoms by symbol: one function (with its internal labels), one string literal, one static variable, or one table.
 - Starting from program entry points, the merger traces relocations to mark reachable atoms and drops everything unreachable. A separately compiled `std` contains every function a program might call; without stripping, hello world would be ~7 MB, whereas dead-atom stripping brings it down to ~1.15 MB (matching whole-program builds at ~1.12 MB).
@@ -70,8 +70,8 @@ Every dependency crate (`std`, path dependencies, git dependencies) is always co
 
 Each cached crate consists of two files:
 
-- `<key>.lib`: Pre-cut, zero-copy indexed object file (`ferolib1`, `compiler/src/libcache.fr`).
-- `<key>.feroh`: Export data (`feroh1`, `compiler/src/feroh.fr`, `feroh_res.fr`, `feroh_types.fr`, `feroh_mir.fr`).
+- `<key>.lib`: Pre-cut, zero-copy indexed object file (`ferolib5`, `compiler/crates/fero/src/libcache.fr`).
+- `<key>.feroh`: Export data (`feroh2`, `compiler/crates/fero-frontend/src/feroh.fr`, `feroh_res.fr`, `feroh_types.fr`, `feroh_mir.fr`).
 
 The cache key is computed before reading the crate's source files and hashes:
 
@@ -79,43 +79,59 @@ The cache key is computed before reading the crate's source files and hashes:
 - Target platform
 - Codegen-affecting `FERO_*` switches and `-d` debug flags
 - Crate name
-- Relative path and content hash of every `.fr` (and `.s`) file in the crate directory (for package crates whose root is under `src/`, only files under `src/` are hashed, and libraries exclude `src/main.fr` and `src/bin/`; see `docs/packages.md`)
-- Sorted `(name, key)` pairs of its dependencies
+- Relative path and content hash of every `.fr` (and `.s`) file in the crate directory (for package crates whose root is under `src/`, only files under `src/` are hashed, and libraries exclude `src/main.fr` and `src/bin/` unless they are modules of the library too; see `docs/packages.md`), the files its `#[path]` modules name, and those it includes (`include_str`, `include_bytes`) or its macros read
+- Sorted `(name, ABI hash)` pairs of its dependencies: the hash of what a dependent can see of a crate (its export data)
 
 Notes on cache keys:
 
-- Because dependency keys are folded into the key, editing `bar` invalidates `bar` and `foo` (which depends on `bar`) while `std` still hits cache; editing `foo` recompiles only `foo`.
+- Because the dependencies' ABI hashes are folded into the key, an edit of `bar` that changes what `foo` sees of it (a signature, the body of a generic or `#[inline]` function, a line one of those is at) recompiles `bar` and `foo`; an edit of another body recompiles only `bar`.
 - Git dependency revisions (tags or commits locked in `fero.lock`) are reflected in the checked-out source contents and do not need a separate key field.
 - Crates are always compiled with debug information; when building stripped binaries (`-s`), line tables are dropped during merging, so `-s` does not split the crate cache.
 
+Every file of the cache is written under a temporary name and renamed into place, so concurrent builds see an entry whole or not at all. A whole program's entry (`<key>.m`, its inputs' hashes; `<key>.out`, the executable; `<key>.w`, its warnings) names the executable by its hash: one of another build is a miss.
+
+A damaged file of the cache (emptied, cut short, changed) is as one that is not there: what it holds is built again, and written over it. Files end with a checksum of their contents (`cache::write_checked` / `read_checked`), checked before anything is taken from them; a crate's `.lib` and `.feroh` are checked when the build decides which crates it has to compile. The program of a crate's macros (`.mexe`) has its SHA-256 beside it (`.mexe.sum`), and a build script's output directory the hash of its files in the script's `state`.
+
+### Function-Level Reuse
+
+A crate that is compiled again takes the code of its unchanged functions from its previous `.lib` (one entry per crate, target and options), whose trailing section describes them (`compiler/crates/fero-obj/src/inc.fr`). There are two levels (`compiler/crates/fero-frontend/src/mir/inc.fr`):
+
+- **After monomorphization**: every function has a hash of its MIR and of the MIR of the functions that may be inlined into it. If it is that of the last build, the function skips MIR optimization and code generation. When it only moved within its file, the lines in its debug information and panic locations are moved along.
+- **Before type checking**: the bodies of plain functions (not generic, `const`, `async`, or small enough to be inlined) are hashed as text, and everything else in the crate as one signature. If the signature is as it was and the last build had no warnings, functions with unchanged bodies are not even type-checked.
+  - A body that reads a file (`include_str`, `include_bytes`, also through a macro or under another name) is always compiled.
+  - A function's code can have the lines of others: those inlined into it, and of the instances only it uses. The files of those are recorded with it, and if the lines of their code (outside the bodies hashed as text) moved, the function takes the first path, which compares lines too.
+
+The result is the same as a clean build's.
+
 ### Export Data Pipeline
 
-In v1, `.feroh` stored only per-file ASTs using codecs generated by `#[derive(Codec)]` (`compiler/codec`, see `docs/derive.md`) from `ast.fr`:
+In v1, `.feroh` stored only per-file ASTs using codecs generated by `#[derive(Codec)]` (`compiler/crates/fero-codec`, see `docs/derive.md`) from `ast.fr`:
 
 - **Elided bodies**: Non-generic bodies that downstream crates will never compile are replaced by empty blocks marked `elided`. Trying to type-check an elided body raises an internal compiler error.
 - **Kept bodies**: Generic functions (including methods in generic `impl`s or traits and functions with `impl Trait` parameters), `const fn`, functions returning `impl Trait`, `#[inline]` functions, `async fn`, and functions containing nested item declarations.
 - **Relative filenames**: Absolute paths are not baked into export data; paths are reconstructed relative to the crate's current directory so relocating a crate does not affect symbols.
 - **Parallel decoding**: Each file is encoded independently with its node-ID count in the chunk header, enabling deterministic multi-threaded decoding (bounded by the jobserver / `available_parallelism()`) with fixed per-file node-ID ranges.
 
-Export data v2 (`docs/feroh.md`) extended `.feroh` (`feroh1`) to also serialize name resolution tables (`compiler/src/feroh_res.fr`), type collection tables (`compiler/src/feroh_types.fr`), and pre-monomorphization MIR (`compiler/src/feroh_mir.fr`), all decoded lazily on demand. `fero debug feroh-check` verifies round-trip fidelity across ASTs and signatures.
+Export data v2 (`docs/feroh.md`) extended `.feroh` (`feroh2`) to also serialize name resolution tables (`compiler/crates/fero-frontend/src/feroh_res.fr`), type collection tables (`compiler/crates/fero-frontend/src/feroh_types.fr`), and pre-monomorphization MIR (`compiler/crates/fero-frontend/src/feroh_mir.fr`), all decoded lazily on demand. `fero feroh-check` verifies round-trip fidelity across ASTs and signatures.
 
 **LSP integration** (`fero lsp`) also reads dependencies from `.feroh`. Since LSP does not compile object code, it only requires `.feroh` in the cache and saves one after analyzing a dependency from source:
 
 - Source text for hover docs, go-to-definition, and indexing is read back from disk by path (guaranteed to match because the cache key hashes file contents).
 - Unsaved editor buffers are included when computing cache keys.
+- Each analysis of a project is allocated in an arena of its own (`compiler/crates/fero-lsp/src/analysis.fr`), freed when a newer analysis replaces it or its last document closes.
 - Completion, hover documentation, and go-to-definition into `std` match from-source analysis.
 
 ## Self-Hosting and Determinism
 
-- Export data and cache entries are internal compiler formats: bumping the format magic (`feroh1` / `ferolib1`) or compiler identity automatically invalidates old cache entries with no backward-compatibility burden.
+- Export data and cache entries are internal compiler formats: bumping the format magic (`feroh2` / `ferolib5`) or compiler identity automatically invalidates old cache entries with no backward-compatibility burden.
 - Bootstrap determinism (`stage2 == stage3` byte-for-byte) is enforced in CI, and warm-cache vs. cold-cache builds (`warm_cold_std_determinism`) must produce byte-for-byte identical binaries.
 
 ## Implementation Milestones (Completed)
 
 1. **Stable symbol mangling**: Replaced sequential numbering with deterministic identity/path mangling, preserving `stage2 == stage3` and thread-count determinism.
-2. **Multi-object linking and merging**: Added mergeable symbol deduplication and dead-atom stripping in `compiler/src/merge.fr`.
+2. **Multi-object linking and merging**: Added mergeable symbol deduplication and dead-atom stripping in `codegen/src/merge.fr`.
 3. **Per-crate object emission**: Partitioned backend codegen per crate with generic ownership rules and merged linking.
 4. **Export data v1 (`.feroh`)**: Serialized crate ASTs and switched frontends to load cached crates from `.feroh`.
 5. **Global crate cache**: Content-addressed `<key>.lib` + `<key>.feroh` lookup in `fero build` and `fero test`.
 6. **Third-party dependencies**: Unified path and git dependencies (`fero.lock`) on the same cache pipeline.
-7. **Export data v2 & lazy loading**: Added serialized resolution, type collection, pre-monomorphization MIR, stat-cached key computation, and zero-copy `ferolib1` merging (see `docs/feroh.md`).
+7. **Export data v2 & lazy loading**: Added serialized resolution, type collection, pre-monomorphization MIR, stat-cached key computation, and zero-copy `ferolib5` merging (see `docs/feroh.md`).

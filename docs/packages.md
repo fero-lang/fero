@@ -24,6 +24,8 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 - `fero build --example <name>` / `fero build --examples`: builds one or all example targets, placing executables at `target/examples/<name>`.
 - `fero run`: runs the binary when the package has exactly one; if multiple binaries exist, `--bin <name>` is required (otherwise Fero reports an error listing the available binary names).
 - `fero run --example <name> [-- args...]`: builds and runs the named example target.
+- On Unix, `fero run` of a package replaces its own process with the program (as Cargo does): signals sent to it reach the program, and its exit status is the program's. A single file (`fero run x.fr`) runs as a child process, since its temporary directory is removed afterwards; if a signal ends it, `fero run` says so and exits with 128 plus the signal's number. `SIGTERM` and `SIGHUP` sent to `fero run` are sent on to the program (a terminal sends `SIGINT` and `SIGQUIT` to both), and `fero run` ends when the program does.
+- On Unix, a `fero` stopped by `SIGINT`, `SIGQUIT`, `SIGTERM` or `SIGHUP` stops the programs it runs (compiler processes, tests, build scripts) and removes its temporary directories (`fero-run-PID`, `fero-test-PID`, `fero-bench-PID`, `fero-crates-PID`, `fero-browser-PID` in `$TMPDIR`). After `SIGKILL`, and on Windows after Ctrl-C, they stay.
 - `fero check --example <name>` / `fero check --examples` / `fero check --all-targets`: runs static lint checks on examples (`--all-targets` includes library, binaries, unit tests, `tests/*.fr`, and `examples/`).
 - `fero test`: runs unit tests for the library and each binary, builds all binaries and sets `FERO_BIN_EXE_<name>` for each, runs integration tests under `tests/` (which depend on the library if present), and runs doctests for the library (collecting only files in the library's module tree, excluding `src/main.fr` and `src/bin/`). `--example <name>` and `--examples` test example targets.
 - `fero install <crate>` / `fero install --path <dir>` / `fero install --git <url>`: installs all binary targets by default, or a subset via repeatable `--bin <name>` (e.g. `fero install mykit --bin server --bin worker`) or `--example <name>`. Passing bare `--bin` lists available binaries.
@@ -34,7 +36,7 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
   - The user-facing display name is stored in `CrateSpec::display` and `Crate::display` so `Module::path()` (used in log targets and diagnostics) continues to report `<name>::...`.
   - Inside a binary, `<package>::x` refers to the package's library and `crate::x` refers to the binary itself.
 - **Package model**: `project::Member` represents a package with an optional `lib` root and an ordered list of `bins` (main binary first, remaining binaries sorted by name). `driver::Unit` corresponds to a single build target, while `-p` continues to select packages.
-- **Cache keys**: For crates whose root lies under `src/`, `libcache::key` hashes only files under `src/` (excluding `tests/` and `target/`). Library cache keys also exclude `src/main.fr` and `src/bin/`, so editing a binary does not invalidate the library cache.
+- **Cache keys**: For crates whose root lies under `src/`, `libcache::key` hashes only files under `src/` (excluding `tests/` and `target/`). Library cache keys also exclude `src/main.fr` and `src/bin/`, so editing a binary does not invalidate the library cache, unless the library itself declares those files as modules (`mod main;`, `mod bin;`).
 - **Tooling behavior**:
   - `fero doc`: documents the library when a package has one, lists all package binaries in a **Binaries** section on the crate root page, and renders a dedicated `<crate>/bin.<name>.html` page for each binary (see [doc.md](doc.md)). In a package with both a library and binaries, keep the package-root `README.md` focused solely on the library and place each binary's documentation in its own `main.fr` / `<name>.fr` top-level `//!` comments (or per-binary README).
   - `fero fmt`: treats root files under `src/bin/` and `examples/` as crate roots, formats member targets alongside `build.fr`, `examples/<name>/build.fr`, `tests/`, `examples/`, and `benches/`, and supports `-p`, `--workspace` (`--all`), and `--exclude` while keeping standalone file/directory formatting when given explicit non-manifest paths.
@@ -50,6 +52,12 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 - `fero.lock` records locked commits for dev-dependencies and preserves existing entries across non-test builds.
 - **Self-referential dev-dependencies**: A dev-dependency may depend back on the package under test without forming a cycle. The library is built once normally (for the dev-dependency to consume), and the unit-test crate is built separately under the internal name `<name>__test` (preserving the original display name and `std::build` metadata).
 - Items marked `#[test]` or `#[bench]` implicitly carry `cfg(test)`, so normal builds do not compile them and unit tests can freely use dev-dependencies.
+
+### Registry Versions and `fero.lock`
+
+- `foo = "1.2"` takes a version from the registry by Cargo's rules for requirements. `fero.lock` records, for each requirement, the version, archive and SHA-256 chosen (and for each git dependency its commit), and builds use those until `fero update` resolves everything again (including `[package-dependencies]`).
+- A requirement that `fero.lock` does not have takes the highest version already in the program or in `fero.lock` that satisfies it, so that its crates share one crate and its types; only if there is none, the registry's highest. If other requirements also allow that version, and theirs is compatible with it (the same major version, or the same `0.x`), they move to it. Two versions of a crate are in one program only when the requirements are incompatible.
+- A `fero.lock` that cannot be read is an error, not a missing file: a build never replaces it with newer versions by itself.
 
 ## 3. Parallel Workspace Builds
 
@@ -82,7 +90,7 @@ Build scripts support compile-time code and data generation. Unlike Cargo's `bui
 
 ### Execution and Dependencies
 
-- A package with `build.fr` at its root runs that script before any of the package's crates are compiled (`compiler/src/buildscript.fr`). Directory examples may similarly place a dedicated `examples/<name>/build.fr` (with optional `[example.<name>.build-dependencies]` in the package's `fero.toml`), which runs with `examples/<name>` as its working directory and `FERO_MANIFEST_DIR` and writes to an isolated `FERO_OUT_DIR` (resolved by `$OUT_DIR/` inside that example).
+- A package with `build.fr` at its root runs that script before any of the package's crates are compiled (`compiler/crates/fero/src/buildscript.fr`). Directory examples may similarly place a dedicated `examples/<name>/build.fr` (with optional `[example.<name>.build-dependencies]` in the package's `fero.toml`), which runs with `examples/<name>` as its working directory and `FERO_MANIFEST_DIR` and writes to an isolated `FERO_OUT_DIR` (resolved by `$OUT_DIR/` inside that example).
 - Build scripts may declare their own dependencies under `[build-dependencies]` (defaulting to `std` only). Declaring `[build-dependencies]` without a `build.fr` is an error.
 - Build scripts are executed for both workspace members and dependency packages in dependency order during `deps::load_project` (before `build`, `run`, `test`, or `doc` read any crate). Offline LSP loading reuses the last output (`use_existing`), and `fero update` does not run build scripts.
 - Each script is compiled for the host platform using the `fero macro-build` pipeline and program cache (with crate name `<package>__build`), then executed with the package directory as its working directory.
@@ -106,7 +114,7 @@ Lines written to stdout beginning with `fero:` are interpreted as build directiv
 - `fero:rerun-if-env-changed=<var>`: rerun when the named environment variable's value changes.
 - `fero:warning=<text>`: print a compiler warning (emitted when the script runs).
 
-If the script exits with a non-zero status, compilation fails and reports both stdout and stderr.
+Whatever these say, the script also reruns when its program, the target, or the package's name or version changes. If the script exits with a non-zero status, compilation fails and reports both stdout and stderr, and the next build runs it again.
 
 ### Using Generated Files and `#[path]`
 
@@ -207,7 +215,7 @@ queue = { workspace = true }
 - **Validation & publishing**:
   - Both tables support the same dependency syntax as `[dev-dependencies]` (including `{ workspace = true }`; `optional = true` is only allowed in `[dependencies]`).
   - Declaring `[bin-dependencies]` in a package with no binary targets, or `[bin.<name>.dependencies]` for a binary name that does not exist, is a manifest error.
-  - `fero publish` verifies that all `[bin-dependencies]` and `[bin.<name>.dependencies]` use registry version dependencies (no local `path` or `git` URLs) so `fero install` works cleanly, without adding them to the registry index's library `deps` list.
+  - `fero publish` verifies that all `[bin-dependencies]`, `[bin.<name>.dependencies]` and `[build-dependencies]` use registry version dependencies (no local `path` or `git` URLs) so `fero install` works cleanly, without adding them to the registry index's library `deps` list.
 
 ## 9. Example-Only Dependencies and Example Build Scripts
 

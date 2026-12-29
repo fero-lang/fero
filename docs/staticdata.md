@@ -8,11 +8,11 @@ Without compile-time evaluation, every non-trivial constant or static table (suc
 
 ## Architecture
 
-### MIR Interpreter (`compiler/src/staticdata.fr`)
+### MIR Interpreter (`compiler/crates/fero-backend/src/staticdata.fr`)
 
 After `codegen::finish_plan` topologically orders the compilation unit's statics by dependency, `staticdata` interprets each static's post-optimization MIR initializer instance (`Inst`):
 
-- **Memory model**: every local and static is backed by a raw byte buffer alongside a table of symbolic pointers (`DataReloc`: `R_STATIC`, `R_STR`, `R_FN`, `R_VTABLE`, `R_OBJ`). Reads and writes use the exact same `layout::Computer` (`compiler/src/layout.fr`) as the backend—field offsets, enum discriminants, and niche/null-pointer optimizations match generated machine code byte for byte.
+- **Memory model**: every local and static is backed by a raw byte buffer alongside a table of symbolic pointers (`DataReloc`: `R_STATIC`, `R_STR`, `R_FN`, `R_VTABLE`, `R_OBJ`). Reads and writes use the exact same `layout::Computer` (`compiler/crates/fero-frontend/src/layout.fr`) as the backend—field offsets, enum discriminants, and niche/null-pointer optimizations match generated machine code byte for byte.
 - **Supported operations**:
   - integer, IEEE floating-point, boolean, and `char` arithmetic and casts;
   - 128-bit constants;
@@ -38,15 +38,15 @@ When an initializer allocates a typed backing buffer or inner object (for exampl
 - Temporary allocations not reachable from the final value are discarded.
 - Other statics may copy pointers to these companion objects, but cannot read through them during compile-time evaluation because they may be mutated at runtime.
 
-### Data Sections and Read-Only Placement (`compiler/src/backend/objdata.fr`)
+### Data Sections and Read-Only Placement (`compiler/crates/fero-backend/src/backend/objdata.fr`)
 
 For each evaluated static (`StaticData`), `objdata::gen_data` writes the evaluated bytes directly into the object file and attaches `ABS64` relocations for pointer words (pointing to other statics, string literals, function code/C entries, vtables, or companion `.a<k>` objects):
 
-- **Read-only (`DATA_CONST`)**: a constant or non-`mut` static with no companion allocations and no atomic types in its layout (`StaticData::read_only`) is placed in `DATA_CONST`.
-- **Writable (`DATA`)**: `static mut` items, statics with atomic types, statics referencing companion `.a<k>` objects, and statics falling back to runtime initialization go into `DATA`.
-- **Startup omission**: `compiler/src/backend/rtgen.fr` and per-crate init routines omit calls to initializers that were folded into static data. Because data sections are populated before any code runs, runtime-initialized statics can safely read compile-time-initialized statics in any order.
+- **Read-only (`DATA_CONST`)**: a constant or non-`mut` static with no companion allocations and no atomic or `UnsafeCell` in its layout (`StaticData::read_only`) is placed in `DATA_CONST`.
+- **Writable (`DATA`)**: `static mut` items, statics with atomics or an `UnsafeCell`, statics referencing companion `.a<k>` objects, and statics falling back to runtime initialization go into `DATA`.
+- **Startup omission**: `compiler/crates/fero-backend/src/backend/rtgen.fr` and per-crate init routines omit calls to initializers that were folded into static data. Because data sections are populated before any code runs, runtime-initialized statics can safely read compile-time-initialized statics in any order.
 - **Separate compilation & WebAssembly**:
-  - `codegen::order_statics` only defines statics belonging to the current compilation unit; statics from external crates are recorded as dependencies only (`ext_statics`), preventing duplicate zero-initialized definitions when `compiler/src/merge.fr` merges object files.
+  - `codegen::order_statics` only defines statics belonging to the current compilation unit; statics from external crates are recorded as dependencies only (`ext_statics`), preventing duplicate zero-initialized definitions when `codegen/src/merge.fr` merges object files.
   - Identical constants emitted across separate units share the same section and bytes and deduplicate cleanly during merging.
   - WebAssembly (`wasm32`) emits the same static data bytes and `ABS64` data relocations.
 
@@ -61,7 +61,7 @@ Associated constants (`Self::N`, `<T as Tr>::N`) follow the same static-data pip
 
 ## Cross-Crate Small Function Templates
 
-In [`compiler/src/feroh.fr`](../compiler/src/feroh.fr), `feroh::keep_items` exports AST bodies not only for generic functions, `const fn`, and `#[inline]` functions, but also for small non-generic functions (up to 80 AST nodes across expressions, statements, and patterns, excluding `#[inline(never)]`).
+In [`compiler/crates/fero-frontend/src/feroh.fr`](../compiler/crates/fero-frontend/src/feroh.fr), `feroh::keep_items` exports AST bodies not only for generic functions, `const fn`, and `#[inline]` functions, but also for small non-generic functions (up to 80 AST nodes across expressions, statements, and patterns, excluding `#[inline(never)]`).
 
 - Downstream crates do **not** eagerly build MIR or inline these non-`#[inline]` bodies during normal compilation, avoiding compile-time overhead and code-size bloat.
 - Instead, the compile-time evaluator builds MIR lazily via `Program::eval_template` only when a static initializer calls one of these exported functions (such as `Mutex::new()` or `String::from(...)` from another crate).
@@ -69,7 +69,7 @@ In [`compiler/src/feroh.fr`](../compiler/src/feroh.fr), `feroh::keep_items` expo
 
 ## Diagnostics
 
-Two compiler debug flags (`compiler/src/dflags.fr`) inspect and control compile-time static evaluation:
+Two compiler debug flags (`compiler/crates/fero-base/src/dflags.fr`) inspect and control compile-time static evaluation:
 
 - `-d nostaticdata`: disables compile-time evaluation and initializes all statics with startup code (useful for differential testing and bisecting).
 - `-d staticdata=<substr>`: logs whether each matching static was folded to `DATA`/`DATA_CONST` or fell back to runtime code, along with the exact step and reason for fallback.

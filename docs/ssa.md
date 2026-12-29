@@ -1,6 +1,6 @@
 # SSA Backend
 
-Fero's compiler backend translates monomorphized MIR into an explicit Static Single Assignment (SSA) intermediate representation (`compiler/src/ssa/`), optimizes and lowers it, allocates registers with a greedy block-by-block allocator, and emits native machine code directly through built-in encoders (`arm64`, `amd64`) or WebAssembly (`wasm32`).
+Fero's compiler backend translates monomorphized MIR into an explicit Static Single Assignment (SSA) intermediate representation (`codegen/src/ssa/`), optimizes and lowers it, allocates registers with a greedy block-by-block allocator, and emits native machine code directly through built-in encoders (`arm64`, `amd64`) or WebAssembly (`wasm32`).
 
 ## Design Principles
 
@@ -14,7 +14,7 @@ Fero's compiler backend translates monomorphized MIR into an explicit Static Sin
 
 ## Calling Convention and Register Allocation
 
-The ABI and register descriptors are centralized in [`compiler/src/backend/abi.fr`](../compiler/src/backend/abi.fr) and [`compiler/src/backend/machine.fr`](../compiler/src/backend/machine.fr).
+The ABI and register descriptors are centralized in [`compiler/crates/fero-backend/src/backend/abi.fr`](../compiler/crates/fero-backend/src/backend/abi.fr) and [`codegen/src/mach/machine.fr`](https://github.com/fero-crates/codegen/blob/main/src/mach/machine.fr).
 
 | Aspect | Convention |
 |---|---|
@@ -30,7 +30,7 @@ The ABI and register descriptors are centralized in [`compiler/src/backend/abi.f
 
 ## SSA Intermediate Representation
 
-Defined in [`compiler/src/ssa/mod.fr`](../compiler/src/ssa/mod.fr):
+Defined in [`codegen/src/ssa/mod.fr`](https://github.com/fero-crates/codegen/blob/main/src/ssa/mod.fr):
 
 - **`Func`**: dense vectors of `Block`s and `Value`s, entry block ID, frame-slot layout, and per-call unwind/location tags.
 - **`Block`**:
@@ -52,7 +52,7 @@ Defined in [`compiler/src/ssa/mod.fr`](../compiler/src/ssa/mod.fr):
 
 ## Construction from MIR
 
-[`compiler/src/backend/ssagen.fr`](../compiler/src/backend/ssagen.fr) builds SSA from concrete, monomorphized MIR after MIR pre-passes:
+[`compiler/crates/fero-backend/src/backend/ssagen.fr`](../compiler/crates/fero-backend/src/backend/ssagen.fr) builds SSA from concrete, monomorphized MIR after MIR pre-passes:
 
 - **MIR pre-passes**:
   - monomorphization (`mir/mono.fr`);
@@ -72,7 +72,7 @@ Defined in [`compiler/src/ssa/mod.fr`](../compiler/src/ssa/mod.fr):
 
 ## Optimization and Preparation Passes
 
-Passes run in deterministic order across [`compiler/src/ssa/`](../compiler/src/ssa/):
+Passes run in deterministic order across [`codegen/src/ssa/`](https://github.com/fero-crates/codegen/tree/main/src/ssa/):
 
 | Stage | Pass | Description |
 |---|---|---|
@@ -89,13 +89,13 @@ All SSA optimizations can be disabled for debugging with `-d nossaopt`.
 
 ## Greedy Register Allocation
 
-[`compiler/src/ssa/greedy.fr`](../compiler/src/ssa/greedy.fr) implements a block-by-block greedy allocator modeled on Go's `regalloc.go`:
+[`codegen/src/ssa/greedy.fr`](https://github.com/fero-crates/codegen/blob/main/src/ssa/greedy.fr) implements a block-by-block greedy allocator modeled on Go's `regalloc.go`:
 
 - **Next-use distances**: computes per-block distance to each live value's next use, propagating minimums across successors with loop-edge weighting.
 - **Reverse-postorder traversal**: processes blocks so every non-entry block has at least one already-allocated predecessor. A block's initial register state is seeded from its most recently allocated predecessor.
 - **Demand allocation and eviction**: values are loaded into registers at their point of use; when no free register is available, the value with the farthest next use is evicted.
 - **Explicit spill/reload IR**: spills and reloads are represented as `StoreReg` and `LoadReg` values, with spill slots shared across non-overlapping live ranges.
-- **Merged edge shuffles**: because all critical edges are split beforehand, each edge into a multi-predecessor block gets a single edge-move table reconciling both register locations and phi inputs, lowered via parallel moves (`compiler/src/backend/parallel.fr`).
+- **Merged edge shuffles**: because all critical edges are split beforehand, each edge into a multi-predecessor block gets a single edge-move table reconciling both register locations and phi inputs, lowered via parallel moves (`compiler/crates/fero-backend/src/backend/parallel.fr`).
 - **Call handling**:
   - calls clobber all caller-saved integer and floating-point registers;
   - values whose live range crosses a call prefer callee-saved registers (`x19–x28` on arm64; `rbx`, `r12`, `r14` on amd64) to minimize spilling.
@@ -104,7 +104,7 @@ All SSA optimizations can be disabled for debugging with `-d nossaopt`.
 
 ## Code Generation
 
-[`compiler/src/backend/emit_ssa.fr`](../compiler/src/backend/emit_ssa.fr) (together with `emit_arith.fr`, `emit_call.fr`, `emit_intrinsic.fr`, and `emit_mir.fr`) walks the allocated SSA function and emits target instructions through the `Machine` trait (`arm64.fr`, `amd64.fr`, `wasm.fr`):
+[`compiler/crates/fero-backend/src/backend/emit_ssa.fr`](../compiler/crates/fero-backend/src/backend/emit_ssa.fr) (together with `emit_arith.fr`, `emit_call.fr`, `emit_intrinsic.fr`, and `emit_mir.fr`) walks the allocated SSA function and emits target instructions through the `Machine` trait (`arm64.fr`, `amd64.fr`, `wasm.fr`):
 
 - **Fused branches**: `If` blocks driven by a fused comparison emit `cmp` + conditional branch directly without materializing a boolean via `cset`/`setcc`.
 - **Immediate operands**: small constants fold into immediate add/sub/compare instructions; constant shifts emit immediate shift instructions without shift-width guards.
@@ -114,7 +114,7 @@ All SSA optimizations can be disabled for debugging with `-d nossaopt`.
 
 ## Verification and Diagnostics
 
-[`compiler/src/ssa/check.fr`](../compiler/src/ssa/check.fr) and [`compiler/src/dflags.fr`](../compiler/src/dflags.fr) provide built-in verification and inspection flags:
+[`codegen/src/ssa/check.fr`](https://github.com/fero-crates/codegen/blob/main/src/ssa/check.fr) and [`compiler/crates/fero-base/src/dflags.fr`](../compiler/crates/fero-base/src/dflags.fr) provide built-in verification and inspection flags:
 
 - `-d ssacheck`: verifies SSA invariants (CFG consistency, dominance, typing, memory chaining) after construction.
 - `-d ssadump=<substr>`: prints the SSA IR for every function whose name contains `<substr>`.

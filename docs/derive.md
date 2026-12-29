@@ -54,11 +54,11 @@ pub fn serialize(t: &TypeInfo) -> Result<Code, Error> {
 - **`#[derive_macro(Name, attrs = [ns, ...])]`**: `Name` is the identifier written inside `#[derive(...)]`; `attrs` declares the attribute namespaces (`#[json(...)]`) that this macro claims on types, variants, and fields. Unclaimed unknown attributes produce a compile error so typos are never silently ignored.
 - **Importing**: Derive macros live in the macro namespace (`MACRO_NS`) and are imported with `use` just like other items (`use myjson::Serialize;` followed by `#[derive(Serialize)]`, or qualified as `#[derive(myjson::Serialize)]`). A trait and a derive macro with the same name share a single `use` path (trait in the type namespace, macro in the macro namespace).
 - **Visibility**: The macro function and all parent modules must be `pub`. A derive macro can only be used from another crate because its defining crate must be compiled into a host executable first.
-- **Standard derives**: The eight built-in derives (`Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) are available without importing. `FromAttrs` (`std::macros`) and ecosystem derives such as `Serialize` / `Deserialize` (from the official `serde` crate) are imported normally (`use serde::{Serialize, Deserialize};`). An explicit module import shadows a built-in derive of the same name; glob imports do not.
+- **Standard derives**: The eight built-in derives (`Clone`, `Debug`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) are available without importing. `FromAttrs` (`std::macros`) and ecosystem derives such as `Serialize` / `Deserialize` (from the official `serde` crate) are imported normally (`use serde::{Serialize, Deserialize};`). An explicit module import shadows a built-in derive of the same name; glob imports do not. A built-in derive may also be named by its trait's path or an alias of it (`#[derive(std::fmt::Debug)]`).
 
 ## Generating Code with `quote!`
 
-`quote! { ... }` is a built-in macro (`compiler/src/macro_rules.fr`) that constructs a `std::macros::Code` value from literal code segments and interpolated variables:
+`quote! { ... }` is a built-in macro (`compiler/crates/fero-frontend/src/macro_rules.fr`) that constructs a `std::macros::Code` value from literal code segments and interpolated variables:
 
 - **Desugaring**: The compiler rewrites `quote! { ... }` into `::std::macros::quote(&[segments...], &[::std::macros::ToCode::to_code(&var), ...])`.
 - **Interpolation**: `#ident` (with no whitespace between `#` and the identifier) interpolates the local variable `ident` via the `ToCode` trait. Write `##` to emit a literal `#`.
@@ -111,18 +111,18 @@ Fero includes helpers in `std::macros` covering common procedural macro workflow
 
 ## Metadata API: `std::macros`
 
-- **`TypeInfo`**: type name, enclosing module path, visibility, attributes (excluding `derive`; `///` doc comments appear as `#[doc(text = "...")]` and are accessible via `doc()`), generics and `where` clauses (`generics()`, `self_type()`), `is_enum()`, `variants()`, and `fields()`.
+- **`TypeInfo`**: type name, enclosing module path, visibility, attributes (excluding `derive`; doc comments (`///`, `/** */`, `#[doc = "..."]`) appear as `#[doc(text = "...")]` and are accessible via `doc()`), generics and `where` clauses (`generics()`, `self_type()`), `is_enum()`, `variants()`, and `fields()`.
 - **`Variant`**: name, kind (named, tuple, unit), fields, attributes, explicit discriminant expression, and declaration index.
 - **`Field`**: name and `ident()` (`0`, `1`, ... for tuple fields), index, visibility, `TypeRef`, attributes (`has_attr`, `parse_attrs`), and span.
 - **`Attr`**: attribute name and raw/typed arguments for manual inspection without `FromAttrs`.
 - **`TypeRef`**: structured syntactic representation of a type (paths with generic arguments, references, arrays, tuples), directly interpolatable into `quote!`.
 - **`Error`**: `Error::at(node, msg)` attaches an error message to a specific type, variant, field, or attribute span.
 
-Metadata types are serialized with a compact wire format (`len:bytes`, `iN;`, `[...]`) shared between `compiler/src/macros/info.fr` and `std::macros`.
+Metadata types are serialized with a compact wire format (`len:bytes`, `iN;`, `[...]`) shared between `compiler/crates/fero-syntax/src/macros/info.fr` and `std::macros`.
 
 ## Expansion Pipeline
 
-Expansion happens at the syntactic level before function bodies are resolved (`compiler/src/resolve/expand.fr`):
+Expansion happens at the syntactic level before function bodies are resolved (`compiler/crates/fero-frontend/src/resolve/expand.fr`):
 
 1. As a crate's items are collected, built-in derives expand immediately unless the module explicitly imports a macro of the same name.
 2. Once all crates' `use` imports are resolved, remaining derive names are looked up in `MACRO_NS`. User derive macros are grouped by their defining crate; unrecognized names that match a built-in derive fall back to the built-in implementation; all others error.
@@ -133,7 +133,7 @@ Expansion happens at the syntactic level before function bodies are resolved (`c
 
 ## Execution Model
 
-- **Built-in derives** (`compiler/src/derive/mod.fr`) are written using the same `TypeInfo` + `quote!` API as user macros, but are called directly inside the compiler process so `std` can derive traits without bootstrapping cycles.
+- **Built-in derives** (`compiler/crates/fero-syntax/src/derive/mod.fr`) are written using the same `TypeInfo` + `quote!` API as user macros, but are called directly inside the compiler process so `std` can derive traits without bootstrapping cycles.
 - **User derive macros** are compiled for the host platform (even during cross-compilation) along with a generated `main.fr` that calls `std::macros::serve_all` to dispatch requests by macro kind and name. Compilation runs in a `fero macro-build` subprocess using the build cache. Requests are passed in a serialized request file and responses are returned on stdout. Each macro crate runs at most once per build.
 - Macros must be deterministic: identical `TypeInfo` inputs must produce identical outputs without reading files, time, or environment state.
 
@@ -151,16 +151,18 @@ Expansion happens at the syntactic level before function bodies are resolved (`c
 
 ## Built-in Derives
 
-All eight built-in derives generate source code in `compiler/src/derive/mod.fr` and undergo standard type checking (including verifying that all field types satisfy the derived trait):
+All eight built-in derives generate source code in `compiler/crates/fero-syntax/src/derive/mod.fr` and undergo standard type checking (including verifying that all field types satisfy the derived trait):
 
 - **`Debug`**: `write_str` for unit types/variants, `debug_tuple` for tuple types/variants, `debug_struct` for named fields.
-- **`Clone`**: clones each field via `::std::clone::Clone::clone`.
-- **`PartialEq` / `Eq`**: checks variant equality and compares fields in declaration order.
+- **`Clone`**: clones each field via `::std::clone::Clone::clone`; a type without type parameters that derives `Copy` too is copied (`*self`).
+- **`PartialEq` / `Eq`**: checks variant equality and compares fields in declaration order; `Eq` asserts that every field's type is `Eq`.
 - **`PartialOrd` / `Ord`**: compares the variants' discriminants first (their declaration index if no variant has an explicit discriminant), then lexicographically by field.
 - **`Hash`**: hashes variant declaration index (`isize`) for enums, then hashes each field.
 - **`Default`**: constructs each field of a struct with `Default::default()`; for an enum, returns the unit variant marked `#[default]` (as Rust's: without `Default` bounds on the type parameters; an enum with no `#[default]`, more than one, or one on a variant with fields is an error).
 
-As in Rust, variant ordering uses discriminant values: an explicit discriminant (a constant expression, of the `#[repr]` integer type or `isize`) is written into the generated comparison, an implicit one is the previous variant's plus one. Supertrait requirements (`Eq` requires `PartialEq`, `Ord` requires `PartialOrd` and `Eq`, etc.) are checked in `compiler/src/types/builtin.fr` (`check_derives`).
+As in Rust, variant ordering uses discriminant values: an explicit discriminant (a constant expression, of the `#[repr]` integer type or `isize`) is written into the generated comparison, an implicit one is the previous variant's plus one. Supertraits (`Eq` requires `PartialEq`, `Ord` requires `PartialOrd` and `Eq`, etc.) are checked as those of a written `impl` are: they may be derived or implemented by hand.
+
+Besides `T: Trait` for each type parameter, the generated impls require `T::Item: Trait` for each field whose type names an associated type of a parameter, as Rust's do. The fields of a `#[repr(packed)]` struct are read by copying them, so they must be `Copy`.
 
 ## Serialization (`serde` crate)
 

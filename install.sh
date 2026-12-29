@@ -55,9 +55,10 @@ fi
 tar xzf "$tmp/$pkg.tar.gz" -C "$tmp"
 
 # Replace fero and lib/std while preserving other user-installed binaries in $home/bin.
-mkdir -p "$home/bin"
-rm -rf "$home/lib"
-mv "$tmp/$pkg/lib" "$home/lib"
+# (FERO_HOME may be a prefix whose lib holds other files: /usr/local.)
+mkdir -p "$home/bin" "$home/lib"
+rm -rf "$home/lib/std"
+mv "$tmp/$pkg/lib/std" "$home/lib/std"
 rm -f "$home/bin/fero"
 mv "$tmp/$pkg/bin/fero" "$home/bin/fero"
 echo "fero $version installed in $home"

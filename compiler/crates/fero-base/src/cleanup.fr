@@ -1,0 +1,308 @@
+//! What this process must not leave behind: its temporary directories and
+//! the programs it runs. finish() removes the directories when it ends; on
+//! Unix also a signal that ends it (SIGHUP, SIGINT, SIGQUIT, SIGTERM) does,
+//! after sending itself to those programs. (Not SIGKILL or a crash of the
+//! process, and not on Windows.)
+
+use std::{
+    collections::hash_map::RandomState,
+    hash::BuildHasher,
+    process::{Child, Command},
+    sync::{Mutex, MutexGuard},
+};
+
+use crate::util;
+
+struct Own {
+    dirs: Vec<String>,
+    children: Vec<u32>,
+    // A child in the foreground (fero run's program): the process ends when
+    // that one does.
+    leader: Option<u32>,
+    watching: bool,
+}
+
+static OWN: Mutex<Own> = Mutex::new(Own {
+    dirs: Vec::new(),
+    children: Vec::new(),
+    leader: None,
+    watching: false,
+});
+
+fn own() -> MutexGuard<'static, Own> {
+    let mut o = match OWN.lock() {
+        Ok(o) => o,
+        Err(e) => e.into_inner(),
+    };
+    if !o.watching {
+        o.watching = true;
+        watch();
+    }
+    o
+}
+
+/// The path fero-KIND-PID in the temporary directory, this process's own
+/// (not made yet: remove_dir's).
+pub fn temp_dir(kind: &str) -> String {
+    let dir = util::path_join(
+        std::env::temp_dir().to_str().unwrap_or("."),
+        format!("fero-{}-{}", kind, std::process::id()).as_str(),
+    );
+    add_dir(dir.as_str());
+    dir
+}
+
+/// Makes the directory dir, elsewhere, a temporary one of this process.
+pub fn add_dir(dir: &str) {
+    let mut o = own();
+    if !o.dirs.iter().any(|d| d == dir) {
+        o.dirs.push(dir.to_string());
+    }
+}
+
+/// Removes temporary directory dir (unless -d keeptemps: kept, its path
+/// printed, to run what is in it again alone).
+pub fn remove_dir(dir: &str) {
+    own().dirs.retain(|d| d != dir);
+    remove(dir);
+}
+
+fn remove(dir: &str) {
+    if !std::path::Path::new(dir).exists() {
+        return;
+    }
+    if crate::dflags::on("keeptemps") {
+        eprintln!("fero: kept {}", dir);
+        return;
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A new directory in the system's temporary directory, under a name nobody
+/// can know before, that only its user may read or write: for what other
+/// programs run or trust. Removed when dropped.
+pub struct TempDir {
+    path: String,
+}
+
+impl TempDir {
+    /// Makes one named prefix-<something new>.
+    pub fn new(prefix: &str) -> std::io::Result<TempDir> {
+        let base = std::env::temp_dir().to_string_lossy().into_owned();
+        // (Held until it is noted: a signal's thread waits for it.)
+        let mut o = own();
+        loop {
+            let tag = RandomState::new().hash_one(std::process::id());
+            let path = util::path_join(base.as_str(), format!("{}-{:016x}", prefix, tag).as_str());
+            // (Fails if it exists, whoever made it.)
+            match private_dir_builder().create(path.as_str()) {
+                Ok(()) => {
+                    o.dirs.push(path.clone());
+                    return Ok(TempDir { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The path of name in it.
+    pub fn join(&self, name: &str) -> String {
+        util::path_join(self.path.as_str(), name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        remove_dir(self.path.as_str());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn private_dir_builder() -> std::fs::DirBuilder {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    b
+}
+
+// (A user's temporary directory is the user's own there.)
+#[cfg(target_os = "windows")]
+fn private_dir_builder() -> std::fs::DirBuilder {
+    std::fs::DirBuilder::new()
+}
+
+/// Removes the temporary directories there still are: the process ends.
+pub fn finish() {
+    let dirs = std::mem::take(&mut own().dirs);
+    for d in dirs.iter() {
+        remove(d.as_str());
+    }
+}
+
+/// A program run by spawn or spawn_leader, until this is dropped (after
+/// waiting for it).
+pub struct Running {
+    pid: u32,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut o = own();
+        o.children.retain(|p| *p != self.pid);
+        if o.leader == Some(self.pid) {
+            o.leader = None;
+        }
+    }
+}
+
+/// Starts cmd; a signal that ends this process is sent to it too.
+pub fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Running)> {
+    start(cmd, false)
+}
+
+/// The same for a program this process stands for (fero run's): the signal
+/// is only sent on, and the process ends when the program has. SIGINT and
+/// SIGQUIT are not: a terminal sends them to both.
+pub fn spawn_leader(cmd: &mut Command) -> std::io::Result<(Child, Running)> {
+    start(cmd, true)
+}
+
+fn start(cmd: &mut Command, leader: bool) -> std::io::Result<(Child, Running)> {
+    // (Held until its id is known: a signal's thread waits for it.)
+    let mut o = own();
+    let child = cmd.spawn()?;
+    let pid = child.id().unwrap_or(0);
+    o.children.push(pid);
+    if leader {
+        o.leader = Some(pid);
+    }
+    Ok((child, Running { pid }))
+}
+
+/// Asks child to end, as a signal to this process would (Windows: kills it).
+#[cfg(not(target_os = "windows"))]
+pub fn ask_to_end(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        unsafe {
+            unix::kill(pid as i32, unix::SIGTERM);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn ask_to_end(child: &mut Child) {
+    let _ = child.start_kill();
+}
+
+#[cfg(target_os = "windows")]
+fn watch() {}
+
+#[cfg(not(target_os = "windows"))]
+fn watch() {
+    unix::watch();
+}
+
+#[cfg(not(target_os = "windows"))]
+mod unix {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    extern "C" {
+        fn signal(sig: i32, action: usize) -> usize;
+        fn pipe(fds: *mut i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+        fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+        pub(super) fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    const SIGHUP: i32 = 1;
+    const SIGINT: i32 = 2;
+    const SIGQUIT: i32 = 3;
+    pub(super) const SIGTERM: i32 = 15;
+    const SIG_DFL: usize = 0;
+    const SIG_IGN: usize = 1;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+
+    // The end of a pipe the handler writes the signal to: what is to be
+    // done takes a thread of its own (a handler must not lock or allocate).
+    static PIPE: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn on_signal(sig: i32) {
+        let b = sig as u8;
+        unsafe {
+            write(PIPE.load(Ordering::Relaxed), &b, 1);
+        }
+    }
+
+    pub(super) fn watch() {
+        let mut fds = [0i32; 2];
+        unsafe {
+            if pipe(fds.as_mut_ptr()) != 0 {
+                return;
+            }
+            for fd in fds.iter() {
+                fcntl(*fd, F_SETFD, FD_CLOEXEC);
+            }
+        }
+        let from = fds[0];
+        PIPE.store(fds[1], Ordering::Relaxed);
+        let t = std::thread::Builder::new()
+            .name("signals".to_string())
+            .spawn(move || {
+                loop {
+                    let mut b = 0u8;
+                    if unsafe { read(from, &mut b, 1) } == 1 {
+                        signalled(b as i32);
+                    }
+                }
+            });
+        if t.is_err() {
+            return;
+        }
+        for sig in [SIGHUP, SIGINT, SIGQUIT, SIGTERM].iter() {
+            unsafe {
+                // (One ignored, as nohup's, stays so.)
+                if signal(*sig, on_signal as usize) == SIG_IGN {
+                    signal(*sig, SIG_IGN);
+                }
+            }
+        }
+    }
+
+    fn signalled(sig: i32) {
+        let mut o = super::own();
+        if let Some(p) = o.leader {
+            if sig == SIGHUP || sig == SIGTERM {
+                unsafe {
+                    kill(p as i32, sig);
+                }
+            }
+            return;
+        }
+        for p in o.children.iter() {
+            unsafe {
+                kill(*p as i32, sig);
+            }
+        }
+        for d in std::mem::take(&mut o.dirs).iter() {
+            super::remove(d.as_str());
+            // (What a program was still writing there.)
+            for _ in 0..20 {
+                if crate::dflags::on("keeptemps") || !std::path::Path::new(d.as_str()).exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let _ = std::fs::remove_dir_all(d.as_str());
+            }
+        }
+        // The signal's own end (o held: nothing is made or started now).
+        unsafe {
+            signal(sig, SIG_DFL);
+            kill(std::process::id() as i32, sig);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::process::exit(128 + sig);
+    }
+}

@@ -6,10 +6,10 @@
 //!
 //! What it did is kept with what it read: the files its
 //! `fero:rerun-if-changed=PATH` lines name (all the package's files but
-//! target/ if none) and the variables its `fero:rerun-if-env-changed=NAME`
-//! lines name, as Cargo's. It runs again only when one of those or the
-//! script (its program) changes. The package's crates' cache keys have the
-//! hash of what is in the output directory.
+//! target/ if none), the variables its `fero:rerun-if-env-changed=NAME`
+//! lines name, as Cargo's, and the package's name and version. It runs
+//! again only when one of those or the script (its program) changes. The package's crates' cache
+//! keys have the hash of what is in the output directory.
 //!
 //! The process that loads the project runs the scripts; its children
 //! (compile-crate, build --part, macro-build) find the output directories
@@ -20,13 +20,11 @@ use std::collections::HashMap;
 pub(crate) use crate::env::{out_dir, real_path};
 use crate::{
     arena::Ref,
-    cache,
+    cache, cleanup,
     deps::{Loaded, Script},
-    env::{note_out_dir, outs, publish_out_dirs},
+    env::{OUT_DIRS_ENV, note_out_dir, outs, publish_out_dirs},
     sha256, util,
 };
-
-const ENV: &str = "FERO_OUT_DIRS";
 
 fn known(dir: &str) -> bool {
     outs()
@@ -137,21 +135,32 @@ fn run(
         Err(e) => return Err(format!("{}: {}", exe, e)),
     };
     let target = crate::driver::target_name();
-    // The output kept, if nothing it read has changed.
+    let m = s.member;
+    let package = format!("{} {}", m.manifest.name, m.info.version);
+    let state = util::path_join(work.as_str(), "state");
+    // The output kept, if nothing it read has changed and it is all there.
     if let Some(st) = read_state(work.as_str()) {
         if st.script == script
             && st.target == target
+            && st.package == package
             && st.inputs == inputs(dir.as_str(), &st.rerun, &st.env)
             && std::path::Path::new(out.as_str()).is_dir()
+            && st.out == tree_hash(out.as_str())
         {
-            cache::mark_used(util::path_join(work.as_str(), "state").as_str());
+            cache::mark_used(state.as_str());
             note_out_dir(dir.clone(), out.clone(), st.out);
             publish_out_dirs();
             done.insert(dir, true);
             return Ok(());
         }
     }
-    let m = s.member;
+    // (From here on the output is not what that state says: a script that
+    // fails or is interrupted may have written part of its own.)
+    if let Err(e) = std::fs::remove_file(state.as_str()) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("{}: {}", state, e));
+        }
+    }
     let mut cmd = std::process::Command::new(exe.as_str());
     cmd.current_dir(dir.as_str())
         .env("FERO_OUT_DIR", out.as_str())
@@ -159,7 +168,7 @@ fn run(
         .env("FERO_TARGET", target.as_str())
         .env("FERO_PKG_NAME", m.manifest.name.as_str())
         .env("FERO_PKG_VERSION", m.info.version.as_str())
-        .env_remove(ENV);
+        .env_remove(OUT_DIRS_ENV);
     for f in pkg_feats.iter() {
         let key = format!(
             "FERO_FEATURE_{}",
@@ -167,7 +176,14 @@ fn run(
         );
         cmd.env(key.as_str(), "1");
     }
-    let res = match std::task::block_on(async { cmd.output().await }) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let res = std::task::block_on(async {
+        let (child, _running) = cleanup::spawn(&mut cmd)?;
+        child.wait_with_output().await
+    });
+    let res = match res {
         Ok(r) => r,
         Err(e) => return Err(format!("{}: {}", exe, e)),
     };
@@ -211,6 +227,7 @@ fn run(
     let st = State {
         script,
         target,
+        package,
         inputs: inputs(dir.as_str(), &rerun, &env_vars),
         out: tree_hash(out.as_str()),
         rerun,
@@ -282,12 +299,10 @@ fn build_program(
     };
     let st = std::task::block_on(async {
         let mut cmd = std::process::Command::new(fero.as_str());
-        jobserver::configure_command(&mut cmd);
-        cmd.arg("macro-build")
-            .arg(specs.as_str())
-            .arg(exe.as_str())
-            .status()
-            .await
+        jobserver::Jobserver::configure_command(&mut cmd);
+        cmd.arg("macro-build").arg(specs.as_str()).arg(exe.as_str());
+        let (mut child, _running) = cleanup::spawn(&mut cmd)?;
+        child.wait().await
     });
     match st {
         Ok(s) if s.success() => Ok(exe),
@@ -298,9 +313,11 @@ fn build_program(
 
 // What a script did and read (the state file in its directory).
 struct State {
-    // The hash of its program, and the target.
+    // The hash of its program, the target, and the package's name and
+    // version (which it is given).
     script: String,
     target: String,
+    package: String,
     // The files and variables it said it reads (no files: all the
     // package's), and the hash of what they were.
     rerun: Vec<String>,
@@ -315,6 +332,7 @@ fn read_state(work: &str) -> Option<State> {
     let mut st = State {
         script: String::new(),
         target: String::new(),
+        package: String::new(),
         rerun: Vec::new(),
         env: Vec::new(),
         inputs: String::new(),
@@ -325,6 +343,7 @@ fn read_state(work: &str) -> Option<State> {
         match k {
             "script" => st.script = v.to_string(),
             "target" => st.target = v.to_string(),
+            "package" => st.package = v.to_string(),
             "rerun" => st.rerun.push(v.to_string()),
             "env" => st.env.push(v.to_string()),
             "inputs" => st.inputs = v.to_string(),
@@ -336,7 +355,10 @@ fn read_state(work: &str) -> Option<State> {
 }
 
 fn write_state(work: &str, st: &State) -> Result<(), String> {
-    let mut t = format!("script {}\ntarget {}\n", st.script, st.target);
+    let mut t = format!(
+        "script {}\ntarget {}\npackage {}\n",
+        st.script, st.target, st.package
+    );
     for r in st.rerun.iter() {
         let _ = std::fmt::write(&mut t, format_args!("rerun {}\n", r));
     }
@@ -348,10 +370,10 @@ fn write_state(work: &str, st: &State) -> Result<(), String> {
         format_args!("inputs {}\nout {}\n", st.inputs, st.out),
     );
     let p = util::path_join(work, "state");
-    match std::fs::write(p.as_str(), t.as_bytes()) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("{}: {}", p, e)),
+    if !crate::cache::write_whole(p.as_str(), t.as_bytes()) {
+        return Err(format!("cannot write {}", p));
     }
+    Ok(())
 }
 
 // The hash of what a script read: the files rerun names (relative to the

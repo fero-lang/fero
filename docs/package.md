@@ -166,7 +166,7 @@ If a binary or example name contains `-`, quote the table key (for example `[bin
 | `icon` | `string` | *(none)* | Path to a PNG icon (resolved relative to package root, then `FERO_PKG_RESOURCES_DIR`); converted automatically to `.icns` / `.ico` / hicolor PNG |
 | `default-locale` | `string` | `"en"` | Default / development locale tag (used as macOS `CFBundleDevelopmentRegion`) |
 | `l10n` | `table<locale, table>` | `{}` | Localized metadata tables under `[...package.l10n.<locale>]` (`name`, `description`, `copyright`) |
-| `resources` | `string[]` | `[]` | Files or directories (relative to package root) copied into `FERO_PKG_RESOURCES_DIR` before packaging |
+| `resources` | `string[]` | `[]` | Files or directories (relative to package root, and inside it) copied into `FERO_PKG_RESOURCES_DIR` before packaging |
 | `script` | `string` | `package.fr` | Path to custom Fero packaging hook script (relative to package root or absolute) |
 | `stages` | `string[]` | `["before"]` | Hook stages to run: `"before"`, `"after"`, or both |
 

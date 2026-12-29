@@ -18,9 +18,9 @@ The codegen and host-bridge architecture is inspired by Go's `js/wasm` (`br_tabl
 ## 2. Core Principles
 
 - **Shared frame and unwind layout**: Call frames live in linear memory using the same FP chain and `_fero_ftab` frame metadata as native targets, keeping panic unwinding (`std::panicking::unwind`) and `catch_unwind` consistent across all targets.
-- **Reuse SSA and register allocation**: `compiler/src/backend/wasm.fr` implements the backend `Machine` trait alongside arm64 and amd64, leaving `lower.fr` and `ssa/*` architecture-independent.
+- **Reuse SSA and register allocation**: `codegen/src/mach/wasm.fr` implements the backend `Machine` trait alongside arm64 and amd64, leaving `lower.fr` and `ssa/*` architecture-independent.
 - **Resumable functions for yielding to JS and unwinding**: Functions use a `(resume: i32) -> i32` ABI. When yielding back to the JS event loop (`js_idle`) or unwinding via `longjmp`, the wasm call stack returns `1` up to the top-level run loop, and later resumes from the saved linear-memory frame—requiring no Wasm stack-switching / JSPI proposal so every major browser works out of the box.
-- **Single-threaded event loop**: Async tasks (`std::task`) run cooperatively on the single browser thread. When no tasks are ready (`std::js::lib_main`), Fero schedules a JS timer (if any timers are pending) via `js_idle` and yields control back to the browser event loop until a timer or JS event invokes `resume()`.
+- **Single-threaded event loop**: Async tasks (`std::task`) run cooperatively on the single browser thread. When no tasks are ready (`std::js::lib_main`), Fero schedules a JS timer (if any timers are pending) via `js_idle` and yields control back to the browser event loop until a timer or JS event invokes `resume()`. While tasks keep running, it does so every 50 ms, so that the page's events and timers, which other tasks may wait for, get their turn (not during a call from JS, which wants its result).
 
 ## 3. Target Name and `cfg`
 
@@ -28,7 +28,7 @@ The codegen and host-bridge architecture is inspired by Go's `js/wasm` (`br_tabl
 - `cfg` attributes:
   - `target_os = "js"`
   - `target_arch = "wasm32"`
-- Backend selection: `wasm::new_machine()` (`compiler/src/backend/wasm.fr`) for codegen and `link::wasm` (`compiler/src/link/wasm.fr`) for linking.
+- Backend selection: `wasm::new_machine()` (`codegen/src/mach/wasm.fr`) for codegen and `link::wasm` (`codegen/src/link/wasm.fr`) for linking.
 
 ## 4. Memory and Pointers
 
@@ -40,9 +40,9 @@ The codegen and host-bridge architecture is inspired by Go's `js/wasm` (`br_tabl
   1. `0..4 KiB` guard region left unused so null-pointer dereferences are easy to detect.
   2. Static data segments (`rodata` and `data`, assigned addresses at link time).
   3. Linear call stack.
-  4. Heap managed by `std::alloc::System` (power-of-two size-class free lists for allocations up to 64 KiB and a first-fit free list for larger blocks, carving new pages via `memory.grow`).
+  4. Heap managed by `std::alloc::System` (power-of-two size-class free lists for allocations up to 64 KiB and a first-fit list of free page runs, by address and joined with their neighbors, for larger blocks, carving new pages via `memory.grow`).
 
-## 5. Code Generation (`compiler/src/backend/wasm.fr`)
+## 5. Code Generation (`codegen/src/mach/wasm.fr`)
 
 ### 5.1 Registers and Function ABI
 
@@ -134,7 +134,9 @@ doc.call("addEventListener", &[Value::from("click"), cb.value()]);
 
 - **`Value`**: Supports property/index access (`get`, `set`, `index`, `set_index`, `length`), invocation (`call`, `invoke`, `new`), extraction (`int`, `float`, `bool`, `string`, `truthy`), inspection (`type_`, `is_null`, `is_undefined`, `instance_of`), construction (`Value::null()`, `Value::undefined()`, `From<...>`), and byte transfer (`copy_bytes_to_fero` / `copy_bytes_to_js`).
 - **Deterministic cleanup**: `Value` wraps a reference-counted handle (`JsRef`) into the JS reference table; `impl Drop for JsRef` invokes `finalize_ref` when the last Fero reference is dropped.
-- **`Func`**: Wraps a Fero closure as a JS function (`release()` drops the registration). Invoking it from JS dispatches synchronously through the event bridge so DOM handlers can call `preventDefault()`.
+- **`Func`**: Wraps a Fero closure as a JS function (`release()` drops the registration). Invoking it from JS dispatches synchronously through the event bridge so DOM handlers can call `preventDefault()`. A JS function of a released `Func` throws, as does one JS calls again while it runs.
+- **Exceptions and panics**: A JS exception thrown by an operation on a `Value` (a call, a property's getter, a property of `undefined`) is a panic in Fero. A panic in a `Func` or an export that JS called inside a call from Fero to JS ends at that call: it throws an `Error` in JS, and if JS does not catch it, the call to JS panics. One called by the event loop unwinds as any other, and uncaught ends the program.
+- **Waiting in a call from JS**: A `Func` or a synchronous export that waits for something only JS can bring (a `Promise`, an event, a task's timer) cannot give JS its result: JS gets an `Error`, and the call goes on when it can, its result dropped. Inside a call from Fero to JS it cannot wait at all, and panics; `thread::sleep` and waits with a timeout then watch the clock.
 - **`Promise<T>`**: Wraps a JS `Promise` and implements `Future<Output = Result<T, JsError>>` (usable with `.await`) as well as `.wait()`.
 
 ### 8.1 `http::Client` via `fetch`
@@ -151,13 +153,13 @@ Browser-imposed constraints are preserved rather than hidden (browser-managed re
 
 ## 9. Linking and Object Format
 
-- **`compiler/src/obj.fr`** adds wasm relocation kinds (function index, 32-bit/64-bit data address, global index, type index) using fixed-width 5-byte / 10-byte LEB128 immediates patched in place at link time.
-- **`compiler/src/merge.fr`** merges crate objects, strips unreachable atoms, trims vtables, and rebuilds `_fero_ftab`.
-- **`compiler/src/link/wasm.fr`** (`wasmlink`) emits a complete wasm binary module (`type`, `import`, `function`, `table`, `memory`, `global`, `export`, `element`, `code`, `data`, `name`).
+- **`codegen/src/obj.fr`** adds wasm relocation kinds (function index, 32-bit/64-bit data address, global index, type index) using fixed-width 5-byte / 10-byte LEB128 immediates patched in place at link time.
+- **`codegen/src/merge.fr`** merges crate objects, strips unreachable atoms, trims vtables, and rebuilds `_fero_ftab`.
+- **`codegen/src/link/wasm.fr`** (`wasmlink`) emits a complete wasm binary module (`type`, `import`, `function`, `table`, `memory`, `global`, `export`, `element`, `code`, `data`, `name`).
 
 ## 10. Testing and CI
 
-Tests run directly in a headless browser with no Node dependency (`compiler/src/wasmrun.fr`):
+Tests run directly in a headless browser with no Node dependency (`compiler/crates/fero/src/wasmrun.fr`):
 
 - `fero test --target js-wasm32` builds the test wasm module, serves the `.wasm`, `fero_wasm.js`, and a runner HTML page on a local ephemeral port, launches headless Chrome/Chromium or Firefox (configurable via `FERO_BROWSER`), receives stdout/stderr and the exit status via `POST`, and shuts down the browser.
 - `fero wasm-page <dir> <script.js>` serves a directory and executes an ES module test script in a headless browser (used for `#[wasm_export]` library tests).

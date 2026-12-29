@@ -68,9 +68,11 @@ try {
 
     # Replace bin\fero.exe and lib\std while preserving other user-installed binaries in bin\.
     New-Item -ItemType Directory -Force -Path (Join-Path $ferohome "bin") | Out-Null
-    $dstLib = Join-Path $ferohome "lib"
-    if (Test-Path $dstLib) { Remove-Item -Recurse -Force $dstLib }
-    Move-Item (Join-Path (Join-Path $tmp $pkg) "lib") $dstLib
+    # (FERO_HOME may be a prefix whose lib holds other files.)
+    New-Item -ItemType Directory -Force -Path (Join-Path $ferohome "lib") | Out-Null
+    $dstStd = Join-Path (Join-Path $ferohome "lib") "std"
+    if (Test-Path $dstStd) { Remove-Item -Recurse -Force $dstStd }
+    Move-Item (Join-Path (Join-Path (Join-Path $tmp $pkg) "lib") "std") $dstStd
     $dstBin = Join-Path (Join-Path $ferohome "bin") "fero.exe"
     if (Test-Path $dstBin) { Remove-Item -Force $dstBin }
     Move-Item (Join-Path (Join-Path (Join-Path $tmp $pkg) "bin") "fero.exe") $dstBin

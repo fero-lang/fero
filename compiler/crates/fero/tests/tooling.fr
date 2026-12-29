@@ -1,0 +1,539 @@
+//! The command driver around a build: fero new, run, test, install and
+//! package, build scripts, and what they leave in files.
+
+mod common;
+
+use common::{TempDir, check, exe_ext, fero_bin, fero_in, last_non_empty_line, read_text};
+
+const HELLO: &str = "fn main() { println!(\"hello\"); }\n";
+
+fn manifest(name: &str) -> String {
+    format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\n", name)
+}
+
+#[test]
+fn new_adds_a_member_to_the_workspace() {
+    let tmp = TempDir::new("new-member");
+    let root = tmp.path();
+    tmp.write(
+        "fero.toml",
+        "[workspace] # the root\nmembers = [\n  \"a\",\n  'b' # the ] second\n]\n",
+    );
+    for m in ["a", "b"].iter() {
+        tmp.write(format!("{}/fero.toml", m).as_str(), manifest(*m).as_str());
+        tmp.write(format!("{}/src/main.fr", m).as_str(), HELLO);
+    }
+    let r = fero_in(&["new", "c"], Some(root), &[], None);
+    check(r.success(), format!("fero new failed:\n{}", r.combined()));
+    assert_eq!(
+        read_text(tmp.join("fero.toml").as_path()),
+        "[workspace] # the root\nmembers = [\n  \"a\",\n  'b', # the ] second\n  \"c\",\n]\n"
+    );
+    let r = fero_in(&["run", "-q", "-p", "c"], Some(root), &[], None);
+    check(
+        r.success(),
+        format!("the workspace is broken:\n{}", r.combined()),
+    );
+
+    // A bad --name leaves nothing behind.
+    let r = fero_in(&["new", "d", "--name", "1d"], Some(root), &[], None);
+    check(
+        !r.success() && r.stderr.contains("is not a crate name"),
+        format!("expected an error for the name:\n{}", r.combined()),
+    );
+    check(!tmp.join("d").exists(), "fero new made d".to_string());
+}
+
+#[test]
+fn unreadable_manifest_is_an_error() {
+    // Not passed over for the package above.
+    let tmp = TempDir::new("manifest-bytes");
+    tmp.write("fero.toml", manifest("outer").as_str());
+    tmp.write("src/main.fr", HELLO);
+    tmp.write("in/src/main.fr", HELLO);
+    let mut b = manifest("inner").as_bytes().to_vec();
+    b.extend_from_slice(b"# caf\xe9\n");
+    std::fs::write(tmp.join("in/fero.toml"), b.as_slice()).unwrap();
+    let r = fero_in(&["run"], Some(tmp.join("in").as_path()), &[], None);
+    check(
+        !r.success() && r.stderr.contains("in/fero.toml"),
+        format!("expected an error for in/fero.toml:\n{}", r.combined()),
+    );
+}
+
+// A build script that writes in.txt and the package's version to gen.txt,
+// and fails after that for in.txt's "bad".
+const SCRIPT: &str = "fn main() {
+    println!(\"fero:rerun-if-changed=in.txt\");
+    let out = std::env::var(\"FERO_OUT_DIR\").unwrap();
+    let v = std::fs::read_to_string(\"in.txt\").unwrap();
+    let text = format!(\"{} {}\", v.trim(), std::env::var(\"FERO_PKG_VERSION\").unwrap());
+    std::fs::write(format!(\"{}/gen.txt\", out).as_str(), text.as_bytes()).unwrap();
+    if v.trim() == \"bad\" {
+        std::process::exit(3);
+    }
+}
+";
+
+#[test]
+fn build_script_output_is_of_its_inputs() {
+    let tmp = TempDir::new("script-state");
+    tmp.write("fero.toml", manifest("gen").as_str());
+    tmp.write("build.fr", SCRIPT);
+    tmp.write(
+        "src/main.fr",
+        "fn main() { println!(\"{}\", include_str(\"$OUT_DIR/gen.txt\")); }\n",
+    );
+    let run = |input: &str| {
+        tmp.write("in.txt", input);
+        fero_in(&["run", "-q"], Some(tmp.path()), &[], None)
+    };
+    let r = run("one");
+    check(r.success(), format!("run failed:\n{}", r.combined()));
+    assert_eq!(last_non_empty_line(r.stdout.as_str()), "one 0.1.0");
+
+    // What a failed script wrote is not taken for the last good one's.
+    check(!run("bad").success(), "the script should fail".to_string());
+    let r = run("one");
+    assert_eq!(last_non_empty_line(r.stdout.as_str()), "one 0.1.0");
+
+    // The version is one of its inputs.
+    tmp.write(
+        "fero.toml",
+        manifest("gen").replace("0.1.0", "0.2.0").as_str(),
+    );
+    let r = run("one");
+    assert_eq!(last_non_empty_line(r.stdout.as_str()), "one 0.2.0");
+}
+
+#[test]
+fn programs_do_not_get_build_script_outputs() {
+    // A program or test that runs fero on the same package (after changing
+    // an input) gets what its build script makes then.
+    let tmp = TempDir::new("script-nested");
+    tmp.write("fero.toml", manifest("gen").as_str());
+    tmp.write("build.fr", SCRIPT);
+    tmp.write("in.txt", "one");
+    tmp.write(
+        "src/main.fr",
+        "fn text() -> &'static str { include_str(\"$OUT_DIR/gen.txt\") }
+fn nested() -> String {
+    std::fs::write(\"in.txt\", b\"two\").unwrap();
+    let fero = std::env::var(\"NESTED_FERO\").unwrap();
+    let o = std::task::block_on(async {
+        std::process::Command::new(fero.as_str())
+            .args(&[\"run\", \"-q\", \"--\", \"leaf\"])
+            .output()
+            .await
+    })
+    .unwrap();
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+fn main() {
+    if std::env::args().count() > 1 {
+        println!(\"{}\", text());
+    } else {
+        println!(\"{}, then {}\", text(), nested());
+    }
+}
+#[test]
+fn nested_run() {
+    assert_eq!(text(), \"one 0.1.0\");
+    assert_eq!(nested(), \"two 0.1.0\");
+}
+",
+    );
+    let fero = fero_bin();
+    let env = [("NESTED_FERO", fero.as_str())];
+    let r = fero_in(&["run", "-q"], Some(tmp.path()), &env, None);
+    check(r.success(), format!("run failed:\n{}", r.combined()));
+    assert_eq!(
+        last_non_empty_line(r.stdout.as_str()),
+        "one 0.1.0, then two 0.1.0"
+    );
+    tmp.write("in.txt", "one");
+    let r = fero_in(&["test", "-q"], Some(tmp.path()), &env, None);
+    check(r.success(), format!("test failed:\n{}", r.combined()));
+}
+
+#[test]
+fn run_status_and_temporary_files() {
+    let tmp = TempDir::new("run-status");
+    let t = tmp.mkdir("tmp");
+    let t = t.to_str().unwrap();
+    let env = [("TMPDIR", t), ("TMP", t), ("TEMP", t)];
+    tmp.write("p/fero.toml", manifest("p").as_str());
+    tmp.write(
+        "p/src/main.fr",
+        "fn main() { std::process::exit(std::env::args().count() as i32 + 40) }\n",
+    );
+    // The program's arguments as given.
+    let r = fero_in(
+        &["run", "-q", "--", "-d", "a b", "", "--"],
+        Some(tmp.join("p").as_path()),
+        &env,
+        None,
+    );
+    assert_eq!(r.code, 45, "{}", r.combined());
+
+    // A single file's directory goes, also when it does not compile.
+    tmp.write("ok.fr", "fn main() { std::process::exit(3) }\n");
+    tmp.write("bad.fr", "fn main() { let _x: i32 = \"\"; }\n");
+    for (file, code) in [("ok.fr", 3), ("bad.fr", 1)].iter() {
+        let r = fero_in(&["run", "-q", *file], Some(tmp.path()), &env, None);
+        assert_eq!(r.code, *code, "{}: {}", file, r.combined());
+    }
+    let r = fero_in(&["test", "-q", "bad.fr"], Some(tmp.path()), &env, None);
+    check(!r.success(), "bad.fr should not compile".to_string());
+    let left: Vec<String> = std::fs::read_dir(t)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("fero-run-") || n.starts_with("fero-test-"))
+        .collect();
+    assert_eq!(left, Vec::<String>::new());
+
+    let r = fero_in(
+        &["test", "--timeout", "9999999999999h", "ok.fr"],
+        Some(tmp.path()),
+        &env,
+        None,
+    );
+    check(
+        !r.success() && r.stderr.contains("not a duration"),
+        format!("expected an error for --timeout:\n{}", r.combined()),
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn run_ends_with_its_program() {
+    // The program's signal is fero run's, and one sent to fero run is the
+    // program's.
+    let tmp = TempDir::new("run-signal");
+    tmp.write("fero.toml", manifest("sig").as_str());
+    tmp.write(
+        "src/main.fr",
+        "fn main() {
+    if std::env::args().count() > 1 {
+        std::process::abort();
+    }
+    println!(\"{}\", std::process::id());
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+",
+    );
+    let sh = |script: &str| {
+        let fero = fero_bin();
+        common::run_cmd(
+            "sh",
+            &["-c", script, fero.as_str()],
+            Some(tmp.path()),
+            &[],
+            None,
+        )
+    };
+    let r = sh("\"$0\" run -q -- x 2>/dev/null; echo $?");
+    assert_eq!(last_non_empty_line(r.stdout.as_str()), "134");
+    let r = sh(
+        "\"$0\" run -q >id & p=$!; while ! [ -s id ]; do sleep 0.1; done; kill $p; wait $p; echo $?; kill -0 $(cat id) 2>/dev/null || echo ended",
+    );
+    check(
+        r.stdout == "143\nended\n",
+        format!("the program outlived fero run:\n{}", r.combined()),
+    );
+}
+
+// Runs fero with args in dir with temporary directory t, sends sig to it
+// alone once ready(), and returns what it ended by.
+#[cfg(not(target_os = "windows"))]
+fn stop_fero<F: Fn() -> bool>(
+    args: &[&str],
+    dir: &std::path::Path,
+    t: &str,
+    sig: i32,
+    ready: F,
+) -> std::process::ExitStatus {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let mut cmd = std::process::Command::new(fero_bin().as_str());
+    for a in args.iter() {
+        cmd.arg(*a);
+    }
+    cmd.current_dir(dir)
+        .env("TMPDIR", t)
+        .env("FERO_STD", common::std_dir().as_str())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    std::task::block_on(async {
+        let mut child = cmd.spawn().unwrap();
+        while !ready() {
+            if let Some(st) = child.try_wait().unwrap() {
+                panic!("fero {} ended before it was stopped: {}", args.join(" "), st);
+            }
+            std::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        unsafe {
+            kill(child.id().unwrap() as i32, sig);
+        }
+        child.wait().await.unwrap()
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn stopped_commands_leave_nothing() {
+    use std::os::unix::process::ExitStatusExt;
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let tmp = TempDir::new("stopped");
+    let t = tmp.mkdir("tmp");
+    let ids = tmp.mkdir("ids");
+    let left = || {
+        let mut v: Vec<String> = std::fs::read_dir(&t)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| {
+                ["fero-run-", "fero-test-", "fero-crates-"]
+                    .iter()
+                    .any(|k| n.starts_with(*k))
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    // The programs that began (each writes its process id), to the end.
+    let started = |n: usize| std::fs::read_dir(&ids).unwrap().count() == n;
+    let all_ended = |what: &str| {
+        for e in std::fs::read_dir(&ids).unwrap() {
+            let p = e.unwrap().path();
+            let id: i32 = p.file_name().unwrap().to_str().unwrap().parse().unwrap();
+            let mut tries = 0;
+            while unsafe { kill(id, 0) } == 0 {
+                tries += 1;
+                check(tries < 500, format!("{}: its program goes on", what));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::fs::remove_file(&p).unwrap();
+        }
+    };
+    let sleeper = format!(
+        "fn hang() {{
+    std::fs::write(format!(\"{}/{{}}\", std::process::id()), \"\").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}}
+fn main() {{
+    hang();
+}}
+#[test]
+fn hangs() {{
+    hang();
+}}
+",
+        ids.to_str().unwrap()
+    );
+    tmp.write("a.fr", sleeper.as_str());
+    tmp.write("b.fr", sleeper.as_str());
+    let t = t.to_str().unwrap();
+
+    // fero run is its program: that one's signal, as a shell gives it.
+    let st = stop_fero(&["run", "-q", "a.fr"], tmp.path(), t, 15, || started(1));
+    assert_eq!(st.code(), Some(143));
+    all_ended("run");
+    assert_eq!(left(), Vec::<String>::new());
+
+    let st = stop_fero(&["test", "a.fr"], tmp.path(), t, 2, || started(1));
+    assert_eq!(st.signal(), Some(2));
+    all_ended("test");
+    assert_eq!(left(), Vec::<String>::new());
+
+    // (Processes of its own test the two.)
+    let two = ["test", "-j", "2", "a.fr", "b.fr"];
+    let st = stop_fero(&two, tmp.path(), t, 15, || started(1) || started(2));
+    assert_eq!(st.signal(), Some(15));
+    let mut tries = 0;
+    while left().len() > 0 && tries < 500 {
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    all_ended("test of two");
+    assert_eq!(left(), Vec::<String>::new());
+
+    // While dependencies are compiled.
+    tmp.write(
+        "p/fero.toml",
+        format!("{}[dependencies]\nd = {{ path = \"d\" }}\ne = {{ path = \"e\" }}\n", manifest("p")).as_str(),
+    );
+    tmp.write("p/src/main.fr", "fn main() { d::f0(1); e::f0(1); }\n");
+    let text: String = (0..2000)
+        .map(|i| {
+            format!("pub fn f{}(x: u64) -> u64 {{ (0..x).map(|a| a * {}).collect::<Vec<u64>>().iter().sum() }}\n", i, i)
+        })
+        .collect();
+    for d in ["d", "e"].iter() {
+        tmp.write(format!("p/{}/fero.toml", d).as_str(), manifest(*d).as_str());
+        tmp.write(format!("p/{}/src/lib.fr", d).as_str(), text.as_str());
+    }
+    let p = tmp.join("p");
+    let st = stop_fero(&["build", "-j", "3"], p.as_path(), t, 15, || {
+        left().len() > 0
+    });
+    assert_eq!(st.signal(), Some(15));
+    assert_eq!(left(), Vec::<String>::new());
+}
+
+#[test]
+fn test_no_run_keeps_crates_of_one_name_apart() {
+    let tmp = TempDir::new("no-run");
+    let t = tmp.mkdir("tmp");
+    let t = t.to_str().unwrap();
+    let env = [("TMPDIR", t), ("TMP", t), ("TEMP", t)];
+    let mut exes: Vec<String> = Vec::new();
+    for d in ["a", "b"].iter() {
+        tmp.write(
+            format!("{}/fero.toml", d).as_str(),
+            manifest("same").as_str(),
+        );
+        tmp.write(
+            format!("{}/src/lib.fr", d).as_str(),
+            format!("#[test]\nfn of_{}() {{}}\n", d).as_str(),
+        );
+        let r = fero_in(
+            &["test", "--no-run"],
+            Some(tmp.join(*d).as_path()),
+            &env,
+            None,
+        );
+        check(
+            r.success(),
+            format!("test --no-run failed:\n{}", r.combined()),
+        );
+        let line = r
+            .stderr
+            .lines()
+            .find(|l| l.contains("Executable"))
+            .unwrap()
+            .to_string();
+        let open = line.rfind('(').unwrap();
+        exes.push(line[open + 1..line.len() - 1].to_string());
+    }
+    for (exe, name) in exes.iter().zip(["of_a", "of_b"].iter()) {
+        let r = common::run_cmd(exe.as_str(), &[], None, &[], None);
+        check(
+            r.success() && r.stdout.contains(*name),
+            format!("{} is another crate's:\n{}", exe, r.combined()),
+        );
+    }
+}
+
+#[test]
+fn install_keeps_its_records() {
+    let tmp = TempDir::new("install-records");
+    let root = tmp.join_str("root");
+    for n in ["one", "two"].iter() {
+        tmp.write(format!("{}/fero.toml", n).as_str(), manifest(*n).as_str());
+        tmp.write(format!("{}/src/main.fr", n).as_str(), HELLO);
+    }
+    let install = |path: &str| {
+        fero_in(
+            &["install", "-q", "--path", path, "--root", root.as_str()],
+            Some(tmp.path()),
+            &[],
+            None,
+        )
+    };
+    let r = install("one");
+    check(r.success(), format!("install failed:\n{}", r.combined()));
+
+    // A list that cannot be read is not written anew.
+    let list = tmp.join("root/.fero-crates.json");
+    let text = read_text(list.as_path());
+    std::fs::write(&list, &text.as_bytes()[..text.len() / 2]).unwrap();
+    let r = install("two");
+    check(
+        !r.success() && r.stderr.contains(".fero-crates.json"),
+        format!("expected an error for the list:\n{}", r.combined()),
+    );
+    assert_eq!(read_text(list.as_path()), text[..text.len() / 2]);
+    std::fs::write(&list, text.as_bytes()).unwrap();
+
+    // Of a package whose second binary does not compile, none is installed.
+    tmp.write("two/src/bin/zbad.fr", "fn main() { let _x: i32 = \"\"; }\n");
+    check(
+        !install("two").success(),
+        "zbad should not compile".to_string(),
+    );
+    let bins: Vec<String> = std::fs::read_dir(tmp.join("root/bin"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(bins, vec![format!("one{}", exe_ext())]);
+
+    // Nor is one removed if another named with it is not installed.
+    let r = fero_in(
+        &["uninstall", "one", "nope", "--root", root.as_str()],
+        None,
+        &[],
+        None,
+    );
+    check(!r.success(), "nope is not installed".to_string());
+    check(
+        tmp.join(format!("root/bin/one{}", exe_ext()).as_str())
+            .exists(),
+        "one was removed".to_string(),
+    );
+}
+
+#[test]
+fn package_resources_stay_in_their_directory() {
+    let tmp = TempDir::new("package-resources");
+    tmp.write("shared/f", "x");
+    tmp.write("app/src/main.fr", HELLO);
+    for (res, want) in [
+        ("../shared", "is outside the package"),
+        ("src/../../shared", "is outside the package"),
+        (".", "contains the output of fero package"),
+    ]
+    .iter()
+    {
+        tmp.write(
+            "app/fero.toml",
+            format!(
+                "{}\n[bin.app.package]\nidentifier = \"org.example.app\"\nresources = [\"{}\"]\n\n[bin.app.package.formats]\nlinux = [\"deb\"]\n",
+                manifest("app"),
+                res
+            )
+            .as_str(),
+        );
+        let r = fero_in(
+            &["package", "-q", "--platform", "linux-x64"],
+            Some(tmp.join("app").as_path()),
+            &[],
+            None,
+        );
+        check(
+            !r.success() && r.stderr.contains(*want),
+            format!("{}: expected \"{}\":\n{}", res, want, r.combined()),
+        );
+    }
+}
+
+#[test]
+fn empty_cache_variable_is_as_unset() {
+    // (FERO_CACHE= put the cache's files into the current directory.)
+    let tmp = TempDir::new("cache-empty");
+    let home = tmp.join_str("home");
+    let env = [
+        ("FERO_CACHE", ""),
+        ("HOME", home.as_str()),
+        ("LOCALAPPDATA", home.as_str()),
+    ];
+    let r = fero_in(&["cache", "dir"], Some(tmp.path()), &env, None);
+    check(
+        r.success() && r.stdout.trim().contains("home"),
+        format!("unexpected directory:\n{}", r.combined()),
+    );
+}

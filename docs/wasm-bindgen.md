@@ -95,13 +95,13 @@ static __WASM_EXPORT_greet: ::std::js::Export = ::std::js::Export {
 
 // JS and TypeScript snippets emitted into custom sections
 #[link_section = "fero.js"]
-static __WASM_JS_greet: [u8; 64] = *b"export function greet(name) { return __call(\"greet\", [name]); }\n";
+static __WASM_JS_greet: [u8; 96] = *b"function __fn_greet(name) {\n  return __call(\"greet\", [name]);\n}\nexport { __fn_greet as greet };\n";
 #[link_section = "fero.d.ts"]
-static __WASM_DTS_greet: [u8; 46] = *b"export function greet(name: string): string;\n";
+static __WASM_DTS_greet: [u8; 45] = *b"export function greet(name: string): string;\n";
 ```
 
 - Borrowed parameters (`&str`, `&[T]`) are decoded into owned `String` / `Vec<T>` before passing references.
-- `#[wasm_export(js_name = "greetUser")]` renames the JS export.
+- `#[wasm_export(js_name = "greetUser")]` renames the JS export. A parameter named as a JS reserved word (`var`) has a `_` appended in JS.
 - `#[wasm_export]` requires a `pub`, non-generic, non-`unsafe` function. All generated glue items carry `#[cfg(target_os = "js")]` so the same crate compiles and tests cleanly on native targets.
 
 **Library module lifecycle & build outputs**:
@@ -141,7 +141,8 @@ c.free();     // optional: immediately drops the Fero value; otherwise Finalizat
 
 - On a `struct`, `#[wasm_export]` generates a handle table (`std::js::Handles<T>`), `std::js::Class` implementation, `ToJs`/`FromJs`, a `<Class>.__free` export, and the JS `export class` skeleton.
 - On an `impl` block, `#[wasm_export]` generates wrappers for each `pub` method (`<Class>.<method>`, `<Class>.constructor`, `<Class>.set:<prop>`), borrowing `&self` / `&mut self` from the handle table (or cloning/moving for by-value `self`). JS snippets attach methods, getters, setters, and statics via `__method`, `__getter`, `__setter`, and `__static` (order-independent relative to the class definition).
-- **Memory management**: Exported instances live in `std::js::Handles<T>` on the Fero side while the JS wrapper holds an integer handle. Calling `free()` removes and drops the Fero object immediately (subsequent use throws). If `free()` is not called, `FinalizationRegistry` invokes `<Class>.__free` when the JS wrapper is collected so the Fero object is dropped cleanly.
+- **Memory management**: Exported instances live in `std::js::Handles<T>` on the Fero side while the JS wrapper holds an integer handle. Calling `free()` removes and drops the Fero object immediately (subsequent use throws). A function using an instance as `&mut T` (`&mut self`) has it alone until it returns (for a promise, settles), one using it as `&T` only with others doing so: JS passing the same instance twice, or calling back into it, gets an `Error` instead of an aliased reference. `free()` meanwhile takes effect when they return. If `free()` is not called, `FinalizationRegistry` invokes `<Class>.__free` when the JS wrapper is collected, and the Fero object is dropped with the last instance of it.
+- **Returned references**: a function returning `&T` or `&mut T` of an exported struct gives JS another instance of the same object if JS holds it (`&mut self` returned, for chained calls), or if it is `&'static` (through a `&'static T` JS cannot call `&mut self` methods); else a clone, as the object it points into may change or go while JS holds the instance.
 - TypeScript declarations emit the class with `free()`, merging methods/accessors via an `interface` and static methods via a `namespace`.
 
 ## Stage 3: `#[wasm_import]` Typed JavaScript Imports
@@ -187,13 +188,13 @@ const t = await fetch_title("https://example.com");
 ```
 
 - Generated JS uses `__callAsync` to create a `Promise` and pass its `(resolve, reject)` callbacks to the Fero wrapper.
-- The wrapper validates and converts arguments synchronously (rejecting the `Promise` on conversion failure), then spawns an async task (`std::task::spawn`) that executes the function and settles the `Promise` via `std::js::settle` (`Ok` resolves, `Err` rejects with `Error`/`TypeError`).
+- The wrapper validates and converts arguments synchronously (rejecting the `Promise` on conversion failure), then spawns an async task (`std::task::spawn`) that executes the function and settles the `Promise` via `std::js::settle` (`Ok` resolves, `Err` rejects with `Error`/`TypeError`, a panic rejects with an `Error`).
 - TypeScript declarations emit `Promise<T>`. Multiple concurrent calls run as independent async tasks sharing channels and synchronization primitives just like on native targets.
 
 ## Implementation Status
 
 All four stages are implemented and tested:
 
-- **Implementation layout**: `lib/std/src/js/web.fr` (`js-wasm32` bridge), `lib/std/src/js/convert.fr` (`ToJs`, `FromJs`, `JsError`, `Handles`, `Class`, `Promise`, `EXPORTS`, `lib_main`), `lib/std/src/js/export.fr` (`#[wasm_export]` and `#[wasm_import]` macros), and `compiler/src/driver.fr` (extracting `fero.js` / `fero.d.ts` custom sections after linking).
-- **Testing**: `tools/wasm_test.sh` runs `fero wasm-page` against `tests/wasm/export_lib/test.js` (covering scalar/collection/serde/error conversions, `#[wasm_export(start)]`, `Counter` class lifecycle, `#[wasm_import]` with `Math` and `util.js`, `Promise` imports, concurrent `#[wasm_export(promise)]` / `async fn` exports, and `.d.ts` golden comparison) plus `tests/wasm/fetch.fr` in headless Chrome/Firefox in CI.
+- **Implementation layout**: `lib/std/src/js/web.fr` (`js-wasm32` bridge), `lib/std/src/js/convert.fr` (`ToJs`, `FromJs`, `JsError`, `Handles`, `Class`, `Promise`, `EXPORTS`, `lib_main`), `lib/std/src/js/export.fr` (`#[wasm_export]` and `#[wasm_import]` macros), and `compiler/crates/fero/src/driver.fr` (extracting `fero.js` / `fero.d.ts` custom sections after linking).
+- **Testing**: `tools/wasm_test.sh` runs `fero wasm-page` against `tests/wasm/export_lib/test.js` (covering scalar/collection/serde/error conversions, `#[wasm_export(start)]`, `Counter` class lifecycle, `#[wasm_import]` with `Math` and `util.js`, `Promise` imports, concurrent `#[wasm_export(promise)]` / `async fn` exports, and `.d.ts` golden comparison) plus `tests/wasm/js.fr` in headless Chrome/Firefox in CI.
 - **Note**: Parameter-level attributes such as `#[js(bigint)]` are not yet supported by the parser; `BigInt` conversions are handled via wrapper types or `Value`.

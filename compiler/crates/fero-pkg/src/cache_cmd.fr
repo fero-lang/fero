@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    path::Path,
+    io::ErrorKind,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -102,8 +102,7 @@ pub(crate) fn cache_command(a: &CacheArgs) -> i32 {
 
 /// Automatic 5-day eviction used by `cache::trim()`.
 pub(crate) fn trim_dir(dir: &str, now: u64) {
-    let pkg = cache::resolve_pkg_dir();
-    let entries = scan_all(Some(dir), pkg.as_deref(), true, false, None, false);
+    let entries = scan_all(Some(dir), None, true, false, None, false);
     let cutoff = now.saturating_sub(5 * SECS_PER_DAY);
     for entry in entries.iter() {
         if !entry.auto_trimmable {
@@ -214,7 +213,7 @@ fn scan_all(
     let mut tasks: Vec<ScanTask> = Vec::new();
     if include_build {
         if let Some(d) = build_dir {
-            collect_build_tasks(d, pkg_dir, &mut tasks);
+            collect_build_tasks(d, &mut tasks);
         }
     }
     if include_pkg {
@@ -295,50 +294,71 @@ fn canonical_key(path: &str) -> String {
     util::arg_path(path)
 }
 
-fn collect_build_tasks(dir: &str, pkg_dir: Option<&str>, tasks: &mut Vec<ScanTask>) {
+// Whether s names an entry of the cache: a hash in hex (64 digits, or a
+// build script's 32), maybe with a letter after it (the files of a wasm
+// build, driver's store).
+fn is_key(s: &str) -> bool {
+    let n = s
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        .count();
+    n == 32 && s.len() == 32
+        || n == 64
+            && (s.len() == 64 || s.len() == 65 && s.ends_with(|c: char| c.is_ascii_lowercase()))
+}
+
+// Whether name is what an interrupted write of an entry left (<file>.<n>.tmp,
+// a macro program's .tmp.exe; <key>.feroh.<pid> before 0.18).
+fn is_leftover(name: &str) -> bool {
+    let rest = name
+        .strip_prefix("kstat-")
+        .or_else(|| name.strip_prefix("cid-"))
+        .unwrap_or(name);
+    let Some((key, ext)) = rest.split_once('.') else {
+        return false;
+    };
+    is_key(key)
+        && (ext.ends_with(".tmp")
+            || ext.ends_with(".tmp.exe")
+            || ext.strip_prefix("feroh.").is_some_and(is_number))
+}
+
+fn is_number(s: &str) -> bool {
+    s.len() > 0 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_hex(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// A package directory's name without the .tmp<pid> it has while it is
+// written.
+fn without_tmp(name: &str) -> &str {
+    match name.rsplit_once(".tmp") {
+        Some((dir, pid)) if is_number(pid) => dir,
+        _ => name,
+    }
+}
+
+// The entries of the build cache in dir. FERO_CACHE may be a directory with
+// other files (a project's, with a build of its own): what fero does not
+// write is no entry, and so is never removed.
+fn collect_build_tasks(dir: &str, tasks: &mut Vec<ScanTask>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let pkg_key = pkg_dir.map(canonical_key);
 
     for e in rd {
         let Ok(e) = e else {
             continue;
         };
         let name = e.file_name().to_string_lossy().into_owned();
-        if name == "trim.txt" {
-            continue;
-        }
         let p = util::path_join(dir, name.as_str());
-        let Ok(ft) = e.file_type() else {
-            continue;
-        };
-        if ft.is_dir() || ft.is_symlink() {
-            if let Some(pk) = &pkg_key {
-                if canonical_key(p.as_str()) == *pk {
-                    continue;
-                }
-            }
-        }
-        if ft.is_dir() {
-            if name == "macros" {
-                collect_child_tree_tasks(p.as_str(), Category::Macros, true, tasks);
-            } else if name == "build" {
-                collect_child_tree_tasks(p.as_str(), Category::BuildScripts, true, tasks);
-            } else {
-                tasks.push(ScanTask::Tree {
-                    scope: Scope::Build,
-                    category: Category::Other,
-                    label: name,
-                    pkg_version: String::new(),
-                    path: p,
-                    known_dir: true,
-                    auto_trimmable: false,
-                    resolve_git_name: false,
-                    git_repo_hash: String::new(),
-                });
-            }
-        } else {
+        if name == "macros" {
+            collect_child_tree_tasks(p.as_str(), Category::Macros, true, tasks);
+        } else if name == "build" {
+            collect_child_tree_tasks(p.as_str(), Category::BuildScripts, true, tasks);
+        } else if !e.file_type().is_ok_and(|ft| ft.is_dir()) {
             tasks.push(ScanTask::BuildFile(name, p));
         }
     }
@@ -358,6 +378,9 @@ fn collect_child_tree_tasks(
             continue;
         };
         let name = e.file_name().to_string_lossy().into_owned();
+        if !is_key(name.as_str()) {
+            continue;
+        }
         let p = util::path_join(dir, name.as_str());
         let known_dir = e.file_type().is_ok_and(|ft| ft.is_dir());
         tasks.push(ScanTask::Tree {
@@ -374,6 +397,7 @@ fn collect_child_tree_tasks(
     }
 }
 
+// The packages in dir (as collect_build_tasks: what else is there is none).
 fn collect_pkg_tasks(dir: &str, need_pkg_labels: bool, tasks: &mut Vec<ScanTask>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -396,7 +420,10 @@ fn collect_pkg_tasks(dir: &str, need_pkg_labels: bool, tasks: &mut Vec<ScanTask>
                     let sname = se.file_name().to_string_lossy().into_owned();
                     let sp = util::path_join(p.as_str(), sname.as_str());
                     let known_dir = se.file_type().is_ok_and(|ft| ft.is_dir());
-                    let (pkg_name, pkg_ver) = parse_registry_pkg_dir(sname.as_str());
+                    let (pkg_name, pkg_ver) = parse_registry_pkg_dir(without_tmp(sname.as_str()));
+                    if pkg_ver.is_empty() {
+                        continue;
+                    }
                     tasks.push(ScanTask::Tree {
                         scope: Scope::Pkg,
                         category: Category::Packages,
@@ -418,28 +445,24 @@ fn collect_pkg_tasks(dir: &str, need_pkg_labels: bool, tasks: &mut Vec<ScanTask>
                     };
                     let rname = re.file_name().to_string_lossy().into_owned();
                     let rp = util::path_join(p.as_str(), rname.as_str());
-                    let Ok(rft) = re.file_type() else {
-                        continue;
-                    };
-                    if rft.is_dir() {
+                    if is_repo_dir(rname.as_str()) {
                         if let Ok(commits) = std::fs::read_dir(rp.as_str()) {
                             for ce in commits {
                                 let Ok(ce) = ce else {
                                     continue;
                                 };
                                 let cname = ce.file_name().to_string_lossy().into_owned();
+                                let commit = without_tmp(cname.as_str());
+                                if commit.len() != 40 && commit.len() != 64 || !is_hex(commit) {
+                                    continue;
+                                }
                                 let cp = util::path_join(rp.as_str(), cname.as_str());
                                 let known_dir = ce.file_type().is_ok_and(|ft| ft.is_dir());
-                                let short_c = if cname.len() > 8 {
-                                    cname[..8].to_string()
-                                } else {
-                                    cname
-                                };
                                 tasks.push(ScanTask::Tree {
                                     scope: Scope::Pkg,
                                     category: Category::Packages,
                                     label: format!("git/{}", rname),
-                                    pkg_version: format!("git:{}", short_c),
+                                    pkg_version: format!("git:{}", &commit[..8]),
                                     path: cp,
                                     known_dir,
                                     auto_trimmable: false,
@@ -448,33 +471,34 @@ fn collect_pkg_tasks(dir: &str, need_pkg_labels: bool, tasks: &mut Vec<ScanTask>
                                 });
                             }
                         }
-                    } else {
-                        tasks.push(ScanTask::Tree {
-                            scope: Scope::Pkg,
-                            category: Category::Packages,
-                            label: format!("git/{}", rname),
-                            pkg_version: String::new(),
-                            path: rp,
-                            known_dir: false,
-                            auto_trimmable: false,
-                            resolve_git_name: false,
-                            git_repo_hash: String::new(),
-                        });
                     }
                 }
             }
-        } else {
-            tasks.push(ScanTask::Tree {
-                scope: Scope::Pkg,
-                category: Category::Packages,
-                label: name,
-                pkg_version: String::new(),
-                path: p,
-                known_dir: ft.is_dir(),
-                auto_trimmable: false,
-                resolve_git_name: false,
-                git_repo_hash: String::new(),
-            });
+        } else if ft.is_dir() && name == "appimage" {
+            // (What fero package adds to an AppImage.)
+            let Ok(sub) = std::fs::read_dir(p.as_str()) else {
+                continue;
+            };
+            for se in sub {
+                let Ok(se) = se else {
+                    continue;
+                };
+                let sname = se.file_name().to_string_lossy().into_owned();
+                if !sname.starts_with("runtime-") {
+                    continue;
+                }
+                tasks.push(ScanTask::Tree {
+                    scope: Scope::Pkg,
+                    category: Category::Packages,
+                    label: name.clone(),
+                    pkg_version: String::new(),
+                    path: util::path_join(p.as_str(), sname.as_str()),
+                    known_dir: false,
+                    auto_trimmable: false,
+                    resolve_git_name: false,
+                    git_repo_hash: String::new(),
+                });
+            }
         }
     }
 }
@@ -504,7 +528,9 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                 });
                 return;
             }
-            if let Some(stem) = strip_any_suffix(name.as_str(), &[".dx.deps", ".dx"]) {
+            if let Some(stem) =
+                strip_any_suffix(name.as_str(), &[".dx.deps", ".dx"]).filter(|s| is_key(*s))
+            {
                 out.dx_files.push(DxFile {
                     stem: stem.to_string(),
                     path: path.clone(),
@@ -513,7 +539,12 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                 });
                 return;
             }
-            if name.ends_with(".mexe.exe") || name.ends_with(".mexe") {
+            if strip_any_suffix(
+                name.as_str(),
+                &[".mexe.exe", ".mexe", ".mexe.sum", ".mexe.exe.sum"],
+            )
+            .is_some_and(is_key)
+            {
                 out.entries.push(Entry {
                     scope: Scope::Build,
                     category: Category::Macros,
@@ -526,7 +557,11 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                     stale: false,
                     auto_trimmable: true,
                 });
-            } else if name.starts_with("kstat-") && name.ends_with(".idx") {
+            } else if name
+                .strip_prefix("kstat-")
+                .and_then(|r| r.strip_suffix(".idx"))
+                .is_some_and(is_key)
+            {
                 out.entries.push(Entry {
                     scope: Scope::Build,
                     category: Category::Metadata,
@@ -539,7 +574,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                     stale: false,
                     auto_trimmable: true,
                 });
-            } else if name.starts_with("cid-") {
+            } else if name.strip_prefix("cid-").is_some_and(is_key) {
                 let stale = current_cid.is_some_and(|cid| is_cid_file_stale(path.as_str(), cid));
                 out.entries.push(Entry {
                     scope: Scope::Build,
@@ -553,7 +588,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                     stale,
                     auto_trimmable: true,
                 });
-            } else {
+            } else if is_leftover(name.as_str()) {
                 out.entries.push(Entry {
                     scope: Scope::Build,
                     category: Category::Other,
@@ -564,7 +599,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                     files: 1,
                     mtime: mt,
                     stale: false,
-                    auto_trimmable: false,
+                    auto_trimmable: true,
                 });
             }
         }
@@ -789,25 +824,20 @@ fn merge_worker_outputs(outs: Vec<WorkerOut>, check_stale: bool) -> Vec<Entry> {
 }
 
 fn classify_slot_file(name: &str) -> Option<(&str, SlotKind)> {
-    if let Some(s) = name.strip_suffix(".lib") {
-        return Some((s, SlotKind::Lib));
+    let (stem, ext) = name.split_once('.')?;
+    if !is_key(stem) {
+        return None;
     }
-    if let Some(s) = name.strip_suffix(".feroh") {
-        return Some((s, SlotKind::Feroh));
-    }
-    if let Some(s) = name.strip_suffix(".mdeps") {
-        return Some((s, SlotKind::Mdeps));
-    }
-    if let Some(s) = name.strip_suffix(".m") {
-        return Some((s, SlotKind::Manifest));
-    }
-    if let Some(s) = name.strip_suffix(".out") {
-        return Some((s, SlotKind::Out));
-    }
-    if let Some(s) = name.strip_suffix(".w") {
-        return Some((s, SlotKind::Warn));
-    }
-    None
+    let kind = match ext {
+        "lib" => SlotKind::Lib,
+        "feroh" => SlotKind::Feroh,
+        "mdeps" => SlotKind::Mdeps,
+        "m" => SlotKind::Manifest,
+        "out" => SlotKind::Out,
+        "w" => SlotKind::Warn,
+        _ => return None,
+    };
+    Some((stem, kind))
 }
 
 fn meta_mtime(meta: &std::fs::Metadata) -> u64 {
@@ -816,6 +846,11 @@ fn meta_mtime(meta: &std::fs::Metadata) -> u64 {
     };
     t.duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+// Whether name is a repository's directory in git/ (deps.fr's short_hash).
+fn is_repo_dir(name: &str) -> bool {
+    name.len() == 16 && is_hex(name)
 }
 
 fn parse_registry_pkg_dir(dir_name: &str) -> (String, String) {
@@ -937,10 +972,13 @@ fn is_manifest_stale(path: &str, current_cid: &str) -> bool {
     let Some(n) = read_prefix_stack(path, &mut buf) else {
         return false;
     };
-    let Ok(s) = std::str::from_utf8(&buf[0..n]) else {
+    // (The first line only: what follows may be cut, or be the checksum.)
+    let Some(end) = buf[0..n].iter().position(|b| *b == b'\n') else {
         return false;
     };
-    let first = s.lines().next().unwrap_or("");
+    let Ok(first) = std::str::from_utf8(&buf[0..end]) else {
+        return false;
+    };
     first
         .strip_prefix("compiler ")
         .is_some_and(|recorded| recorded.trim() != current_cid)
@@ -1592,13 +1630,23 @@ fn clean_command(a: &CacheCleanArgs) -> i32 {
         return 1;
     }
 
-    if !has_filter {
-        return clean_all_in_scope(
-            build_dir.as_deref(),
-            pkg_dir.as_deref(),
-            include_build,
-            include_pkg,
+    if include_pkg && !include_build && pkg_dir.is_none() {
+        eprintln!(
+            "fero cache clean: could not determine package cache directory (set FERO_PKG)"
         );
+        return 1;
+    }
+
+    let mut code = 0;
+    for (included, dir) in [(include_build, &build_dir), (include_pkg, &pkg_dir)].iter() {
+        if let (true, Some(d)) = (*included, *dir) {
+            if let Err(err) = std::fs::read_dir(d.as_str()) {
+                if err.kind() != ErrorKind::NotFound {
+                    eprintln!("fero cache clean: {}: {}", d, err);
+                    code = 1;
+                }
+            }
+        }
     }
 
     let entries = scan_all(
@@ -1610,9 +1658,12 @@ fn clean_command(a: &CacheCleanArgs) -> i32 {
         false,
     );
 
-    let (to_remove, kept) = select_entries_to_clean(entries, a.stale, a.days, max_size_bytes, now);
+    let (to_remove, kept) = if has_filter {
+        select_entries_to_clean(entries, a.stale, a.days, max_size_bytes, now)
+    } else {
+        (entries, Vec::new())
+    };
 
-    let mut code = 0;
     let mut removed_build = (0u64, 0u64);
     let mut removed_pkg = (0u64, 0u64);
     for entry in to_remove.iter() {
@@ -1632,12 +1683,41 @@ fn clean_command(a: &CacheCleanArgs) -> i32 {
         if let Some(d) = &build_dir {
             prune_empty_dir(util::path_join(d.as_str(), "macros").as_str());
             prune_empty_dir(util::path_join(d.as_str(), "build").as_str());
+            let mark = util::path_join(d.as_str(), "trim.txt");
+            if !has_filter && cache::last_trim(mark.as_str()).is_some() {
+                let _ = remove_path(mark.as_str(), &mut removed_build);
+            }
         }
     }
     if include_pkg {
         if let Some(k) = &pkg_dir {
             prune_pkg_empty_dirs(k.as_str());
         }
+    }
+
+    if !has_filter {
+        let pkg_name = pkg_dir.as_deref().map(canonical_key);
+        if let (true, Some(d)) = (include_build, &build_dir) {
+            println!(
+                "removed the build cache ({}): {}, {}",
+                d,
+                format_files(removed_build.0),
+                format_bytes(removed_build.1)
+            );
+            print_left(d.as_str(), pkg_name.as_deref());
+        }
+        if let (true, Some(d)) = (include_pkg, &pkg_dir) {
+            println!(
+                "removed downloaded packages ({}): {}, {}",
+                d,
+                format_files(removed_pkg.0),
+                format_bytes(removed_pkg.1)
+            );
+            if !include_build || build_dir.as_deref().map(canonical_key) != pkg_name {
+                print_left(d.as_str(), None);
+            }
+        }
+        return code;
     }
 
     let total_rem_files = removed_build.0 + removed_pkg.0;
@@ -1663,67 +1743,34 @@ fn clean_command(a: &CacheCleanArgs) -> i32 {
     code
 }
 
-fn clean_all_in_scope(
-    build_dir: Option<&str>,
-    pkg_dir: Option<&str>,
-    include_build: bool,
-    include_pkg: bool,
-) -> i32 {
-    let mut code = 0;
-    let pkg_key = pkg_dir.map(canonical_key);
-
-    if include_build {
-        if let Some(d) = build_dir {
-            let mut n = (0u64, 0u64);
-            if let Ok(rd) = std::fs::read_dir(d) {
-                for e in rd {
-                    let Ok(e) = e else {
-                        continue;
-                    };
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    let p = util::path_join(d, name.as_str());
-                    if let Some(pk) = &pkg_key {
-                        if let Ok(ft) = e.file_type() {
-                            if (ft.is_dir() || ft.is_symlink()) && canonical_key(p.as_str()) == *pk
-                            {
-                                continue;
-                            }
-                        }
-                    }
-                    if let Err(err) = remove_path(p.as_str(), &mut n) {
-                        eprintln!("fero cache clean: {}: {}", p, err);
-                        code = 1;
-                    }
-                }
-            }
-            println!(
-                "removed the build cache ({}): {}, {}",
-                d,
-                format_files(n.0),
-                format_bytes(n.1)
-            );
+// Says what a cache's directory has left (not fero's) once it is emptied,
+// but for the packages' directory in it (pkg_key).
+fn print_left(dir: &str, pkg_key: Option<&str>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = Vec::new();
+    for e in rd {
+        let Ok(e) = e else {
+            continue;
+        };
+        let name = e.file_name().to_string_lossy().into_owned();
+        if pkg_key != Some(canonical_key(util::path_join(dir, name.as_str()).as_str()).as_str()) {
+            names.push(name);
         }
     }
-
-    if include_pkg {
-        if let Some(k) = pkg_dir {
-            let mut n = (0u64, 0u64);
-            if Path::new(k).exists() {
-                if let Err(err) = remove_path(k, &mut n) {
-                    eprintln!("fero cache clean: {}: {}", k, err);
-                    code = 1;
-                }
-            }
-            println!(
-                "removed downloaded packages ({}): {}, {}",
-                k,
-                format_files(n.0),
-                format_bytes(n.1)
-            );
-        }
+    if names.is_empty() {
+        return;
     }
-
-    code
+    names.sort();
+    let n = names.len();
+    names.truncate(5);
+    let more = if n > names.len() {
+        format!(" and {} more", n - names.len())
+    } else {
+        String::new()
+    };
+    println!("kept in {} (not from fero): {}{}", dir, names.join(", "), more);
 }
 
 /// Applies cleanup filters in deterministic pipeline order:
@@ -1791,13 +1838,26 @@ fn select_entries_to_clean(
     (remove, keep)
 }
 
+// Removes a file or directory (a link itself, not what it names), counting
+// files and bytes in n. What another fero removes meanwhile is no error.
 fn remove_path(path: &str, n: &mut (u64, u64)) -> std::io::Result<()> {
+    match remove_path_now(path, n) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+fn remove_path_now(path: &str, n: &mut (u64, u64)) -> std::io::Result<()> {
     let m = std::fs::symlink_metadata(path)?;
     if !m.is_dir() {
+        std::fs::remove_file(path)?;
         n.0 += 1;
         n.1 += m.len();
-        return std::fs::remove_file(path);
+        return Ok(());
     }
+    // A package's mark first: what is left if this is interrupted must not
+    // be taken for a package.
+    remove_path(util::path_join(path, ".fero-ok").as_str(), n)?;
     for e in std::fs::read_dir(path)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
@@ -1821,11 +1881,14 @@ fn prune_pkg_empty_dirs(pkg_dir: &str) {
         for e in rd {
             if let Ok(e) = e {
                 let name = e.file_name().to_string_lossy().into_owned();
-                prune_empty_dir(util::path_join(git_dir.as_str(), name.as_str()).as_str());
+                if is_repo_dir(name.as_str()) {
+                    prune_empty_dir(util::path_join(git_dir.as_str(), name.as_str()).as_str());
+                }
             }
         }
     }
     prune_empty_dir(git_dir.as_str());
+    prune_empty_dir(util::path_join(pkg_dir, "appimage").as_str());
     prune_empty_dir(pkg_dir);
 }
 
@@ -1994,6 +2057,42 @@ mod tests {
     }
 
     #[test]
+    fn entry_names() {
+        let h = "0123456789abcdef".repeat(4);
+        let k = h.as_str();
+        assert!(is_key(k) && is_key(&k[..32]) && is_key(format!("{}w", k).as_str()));
+        for not in [
+            "",
+            "app",
+            "deadbeef",
+            &k[..40],
+            "0123456789ABCDEF0123456789ABCDEF",
+        ]
+        .iter()
+        {
+            assert!(!is_key(*not), "{}", not);
+        }
+        assert!(classify_slot_file(format!("{}.m", k).as_str()).is_some());
+        for not in ["a.out", "main.m", "x.lib", "x.w"].iter() {
+            assert!(classify_slot_file(*not).is_none(), "{}", not);
+        }
+        for ext in [
+            "m.12-0.tmp",
+            "mexe.12.0.tmp",
+            "mexe.12.0.tmp.exe",
+            "feroh.12",
+        ]
+        .iter()
+        {
+            assert!(is_leftover(format!("{}.{}", k, *ext).as_str()), "{}", ext);
+        }
+        assert!(is_leftover(format!("kstat-{}.idx.1-0.tmp", k).as_str()));
+        assert!(!is_leftover("notes.tmp") && !is_leftover(format!("{}.feroh.bak", k).as_str()));
+        assert_eq!(without_tmp("a-1.0.0-0123456789abcdef.tmp42"), "a-1.0.0-0123456789abcdef");
+        assert_eq!(without_tmp("a.tmpl"), "a.tmpl");
+    }
+
+    #[test]
     fn format_helpers() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(512), "512 B");
@@ -2135,8 +2234,8 @@ mod tests {
 
         let m_cur = util::path_join(dir_s.as_str(), "cur.m");
         let m_old = util::path_join(dir_s.as_str(), "old.m");
-        std::fs::write(m_cur.as_str(), b"compiler abc123\nhash path\n").unwrap();
-        std::fs::write(m_old.as_str(), b"compiler old999\nhash path\n").unwrap();
+        assert!(crate::cache::write_checked(m_cur.as_str(), b"compiler abc123\nhash path\n".to_vec()));
+        assert!(crate::cache::write_checked(m_old.as_str(), b"compiler old999\nhash path\n".to_vec()));
         assert!(!is_manifest_stale(m_cur.as_str(), "abc123"));
         assert!(is_manifest_stale(m_old.as_str(), "abc123"));
 

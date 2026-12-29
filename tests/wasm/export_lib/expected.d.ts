@@ -13,6 +13,18 @@ export class Counter {
   /** Frees the object now (else when JS collects the instance); using it after throws. */
   free(): void;
 }
+export interface Counter {
+  /**
+   * Adds the other's count.
+   */
+  absorb(other: Counter): void;
+}
+export interface Counter {
+  /**
+   * Calls f with nothing, counted before and after.
+   */
+  during(f: any): number;
+}
 export namespace Counter {
   function from_pair(a: number, b: number): Counter;
 }
@@ -21,6 +33,12 @@ export interface Counter {
    * Counts one step.
    */
   incr(): number;
+}
+export interface Counter {
+  /**
+   * Itself, for another call on it.
+   */
+  plus(n: number): Counter;
 }
 export interface Counter {
   step: number;
@@ -32,6 +50,27 @@ export interface Counter {
   value: number;
 }
 /**
+ * Counters in a row (parts of it returned by reference).
+ */
+export class Row {
+  constructor(...args: any[]);
+  /** Frees the object now (else when JS collects the instance); using it after throws. */
+  free(): void;
+}
+export interface Row {
+  at(i: number): any;
+}
+export namespace Row {
+  /**
+   * Named as a reserved word, as its parameter.
+   */
+  function __fn_delete(var_: number): number;
+  export { __fn_delete as delete };
+}
+export interface Row {
+  grow(): void;
+}
+/**
  * The Box (a JS object back to JS).
  */
 export function a_box(v: number): any;
@@ -41,9 +80,26 @@ export function add(a: number, b: number): number;
  */
 export function after(x: number): Promise<number>;
 export function bump(c: any, by: number): void;
+/**
+ * Counts after a while.
+ */
+export function bump_later(c: any): Promise<number>;
 export function countKeys(m: Record<string, number>): number;
 export function default_or(x: number | undefined): number;
+/**
+ * Named as a reserved word.
+ */
+declare function __fn_delete(x: number): number;
+export { __fn_delete as delete };
+/**
+ * Named as a function the module's own code calls.
+ */
+export function fetch(function_: number, var_: number): number;
 export function first_char(s: string): string | undefined;
+/**
+ * A constant.
+ */
+export function fixed(): any;
 /**
  * Many at once: each on its own async task, joined together.
  */
@@ -60,6 +116,7 @@ export function imports(): string[];
 export function line(n: number): any[];
 export function moved(p: any, dx: number): any;
 export function nothing(): void;
+export function panics(why: string): Promise<number>;
 export function refuse(why: string): Promise<number>;
 export function reversed(bytes: Uint8Array): Uint8Array;
 /**

@@ -137,12 +137,21 @@ fn remove_dest_if_windows(dest: &str) {
 #[cfg(not(target_os = "windows"))]
 fn remove_dest_if_windows(_dest: &str) {}
 
-fn load_manifest(root: &str) -> InstallManifest {
+// What is installed at root. A file that cannot be read is an error: the
+// next save would forget every package in it.
+fn load_manifest(root: &str) -> Result<InstallManifest, String> {
     let p = util::path_join(root, TRACKER_FILE);
-    let Ok(text) = fs::read_to_string(p.as_str()) else {
-        return InstallManifest::empty();
+    let text = match fs::read_to_string(p.as_str()) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(InstallManifest::empty()),
+        Err(e) => return Err(format!("{}: {}", p, e)),
     };
-    json::from_str(text.as_str()).unwrap_or_else(|_| InstallManifest::empty())
+    json::from_str(text.as_str()).map_err(|e| {
+        format!(
+            "{}: {} (the list of installed packages: mend it, or remove it to start anew)",
+            p, e
+        )
+    })
 }
 
 fn save_manifest(root: &str, m: &mut InstallManifest) -> Result<(), String> {
@@ -152,7 +161,7 @@ fn save_manifest(root: &str, m: &mut InstallManifest) -> Result<(), String> {
     let mut text =
         json::to_string_pretty(m).map_err(|e| format!("serialize {}: {}", TRACKER_FILE, e))?;
     text.push('\n');
-    fs::write(p.as_str(), text.as_bytes()).map_err(|e| format!("{}: {}", p, e))
+    util::replace_file(p.as_str(), text.as_bytes()).map_err(|e| format!("{}: {}", p, e))
 }
 
 fn run_install(a: &InstallArgs) -> Result<(), String> {
@@ -160,7 +169,7 @@ fn run_install(a: &InstallArgs) -> Result<(), String> {
     let bin_dir = util::path_join(root.as_str(), "bin");
 
     if a.list {
-        let m = load_manifest(root.as_str());
+        let m = load_manifest(root.as_str())?;
         for pkg in m.installs.iter() {
             let ver = if pkg.version.len() > 0 {
                 format!(" v{}", pkg.version)
@@ -202,7 +211,7 @@ fn run_install(a: &InstallArgs) -> Result<(), String> {
         );
     }
 
-    let mut manifest = load_manifest(root.as_str());
+    let mut manifest = load_manifest(root.as_str())?;
     let mut installed_any = false;
 
     if let Some(local_path) = &a.path {
@@ -546,7 +555,6 @@ fn install_from_dir(
     }
 
     fs::create_dir_all(bin_dir).map_err(|e| format!("{}: {}", bin_dir, e))?;
-    let me = driver::exe_path().unwrap_or_else(|| "fero".to_string());
 
     if pkg_ver.len() > 0 {
         status_note(
@@ -562,15 +570,71 @@ fn install_from_dir(
         );
     }
 
+    // All built first: one that does not compile leaves what is installed.
+    let mut built: Vec<(String, String)> = Vec::with_capacity(targets.len());
+    let r = build_targets(a, member, &targets, bin_dir, &mut built);
     let mut installed_files: Vec<String> = Vec::with_capacity(targets.len());
+    let r = r.and_then(|_| {
+        for (tmp, fname) in built.iter() {
+            // Replace destination atomically (remove first on Windows).
+            let dest = util::path_join(bin_dir, fname.as_str());
+            remove_dest_if_windows(dest.as_str());
+            fs::rename(tmp.as_str(), dest.as_str())
+                .map_err(|e| format!("failed to install {}: {}", dest, e))?;
+            installed_files.push(fname.clone());
+        }
+        Ok(())
+    });
+    for (tmp, _) in built.iter() {
+        let _ = fs::remove_file(tmp.as_str());
+    }
+    if installed_files.len() > 0 {
+        record_installed(
+            manifest,
+            pkg_name.as_str(),
+            pkg_ver.as_str(),
+            source,
+            &installed_files,
+        );
+        save_manifest(root, manifest)?;
+    }
+    r?;
+
+    let execs = installed_files.join(", ");
+    if pkg_ver.len() > 0 {
+        status_note(
+            a.quiet,
+            "Installed",
+            format!("package `{} v{}` (executable `{}`)", pkg_name, pkg_ver, execs).as_str(),
+        );
+    } else {
+        status_note(
+            a.quiet,
+            "Installed",
+            format!("package `{}` (executable `{}`)", pkg_name, execs).as_str(),
+        );
+    }
+    Ok(true)
+}
+
+// Builds targets into bin_dir under temporary names; built: each one's, and
+// the name it is installed as (also of one that failed: it may be there).
+fn build_targets(
+    a: &InstallArgs,
+    member: Ref<Member>,
+    targets: &Vec<InstallTarget>,
+    bin_dir: &str,
+    built: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let me = driver::exe_path().unwrap_or_else(|| "fero".to_string());
     for t in targets.iter() {
         let fname = exe_file_name(t.name.as_str());
-        let dest = util::path_join(bin_dir, fname.as_str());
         let tmp = util::path_join(
             bin_dir,
             format!(".{}.tmp.{}", fname, std::process::id()).as_str(),
         );
         let _ = fs::remove_file(tmp.as_str());
+        built.push((tmp.clone(), fname));
 
         let mut cmd = Command::new(me.as_str());
         cmd.arg("build");
@@ -607,19 +671,23 @@ fn install_from_dir(
         let status = std::task::block_on(async { cmd.status().await })
             .map_err(|e| format!("failed to run {}: {}", me.as_str(), e))?;
         if !status.success() {
-            let _ = fs::remove_file(tmp.as_str());
-            return Err(format!("failed to compile `{}` ({})", pkg_name, t.name));
+            return Err(format!(
+                "failed to compile `{}` ({})",
+                member.manifest.name, t.name
+            ));
         }
-
-        // Replace destination atomically (remove first on Windows).
-        remove_dest_if_windows(dest.as_str());
-        if let Err(e) = fs::rename(tmp.as_str(), dest.as_str()) {
-            let _ = fs::remove_file(tmp.as_str());
-            return Err(format!("failed to install {}: {}", dest, e));
-        }
-        installed_files.push(fname);
     }
+    Ok(())
+}
 
+// Notes in manifest that package pkg_name has installed_files.
+fn record_installed(
+    manifest: &mut InstallManifest,
+    pkg_name: &str,
+    pkg_ver: &str,
+    source: &str,
+    installed_files: &Vec<String>,
+) {
     // Remove overwritten binaries from any previous owner in manifest.
     for pkg in manifest.installs.iter_mut() {
         if pkg.name != pkg_name {
@@ -632,7 +700,7 @@ fn install_from_dir(
 
     // Record or update this package's entry.
     if let Some(existing) = manifest.installs.iter_mut().find(|p| p.name == pkg_name) {
-        existing.version = pkg_ver.clone();
+        existing.version = pkg_ver.to_string();
         existing.source = source.to_string();
         for b in installed_files.iter() {
             if !existing.bins.contains(b) {
@@ -644,29 +712,12 @@ fn install_from_dir(
         let mut bins = installed_files.clone();
         bins.sort();
         manifest.installs.push(InstalledPkg {
-            name: pkg_name.clone(),
-            version: pkg_ver.clone(),
+            name: pkg_name.to_string(),
+            version: pkg_ver.to_string(),
             source: source.to_string(),
             bins,
         });
     }
-    save_manifest(root, manifest)?;
-
-    let execs = installed_files.join(", ");
-    if pkg_ver.len() > 0 {
-        status_note(
-            a.quiet,
-            "Installed",
-            format!("package `{} v{}` (executable `{}`)", pkg_name, pkg_ver, execs).as_str(),
-        );
-    } else {
-        status_note(
-            a.quiet,
-            "Installed",
-            format!("package `{}` (executable `{}`)", pkg_name, execs).as_str(),
-        );
-    }
-    Ok(true)
 }
 
 fn run_uninstall(a: &UninstallArgs) -> Result<(), String> {
@@ -675,14 +726,20 @@ fn run_uninstall(a: &UninstallArgs) -> Result<(), String> {
     }
     let root = resolve_install_root(a.root.as_deref())?;
     let bin_dir = util::path_join(root.as_str(), "bin");
-    let mut manifest = load_manifest(root.as_str());
+    let mut manifest = load_manifest(root.as_str())?;
 
     let wanted_bins: Vec<String> = a.bin.iter().map(|b| exe_file_name(b.as_str())).collect();
 
+    // (All of them checked before one is removed.)
     for spec in a.specs.iter() {
-        let idx = manifest.installs.iter().position(|p| p.name == *spec);
-        let Some(i) = idx else {
+        if !manifest.installs.iter().any(|p| p.name == *spec) {
             return Err(format!("package `{}` is not installed in `{}`", spec, root));
+        }
+    }
+    for spec in a.specs.iter() {
+        // (None: named twice.)
+        let Some(i) = manifest.installs.iter().position(|p| p.name == *spec) else {
+            continue;
         };
         let to_remove: Vec<String> = if wanted_bins.len() > 0 {
             let mut list: Vec<String> = Vec::new();

@@ -9,9 +9,19 @@
 //! foo/mod.fr) are not recorded: creating one is noticed only through the
 //! file that declares the module.
 //!
+//! A file of the cache that is damaged (cut short by a full disk, emptied,
+//! changed) is as one that is not there: what is read from one is checked
+//! first, by a checksum after its contents (write_checked) or by a hash
+//! kept elsewhere (a build's output, in its manifest).
+//!
 //! As Go's cache, entries not used for 5 days are removed (a build that
 //! stores looks at most once a day; a hit marks its entry used at most once
 //! an hour).
+
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 pub use fero_base::sha256::hex;
 use fero_base::{sha256, util};
@@ -68,13 +78,17 @@ fn add_crate_dep(krate: &str, path: &str, h: String) {
 }
 
 /// Checks a depfile of `<sha256|missing> <path>` lines against disk.
-/// Returns `true` if the depfile does not exist or every recorded file matches.
+/// Returns `true` if the depfile does not exist or every recorded file matches
+/// (`false` if it is damaged).
 /// The files are noted as read (READ): what is taken from the entry
 /// depends on them as if read again (a program's own cache entry lists
 /// them).
 pub fn deps_file_valid(dep_path: &str) -> bool {
-    let Ok(manifest) = std::fs::read_to_string(dep_path) else {
+    if !std::path::Path::new(dep_path).exists() {
         return true;
+    }
+    let Some(manifest) = read_checked_text(dep_path) else {
+        return false;
     };
     for line in manifest.lines() {
         let Some(sp) = line.find(' ') else {
@@ -100,6 +114,179 @@ pub fn deps_file_valid(dep_path: &str) -> bool {
         }
     }
     true
+}
+
+/// Writes data to path whole, then renames it there: a reader sees the old
+/// entry or the new, never part of one (builds share the cache, and one may
+/// be interrupted).
+pub fn write_whole(path: &str, data: &[u8]) -> bool {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let tmp = format!(
+        "{}.{}-{}.tmp",
+        path,
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    if std::fs::write(tmp.as_str(), data).is_err() || std::fs::rename(tmp.as_str(), path).is_err() {
+        let _ = std::fs::remove_file(tmp.as_str());
+        return false;
+    }
+    true
+}
+
+// The checksum of a cache file's bytes: enough to notice a file that was
+// cut short or changed by accident (not an adversary), and fast enough to
+// take of every file a build reads. Four lanes, each of every fourth word.
+struct Sum {
+    lanes: [u64; 4],
+    len: u64,
+}
+
+const SUM_MUL: u64 = 0x9E3779B97F4A7C15;
+
+fn sum_step(h: u64, w: u64) -> u64 {
+    let x = (h ^ w).wrapping_mul(SUM_MUL);
+    x ^ (x >> 29)
+}
+
+impl Sum {
+    fn new() -> Sum {
+        Sum {
+            lanes: [1, 2, 3, 4],
+            len: 0,
+        }
+    }
+
+    // Adds b: a multiple of 32 bytes, but for the last.
+    fn add(&mut self, b: &[u8]) {
+        let [mut h0, mut h1, mut h2, mut h3] = self.lanes;
+        let n = b.len() / 32;
+        let p = b.as_ptr() as *const u64;
+        for i in 0..n {
+            unsafe {
+                h0 = sum_step(h0, p.add(4 * i).read_unaligned());
+                h1 = sum_step(h1, p.add(4 * i + 1).read_unaligned());
+                h2 = sum_step(h2, p.add(4 * i + 2).read_unaligned());
+                h3 = sum_step(h3, p.add(4 * i + 3).read_unaligned());
+            }
+        }
+        for c in b[n * 32..].iter() {
+            h0 = sum_step(h0, *c as u64);
+        }
+        self.lanes = [h0, h1, h2, h3];
+        self.len += b.len() as u64;
+    }
+
+    fn end(&self) -> u64 {
+        let mut h = self.len;
+        for l in self.lanes.iter() {
+            h = sum_step(h, *l);
+        }
+        h
+    }
+}
+
+fn checksum(b: &[u8]) -> u64 {
+    let mut s = Sum::new();
+    s.add(b);
+    s.end()
+}
+
+// The files whose checksum this run found right: their size and
+// modification time then.
+static CHECKED: std::sync::Mutex<Option<HashMap<String, (u64, u64, u32)>>> =
+    std::sync::Mutex::new(None);
+
+fn known_good(path: &str, sig: Option<(u64, u64, u32)>) -> bool {
+    let g = CHECKED.lock().unwrap();
+    sig.is_some() && g.as_ref().and_then(|m| m.get(&path.to_string()).copied()) == sig
+}
+
+fn note_good(path: &str, sig: Option<(u64, u64, u32)>) {
+    if let Some(sig) = sig {
+        let mut g = CHECKED.lock().unwrap();
+        g.get_or_insert_with(HashMap::new)
+            .insert(path.to_string(), sig);
+    }
+}
+
+/// Writes data to path whole (write_whole) with its checksum after it, for
+/// read_checked.
+pub fn write_checked(path: &str, mut data: Vec<u8>) -> bool {
+    let h = checksum(data.as_slice());
+    data.extend_from_slice(&h.to_le_bytes());
+    write_whole(path, data.as_slice())
+}
+
+/// What write_checked wrote to path. A file that is damaged (cut short,
+/// emptied, changed) is as one that is not there: none.
+pub fn read_checked(path: &str) -> Option<Vec<u8>> {
+    let sig = stat_sig(path);
+    let mut data = std::fs::read(path).ok()?;
+    let n = data.len().checked_sub(8)?;
+    if !known_good(path, sig) {
+        if checksum(&data[..n]).to_le_bytes()[..] != data[n..] {
+            return None;
+        }
+        note_good(path, sig);
+    }
+    data.truncate(n);
+    Some(data)
+}
+
+/// read_checked of a text file.
+pub fn read_checked_text(path: &str) -> Option<String> {
+    String::from_utf8(read_checked(path)?).ok()
+}
+
+/// Whether path is there and undamaged (read_checked would give it).
+pub fn check_file(path: &str) -> bool {
+    let sig = stat_sig(path);
+    known_good(path, sig) || check_file_now(path, sig).unwrap_or(false)
+}
+
+fn check_file_now(path: &str, sig: Option<(u64, u64, u32)>) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let Some(mut left) = (f.metadata()?.len() as usize).checked_sub(8) else {
+        return Ok(false);
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    buf.resize(std::cmp::min(left, 1 << 18), 0);
+    let mut s = Sum::new();
+    while left > 0 {
+        let n = std::cmp::min(left, buf.len());
+        f.read_exact(&mut buf[..n])?;
+        s.add(&buf[..n]);
+        left -= n;
+    }
+    let mut want = [0u8; 8];
+    f.read_exact(&mut want)?;
+    let ok = want == s.end().to_le_bytes();
+    if ok {
+        note_good(path, sig);
+    }
+    Ok(ok)
+}
+
+/// Moves tmp, a package's files with the mark .fero-ok, to dir. Another
+/// fero may have put them there meanwhile; a dir without the mark is what
+/// an interrupted removal left, and is replaced.
+pub fn install_dir(tmp: &str, dir: &str) -> Result<(), String> {
+    if std::fs::rename(tmp, dir).is_ok() {
+        return Ok(());
+    }
+    let ok = util::path_join(dir, ".fero-ok");
+    if !std::path::Path::new(ok.as_str()).exists() {
+        let _ = std::fs::remove_dir_all(dir);
+        if let Err(e) = std::fs::rename(tmp, dir) {
+            if !std::path::Path::new(ok.as_str()).exists() {
+                return Err(format!("{}: cannot move the package there: {}", dir, e));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+    Ok(())
 }
 
 /// Splits a crate cache key `"<slot>.<stamp>"` into `(slot_filename,
@@ -129,7 +316,7 @@ pub fn store_macro_deps(key: &str, krate: &str) {
     }
     let dep_path = util::path_join(d.as_str(), format!("{}.mdeps", slot).as_str());
     if text.len() > 0 {
-        let _ = std::fs::write(dep_path.as_str(), text.as_bytes());
+        let _ = write_checked(dep_path.as_str(), text.into_bytes());
     } else if std::path::Path::new(dep_path.as_str()).exists() {
         let _ = std::fs::remove_file(dep_path.as_str());
     }
@@ -159,7 +346,7 @@ pub fn deps_key(slot: &str, covered: &Vec<String>) -> String {
         return out;
     };
     let dep_path = util::path_join(d.as_str(), format!("{}.mdeps", slot).as_str());
-    let Ok(manifest) = std::fs::read_to_string(dep_path.as_str()) else {
+    let Some(manifest) = read_checked_text(dep_path.as_str()) else {
         return out;
     };
     for line in manifest.lines() {
@@ -262,27 +449,23 @@ fn cfg_windows() -> bool {
     false
 }
 
-/// Resolves the downloaded packages directory ($FERO_PKG, else <home_cache>/pkg)
+/// Resolves the downloaded packages directory ($FERO_PKG, else <home_cache>/pkg; an
+/// empty variable is as one not set)
 /// without creating it on disk.
 pub(crate) fn resolve_pkg_dir() -> Option<String> {
     match std::env::var("FERO_PKG") {
-        Ok(v) => Some(v),
-        Err(_) => home_cache().map(|h| util::path_join(h.as_str(), "pkg")),
+        Ok(v) if v.len() > 0 => Some(v),
+        _ => home_cache().map(|h| util::path_join(h.as_str(), "pkg")),
     }
 }
 
-/// Resolves the build cache directory ($FERO_CACHE, else <home_cache>)
+/// Resolves the build cache directory ($FERO_CACHE if not empty, else <home_cache>)
 /// without creating it on disk. Returns None if FERO_CACHE=off.
 pub(crate) fn resolve_build_dir() -> Option<String> {
     match std::env::var("FERO_CACHE") {
-        Ok(v) => {
-            if v == "off" {
-                None
-            } else {
-                Some(v)
-            }
-        }
-        Err(_) => home_cache(),
+        Ok(v) if v == "off" => None,
+        Ok(v) if v.len() > 0 => Some(v),
+        _ => home_cache(),
     }
 }
 
@@ -413,7 +596,7 @@ fn compiler_id_now() -> Option<String> {
     if let (Some((sz, ms, mn)), Some(cf)) = (sig, &cid_file) {
         if ms + 1 < now {
             let line = format!("{} {} {} {}\n", sz, ms, mn, id);
-            let _ = std::fs::write(cf.as_str(), line.as_bytes());
+            let _ = write_whole(cf.as_str(), line.as_bytes());
         }
     }
     Some(id)
@@ -465,21 +648,19 @@ pub fn lookup(key: &str, out: &str) -> bool {
     let Some(d) = dir() else {
         return false;
     };
-    let Ok(manifest) = std::fs::read_to_string(
-        util::path_join(d.as_str(), format!("{}.m", key).as_str()).as_str(),
-    ) else {
+    let at = |ext: &str| util::path_join(d.as_str(), format!("{}.{}", key, ext).as_str());
+    let Some(manifest) = read_checked_text(at("m").as_str()) else {
         return false;
     };
     let want_cid = format!("compiler {}", cid);
-    let mut first = true;
-    for line in manifest.lines() {
-        if first {
-            first = false;
-            if line != want_cid.as_str() {
-                return false;
-            }
-            continue;
-        }
+    let mut lines = manifest.lines();
+    if lines.next() != Some(want_cid.as_str()) {
+        return false;
+    }
+    let Some(out_hash) = lines.next().and_then(|l| l.strip_prefix("output ")) else {
+        return false;
+    };
+    for line in lines {
         let Some(sp) = line.find(' ') else {
             return false;
         };
@@ -498,12 +679,14 @@ pub fn lookup(key: &str, out: &str) -> bool {
             return false;
         }
     }
-    if first {
+    let Ok(data) = std::fs::read(at("out").as_str()) else {
+        return false;
+    };
+    // (Another build may have stored its output since.)
+    if hex(&sha256::sum(data.as_slice())) != out_hash {
         return false;
     }
-    let Ok(data) =
-        std::fs::read(util::path_join(d.as_str(), format!("{}.out", key).as_str()).as_str())
-    else {
+    let Some(warnings) = read_checked_text(at("w").as_str()) else {
         return false;
     };
     let same = std::fs::read(out).is_ok_and(|cur| cur == data);
@@ -511,15 +694,11 @@ pub fn lookup(key: &str, out: &str) -> bool {
         return false;
     }
     for ext in ["m", "out", "w"].iter() {
-        mark_used(util::path_join(d.as_str(), format!("{}.{}", key, *ext).as_str()).as_str());
+        mark_used(at(*ext).as_str());
     }
     // The build's warnings again (as cargo replays them).
-    if let Ok(w) =
-        std::fs::read_to_string(util::path_join(d.as_str(), format!("{}.w", key).as_str()).as_str())
-    {
-        if w.len() > 0 {
-            eprintln!("{}", w);
-        }
+    if warnings.len() > 0 {
+        eprintln!("{}", warnings);
     }
     true
 }
@@ -536,34 +715,22 @@ pub fn store(key: &str, out: &str, warnings: &str) {
     let Some(cid) = compiler_id() else {
         return;
     };
-    let mut m = format!("compiler {}\n", cid);
+    let mut m = format!("compiler {}\noutput {}\n", cid, hex(&sha256::sum(data.as_slice())));
     for (path, h) in unsafe { READ.iter() } {
         m.push_str(h.as_str());
         m.push(' ');
         m.push_str(path.as_str());
         m.push('\n');
     }
-    if std::fs::write(
-        util::path_join(d.as_str(), format!("{}.w", key).as_str()).as_str(),
-        warnings.as_bytes(),
-    )
-    .is_err()
+    // The manifest last: it names its output by its hash, so one without
+    // its output is a miss.
+    let at = |ext: &str| util::path_join(d.as_str(), format!("{}.{}", key, ext).as_str());
+    if !write_checked(at("w").as_str(), warnings.as_bytes().to_vec())
+        || !write_whole(at("out").as_str(), data.as_slice())
+        || !write_checked(at("m").as_str(), m.into_bytes())
     {
         return;
     }
-    // The output first: a manifest without its output is a miss.
-    if std::fs::write(
-        util::path_join(d.as_str(), format!("{}.out", key).as_str()).as_str(),
-        data.as_slice(),
-    )
-    .is_err()
-    {
-        return;
-    }
-    let _ = std::fs::write(
-        util::path_join(d.as_str(), format!("{}.m", key).as_str()).as_str(),
-        m.as_bytes(),
-    );
     trim(d.as_str());
 }
 
@@ -597,17 +764,23 @@ pub fn mark_used(path: &str) {
     }
 }
 
+// The time in trim.txt.
+pub(crate) fn last_trim(mark: &str) -> Option<u64> {
+    std::fs::read_to_string(mark)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
 // Removes the entries of dir not used for 5 days, at most once a day
 // (trim.txt holds when it last did).
 pub fn trim(dir: &str) {
     let now = now_secs();
     let mark = util::path_join(dir, "trim.txt");
-    if let Ok(s) = std::fs::read_to_string(mark.as_str()) {
-        if let Ok(last) = s.trim().parse::<u64>() {
-            if last + 86400 > now {
-                return;
-            }
-        }
+    // (Not a time to come, of a clock that was wrong.)
+    if last_trim(mark.as_str()).is_some_and(|last| last <= now && now - last < 86400) {
+        return;
     }
     if std::fs::write(mark.as_str(), format!("{}\n", now).as_bytes()).is_err() {
         return;
@@ -626,23 +799,137 @@ mod tests {
     use super::*;
 
     #[test]
+    fn install_dir_replaces_leftovers() {
+        let base = std::env::temp_dir().join(format!("fero-install-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let at = |rel: &str| util::path_join(base.to_str().unwrap(), rel);
+        let make = |dir: &str, text: &str, ok: bool| {
+            std::fs::create_dir_all(at(dir).as_str()).unwrap();
+            std::fs::write(at(dir).as_str().to_string() + "/f", text).unwrap();
+            if ok {
+                std::fs::write(at(dir).as_str().to_string() + "/.fero-ok", "").unwrap();
+            }
+        };
+        let text = || std::fs::read_to_string(at("dir/f").as_str()).unwrap();
+        // What an interrupted removal left.
+        make("dir", "partial", false);
+        make("tmp", "whole", true);
+        install_dir(at("tmp").as_str(), at("dir").as_str()).unwrap();
+        assert_eq!(text(), "whole");
+        // Another build's is kept.
+        make("tmp", "again", true);
+        install_dir(at("tmp").as_str(), at("dir").as_str()).unwrap();
+        assert_eq!(text(), "whole");
+        assert!(!std::path::Path::new(at("tmp").as_str()).exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn damaged_file_is_missing() {
+        let dir = std::env::temp_dir().join(format!("fero-cache-sum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |n: &str| util::path_join(dir.to_str().unwrap(), n);
+        for n in [
+            0usize,
+            1,
+            7,
+            31,
+            32,
+            33,
+            1000,
+            (1 << 18) - 1,
+            1 << 18,
+            (1 << 18) + 40,
+        ]
+        .iter()
+        {
+            let n = *n;
+            let mut data: Vec<u8> = Vec::new();
+            for i in 0..n {
+                data.push((i * 7 + i / 251) as u8);
+            }
+            let good = at(format!("good{}", n).as_str());
+            assert!(write_checked(good.as_str(), data.clone()));
+            assert!(check_file(good.as_str()));
+            assert!(read_checked(good.as_str()).as_ref() == Some(&data));
+            let whole = std::fs::read(good.as_str()).unwrap();
+            let bad = at(format!("bad{}", n).as_str());
+            let try_bad = |b: &[u8]| {
+                std::fs::write(bad.as_str(), b).unwrap();
+                assert!(!check_file(bad.as_str()));
+                assert!(read_checked(bad.as_str()).is_none());
+            };
+            for cut in [0, 1, 8, whole.len() / 2, whole.len() - 1].iter() {
+                if *cut < whole.len() {
+                    try_bad(&whole[..*cut]);
+                }
+            }
+            for i in [
+                0,
+                whole.len() / 3,
+                whole.len() / 2,
+                whole.len() - 9,
+                whole.len() - 1,
+            ]
+            .iter()
+            {
+                if *i < whole.len() {
+                    let mut b = whole.clone();
+                    b[*i] ^= 0x80;
+                    try_bad(b.as_slice());
+                }
+            }
+        }
+        // (Of nothing but zeros, as a crash leaves.)
+        std::fs::write(at("zeros").as_str(), vec![0u8; 4096]).unwrap();
+        assert!(!check_file(at("zeros").as_str()));
+        assert!(!check_file(at("none").as_str()));
+        assert!(read_checked(at("none").as_str()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn trim_removes_expired_mexe() {
         let dir = std::env::temp_dir().join(format!("fero-cache-trim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let dir_s = dir.to_string_lossy().into_owned();
 
-        let old_unix = util::path_join(dir_s.as_str(), "aaa.mexe");
-        let old_win = util::path_join(dir_s.as_str(), "bbb.mexe.exe");
-        let fresh = util::path_join(dir_s.as_str(), "ccc.mexe");
-        let keep = util::path_join(dir_s.as_str(), "keep.txt");
-        for p in [&old_unix, &old_win, &fresh, &keep].iter() {
+        let key = |c: &str| c.repeat(64);
+        let at = |name: &str| util::path_join(dir_s.as_str(), name);
+        let work = at(format!("build/{}", "e".repeat(32)).as_str());
+        std::fs::create_dir_all(work.as_str()).unwrap();
+        std::fs::create_dir_all(at("build/mine").as_str()).unwrap();
+        let old_unix = at(format!("{}.mexe", key("a")).as_str());
+        let old_win = at(format!("{}.mexe.exe", key("b")).as_str());
+        let old_sum = at(format!("{}.mexe.sum", key("a")).as_str());
+        let old_tmp = at(format!("{}.m.12-0.tmp", key("b")).as_str());
+        let old_state = util::path_join(work.as_str(), "state");
+        let fresh = at(format!("{}.mexe", key("c")).as_str());
+        // (Not fero's: FERO_CACHE may be a directory with other files.)
+        let others = [
+            at("keep.txt"),
+            at("app.mexe"),
+            at("main.m"),
+            at("a.out"),
+            at("x.tmp"),
+            at("build/mine/f"),
+        ];
+        let olds = [&old_unix, &old_win, &old_sum, &old_tmp, &old_state];
+        for p in olds.iter() {
             std::fs::write(p.as_str(), b"x").unwrap();
         }
+        for p in others.iter() {
+            std::fs::write(p.as_str(), b"x").unwrap();
+        }
+        std::fs::write(fresh.as_str(), b"x").unwrap();
+        // (A mark of a time to come does not keep it from trimming.)
+        std::fs::write(at("trim.txt").as_str(), format!("{}\n", u64::MAX)).unwrap();
         let six_days_ago = std::time::SystemTime::now()
             .checked_sub(std::time::Duration::from_secs(6 * 86400))
             .unwrap();
-        for p in [&old_unix, &old_win, &keep].iter() {
+        for p in olds.iter().map(|p| *p).chain(others.iter()) {
             let f = std::fs::File::options()
                 .write(true)
                 .open(p.as_str())
@@ -652,10 +939,13 @@ mod tests {
 
         trim(dir_s.as_str());
 
-        assert!(!std::path::Path::new(old_unix.as_str()).exists());
-        assert!(!std::path::Path::new(old_win.as_str()).exists());
+        for p in olds.iter() {
+            assert!(!std::path::Path::new(p.as_str()).exists(), "{}", p);
+        }
         assert!(std::path::Path::new(fresh.as_str()).exists());
-        assert!(std::path::Path::new(keep.as_str()).exists());
+        for p in others.iter() {
+            assert!(std::path::Path::new(p.as_str()).exists(), "{}", p);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

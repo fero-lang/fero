@@ -18,13 +18,14 @@
 //! one per repository and commit in the cache's pkg directory (or
 //! $FERO_PKG). git runs them (as for Go).
 
-use std::collections::HashMap;
+use std::{cmp::Ordering, collections::HashMap, io::ErrorKind};
 
 use crate::{
     arena::{Mut, Ref, alloc, alloc_mut},
     cli::FeatureArgs,
     manifest::{Dep, Manifest, PatchSet},
     project::{self, Member, Project, canonical},
+    registry::{SemVer, VersionReq},
     resolve::CrateSpec,
     util,
 };
@@ -49,6 +50,32 @@ struct LockedReg {
     sha256: String,
 }
 
+// What a load of the dependencies found out for the next one (unified).
+struct Unify {
+    // The registry versions chosen so far: they go before fero.lock's.
+    chosen: Vec<LockedReg>,
+    // Whether to load again: a crate was already loaded in a version that
+    // a requirement resolved after it does not take.
+    again: bool,
+}
+
+// Runs load, which resolves a project's dependencies, again as long as it
+// finds that crates it loaded should be of another version (each
+// requirement is looked up in the registry once, so this ends).
+fn unified<T, F: FnMut(Mut<Unify>) -> Result<T, String>>(mut load: F) -> Result<T, String> {
+    let mut u = alloc_mut(Unify {
+        chosen: Vec::new(),
+        again: false,
+    });
+    loop {
+        u.again = false;
+        let r = load(u);
+        if !u.again {
+            return r;
+        }
+    }
+}
+
 struct Graph {
     // The dependencies loaded so far, a crate per directory (or checkout).
     specs: Vec<Mut<CrateSpec>>,
@@ -69,6 +96,7 @@ struct Graph {
     used: Vec<Locked>,
     old_reg: Vec<LockedReg>,
     used_reg: Vec<LockedReg>,
+    unify: Mut<Unify>,
     offline: bool,
     // Root directory and `[patch.<source>]` overrides from the project root manifest.
     patch_root: String,
@@ -318,20 +346,47 @@ pub(crate) fn load_project_with_features(
     bin_load: BinLoad,
     example_load: ExampleLoad,
 ) -> Result<Ref<Loaded>, String> {
+    unified(|u| {
+        load_unified(
+            p,
+            sel,
+            feat,
+            use_doc_config,
+            offline,
+            update,
+            dev,
+            bin_load,
+            example_load,
+            u,
+        )
+    })
+}
+
+#[allow(too_many_arguments)]
+fn load_unified(
+    p: Ref<Project>,
+    sel: &Vec<Ref<Member>>,
+    feat: &FeatureArgs,
+    use_doc_config: bool,
+    offline: bool,
+    update: bool,
+    dev: bool,
+    bin_load: BinLoad,
+    example_load: ExampleLoad,
+    unify: Mut<Unify>,
+) -> Result<Ref<Loaded>, String> {
     let lock = util::path_join(p.root.as_str(), "fero.lock");
-    let lock_text = match std::fs::read_to_string(lock.as_str()) {
-        Ok(t) => t,
-        Err(_) => String::new(),
-    };
+    let lock_text = read_lock(lock.as_str(), update)?;
     // A changed fero.lock is a different build (see cache::lookup).
     if lock_text.len() > 0 {
         crate::cache::note(lock.as_str(), &lock_text);
     }
-    let (old, old_reg) = if update {
+    let (old, mut old_reg) = if update {
         (Vec::new(), Vec::new())
     } else {
         parse_lock(lock_text.as_str(), lock.as_str())?
     };
+    lock_chosen(&mut old_reg, &unify.chosen);
     let mut g = Graph {
         specs: Vec::new(),
         by_dir: HashMap::new(),
@@ -348,6 +403,7 @@ pub(crate) fn load_project_with_features(
         used: Vec::new(),
         old_reg,
         used_reg: Vec::new(),
+        unify,
         offline,
         patch_root: p.root.clone(),
         patches: Vec::new(),
@@ -366,7 +422,7 @@ pub(crate) fn load_project_with_features(
     }
     g.names.insert("std".to_string(), true);
     for m in p.members.iter() {
-        if m.dir != p.root && !m.manifest.patches.is_empty() {
+        if m.dir != p.root && !m.manifest.patches.is_empty() && unify.chosen.len() == 0 {
             eprintln!(
                 "warning: {}: [patch] in non-root workspace member is ignored; specify [patch] at workspace root {}",
                 m.manifest.file,
@@ -573,6 +629,13 @@ pub(crate) fn load_project_with_features(
             }
         }
     }
+    // (Else read when fero package compiles package.fr:
+    // load_package_script_deps.)
+    if update {
+        for m in active_roots.iter() {
+            g.load_dep_entries(m.dir.as_str(), &m.manifest.package_deps)?;
+        }
+    }
     // The build scripts' [build-dependencies] (which may have scripts
     // too: those come after, and run first, crate::buildscript).
     let mut scripts: Vec<Ref<Script>> = Vec::new();
@@ -702,7 +765,7 @@ pub(crate) fn load_project_with_features(
         }
         let text = render_lock(&lock_used, &lock_reg_used);
         if text != lock_text && (g.used.len() > 0 || g.used_reg.len() > 0 || lock_text.len() > 0) {
-            if let Err(e) = std::fs::write(lock.as_str(), text.as_bytes()) {
+            if let Err(e) = util::replace_file(lock.as_str(), text.as_bytes()) {
                 return Err(format!("{}: {}", lock, e));
             }
             crate::cache::note(lock.as_str(), &text);
@@ -763,15 +826,21 @@ pub(crate) fn load_package_script_deps(
     if m.manifest.package_deps.is_empty() {
         return Ok((vec![crate::driver::std_crate()], Vec::new()));
     }
+    unified(|u| load_package_script_deps_unified(p, m, u))
+}
+
+fn load_package_script_deps_unified(
+    p: Ref<Project>,
+    m: Ref<Member>,
+    unify: Mut<Unify>,
+) -> Result<(Vec<Ref<CrateSpec>>, Vec<String>), String> {
     let lock = util::path_join(p.root.as_str(), "fero.lock");
-    let lock_text = match std::fs::read_to_string(lock.as_str()) {
-        Ok(t) => t,
-        Err(_) => String::new(),
-    };
+    let lock_text = read_lock(lock.as_str(), false)?;
     if lock_text.len() > 0 {
         crate::cache::note(lock.as_str(), &lock_text);
     }
-    let (old, old_reg) = parse_lock(lock_text.as_str(), lock.as_str())?;
+    let (old, mut old_reg) = parse_lock(lock_text.as_str(), lock.as_str())?;
+    lock_chosen(&mut old_reg, &unify.chosen);
     let mut g = Graph {
         specs: Vec::new(),
         by_dir: HashMap::new(),
@@ -788,6 +857,7 @@ pub(crate) fn load_package_script_deps(
         used: Vec::new(),
         old_reg,
         used_reg: Vec::new(),
+        unify,
         offline: false,
         patch_root: p.root.clone(),
         patches: Vec::new(),
@@ -850,7 +920,7 @@ pub(crate) fn load_package_script_deps(
     }
     let text = render_lock(&lock_used, &lock_reg_used);
     if text != lock_text && (g.used.len() > 0 || g.used_reg.len() > 0 || lock_text.len() > 0) {
-        if let Err(e) = std::fs::write(lock.as_str(), text.as_bytes()) {
+        if let Err(e) = util::replace_file(lock.as_str(), text.as_bytes()) {
             return Err(format!("{}: {}", lock, e));
         }
         crate::cache::note(lock.as_str(), &text);
@@ -1507,45 +1577,10 @@ impl Graph {
         Ok((name, pdir))
     }
 
-    /// Resolves a versioned registry dependency (from fero.lock or the registry
-    /// index), downloads & verifies its immutable `.zip`, and returns its
-    /// unpacked directory.
+    /// Resolves a versioned registry dependency (registry_entry), downloads
+    /// & verifies its immutable `.zip`, and returns its unpacked directory.
     fn checkout_registry(&mut self, name: &str, req: &str) -> Result<String, String> {
-        let mut locked: Option<LockedReg> = None;
-        for l in self.used_reg.iter() {
-            if l.name == name && l.req == req {
-                locked = Some(l.clone());
-                break;
-            }
-        }
-        if locked.is_none() {
-            for l in self.old_reg.iter() {
-                if l.name == name && l.req == req {
-                    locked = Some(l.clone());
-                    break;
-                }
-            }
-        }
-        let entry = match locked {
-            Some(l) => l,
-            None => {
-                if self.offline {
-                    return Err(format!(
-                        "registry: {} {}: not in fero.lock (run fero build)",
-                        name, req
-                    ));
-                }
-                let idx = crate::registry::fetch_crate_index(name)?;
-                let v = crate::registry::resolve_version(&idx, req)?;
-                LockedReg {
-                    name: name.to_string(),
-                    req: req.to_string(),
-                    version: v.vers,
-                    archive: v.archive,
-                    sha256: v.sha256,
-                }
-            }
-        };
+        let entry = self.registry_entry(name, req)?;
         let already = self
             .used_reg
             .iter()
@@ -1560,6 +1595,80 @@ impl Graph {
             entry.sha256.as_str(),
             self.offline,
         )
+    }
+
+    /// The version requirement req of crate name stands for: fero.lock's;
+    /// else the highest one already in the program or in fero.lock that
+    /// matches, so its crates share one; else the registry's highest. That
+    /// one is then also what the other requirements it matches stand for,
+    /// if their version is compatible with it (as Cargo, which has one of
+    /// compatible versions).
+    fn registry_entry(&mut self, name: &str, req: &str) -> Result<LockedReg, String> {
+        for l in self.used_reg.iter().chain(self.old_reg.iter()) {
+            if l.name == name && l.req == req {
+                return Ok(l.clone());
+            }
+        }
+        let want = VersionReq::parse(req)?;
+        for list in [&self.used_reg, &self.old_reg].iter() {
+            let mut best: Option<(&LockedReg, SemVer)> = None;
+            for l in list.iter() {
+                let Ok(v) = SemVer::parse(l.version.as_str()) else {
+                    continue;
+                };
+                if l.name == name
+                    && want.matches(&v)
+                    && best
+                        .as_ref()
+                        .map_or(true, |(_, b)| v.precedence(b) == Ordering::Greater)
+                {
+                    best = Some((l, v));
+                }
+            }
+            if let Some((l, _)) = best {
+                let mut l = l.clone();
+                l.req = req.to_string();
+                return Ok(l);
+            }
+        }
+        if self.offline {
+            return Err(format!("registry: {} {}: not in fero.lock (run fero build)", name, req));
+        }
+        let idx = crate::registry::fetch_crate_index(name)?;
+        let v = crate::registry::resolve_version(&idx, req)?;
+        let entry = LockedReg {
+            name: name.to_string(),
+            req: req.to_string(),
+            version: v.vers,
+            archive: v.archive,
+            sha256: v.sha256,
+        };
+        let new = SemVer::parse(entry.version.as_str())?;
+        let takes_it = |l: &LockedReg| -> bool {
+            l.name == entry.name
+                && l.version != entry.version
+                && SemVer::parse(l.version.as_str()).is_ok_and(|o| compatible(&o, &new))
+                && VersionReq::parse(l.req.as_str()).is_ok_and(|r| r.matches(&new))
+        };
+        let again = self.used_reg.iter().any(|l| takes_it(l));
+        for l in self.old_reg.iter_mut().chain(self.used_reg.iter_mut()) {
+            if takes_it(&*l) {
+                let req = l.req.clone();
+                *l = LockedReg {
+                    req,
+                    ..entry.clone()
+                };
+            }
+        }
+        if again {
+            // (Loaded already: again, with what was chosen until now.)
+            self.unify.chosen = self.old_reg.clone();
+            lock_chosen(&mut self.unify.chosen, &self.used_reg);
+            self.unify.chosen.push(entry);
+            self.unify.again = true;
+            return Err(format!("{} {}: resolved again", name, req));
+        }
+        Ok(entry)
     }
 
     /// The checkout of git dependency d (fetched if missing).
@@ -1581,59 +1690,12 @@ impl Graph {
         if self.offline {
             return Err(format!("{} {}: not fetched yet (run fero build)", d.git, describe(d)));
         }
-        crate::driver::status_line("Fetching", format!("{} ({})", d.git, describe(d)).as_str());
-        let tmp = format!("{}.tmp{}", dir, std::process::id());
-        let _ = std::fs::remove_dir_all(tmp.as_str());
-        if let Err(e) = std::fs::create_dir_all(tmp.as_str()) {
-            return Err(format!("{}: {}", tmp, e));
-        }
-        git(&["init", "-q", tmp.as_str()])?;
-        // The commit alone; servers that refuse that send everything.
-        if git(&[
-            "-C",
-            tmp.as_str(),
-            "fetch",
-            "-q",
-            "--depth",
-            "1",
+        fetch_commit(
             d.git.as_str(),
             commit.as_str(),
-        ])
-        .is_err()
-        {
-            git(&[
-                "-C",
-                tmp.as_str(),
-                "fetch",
-                "-q",
-                d.git.as_str(),
-                "+refs/heads/*:refs/remotes/origin/*",
-                "+refs/tags/*:refs/tags/*",
-            ])?;
-        }
-        git(&[
-            "-C",
-            tmp.as_str(),
-            "-c",
-            "advice.detachedHead=false",
-            "checkout",
-            "-q",
-            commit.as_str(),
-        ])?;
-        if let Err(e) = std::fs::write(
-            util::path_join(tmp.as_str(), ".fero-ok").as_str(),
-            commit.as_bytes(),
-        ) {
-            return Err(format!("{}: {}", tmp, e));
-        }
-        // Another fero may have fetched it meanwhile.
-        if std::fs::rename(tmp.as_str(), dir.as_str()).is_err() {
-            let _ = std::fs::remove_dir_all(tmp.as_str());
-            if !std::path::Path::new(ok.as_str()).exists() {
-                return Err(format!("{}: cannot move the checkout there", dir));
-            }
-        }
-        Ok(canonical(dir.as_str())?)
+            describe(d).as_str(),
+            dir.as_str(),
+        )
     }
 
     /// The commit git dependency d stands for: fero.lock's, else its rev,
@@ -1714,30 +1776,43 @@ pub(crate) fn checkout_git_repo(
     } else {
         "(default branch)".to_string()
     };
+    Ok((
+        fetch_commit(url, commit.as_str(), what.as_str(), dir.as_str())?,
+        commit,
+    ))
+}
+
+// Puts commit (what names it, for messages) of the repository at url in
+// dir; its canonical path.
+fn fetch_commit(url: &str, commit: &str, what: &str, dir: &str) -> Result<String, String> {
+    if commit.len() != 40 && commit.len() != 64 || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{}: {} is not a commit", url, util::quote(commit)));
+    }
     crate::driver::status_line("Fetching", format!("{} ({})", url, what).as_str());
     let tmp = format!("{}.tmp{}", dir, std::process::id());
     let _ = std::fs::remove_dir_all(tmp.as_str());
     if let Err(e) = std::fs::create_dir_all(tmp.as_str()) {
         return Err(format!("{}: {}", tmp, e));
     }
-    git(&["init", "-q", tmp.as_str()])?;
-    if git(&[
-        "-C",
-        tmp.as_str(),
-        "fetch",
-        "-q",
-        "--depth",
-        "1",
-        url,
-        commit.as_str(),
-    ])
-    .is_err()
-    {
+    let r = fetch_into(url, commit, tmp.as_str())
+        .and_then(|_| crate::cache::install_dir(tmp.as_str(), dir));
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(tmp.as_str());
+    }
+    r?;
+    canonical(dir)
+}
+
+fn fetch_into(url: &str, commit: &str, tmp: &str) -> Result<(), String> {
+    git(&["init", "-q", tmp])?;
+    // The commit alone; servers that refuse that send everything.
+    if git(&["-C", tmp, "fetch", "-q", "--depth", "1", "--", url, commit]).is_err() {
         git(&[
             "-C",
-            tmp.as_str(),
+            tmp,
             "fetch",
             "-q",
+            "--",
             url,
             "+refs/heads/*:refs/remotes/origin/*",
             "+refs/tags/*:refs/tags/*",
@@ -1745,26 +1820,15 @@ pub(crate) fn checkout_git_repo(
     }
     git(&[
         "-C",
-        tmp.as_str(),
+        tmp,
         "-c",
         "advice.detachedHead=false",
         "checkout",
         "-q",
-        commit.as_str(),
+        commit,
     ])?;
-    if let Err(e) = std::fs::write(
-        util::path_join(tmp.as_str(), ".fero-ok").as_str(),
-        commit.as_bytes(),
-    ) {
-        return Err(format!("{}: {}", tmp, e));
-    }
-    if std::fs::rename(tmp.as_str(), dir.as_str()).is_err() {
-        let _ = std::fs::remove_dir_all(tmp.as_str());
-        if !std::path::Path::new(ok.as_str()).exists() {
-            return Err(format!("{}: cannot move the checkout there", dir));
-        }
-    }
-    Ok((canonical(dir.as_str())?, commit))
+    let ok = util::path_join(tmp, ".fero-ok");
+    std::fs::write(ok.as_str(), commit.as_bytes()).map_err(|e| format!("{}: {}", ok, e))
 }
 
 fn resolve_git_commit(url: &str, branch: &str, tag: &str, rev: &str) -> Result<String, String> {
@@ -1781,12 +1845,12 @@ fn resolve_git_commit(url: &str, branch: &str, tag: &str, rev: &str) -> Result<S
     let out = if tag.len() > 0 {
         let r = format!("refs/tags/{}", tag);
         let peeled = format!("refs/tags/{}^{{}}", tag);
-        git(&["ls-remote", url, r.as_str(), peeled.as_str()])?
+        git(&["ls-remote", "--", url, r.as_str(), peeled.as_str()])?
     } else if branch.len() > 0 {
         let r = format!("refs/heads/{}", branch);
-        git(&["ls-remote", url, r.as_str()])?
+        git(&["ls-remote", "--", url, r.as_str()])?
     } else {
-        git(&["ls-remote", url, "HEAD"])?
+        git(&["ls-remote", "--", url, "HEAD"])?
     };
     let mut commit = String::new();
     for line in out.lines() {
@@ -1816,9 +1880,15 @@ fn remote_commit(d: Ref<Dep>) -> Result<String, String> {
     let out = if d.tag.len() > 0 {
         let r = format!("refs/tags/{}", d.tag);
         let peeled = format!("refs/tags/{}^{{}}", d.tag);
-        git(&["ls-remote", d.git.as_str(), r.as_str(), peeled.as_str()])?
+        git(&[
+            "ls-remote",
+            "--",
+            d.git.as_str(),
+            r.as_str(),
+            peeled.as_str(),
+        ])?
     } else {
-        git(&["ls-remote", d.git.as_str(), "HEAD"])?
+        git(&["ls-remote", "--", d.git.as_str(), "HEAD"])?
     };
     let mut commit = String::new();
     for line in out.lines() {
@@ -1854,6 +1924,32 @@ fn git(args: &[&str]) -> Result<String, String> {
             Err(format!("git {}: {}", args.join(" "), msg.trim()))
         }
         Err(e) => Err(format!("git: {} (dependencies from git need git installed)", e)),
+    }
+}
+
+// Whether a and b are compatible versions (of one MAJOR, or MAJOR.MINOR
+// below 1.0.0): a program has one of them if every requirement allows it.
+fn compatible(a: &SemVer, b: &SemVer) -> bool {
+    a.major == b.major && (a.major > 0 || a.minor == b.minor && (a.minor > 0 || a.patch == b.patch))
+}
+
+// The text of the fero.lock file ("" if there is none). One that cannot be
+// read is an error, not a project without one: it would be written anew
+// with other versions (as fero update does).
+fn read_lock(file: &str, update: bool) -> Result<String, String> {
+    match std::fs::read_to_string(file) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == ErrorKind::NotFound || update => Ok(String::new()),
+        Err(e) => Err(format!("{}: {} (fero update writes it again)", file, e)),
+    }
+}
+
+// Puts chosen (Unify) into fero.lock's entries, for those of the same
+// requirements.
+fn lock_chosen(old: &mut Vec<LockedReg>, chosen: &Vec<LockedReg>) {
+    for c in chosen.iter() {
+        old.retain(|o| o.name != c.name || o.req != c.req);
+        old.push(c.clone());
     }
 }
 
@@ -1895,6 +1991,17 @@ fn parse_lock(text: &str, file: &str) -> Result<(Vec<Locked>, Vec<LockedReg>), S
                     && l.archive.len() > 0
                     && l.sha256.len() > 0
                 {
+                    // (They name the package's directory.)
+                    if !crate::manifest::valid_name(l.name.as_str())
+                        || SemVer::parse(l.version.as_str()).is_err()
+                    {
+                        return Err(format!(
+                            "{}: {} {} is not a package and its version (fero update writes it again)",
+                            file,
+                            util::quote(l.name.as_str()),
+                            util::quote(l.version.as_str())
+                        ));
+                    }
                     out_reg.push(l);
                 }
             }
