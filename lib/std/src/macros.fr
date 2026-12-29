@@ -605,6 +605,9 @@ pub trait Spanned {
 pub struct Ident {
     name: String,
     pos: i32,
+    // Whether the user's code names it so though it is a keyword: r#type
+    // (name is without the r#).
+    raw: bool,
 }
 
 impl Ident {
@@ -613,6 +616,7 @@ impl Ident {
         Ident {
             name: name.to_string(),
             pos: NO_POS,
+            raw: false,
         }
     }
 
@@ -621,12 +625,29 @@ impl Ident {
         Ident {
             name: name.to_string(),
             pos,
+            raw: false,
         }
     }
 
-    /// Returns the identifier's text.
+    // One of the user's code (r#name if name is a keyword).
+    fn of_user(name: String, pos: i32) -> Ident {
+        let raw = is_keyword(name.as_str());
+        Ident { name, pos, raw }
+    }
+
+    /// Returns the identifier's text (without the `r#` of a raw one, which
+    /// is there when it is put in code).
     pub fn as_str(&self) -> &str {
         self.name.as_str()
+    }
+
+    // The text code writes: r#name for a raw identifier.
+    fn code_text(&self) -> String {
+        if self.raw {
+            crate::format!("r#{}", self.name)
+        } else {
+            self.name.clone()
+        }
     }
 }
 
@@ -638,7 +659,7 @@ impl Spanned for Ident {
 
 impl ToCode for Ident {
     fn to_code(&self) -> Code {
-        Code::spanned(self.name.as_str(), self.pos)
+        Code::spanned(self.code_text().as_str(), self.pos)
     }
 }
 
@@ -973,6 +994,8 @@ pub struct Variant {
     index: usize,
     /// The struct itself: its fields are read as self.x (no match).
     of_struct: bool,
+    /// Of a #[repr(packed)] struct, whose fields are read through copies.
+    packed: bool,
 }
 
 impl Variant {
@@ -1052,8 +1075,13 @@ impl Variant {
     fn fields_of(&self, x: &str) -> Vec<Binding> {
         let mut out = Vec::new();
         for f in self.fields.iter() {
+            let field = crate::format!("{}.{}", x, f.ident().code_text());
             out.push(Binding {
-                name: crate::format!("{}.{}", x, f.ident()),
+                name: if self.packed {
+                    crate::format!("({{ {} }})", field)
+                } else {
+                    field
+                },
                 field: f.clone(),
             });
         }
@@ -1515,7 +1543,8 @@ impl TypeInfo {
     }
 
     /// Returns `impl<...> trait_path for Self<...> where ... { items }`,
-    /// adding a bound for `trait_path` on every type parameter.
+    /// adding a bound for `trait_path` on every type parameter, and on the
+    /// associated types of type parameters the fields have (`T::Item`).
     ///
     /// # Examples
     ///
@@ -1600,12 +1629,61 @@ impl TypeInfo {
         c.push_str(trait_path);
         c.push_str("for");
         c.push(&self_ty);
-        let wh = self.generics.where_code();
+        let mut wh = self.generics.where_code();
+        if !bound.is_empty() {
+            let mut seen: Vec<String> = Vec::new();
+            for v in self.variants.iter() {
+                for f in v.fields.iter() {
+                    self.projections(&f.ty, &mut |t| {
+                        if seen.contains(&t.text) {
+                            return;
+                        }
+                        seen.push(t.text.clone());
+                        wh.push_str(if wh.is_empty() { "where" } else { "," });
+                        wh.push(&t.to_code());
+                        wh.push_str(":");
+                        wh.push(&bound);
+                    });
+                }
+            }
+        }
         c.push(&wh);
         c.push_str("{");
         c.push(&items);
         c.push_str("}");
         c
+    }
+
+    // Calls f with the associated types of type parameters in t (T::Item),
+    // which an impl bounds as it does the parameters.
+    fn projections(&self, t: &TypeRef, f: &mut dyn FnMut(&TypeRef)) {
+        match &t.kind {
+            TypeKind::Path(segs) => {
+                let of_param = segs.len() > 1
+                    && self
+                        .generics
+                        .params
+                        .iter()
+                        .any(|p| !p.is_const && p.name.name == segs[0].name);
+                if of_param {
+                    f(t);
+                }
+                for s in segs.iter() {
+                    for a in s.args.iter() {
+                        self.projections(a, f);
+                    }
+                }
+            }
+            TypeKind::Ref(_, e) | TypeKind::Array(e, _) | TypeKind::Slice(e) => {
+                self.projections(e, f)
+            }
+            TypeKind::Tuple(es) => {
+                for e in es.iter() {
+                    self.projections(e, f);
+                }
+            }
+            TypeKind::Other => {}
+        }
     }
 
     /// Returns `match *self { each variant's pattern => { f(binding) for
@@ -1673,6 +1751,17 @@ impl TypeInfo {
     /// `match *self { each variant's pattern => the same variant built from
     /// f(binding) for each field }` (as `Clone`).
     pub fn each_construct<F: FnMut(&Binding) -> Code>(&self, mut f: F) -> Code {
+        // (A packed struct's fields cannot be bound by reference.)
+        if self.by_ref && !self.is_enum && self.variants[0].packed {
+            let mut vals: Vec<Code> = Vec::new();
+            for b in self.variants[0].bindings().iter() {
+                vals.push(f(&Binding {
+                    name: crate::format!("&{}", b.name),
+                    field: b.field.clone(),
+                }));
+            }
+            return self.variants[0].construct(vals.as_slice());
+        }
         let mut arms = Code::new();
         for v in self.variants.iter() {
             let mut vals: Vec<Code> = Vec::new();
@@ -1740,7 +1829,8 @@ impl TypeInfo {
     }
 
     fn match_self(&self, arms: Code) -> Code {
-        let mut c = Code::from_text(if self.by_ref {
+        // (A reference to an enum of no variants has none to match.)
+        let mut c = Code::from_text(if self.by_ref && !self.variants.is_empty() {
             "match self {"
         } else {
             "match *self {"
@@ -2193,32 +2283,59 @@ impl AttrArg {
     /// Returns the value of an argument that is a string literal alone
     /// (`"/users/:id"`), unescaped, or an error at it.
     pub fn string(&self) -> Result<String, Error> {
-        let k = self.key.name.as_str();
-        if self.value.is_none() && k.len() >= 2 && k.starts_with('"') && k.ends_with('"') {
-            return Ok(unescape(&k[1..k.len() - 1]));
+        if self.value.is_none() {
+            let k = self.key.name.as_str();
+            // (r"..." or r#"..."#: as it is.)
+            if let Some(raw) = k.strip_prefix('r') {
+                if let Some(s) = in_quotes(raw.trim_matches('#')) {
+                    return Ok(s.to_string());
+                }
+            } else if let Some(s) = in_quotes(k) {
+                return Ok(unescape(s));
+            }
         }
         Err(Error::at(self, "expected a string literal"))
     }
 }
 
+fn in_quotes(s: &str) -> Option<&str> {
+    s.strip_prefix('"')?.strip_suffix('"')
+}
+
 // The value of a string literal's text between its quotes.
 fn unescape(s: &str) -> String {
     let mut out = String::new();
-    let mut esc = false;
-    for c in s.chars() {
-        if esc {
-            out.push(match c {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                '0' => '\0',
-                _ => c,
-            });
-            esc = false;
-        } else if c == '\\' {
-            esc = true;
-        } else {
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
             out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            // (A line's end: up to the next line's text.)
+            Some('\n') => while it.next_if(|c| c.is_whitespace()).is_some() {},
+            Some('x') => {
+                let hex: String = it.by_ref().take(2).collect();
+                out.extend(u8::from_str_radix(hex.as_str(), 16).ok().map(|b| b as char));
+            }
+            Some('u') => {
+                let hex: String = it
+                    .by_ref()
+                    .take_while(|c| *c != '}')
+                    .filter(|c| *c != '{' && *c != '_')
+                    .collect();
+                out.extend(
+                    u32::from_str_radix(hex.as_str(), 16)
+                        .ok()
+                        .and_then(char::from_u32),
+                );
+            }
+            Some(c) => out.push(c),
+            None => {}
         }
     }
     out
@@ -2790,7 +2907,7 @@ pub fn serve_all<
 
 // The encoding between the compiler and a macro program (and of
 // TypeInfo::of): a string is <length>:<bytes>, an integer i<decimal>; and
-// a list [ ... ]. compiler/src/macros/info.fr writes TypeInfos.
+// a list [ ... ]. compiler/crates/fero-syntax/src/macros/info.fr writes TypeInfos.
 struct Enc {
     s: String,
 }
@@ -2803,6 +2920,35 @@ impl Enc {
 
     fn int(&mut self, n: i64) {
         let _ = crate::fmt::write(&mut self.s, crate::format_args!("i{};", n));
+    }
+}
+
+// The value of an integer literal (0x1f, -5i32), if an i64 holds it.
+fn int_value(s: &str) -> Option<i64> {
+    let neg = s.starts_with('-');
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let (radix, digits) = match digits.as_bytes().get(..2) {
+        Some(b"0x") => (16, &digits[2..]),
+        Some(b"0o") => (8, &digits[2..]),
+        Some(b"0b") => (2, &digits[2..]),
+        _ => (10, digits),
+    };
+    let end = digits
+        .find(|c: char| c == 'i' || c == 'u')
+        .unwrap_or_else(|| digits.len());
+    let n = i128::from_str_radix(&digits[..end], radix).ok()?;
+    i64::try_from(if neg { -n } else { n }).ok()
+}
+
+// Whether an identifier of the user's code spelled name must be r#name.
+fn is_keyword(name: &str) -> bool {
+    match name {
+        "as" | "break" | "const" | "continue" | "dyn" | "else" | "enum" | "extern" | "false"
+        | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "mut"
+        | "pub" | "return" | "static" | "struct" | "trait" | "true" | "type" | "unsafe" | "use"
+        | "where" | "while" | "async" | "await" | "move" | "ref" | "box" | "macro" | "try"
+        | "yield" => true,
+        _ => false,
     }
 }
 
@@ -2884,7 +3030,7 @@ impl<'a> Dec<'a> {
     fn ident(&mut self) -> Ident {
         let name = self.str();
         let pos = self.int() as i32;
-        Ident { name, pos }
+        Ident::of_user(name, pos)
     }
 
     // [name module vis [attrs] [params] where is_enum [variants]]
@@ -2904,9 +3050,13 @@ impl<'a> Dec<'a> {
             variants.push(v);
         }
         self.close();
+        let packed = attrs
+            .iter()
+            .any(|a| a.name == "repr" && a.args.iter().any(|x| x.key.name == "packed"));
         if !is_enum {
             for v in variants.iter_mut() {
                 v.of_struct = true;
+                v.packed = packed;
             }
         }
         TypeInfo {
@@ -3021,7 +3171,7 @@ impl<'a> Dec<'a> {
     }
 
     // [name module vis [attrs] generics receiver [params] ret body unsafe
-    // owner]; a param [name pos [attrs] type], a missing ret [].
+    // owner async]; a param [name pos [attrs] type], a missing ret [].
     fn fn_info(&mut self) -> FnInfo {
         self.open();
         let name = self.ident();
@@ -3047,7 +3197,7 @@ impl<'a> Dec<'a> {
             let idx = params.len();
             params.push(Param {
                 name: if !pname.is_empty() {
-                    Some(Ident { name: pname, pos })
+                    Some(Ident::of_user(pname, pos))
                 } else {
                     None
                 },
@@ -3068,11 +3218,7 @@ impl<'a> Dec<'a> {
         let has_body = self.int() != 0;
         let is_unsafe = self.int() != 0;
         let owner = self.str();
-        let is_async = if self.at_close() {
-            false
-        } else {
-            self.int() != 0
-        };
+        let is_async = self.int() != 0;
         self.close();
         FnInfo {
             name,
@@ -3114,7 +3260,7 @@ impl<'a> Dec<'a> {
             let ty = self.type_ref();
             self.close();
             let n = if !fname.is_empty() {
-                Some(Ident { name: fname, pos })
+                Some(Ident::of_user(fname, pos))
             } else {
                 None
             };
@@ -3138,6 +3284,7 @@ impl<'a> Dec<'a> {
             discr,
             index,
             of_struct: false,
+            packed: false,
         }
     }
 
@@ -3161,9 +3308,9 @@ impl<'a> Dec<'a> {
                 let value = match tag.as_str() {
                     "" => None,
                     "s" => Some(AttrValue::Str(text, vpos)),
-                    "i" => match text.as_str().parse::<i64>() {
-                        Ok(n) => Some(AttrValue::Int(n, vpos)),
-                        Err(_) => Some(AttrValue::Other(text, vpos)),
+                    "i" => match int_value(text.as_str()) {
+                        Some(n) => Some(AttrValue::Int(n, vpos)),
+                        None => Some(AttrValue::Other(text, vpos)),
                     },
                     "b" => Some(AttrValue::Bool(text == "true", vpos)),
                     _ => Some(AttrValue::Other(text, vpos)),

@@ -286,8 +286,14 @@ pub(crate) fn thread_yield() {
 /// Sleeps for d (at least).
 #[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub(crate) fn sleep(d: crate::time::Duration) {
-    let mut ts = [d.as_secs() as i64, d.subsec_nanos() as i64];
+    // (A part at a time: a time_t does not hold every u64, nor the kernel
+    // take every time_t.)
+    const MOST: u64 = 1 << 31;
+    let mut secs = d.as_secs();
+    let mut nanos = d.subsec_nanos() as i64;
     loop {
+        let part = if secs > MOST { MOST } else { secs };
+        let ts = [part as i64, nanos];
         let mut rem = [0i64; 2];
         let r = unsafe {
             nanosleep(
@@ -295,32 +301,57 @@ pub(crate) fn sleep(d: crate::time::Duration) {
                 &mut rem as *mut [i64; 2] as *mut i64,
             )
         };
-        if r == 0 || rem[0] == 0 && rem[1] == 0 {
+        secs -= part;
+        nanos = 0;
+        if r != 0 {
+            // (Interrupted: what remains of it.)
+            secs += rem[0] as u64;
+            nanos = rem[1];
+        }
+        if secs == 0 && nanos == 0 {
             return;
         }
-        ts = rem;
     }
 }
 
 #[cfg(target_os = "macos")]
 const SC_NPROCESSORS_ONLN: i32 = 58;
+// (glibc's; bionic's is another. For when sched_getaffinity fails.)
 #[cfg(target_os = "linux")]
 const SC_NPROCESSORS_ONLN: i32 = 84;
+
+// How many CPUs the thread may run on (0: not known), as Rust's.
+#[cfg(target_os = "linux")]
+fn affinity_count() -> usize {
+    extern "C" {
+        fn sched_getaffinity(pid: i32, size: usize, set: *mut u64) -> i32;
+    }
+    // (cpu_set_t: 1024 bits.)
+    let mut set = [0u64; 16];
+    if unsafe { sched_getaffinity(0, 128, &mut set as *mut [u64; 16] as *mut u64) } != 0 {
+        return 0;
+    }
+    let mut n = 0;
+    for w in set {
+        n += w.count_ones() as usize;
+    }
+    n
+}
+
+#[cfg(target_os = "macos")]
+fn affinity_count() -> usize {
+    0
+}
 
 /// How many CPUs the program may use.
 #[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub(crate) fn available_parallelism() -> usize {
+    let n = affinity_count();
+    if n > 0 {
+        return n;
+    }
     let n = unsafe { sysconf(SC_NPROCESSORS_ONLN) };
     if n < 1 { 1 } else { n as usize }
-}
-
-#[cfg(target_os = "js")]
-pub(crate) fn thread_create(
-    _stack: usize,
-    _start: ThreadStart,
-    _arg: *mut u8,
-) -> Result<usize, i32> {
-    Err(38)
 }
 
 #[cfg(target_os = "js")]
@@ -337,27 +368,39 @@ extern "C" {
     fn _fero_idle(ms: i64);
 }
 
+/// Goes back to JS until an event or for ms milliseconds (-1: until an
+/// event) and runs the calls JS made meanwhile. Inside a call to JS it
+/// panics: that call does not end before this, so JS can do nothing.
 #[cfg(target_os = "js")]
 pub(crate) fn js_idle(ms: i64) {
+    if crate::js::nested() {
+        crate::panic::panic!("a call from JS made inside a call to JS waited for something: only what JS does after that call could end the wait (spawn an async task that waits)");
+    }
     unsafe { _fero_idle(ms) };
+    crate::js::handle_events();
+}
+
+// Waits as js_idle, at most until deadline. (Inside a call to JS: goes on
+// looking at the clock.)
+#[cfg(target_os = "js")]
+fn js_wait_until(deadline: crate::time::Instant) {
+    if crate::js::nested() {
+        return;
+    }
+    let rem = deadline.saturating_duration_since(crate::time::Instant::now());
+    let ms = rem.as_millis();
+    js_idle(if ms > 2147483647 {
+        2147483647
+    } else {
+        ms as i64
+    });
 }
 
 #[cfg(target_os = "js")]
 pub(crate) fn sleep(d: crate::time::Duration) {
-    let deadline = crate::time::Instant::now() + d;
-    loop {
-        let now = crate::time::Instant::now();
-        if now >= deadline {
-            return;
-        }
-        let rem = deadline.duration_since(now).as_millis();
-        let ms = if rem > 2147483647 {
-            2147483647
-        } else {
-            rem as i64
-        };
-        js_idle(ms);
-        crate::js::handle_events();
+    let deadline = crate::time::far_add(crate::time::Instant::now(), d);
+    while crate::time::Instant::now() < deadline {
+        js_wait_until(deadline);
     }
 }
 
@@ -399,7 +442,7 @@ pub(crate) fn thread_create(stack: usize, start: ThreadStart, arg: *mut u8) -> R
             0usize as *mut u32,
         )
     };
-    if h == 0 { Err(-1) } else { Ok(h) }
+    if h == 0 { Err(last_errno()) } else { Ok(h) }
 }
 
 #[cfg(target_os = "windows")]
@@ -598,7 +641,17 @@ pub(crate) fn futex_wait(
             return true;
         }
         let ts: [i64; 2] = match deadline {
-            crate::option::Option::Some(t) => [t.as_secs() as i64, t.subsec_nanos() as i64],
+            // (One past what a time_t holds: its last, which the kernel takes
+            // as never.)
+            crate::option::Option::Some(t) => {
+                let s = t.as_secs();
+                let s = if s > i64::MAX as u64 {
+                    i64::MAX
+                } else {
+                    s as i64
+                };
+                [s, t.subsec_nanos() as i64]
+            }
             crate::option::Option::None => [0, 0],
         };
         let tp = match deadline {
@@ -777,25 +830,17 @@ pub(crate) fn futex_wait(
     if a.load(crate::sync::atomic::Ordering::Acquire) != expected {
         return true;
     }
-    let deadline = timeout.map(|d| crate::time::Instant::now() + d);
+    let deadline = timeout.map(|d| crate::time::far_add(crate::time::Instant::now(), d));
     loop {
-        let ms = match deadline {
+        match deadline {
             crate::option::Option::Some(dl) => {
-                let now = crate::time::Instant::now();
-                if now >= dl {
-                    return a.load(crate::sync::atomic::Ordering::Acquire) != expected;
+                if crate::time::Instant::now() >= dl {
+                    return false;
                 }
-                let rem = dl.duration_since(now).as_millis();
-                if rem > 2147483647 {
-                    2147483647
-                } else {
-                    rem as i64
-                }
+                js_wait_until(dl);
             }
-            crate::option::Option::None => -1,
-        };
-        js_idle(ms);
-        crate::js::handle_events();
+            crate::option::Option::None => js_idle(-1),
+        }
         if a.load(crate::sync::atomic::Ordering::Acquire) != expected {
             return true;
         }

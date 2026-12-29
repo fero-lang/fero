@@ -1,0 +1,182 @@
+//! The report of a stack overflow (Unix): "thread 'name' (id) has
+//! overflowed its stack", as Rust's, then abort.
+//!
+//! A frame of the generated code reads each page it takes (docs/codegen.md,
+//! "Stack probes"), so an overflow faults in the guard page below the
+//! stack, at an address next to the stack pointer: that is how the handler
+//! tells it from another bad access, whose default action it restores.
+//! The handler runs on a stack of its own, one per thread, and allocates
+//! nothing: the overflow may be the allocator's.
+
+use crate::{
+    fmt::{Display, Formatter, Write},
+    option::Option,
+};
+
+extern "C" {
+    fn sigaction(sig: i32, new: *const u8, old: *mut u8) -> i32;
+    fn sigaltstack(new: *const usize, old: *mut usize) -> i32;
+    fn mmap(p: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(p: *mut u8, n: usize) -> i32;
+}
+
+const SIGSEGV: i32 = 11;
+const PROT_READ_WRITE: i32 = 3;
+const ALT_STACK: usize = 64 * 1024;
+
+#[cfg(target_os = "macos")]
+const SIGBUS: i32 = 10;
+#[cfg(target_os = "macos")]
+const MAP_PRIVATE_ANON: i32 = 0x1002;
+#[cfg(target_os = "macos")]
+const SS_DISABLE: usize = 4;
+// stack_t as words, whose first is the address.
+#[cfg(target_os = "macos")]
+const SS_SIZE: usize = 1;
+#[cfg(target_os = "macos")]
+const SS_FLAGS: usize = 2;
+#[cfg(target_os = "macos")]
+const SI_ADDR: usize = 24;
+
+#[cfg(target_os = "linux")]
+const SIGBUS: i32 = 7;
+#[cfg(target_os = "linux")]
+const MAP_PRIVATE_ANON: i32 = 0x22;
+#[cfg(target_os = "linux")]
+const SS_DISABLE: usize = 2;
+#[cfg(target_os = "linux")]
+const SS_SIZE: usize = 2;
+#[cfg(target_os = "linux")]
+const SS_FLAGS: usize = 1;
+#[cfg(target_os = "linux")]
+const SI_ADDR: usize = 16;
+
+// struct sigaction as words, whose first is the handler: on macOS the mask
+// and the flags (4 bytes each) follow; in glibc and musl a mask of 128
+// bytes and the flags. (In bionic the flags come first: what init writes has
+// a null handler there, the default action.)
+#[cfg(target_os = "macos")]
+const ACTION_FLAGS: usize = 1;
+#[cfg(target_os = "macos")]
+const SA_ONSTACK_SIGINFO: u64 = 0x41 << 32;
+#[cfg(target_os = "linux")]
+const ACTION_FLAGS: usize = 17;
+#[cfg(target_os = "linux")]
+const SA_ONSTACK_SIGINFO: u64 = 0x0800_0004;
+
+// The interrupted code's stack pointer, from the handler's ucontext_t.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe fn stack_pointer(uc: *const u8) -> usize {
+    unsafe { *(*(uc.add(48) as *const *const u8)).add(264).cast::<usize>() }
+}
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+unsafe fn stack_pointer(uc: *const u8) -> usize {
+    unsafe { *(*(uc.add(48) as *const *const u8)).add(72).cast::<usize>() }
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+unsafe fn stack_pointer(uc: *const u8) -> usize {
+    unsafe { *uc.add(432).cast::<usize>() }
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe fn stack_pointer(uc: *const u8) -> usize {
+    unsafe { *uc.add(160).cast::<usize>() }
+}
+
+extern "C" fn on_fault(sig: i32, info: *const u8, uc: *const u8) {
+    let addr = unsafe { *info.add(SI_ADDR).cast::<usize>() };
+    let sp = unsafe { stack_pointer(uc) };
+    // (A call or a push faults just below sp, a new frame's store above
+    // it; a C function may reach further before it moves sp.)
+    if addr.wrapping_sub(sp).wrapping_add(4096) < 3 * 4096 {
+        let mut w = crate::io::Fd(2);
+        let _ = w.write_str("\nthread '");
+        crate::panicking::put_thread_name_in_handler(&mut w);
+        let _ = w.write_str("'");
+        if let Option::Some(id) = crate::sys::thread_os_id() {
+            let _ = w.write_str(" (");
+            let _ = Display::fmt(&id, &mut Formatter::plain(&mut w));
+            let _ = w.write_str(")");
+        }
+        let _ = w.write_str(
+            " has overflowed its stack\nfatal runtime error: stack overflow, aborting\n",
+        );
+        crate::sys::abort();
+    }
+    // (The access is made again on return, and ends the program.)
+    let default = [0u64; 24];
+    unsafe {
+        sigaction(
+            sig,
+            &default as *const [u64; 24] as *const u8,
+            0usize as *mut u8,
+        )
+    };
+}
+
+/// Handles the faults of the program's stack overflows (where nothing
+/// handles them yet), those of this thread to begin with.
+pub(crate) fn init() {
+    let mut action = [0u64; 24];
+    action[0] = on_fault as extern "C" fn(i32, *const u8, *const u8) as usize as u64;
+    action[ACTION_FLAGS] = SA_ONSTACK_SIGINFO;
+    for sig in [SIGSEGV, SIGBUS] {
+        let mut old = [0u64; 24];
+        unsafe {
+            sigaction(
+                sig,
+                0usize as *const u8,
+                &mut old as *mut [u64; 24] as *mut u8,
+            );
+            if old[0] == 0 {
+                sigaction(
+                    sig,
+                    &action as *const [u64; 24] as *const u8,
+                    0usize as *mut u8,
+                );
+            }
+        }
+    }
+    enter_thread();
+}
+
+/// Gives the thread a stack for the handler: its address for leave_thread
+/// (null without one).
+pub(crate) fn enter_thread() -> *mut u8 {
+    unsafe {
+        let p = mmap(
+            0usize as *mut u8,
+            ALT_STACK,
+            PROT_READ_WRITE,
+            MAP_PRIVATE_ANON,
+            -1,
+            0,
+        );
+        if p as isize == -1 {
+            return 0usize as *mut u8;
+        }
+        set_alt_stack(p, 0);
+        p
+    }
+}
+
+/// Gives the stack back, at the thread's end.
+pub(crate) fn leave_thread(p: *mut u8) {
+    if !p.is_null() {
+        unsafe {
+            set_alt_stack(p, SS_DISABLE);
+            munmap(p, ALT_STACK);
+        }
+    }
+}
+
+unsafe fn set_alt_stack(p: *mut u8, flags: usize) {
+    let mut s = [p as usize, 0, 0];
+    s[SS_SIZE] = ALT_STACK;
+    s[SS_FLAGS] = flags;
+    unsafe {
+        sigaltstack(
+            &s as *const [usize; 3] as *const usize,
+            0usize as *mut usize,
+        )
+    };
+}

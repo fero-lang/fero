@@ -100,3 +100,257 @@ fn bytes() {
     assert_eq!(js::copy_bytes_to_fero(&mut out, &a), 4);
     assert_eq!(out, [1, 2, 3, 0]);
 }
+
+// A JS function made of its parameters and body.
+fn function(params: &str, body: &str) -> Value {
+    js::global()
+        .get("Function")
+        .new(&[Value::from(params), Value::from(body)])
+}
+
+fn panics<R>(f: impl FnOnce() -> R) -> Option<String> {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    r.err().map(|e| e.downcast_ref::<String>().cloned().unwrap_or_default())
+}
+
+#[test]
+fn strings_keep_their_bom() {
+    assert_eq!(Value::from("\u{feff}a").length(), 2);
+    assert_eq!(Value::from("\u{feff}a").string(), "\u{feff}a");
+}
+
+// JS exceptions of properties, elements and conversions are panics (or
+// have a value) as those of calls: the program goes on.
+#[test]
+fn exceptions_of_accesses_panic() {
+    let u = Value::undefined();
+    assert!(panics(|| u.get("x")).is_some());
+    assert!(panics(|| u.set("x", 1)).is_some());
+    assert!(panics(|| u.delete("x")).is_some());
+    assert!(panics(|| u.index(0)).is_some());
+    assert!(panics(|| u.set_index(0, 1)).is_some());
+    assert!(panics(|| u.length()).is_some());
+    assert!(panics(|| u.instance_of(&Value::from(1))).is_some());
+    let mut b = [0u8; 1];
+    assert!(panics(|| js::copy_bytes_to_fero(&mut b, &u)).is_some());
+    assert!(panics(|| js::copy_bytes_to_js(&u, &[1])).is_some());
+    let o = function("", "return { get x() { throw new Error('no x') } }").invoke(&[]);
+    assert_eq!(panics(|| o.get("x")).unwrap(), "JavaScript error in x: no x");
+    // A primitive's properties, as in JS.
+    assert_eq!(Value::from("abc").get("length").int(), 3);
+    // Without a conversion: no text, no number.
+    let bare = js::global().get("Object").call("create", &[Value::null()]);
+    assert_eq!(bare.string(), "[object Object]");
+    assert!(bare.float().is_nan());
+    let sym = js::global().get("Symbol").invoke(&[Value::from("s")]);
+    assert_eq!(sym.string(), "Symbol(s)");
+    assert!(sym.float().is_nan());
+    // Thrown, such an object has its text in the panic's message.
+    let f = function("x", "throw x");
+    assert_eq!(panics(|| f.invoke(&[bare.clone()])).unwrap(), "JavaScript error in invoke: [object Object]");
+}
+
+// Getters, conversions and Proxies that call fero back.
+#[test]
+fn accesses_call_back() {
+    let f = Func::new(|_t: Value, a: Vec<Value>| -> Value { Value::from(a.len() + 40) });
+    let o = function("f", "return { get x() { return f(1) }, valueOf() { return f(1, 2) }, toString() { return 'n' + f() }, get length() { return f(1, 2, 3) } }")
+        .invoke(&[f.value()]);
+    assert_eq!(o.get("x").int(), 41);
+    assert_eq!(o.float(), 42.0);
+    assert_eq!(o.length(), 43);
+    assert_eq!(o.string(), "n40");
+    f.release();
+}
+
+// A panic in a Func that JS called inside a call from fero throws in JS;
+// uncaught there, the call panics, and the program goes on.
+#[test]
+fn panic_in_a_nested_func() {
+    let f = Func::new(|_t: Value, _a: Vec<Value>| -> Value { panic!("from the Func") });
+    let caught = function("f", "try { f(); return 'returned' } catch (e) { return e.message }")
+        .invoke(&[f.value()]);
+    assert_eq!(caught.string(), "fero panicked: from the Func");
+    let call = function("f", "f()");
+    let m = panics(|| call.invoke(&[f.value()])).unwrap();
+    assert_eq!(m, "JavaScript error in invoke: fero panicked: from the Func");
+    f.release();
+}
+
+// One cannot wait for JS there: an error, not the program's end; for the
+// clock it can.
+#[test]
+fn waiting_in_a_nested_func() {
+    let f = Func::new(|_t: Value, _a: Vec<Value>| -> Value {
+        let (tx, rx) = mpsc::channel::<i32>();
+        assert!(rx.recv_timeout(Duration::from_millis(5)).is_err());
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = rx.recv();
+        drop(tx);
+        Value::undefined()
+    });
+    let m = panics(|| function("f", "f()").invoke(&[f.value()])).unwrap();
+    assert!(m.contains("a call from JS made inside a call to JS waited"), "{}", m);
+    let ready = Func::new(|_t: Value, _a: Vec<Value>| -> Value {
+        Value::from(std::task::block_on(async { std::task::spawn(async { 5i32 }).await.unwrap() }))
+    });
+    assert_eq!(function("f", "return f()").invoke(&[ready.value()]).int(), 5);
+    f.release();
+    ready.release();
+}
+
+// A released Func throws; the JS function of an old one does not call the
+// one that has its place now; one that releases itself and makes others as
+// it runs is gone after.
+#[test]
+fn released_funcs() {
+    let a = Func::new(|_t: Value, _a: Vec<Value>| -> Value { Value::from("a") });
+    let old = a.value();
+    a.release();
+    a.release();
+    let b = Func::new(|_t: Value, _a: Vec<Value>| -> Value { Value::from("b") });
+    assert!(panics(|| old.invoke(&[])).unwrap().contains("a released Func was called"));
+    assert_eq!(b.value().invoke(&[]).string(), "b");
+    b.release();
+
+    let slot: Arc<Mutex<Vec<Func>>> = Arc::new(Mutex::new(Vec::new()));
+    let s = slot.clone();
+    let once = Func::new(move |_t: Value, _a: Vec<Value>| -> Value {
+        let me = s.lock().unwrap().pop().unwrap();
+        me.release();
+        for i in 0..3 {
+            s.lock()
+                .unwrap()
+                .push(Func::new(move |_t: Value, _a: Vec<Value>| -> Value { Value::from(i) }));
+        }
+        Value::from("once")
+    });
+    slot.lock().unwrap().push(once.clone());
+    assert_eq!(once.value().invoke(&[]).string(), "once");
+    assert!(panics(|| once.value().invoke(&[])).is_some());
+    for (i, f) in slot.lock().unwrap().iter().enumerate() {
+        assert_eq!(f.value().invoke(&[]).int(), i as i64);
+        f.release();
+    }
+}
+
+#[test]
+fn a_func_called_while_it_runs() {
+    let slot: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let s = slot.clone();
+    let f = Func::new(move |_t: Value, _a: Vec<Value>| -> Value {
+        let me = s.lock().unwrap().clone().unwrap();
+        function("f", "try { f(); return 'returned' } catch (e) { return e.message }").invoke(&[me])
+    });
+    *slot.lock().unwrap() = Some(f.value());
+    assert_eq!(f.value().invoke(&[]).string(), "fero: a Func was called while it runs");
+    *slot.lock().unwrap() = None;
+    f.release();
+}
+
+// A promise dropped before it settles (its time is up) settles later
+// without an error; so does one waited for again.
+#[test]
+fn a_promise_dropped_before_it_settles() {
+    let make = function("ms", "return new Promise((r, bad) => setTimeout(() => bad(new Error('late')), ms))");
+    std::task::block_on(async {
+        let p: Promise<i32> = js::FromJs::from_js(make.invoke(&[Value::from(10)])).unwrap();
+        assert!(std::time::timeout(Duration::from_millis(1), p).await.is_err());
+        std::time::sleep(Duration::from_millis(30)).await;
+        let p: Promise<i32> = js::FromJs::from_js(make.invoke(&[Value::from(1)])).unwrap();
+        assert_eq!(p.await.unwrap_err().to_string(), "Error: late");
+    });
+}
+
+// The result of a Func that waited goes nowhere (JS got an error), not to
+// the call JS makes when it goes on.
+#[test]
+fn a_func_that_waits() {
+    let log = js::global().get("Array").new(&[]);
+    let slow = Func::new(|_t: Value, _a: Vec<Value>| -> Value {
+        std::thread::sleep(Duration::from_millis(20));
+        Value::from("slow")
+    });
+    let quick = Func::new(|_t: Value, _a: Vec<Value>| -> Value {
+        // (The other's time is up when this returns.)
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_millis(40) {}
+        Value::from("quick")
+    });
+    function(
+        "slow, quick, log",
+        "setTimeout(() => { try { log.push(slow()) } catch (e) { log.push(e.message.includes('did not return')) } }, 1);
+         setTimeout(() => { log.push(quick()) }, 5);",
+    )
+    .invoke(&[slow.value(), quick.value(), log.clone()]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(log.call("join", &[Value::from(",")]).string(), "true,quick");
+    slow.release();
+    quick.release();
+}
+
+// JS's events come while tasks run on and on.
+#[test]
+fn busy_tasks_let_js_run() {
+    let done = Arc::new(Mutex::new(false));
+    let d = done.clone();
+    let f = Func::new(move |_t: Value, _a: Vec<Value>| -> Value {
+        *d.lock().unwrap() = true;
+        Value::undefined()
+    });
+    js::global().call("setTimeout", &[f.value(), Value::from(1)]);
+    let t0 = std::time::Instant::now();
+    std::task::block_on(async {
+        while !*done.lock().unwrap() {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            std::task::yield_now().await;
+        }
+    });
+    f.release();
+}
+
+#[test]
+fn long_waits() {
+    let (tx, rx) = mpsc::channel::<i32>();
+    let t = Func::new(move |_t: Value, _a: Vec<Value>| -> Value {
+        tx.send(1).unwrap();
+        Value::undefined()
+    });
+    js::global().call("setTimeout", &[t.value(), Value::from(5)]);
+    assert_eq!(rx.recv_timeout(Duration::MAX), Ok(1));
+    t.release();
+}
+
+// Memory of large blocks is used again, whatever the sizes; more than there
+// can be is an error.
+#[test]
+fn large_blocks_are_reused() {
+    let pages = || -> usize {
+        // (A page: grow by none.)
+        let v: Vec<u8> = Vec::with_capacity(16 << 20);
+        v.as_ptr() as usize + v.capacity()
+    };
+    let round = || {
+        let big: Vec<u8> = Vec::with_capacity(8 << 20);
+        drop(big);
+        let small: Vec<Vec<u8>> = (0..40).map(|_| Vec::with_capacity(200_000)).collect();
+        drop(small);
+        let mut grown: Vec<u64> = Vec::new();
+        for i in 0..200_000u64 {
+            grown.push(i);
+        }
+        assert_eq!(grown[199_999], 199_999);
+    };
+    round();
+    let first = pages();
+    for _ in 0..50 {
+        round();
+    }
+    assert_eq!(pages(), first);
+    for size in [1usize << 32, 1 << 48, 1 << 50] {
+        unsafe {
+            let l = std::alloc::Layout::from_size_align_unchecked(size, 8);
+            assert!(std::alloc::alloc(l).is_null());
+        }
+    }
+}

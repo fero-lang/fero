@@ -2,7 +2,7 @@
 //! the conversions between fero values and JS values ([`ToJs`],
 //! [`FromJs`]), the program's exports and a library module's main.
 
-use super::web::{Func, Type, Value, copy_bytes_to_fero, copy_bytes_to_js, global};
+use super::web::{Depth, Func, Type, Value, copy_bytes_to_fero, copy_bytes_to_js, global, in_event};
 use crate::{
     boxed::Box,
     cell::RefCell,
@@ -18,6 +18,7 @@ use crate::{
     string::{String, ToString},
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
+    time::{Duration, Instant},
     vec::Vec,
 };
 
@@ -77,9 +78,21 @@ pub trait ToJs {
     }
 
     /// What a reference to one is in JS (an exported function returns
-    /// `&T`): the value's, or for an exported class the object itself.
+    /// `&T`): the value's; for an exported class the object itself if JS
+    /// holds it, else a copy.
     fn ref_to_js(x: &Self) -> Value {
         x.to_js()
+    }
+
+    /// What a `&'static T` or `&'static mut T` (mutable) is in JS: the
+    /// value's, or for an exported class the object itself.
+    ///
+    /// # Safety
+    ///
+    /// `x` is what one points to.
+    #[doc(hidden)]
+    unsafe fn static_to_js(x: *mut Self, _mutable: bool) -> Value {
+        unsafe { &*x }.to_js()
     }
 
     /// A slice of them: an Array (bytes: a Uint8Array).
@@ -99,13 +112,12 @@ pub trait ToJs {
 pub trait FromJs: Sized {
     fn from_js(v: Value) -> Result<Self, JsError>;
 
-    /// A reference to one (an exported function takes `&T` or `&mut T` of an
-    /// exported class).
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure exclusive access for the lifetime of the returned reference.
-    unsafe fn ref_from_js(_v: Value) -> Result<&'static mut Self, JsError> {
+    /// A reference to one (an exported function takes `&T`, or `&mut T`:
+    /// mutable, of an exported class).
+    fn ref_from_js(_v: Value, _mutable: bool) -> Result<ClassRef<Self>, JsError>
+    where
+        Self: 'static,
+    {
         Err(JsError::type_error(
             "reference parameters are only supported for exported classes",
         ))
@@ -127,13 +139,16 @@ pub trait FromJs: Sized {
     }
 }
 
-// Whether v is an Array or a typed array.
+// Whether v is an Array or a typed array (not a DataView: it has no
+// elements).
 fn is_array(v: &Value) -> bool {
     let g = global();
     if g.get("Array").call("isArray", &[v.clone()]).bool() {
         return true;
     }
-    v.type_of() == Type::Object && g.get("ArrayBuffer").call("isView", &[v.clone()]).bool()
+    v.type_of() == Type::Object
+        && g.get("ArrayBuffer").call("isView", &[v.clone()]).bool()
+        && !v.instance_of(&g.get("DataView"))
 }
 
 // What v is, for messages.
@@ -474,21 +489,107 @@ impl<T: FromJs> FromJs for HashMap<String, T> {
 
 // --- Exported class handles --------------------------------------------------
 
-struct HandleEntry<T> {
-    ptr: *mut T,
-    owned: bool,
+// Whose an object is.
+#[derive(Clone, Copy, PartialEq)]
+enum Owner {
+    // JS's: dropped when it is freed.
+    Js,
+    // The program's (`&'static T`, `&'static mut T`: may be changed).
+    Static { mutable: bool },
 }
 
-unsafe impl<T> Send for HandleEntry<T> {}
-unsafe impl<T> Sync for HandleEntry<T> {}
+// An object JS holds.
+struct Object<T> {
+    ptr: *mut T,
+    owner: Owner,
+    // How many instances (handles) of it JS has.
+    instances: usize,
+    // How many functions use it now (-1: one, by &mut).
+    uses: isize,
+    // JS freed it: dropped when no function uses it.
+    freed: bool,
+}
 
 struct HandlesInner<T> {
-    items: Vec<Option<HandleEntry<T>>>,
+    // By handle: the object's place in `objects`.
+    items: Vec<Option<usize>>,
     free: Vec<u32>,
+    objects: Vec<Option<Object<T>>>,
+    free_objects: Vec<usize>,
+}
+
+impl<T> HandlesInner<T> {
+    // A new handle of object o.
+    fn handle(&mut self, o: usize) -> u32 {
+        if let Some(x) = &mut self.objects[o] {
+            x.instances += 1;
+        }
+        match self.free.pop() {
+            Some(h) => {
+                self.items[h as usize] = Some(o);
+                h
+            }
+            None => {
+                self.items.push(Some(o));
+                (self.items.len() - 1) as u32
+            }
+        }
+    }
+
+    fn add(&mut self, ptr: *mut T, owner: Owner) -> u32 {
+        let x = Object {
+            ptr,
+            owner,
+            instances: 0,
+            uses: 0,
+            freed: false,
+        };
+        let o = match self.free_objects.pop() {
+            Some(o) => {
+                self.objects[o] = Some(x);
+                o
+            }
+            None => {
+                self.objects.push(Some(x));
+                self.objects.len() - 1
+            }
+        };
+        self.handle(o)
+    }
+
+    // The object at ptr, if JS holds it (one without a size has no place of
+    // its own).
+    fn find(&self, ptr: *const T) -> Option<usize> {
+        if crate::mem::size_of::<T>() == 0 {
+            return None;
+        }
+        self.objects.iter().position(|x| {
+            x.as_ref()
+                .is_some_and(|x| !x.freed && x.ptr as *const T == ptr)
+        })
+    }
+
+    // Forgets object o if nothing holds it any more; what to drop, if it is
+    // to be.
+    fn settle(&mut self, o: usize) -> Option<*mut T> {
+        let x = self.objects[o].as_mut()?;
+        if x.uses != 0 || x.instances > 0 && !x.freed {
+            return None;
+        }
+        let ptr = x.ptr;
+        x.ptr = crate::ptr::null_mut();
+        let dropped = x.owner == Owner::Js && !ptr.is_null();
+        if x.instances == 0 {
+            self.objects[o] = None;
+            self.free_objects.push(o);
+        }
+        if dropped { Some(ptr) } else { None }
+    }
 }
 
 /// The objects of an exported class that JS holds (#[wasm_export] on a
-/// struct), by handle.
+/// struct), by handle: one for each JS instance (several may be of one
+/// object, a method's that returned `&mut Self`).
 #[doc(hidden)]
 pub struct Handles<T> {
     inner: RefCell<HandlesInner<T>>,
@@ -497,90 +598,138 @@ pub struct Handles<T> {
 unsafe impl<T> Send for Handles<T> {}
 unsafe impl<T> Sync for Handles<T> {}
 
-impl<T> Handles<T> {
+impl<T: 'static> Handles<T> {
     pub fn new() -> Handles<T> {
         Handles {
             inner: RefCell::new(HandlesInner {
                 items: Vec::new(),
                 free: Vec::new(),
+                objects: Vec::new(),
+                free_objects: Vec::new(),
             }),
         }
     }
 
-    fn insert(&self, entry: HandleEntry<T>) -> u32 {
-        let mut g = self.inner.borrow_mut();
-        match g.free.pop() {
-            Some(h) => {
-                g.items[h as usize] = Some(entry);
-                h
-            }
-            None => {
-                g.items.push(Some(entry));
-                (g.items.len() - 1) as u32
-            }
-        }
-    }
-
-    /// Keeps an owned `x` for JS: its handle (dropped when freed).
+    /// Keeps an owned `x` for JS: its handle.
     pub fn add_owned(&self, x: T) -> u32 {
         let ptr = Box::into_raw(Box::new(x));
-        self.insert(HandleEntry { ptr, owned: true })
+        self.inner.borrow_mut().add(ptr, Owner::Js)
     }
 
-    /// Keeps a borrowed `x` for JS: its handle (not dropped when freed).
+    /// Another handle of the object `x` is, if JS holds it already.
+    pub fn add_same(&self, x: &T) -> Option<u32> {
+        let mut g = self.inner.borrow_mut();
+        let o = g.find(x)?;
+        Some(g.handle(o))
+    }
+
+    /// A handle of the program's `x` (never dropped), which JS may change if
+    /// it is mutable.
     ///
     /// # Safety
     ///
-    /// `x` must remain valid and uniquely accessible for the duration it is
-    /// accessed via this handle.
-    pub unsafe fn add_ref(&self, x: *mut T) -> u32 {
-        self.insert(HandleEntry {
-            ptr: x,
-            owned: false,
+    /// `x` is what a `&'static T`, or if mutable a `&'static mut T`, given to
+    /// JS points to.
+    pub unsafe fn add_static(&self, x: *mut T, mutable: bool) -> u32 {
+        let mut g = self.inner.borrow_mut();
+        match g.find(x) {
+            Some(o) => g.handle(o),
+            None => g.add(x, Owner::Static { mutable }),
+        }
+    }
+
+    /// The object of handle h, for a function's `&T` or `&mut T`
+    /// (mutable); an error if JS has freed it, or if a function that did
+    /// not return yet uses it otherwise (JS gave the same object twice, or
+    /// called back).
+    fn lend(&'static self, h: u32, mutable: bool, class: &str) -> Result<ClassRef<T>, JsError> {
+        let mut g = self.inner.borrow_mut();
+        let was_freed = || JsError::new(crate::format!("the {} was freed", class).as_str());
+        let Some(Some(object)) = g.items.get(h as usize).copied() else {
+            return Err(was_freed());
+        };
+        let x = match &mut g.objects[object] {
+            Some(x) if !x.freed => x,
+            _ => return Err(was_freed()),
+        };
+        if mutable && x.owner == (Owner::Static { mutable: false }) {
+            return Err(JsError::new(
+                crate::format!("the {} is a constant of the program", class).as_str(),
+            ));
+        }
+        if if mutable { x.uses != 0 } else { x.uses < 0 } {
+            return Err(JsError::new(
+                crate::format!("the {} is in use by a call that did not return yet", class)
+                    .as_str(),
+            ));
+        }
+        x.uses = if mutable { -1 } else { x.uses + 1 };
+        Ok(ClassRef {
+            handles: self,
+            object,
+            ptr: x.ptr,
         })
     }
 
-    /// The object of handle h, if JS has not freed it.
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure no aliasing `&mut T` or concurrent access exists,
-    /// and that the handle is not removed while the returned reference is live.
-    pub unsafe fn get(&self, h: u32) -> Option<&'static mut T> {
-        unsafe {
-            let g = self.inner.borrow();
-            if (h as usize) < g.items.len() {
-                match &g.items[h as usize] {
-                    Some(e) => Some(&mut *e.ptr),
-                    None => None,
+    /// Forgets handle h. Its object is dropped if it is JS's and was freed
+    /// (now: free) or has no other handle, once the functions using it have
+    /// returned.
+    fn remove(&self, h: u32, free: bool) {
+        let dropped = {
+            let mut g = self.inner.borrow_mut();
+            let Some(o) = g.items.get_mut(h as usize).and_then(|i| i.take()) else {
+                return;
+            };
+            g.free.push(h);
+            if let Some(x) = &mut g.objects[o] {
+                x.instances -= 1;
+                if free && x.owner == Owner::Js {
+                    x.freed = true;
                 }
-            } else {
-                None
             }
+            g.settle(o)
+        };
+        if let Some(ptr) = dropped {
+            drop(unsafe { Box::from_raw(ptr) });
         }
     }
+}
 
-    /// Forgets (and drops if owned) the object of handle h.
-    ///
-    /// # Safety
-    ///
-    /// No reference previously obtained from [`Handles::get`] for `h` may
-    /// still be live.
-    pub unsafe fn remove(&self, h: u32) {
-        let entry = {
-            let mut g = self.inner.borrow_mut();
-            if (h as usize) < g.items.len() && g.items[h as usize].is_some() {
-                let e = g.items[h as usize].take();
-                g.free.push(h);
-                e
-            } else {
-                None
+/// An object JS holds, lent to a function (the reference it takes).
+#[doc(hidden)]
+pub struct ClassRef<T: 'static> {
+    handles: &'static Handles<T>,
+    object: usize,
+    ptr: *mut T,
+}
+
+unsafe impl<T> Send for ClassRef<T> {}
+
+impl<T> crate::ops::Deref for ClassRef<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        unsafe { &*self.ptr }
+    }
+}
+
+impl<T> crate::ops::DerefMut for ClassRef<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.ptr }
+    }
+}
+
+impl<T: 'static> Drop for ClassRef<T> {
+    fn drop(&mut self) {
+        let dropped = {
+            let mut g = self.handles.inner.borrow_mut();
+            if let Some(x) = &mut g.objects[self.object] {
+                x.uses = if x.uses < 0 { 0 } else { x.uses - 1 };
             }
+            g.settle(self.object)
         };
-        if let Some(e) = entry {
-            if e.owned {
-                drop(unsafe { Box::from_raw(e.ptr) });
-            }
+        if let Some(ptr) = dropped {
+            drop(unsafe { Box::from_raw(ptr) });
         }
     }
 }
@@ -601,109 +750,84 @@ pub fn class_to_js_owned<T: Class>(x: T) -> Value {
     super::web::instance(T::class_name(), h)
 }
 
-/// The JS instance for a borrowed `x` (kept for JS until freed, not dropped).
-///
-/// # Safety
-///
-/// `x` must remain valid for as long as JS holds the returned handle.
+/// The JS instance for a borrowed `x`: of the same object if it is one JS
+/// holds (`&mut Self` from a method), else of a copy (a part of another
+/// object may move or go while JS holds it).
 #[doc(hidden)]
-pub unsafe fn class_to_js_ref<T: Class>(x: *mut T) -> Value {
-    unsafe {
-        let h = T::handles().add_ref(x);
-        super::web::instance(T::class_name(), h)
+pub fn class_to_js_ref<T: Class + Clone>(x: &T) -> Value {
+    match T::handles().add_same(x) {
+        Some(h) => super::web::instance(T::class_name(), h),
+        None => class_to_js_owned(x.clone()),
     }
 }
 
-/// The object a JS instance of class T stands for.
+/// The JS instance for a `&'static T` or `&'static mut T` (mutable).
 ///
 /// # Safety
 ///
-/// Caller must ensure exclusive access for the lifetime of the returned reference.
+/// `x` is what one points to.
 #[doc(hidden)]
-pub unsafe fn class_from_js<T: Class>(v: &Value) -> Result<&'static mut T, JsError> {
-    unsafe {
-        let name = T::class_name();
-        if v.type_of() != Type::Object
-            || v.get("__fero_class").type_of() != Type::String
-            || v.get("__fero_class").string() != name
-        {
-            return Err(JsError::type_error(
-                crate::format!("expected a {}, got {}", name, describe(v)).as_str(),
-            ));
-        }
-        let h = v.get("__fero_handle");
-        if h.type_of() != Type::Number {
-            return Err(JsError::new(
-                crate::format!("the {} was freed", name).as_str(),
-            ));
-        }
-        T::handles()
-            .get(h.float() as u32)
-            .ok_or_else(|| JsError::new(crate::format!("the {} was freed", name).as_str()))
+pub unsafe fn class_to_js_static<T: Class>(x: *mut T, mutable: bool) -> Value {
+    let h = unsafe { T::handles().add_static(x, mutable) };
+    super::web::instance(T::class_name(), h)
+}
+
+/// The object a JS instance of class T stands for, for a `&T` or a `&mut T`
+/// (mutable).
+#[doc(hidden)]
+pub fn class_from_js<T: Class>(v: &Value, mutable: bool) -> Result<ClassRef<T>, JsError> {
+    let name = T::class_name();
+    if v.type_of() != Type::Object
+        || v.get("__fero_class").type_of() != Type::String
+        || v.get("__fero_class").string() != name
+    {
+        return Err(JsError::type_error(
+            crate::format!("expected a {}, got {}", name, describe(v)).as_str(),
+        ));
     }
+    let h = v.get("__fero_handle");
+    if h.type_of() != Type::Number {
+        return Err(JsError::new(
+            crate::format!("the {} was freed", name).as_str(),
+        ));
+    }
+    T::handles().lend(h.float() as u32, mutable, name)
 }
 
 /// `this` of a method call (the first argument the glue passes).
-///
-/// # Safety
-///
-/// Caller must ensure exclusive access for the lifetime of the returned reference.
 #[doc(hidden)]
 #[allow(ptr_arg)]
-pub unsafe fn this_arg<T: Class>(args: &Vec<Value>) -> Result<&'static mut T, JsError> {
-    unsafe {
-        let v = if !args.is_empty() {
-            args[0].clone()
-        } else {
-            Value::undefined()
-        };
-        class_from_js::<T>(&v)
-    }
+pub fn this_arg<T: Class>(args: &Vec<Value>, mutable: bool) -> Result<ClassRef<T>, JsError> {
+    let v = args.first().cloned().unwrap_or_else(Value::undefined);
+    class_from_js::<T>(&v, mutable)
 }
 
-/// Frees the handle the instance (args[0]) holds: the export a class's
-/// free() and its FinalizationRegistry call.
-///
-/// # Safety
-///
-/// No reference to the freed handle may still be live.
+/// Frees the handle an instance held (args[0]): the export a class's
+/// FinalizationRegistry calls, and free(), which frees the object though it
+/// has other instances (args[1]: true).
 #[doc(hidden)]
-pub unsafe fn free_class<T: Class>(args: Vec<Value>) -> Result<Value, JsError> {
-    unsafe {
-        if !args.is_empty() && args[0].type_of() == Type::Number {
-            T::handles().remove(args[0].float() as u32);
-        }
-        Ok(Value::undefined())
+pub fn free_class<T: Class>(args: Vec<Value>) -> Result<Value, JsError> {
+    if !args.is_empty() && args[0].type_of() == Type::Number {
+        T::handles().remove(args[0].float() as u32, args.len() > 1 && args[1].bool());
     }
+    Ok(Value::undefined())
 }
 
 /// The `i`th argument JS gave as a reference (a parameter `&T`, `&mut T`):
 /// see [`FromJs::ref_from_js`].
-///
-/// # Safety
-///
-/// Caller must ensure exclusive access for the lifetime of the returned reference.
 #[doc(hidden)]
 #[allow(ptr_arg)]
-pub unsafe fn arg_ref<T: FromJs>(
+pub fn arg_ref<T: FromJs + 'static>(
     args: &Vec<Value>,
     i: usize,
     name: &str,
-) -> Result<&'static mut T, JsError> {
-    unsafe {
-        let v = if i < args.len() {
-            args[i].clone()
-        } else {
-            Value::undefined()
-        };
-        match T::ref_from_js(v) {
-            Ok(x) => Ok(x),
-            Err(e) => Err(JsError {
-                msg: crate::format!("{}: {}", name, e.msg),
-                type_error: e.type_error,
-            }),
-        }
-    }
+    mutable: bool,
+) -> Result<ClassRef<T>, JsError> {
+    let v = args.get(i).cloned().unwrap_or_else(Value::undefined);
+    T::ref_from_js(v, mutable).map_err(|e| JsError {
+        msg: crate::format!("{}: {}", name, e.msg),
+        type_error: e.type_error,
+    })
 }
 
 // --- Promises ----------------------------------------------------------------
@@ -711,13 +835,30 @@ pub unsafe fn arg_ref<T: FromJs>(
 struct PromiseState {
     result: Option<Result<Value, Value>>,
     waker: Option<Waker>,
+    // What the promise calls, kept until it does (this may be dropped
+    // before: the promise then settles all the same).
+    funcs: Option<(Func, Func)>,
 }
 
 /// A Future settling when a JS Promise resolves or rejects.
 pub(crate) struct PromiseFuture {
     state: Arc<Mutex<PromiseState>>,
-    ok: Option<Func>,
-    bad: Option<Func>,
+}
+
+// The promise settled: its result, and its functions are done.
+fn settled(state: &Mutex<PromiseState>, r: Result<Value, Value>) {
+    let (waker, funcs) = {
+        let mut g = state.lock().unwrap();
+        g.result = Some(r);
+        (g.waker.take(), g.funcs.take())
+    };
+    if let Some((ok, bad)) = funcs {
+        ok.release();
+        bad.release();
+    }
+    if let Some(w) = waker {
+        w.wake();
+    }
 }
 
 unsafe impl Send for PromiseFuture {}
@@ -728,96 +869,47 @@ impl PromiseFuture {
         let state = Arc::new(Mutex::new(PromiseState {
             result: None,
             waker: None,
+            funcs: None,
         }));
-        let st_ok = state.clone();
+        let first = |a: Vec<Value>| a.into_iter().next().unwrap_or_else(Value::undefined);
+        let st = state.clone();
         let ok = Func::new(move |_this: Value, a: Vec<Value>| -> Value {
-            let v = if !a.is_empty() {
-                a[0].clone()
-            } else {
-                Value::undefined()
-            };
-            let w = {
-                let mut g = st_ok.lock().unwrap();
-                if g.result.is_none() {
-                    g.result = Some(Ok(v));
-                    g.waker.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(w) = w {
-                w.wake();
-            }
+            settled(&st, Ok(first(a)));
             Value::undefined()
         });
-        let st_bad = state.clone();
+        let st = state.clone();
         let bad = Func::new(move |_this: Value, a: Vec<Value>| -> Value {
-            let e = if !a.is_empty() {
-                a[0].clone()
-            } else {
-                Value::undefined()
-            };
-            let w = {
-                let mut g = st_bad.lock().unwrap();
-                if g.result.is_none() {
-                    g.result = Some(Err(e));
-                    g.waker.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(w) = w {
-                w.wake();
-            }
+            settled(&st, Err(first(a)));
             Value::undefined()
         });
         global()
             .get("Promise")
             .call("resolve", &[p.clone()])
             .call("then", &[ok.value(), bad.value()]);
-        PromiseFuture {
-            state,
-            ok: Some(ok),
-            bad: Some(bad),
-        }
-    }
-
-    fn release_funcs(&mut self) {
-        if let Some(f) = self.ok.take() {
-            f.release();
-        }
-        if let Some(f) = self.bad.take() {
-            f.release();
-        }
+        state.lock().unwrap().funcs = Some((ok, bad));
+        PromiseFuture { state }
     }
 }
 
 impl Drop for PromiseFuture {
     fn drop(&mut self) {
-        self.release_funcs();
+        let w = self.state.lock().unwrap().waker.take();
+        drop(w);
     }
 }
 
 impl Future for PromiseFuture {
     type Output = Result<Value, Value>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<Value, Value>> {
-        let done = {
-            let mut g = self.state.lock().unwrap();
-            if g.result.is_some() {
-                g.result.take()
-            } else {
-                g.waker = Some(cx.waker().clone());
-                None
-            }
-        };
-        match done {
-            Some(r) => {
-                self.release_funcs();
-                Poll::Ready(r)
-            }
-            None => Poll::Pending,
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<Value, Value>> {
+        let mut g = self.state.lock().unwrap();
+        if let Some(r) = g.result.take() {
+            return Poll::Ready(r);
         }
+        let old = crate::task::keep_waker(&mut g.waker, cx.waker());
+        drop(g);
+        drop(old);
+        Poll::Pending
     }
 }
 
@@ -922,6 +1014,26 @@ pub fn settle(resolve: &Value, reject: &Value, r: Result<Value, JsError>) {
     }
 }
 
+/// Runs a `#[wasm_export(promise)]` function's future on the async runtime,
+/// and settles its promise with the result (rejects it if it panics).
+#[doc(hidden)]
+pub fn spawn_promise<F>(resolve: Value, reject: Value, fut: F)
+where
+    F: Future<Output = Result<Value, JsError>> + Send + 'static,
+{
+    settle_with(resolve, reject, crate::task::spawn(fut));
+}
+
+fn settle_with(resolve: Value, reject: Value, h: crate::task::JoinHandle<Result<Value, JsError>>) {
+    crate::task::spawn(async move {
+        let r = match h.await {
+            Ok(r) => r,
+            Err(e) => Err(JsError::new(e.to_string().as_str())),
+        };
+        settle(&resolve, &reject, r);
+    });
+}
+
 /// The `i`th argument JS gave, as a `T` (an error naming the parameter
 /// if it is not one). The code #[wasm_export] generates calls it.
 #[doc(hidden)]
@@ -978,6 +1090,28 @@ pub(crate) fn register_task_driver(step: fn() -> bool, next_timer: fn() -> i64) 
     }
 }
 
+// When the program last came back from JS (None: not since it started).
+static mut RESUMED: Option<Instant> = None;
+
+/// Lets JS run (the page's events, its timers) if tasks have run for 50 ms
+/// without a pause: they may wait for it while others keep running. Not
+/// in a call from JS, which waits for its result.
+pub(crate) fn breathe() {
+    if in_event() {
+        return;
+    }
+    unsafe {
+        match RESUMED {
+            Some(t) if t.elapsed() < Duration::from_millis(50) => {}
+            Some(_) => {
+                crate::sys::js_idle(0);
+                RESUMED = Some(Instant::now());
+            }
+            None => RESUMED = Some(Instant::now()),
+        }
+    }
+}
+
 /// The main of a library module (the compiler makes it the entry point of
 /// a library built for js-wasm32): runs the `#[wasm_export(start)]`
 /// functions, then waits for JS to call the exports and drives async tasks.
@@ -985,6 +1119,8 @@ pub(crate) fn register_task_driver(step: fn() -> bool, next_timer: fn() -> i64) 
 pub fn lib_main() {
     for e in EXPORTS.items().iter() {
         if e.start {
+            // (init's promise resolves when the program first waits.)
+            let _running = Depth::running();
             if let Err(err) = (e.call)(Vec::new()) {
                 crate::panic::panic!("{}: {}", e.name, err);
             }
@@ -992,10 +1128,12 @@ pub fn lib_main() {
     }
     loop {
         if let Some(step) = unsafe { TASK_STEP } {
-            while step() {}
+            unsafe { RESUMED = None };
+            while step() {
+                breathe();
+            }
         }
         let ms = (unsafe { TASK_NEXT_TIMER }).map_or(-1, |next_timer| next_timer());
         crate::sys::js_idle(ms);
-        super::web::handle_events();
     }
 }

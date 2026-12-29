@@ -72,11 +72,37 @@ try {
   const a = m.shared();
   a.incr();
   eq(m.shared().value, 101, "&mut returned: the same object");
+  const fixed = m.fixed();
+  eq(fixed.value, 7, "&'static returned");
+  throws(() => fixed.incr(), Error, "the Counter is a constant of the program", "&mut of a &'static");
+  fixed.free();
+  eq(m.fixed().value, 7, "a constant is not freed");
+  const row = new m.Row(3);
+  const part = row.at(2);
+  row.grow();
+  eq(part.value, 2, "a part returned by reference is a copy");
+  eq(row.at(2).value, -1, "the part now");
+  row.free();
+  eq(part.incr(), 3, "the copy outlives what it was a part of");
+  eq(m.fetch(5, 3), 2, "a function named as a global");
+  eq(m.delete(4), -4, "a function named as a reserved word");
+  eq(m.Row.delete(4), 4, "a method named so");
   eq(c.hidden, undefined, "private functions are not methods");
   c.free();
   c.free();
   throws(() => c.incr(), Error, "the Counter was freed", "using a freed instance");
   throws(() => m.bump({}, 1), TypeError, "c: expected a Counter", "not an instance");
+  const d = new m.Counter(1);
+  throws(() => d.absorb(d), Error, "other: the Counter is in use", "&mut and & of one instance");
+  d.absorb(m.Counter.from_pair(1, 1));
+  eq(d.value, 3, "another instance");
+  eq(d.during(() => throws(() => d.incr(), Error, "the Counter is in use", "called back in a &mut method")), 5, "during");
+  const same = d.plus(1);
+  throws(() => d.absorb(same), Error, "other: the Counter is in use", "&mut and & of one object by two instances");
+  eq(same.plus(1).value, 7, "a returned &mut Self is the object");
+  eq(d.during(() => d.free()), 9, "freed in a call: after it");
+  throws(() => d.incr(), Error, "the Counter was freed", "freed then");
+  throws(() => same.incr(), Error, "the Counter was freed", "freed with the instance that owns it");
   eq(m.imports(), ["2.5", "2", "6", "5 10", "HI!"], "imports");
   const b = m.a_box(4);
   eq(b.twice(), 8, "an imported class's instance");
@@ -96,6 +122,17 @@ try {
   } catch (e) {
     eq(e instanceof TypeError, true, "a bad argument rejects with a TypeError");
   }
+  try {
+    await m.panics("no luck");
+    throw new Error("panics resolved");
+  } catch (e) {
+    eq(e.message.includes("no luck"), true, "a panic rejects");
+  }
+  const g = new m.Counter(1);
+  const later = m.bump_later(g);
+  throws(() => g.incr(), Error, "the Counter is in use", "used by a promise export");
+  g.free();
+  eq(await later, 2, "freed meanwhile: when it is done");
   eq(await m.gather(10), 45, "async tasks inside");
   log("ok");
   __exit(0);

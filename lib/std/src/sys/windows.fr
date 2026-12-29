@@ -70,6 +70,9 @@ extern "C" {
     fn FreeEnvironmentStringsW(p: *const u16) -> i32;
     fn GetModuleFileNameW(module: usize, buf: *mut u16, size: u32) -> u32;
     fn GetTempPathW(size: u32, buf: *mut u16) -> u32;
+    fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
+    fn GetWindowsDirectoryW(buf: *mut u16, size: u32) -> u32;
+    fn GetFullPathNameW(name: *const u16, size: u32, buf: *mut u16, part: usize) -> u32;
     fn GetCommandLineW() -> *const u16;
     fn GetCurrentProcessId() -> u32;
     fn GetCurrentThreadId() -> u32;
@@ -78,7 +81,7 @@ extern "C" {
     fn CreatePipe(r: *mut u8, w: *mut u8, sa: *const u8, size: u32) -> i32;
     fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32;
     fn CreateProcessW(
-        app: usize,
+        app: *const u16,
         cmdline: *mut u16,
         psa: usize,
         tsa: usize,
@@ -259,6 +262,8 @@ const ATTR_READONLY: u32 = 1;
 const ATTR_DIRECTORY: u32 = 0x10;
 const ATTR_NORMAL: u32 = 0x80;
 const ATTR_REPARSE_POINT: u32 = 0x400;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 const ERROR_NO_MORE_FILES: u32 = 18;
@@ -637,14 +642,25 @@ pub(crate) fn stdio_fd(n: i32) -> i64 {
 
 // --- Metadata ----------------------------------------------------------------
 
-fn make_attr(attrs: u32, size: u64, ct: u64, at: u64, wt: u64, follow: bool) -> FileAttr {
-    let typ = if !follow && attrs & ATTR_REPARSE_POINT != 0 {
+// Whether a file with these attributes and reparse tag is a link: its reparse
+// point names another file (IsReparseTagNameSurrogate: symbolic links,
+// junctions), unlike a file kept elsewhere (OneDrive's, deduplicated ones).
+fn is_link(attrs: u32, tag: u32) -> bool {
+    attrs & ATTR_REPARSE_POINT != 0 && tag & 0x20000000 != 0
+}
+
+fn file_type(attrs: u32, link: bool) -> u32 {
+    if link {
         crate::sys::S_IFLNK
     } else if attrs & ATTR_DIRECTORY != 0 {
         crate::sys::S_IFDIR
     } else {
         crate::sys::S_IFREG
-    };
+    }
+}
+
+fn make_attr(attrs: u32, size: u64, ct: u64, at: u64, wt: u64, link: bool) -> FileAttr {
+    let typ = file_type(attrs, link);
     let perm = if attrs & ATTR_READONLY != 0 {
         0o444
     } else {
@@ -681,7 +697,7 @@ pub(crate) fn fstat(fd: i64) -> io::Result<FileAttr> {
         rd_u64(&b, 4),
         rd_u64(&b, 12),
         rd_u64(&b, 20),
-        true,
+        false,
     );
     a.dev = rd_u32(&b, 28);
     a.nlink = rd_u32(&b, 40);
@@ -702,9 +718,37 @@ fn open_flags(path: &OsStr, flags: u32) -> io::Result<usize> {
     Ok(h)
 }
 
+// The reparse tag of the file at path (a nul-terminated name), 0 if it
+// cannot be told.
+fn reparse_tag(path: &[u16]) -> u32 {
+    let data = zeroed(600); // WIN32_FIND_DATAW: dwReserved0 at 36
+    let h = unsafe { FindFirstFileW(path.as_ptr(), data.as_ptr() as *mut u8) };
+    if h == INVALID {
+        return 0;
+    }
+    unsafe {
+        FindClose(h);
+    }
+    rd_u32(&data, 36) as u32
+}
+
 pub(crate) fn stat(path: &OsStr, follow: bool) -> io::Result<FileAttr> {
     if follow {
-        let h = open_any(path)?;
+        let h = match open_any(path) {
+            Ok(h) => h,
+            Err(e) => {
+                // (ERROR_CANT_ACCESS_FILE: a reparse point that is no link and
+                // cannot be opened, as an app execution alias: itself.)
+                if e.raw_os_error() == Some(1920) {
+                    if let Ok(a) = stat(path, false) {
+                        if a.mode & crate::sys::S_IFMT != crate::sys::S_IFLNK {
+                            return Ok(a);
+                        }
+                    }
+                }
+                return Err(e);
+            }
+        };
         let r = fstat(h as i64);
         unsafe {
             CloseHandle(h);
@@ -716,13 +760,14 @@ pub(crate) fn stat(path: &OsStr, follow: bool) -> io::Result<FileAttr> {
     if unsafe { GetFileAttributesExW(c.as_ptr(), 0, b.as_ptr() as *mut u8) } == 0 {
         return Err(last());
     }
+    let attrs = rd_u32(&b, 0) as u32;
     Ok(make_attr(
-        rd_u32(&b, 0) as u32,
+        attrs,
         rd_u32(&b, 28) << 32 | rd_u32(&b, 32),
         rd_u64(&b, 4),
         rd_u64(&b, 12),
         rd_u64(&b, 20),
-        false,
+        attrs & ATTR_REPARSE_POINT != 0 && is_link(attrs, reparse_tag(&c)),
     ))
 }
 
@@ -920,9 +965,14 @@ pub(crate) struct Dir {
 
 impl Dir {
     pub(crate) fn open(path: &OsStr) -> io::Result<Dir> {
+        if path.is_empty() {
+            return Err(os_err(ERROR_PATH_NOT_FOUND));
+        }
         let mut pat = to_wide(path);
         let sep = |u: u16| u == b'\\' as u16 || u == b'/' as u16;
-        if pat.is_empty() || !sep(pat[pat.len() - 1]) {
+        // (C: is the current directory of the drive, not its root.)
+        let drive = pat.len() == 2 && pat[1] == b':' as u16;
+        if !drive && !sep(pat[pat.len() - 1]) {
             pat.push(b'\\' as u16);
         }
         pat.push(b'*' as u16);
@@ -935,14 +985,17 @@ impl Dir {
         pat.push(0);
         let data = zeroed(600); // WIN32_FIND_DATAW
         let h = unsafe { FindFirstFileW(pat.as_ptr(), data.as_ptr() as *mut u8) };
-        if h == INVALID {
-            return Err(last());
+        // (No entry at all, not even . and ..: an empty drive's root.)
+        let e = last_error();
+        let empty = h == INVALID && e == ERROR_FILE_NOT_FOUND;
+        if h == INVALID && !empty {
+            return Err(os_err(e));
         }
         Ok(Dir {
             h,
             data,
             first: true,
-            done: false,
+            done: empty,
         })
     }
 
@@ -967,13 +1020,8 @@ impl Dir {
                 continue;
             }
             let attrs = rd_u32(&self.data, 0) as u32;
-            let typ = if attrs & ATTR_REPARSE_POINT != 0 {
-                crate::sys::S_IFLNK
-            } else if attrs & ATTR_DIRECTORY != 0 {
-                crate::sys::S_IFDIR
-            } else {
-                crate::sys::S_IFREG
-            };
+            // (dwReserved0: the reparse tag.)
+            let typ = file_type(attrs, is_link(attrs, rd_u32(&self.data, 36) as u32));
             return Some(Ok(DirEnt { name, typ }));
         }
     }
@@ -981,8 +1029,10 @@ impl Dir {
 
 impl crate::ops::Drop for Dir {
     fn drop(&mut self) {
-        unsafe {
-            FindClose(self.h);
+        if self.h != INVALID {
+            unsafe {
+                FindClose(self.h);
+            }
         }
     }
 }
@@ -1130,28 +1180,22 @@ pub(crate) fn args() -> Vec<OsString> {
     out
 }
 
-// The C runtime's rules: the program name ends at the next space (or at
-// its closing quote); then arguments are separated by spaces and tabs,
+// The C runtime's rules: the program name ends at the next space outside
+// quotes (backslashes escape none there); then arguments are separated by spaces and tabs,
 // quotes group, and backslashes escape a quote (2n backslashes and a quote
 // are n backslashes and a group's edge, 2n+1 are n and a literal quote).
 fn split_command_line(cs: &[u16]) -> Vec<Vec<u16>> {
     let mut out: Vec<Vec<u16>> = Vec::new();
     let mut i = 0;
     let mut prog = Vec::new();
-    if i < cs.len() && cs[i] == b'"' as u16 {
+    let mut quoted = false;
+    while i < cs.len() && (quoted || cs[i] != b' ' as u16 && cs[i] != b'\t' as u16) {
+        if cs[i] == b'"' as u16 {
+            quoted = !quoted;
+        } else {
+            prog.push(cs[i]);
+        }
         i += 1;
-        while i < cs.len() && cs[i] != b'"' as u16 {
-            prog.push(cs[i]);
-            i += 1;
-        }
-        if i < cs.len() {
-            i += 1;
-        }
-    } else {
-        while i < cs.len() && cs[i] != b' ' as u16 && cs[i] != b'\t' as u16 {
-            prog.push(cs[i]);
-            i += 1;
-        }
     }
     out.push(prog);
     loop {
@@ -1270,6 +1314,199 @@ fn append_arg(cmd: &mut Vec<u8>, arg: &OsStr, force: bool) {
     }
 }
 
+// Whether b ends with suffix (ASCII), whatever the case.
+fn ends_with_ci(b: &[u8], suffix: &[u8]) -> bool {
+    b.len() >= suffix.len() && b[b.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+fn invalid(msg: &'static str) -> Error {
+    Error::from_static(ErrorKind::InvalidInput, msg)
+}
+
+// The program at path, if there is a file (a link is not followed).
+fn program_exists(path: OsString) -> Option<OsString> {
+    let w = wide(&path).ok()?;
+    if unsafe { GetFileAttributesW(w.as_ptr()) } == 4294967295 {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+fn is_sep(c: u8) -> bool {
+    c == b'\\' || c == b'/'
+}
+
+// The program's path, as Rust's resolve_exe: a path is taken as it is, .exe
+// added if there is such a file; a name (.exe added if it has no extension) is
+// searched in the child's PATH, if it is not this process's, the
+// application's directory, the system's and this process's PATH, but not in
+// the current directory (as CreateProcessW would).
+fn find_program(program: &OsStr, env: &[OsString]) -> io::Result<OsString> {
+    let pb = program.as_encoded_bytes();
+    if pb.is_empty() || is_sep(pb[pb.len() - 1]) {
+        return Err(invalid("program path has no file name"));
+    }
+    if pb.contains(&0) {
+        return Err(invalid("file name contained an unexpected NUL byte"));
+    }
+    if pb.iter().any(|c| is_sep(*c)) {
+        if !ends_with_ci(pb, b".exe") {
+            let mut exe = program.to_os_string();
+            exe.push(".exe");
+            if let Some(p) = program_exists(exe) {
+                return Ok(p);
+            }
+        }
+        return Ok(program.to_os_string());
+    }
+    let mut name = pb.to_vec();
+    if !pb.contains(&b'.') {
+        name.extend_from_slice(b".exe");
+    }
+    let find = |dir: &OsStr| {
+        let mut p = dir.as_encoded_bytes().to_vec();
+        if p.is_empty() {
+            return None;
+        }
+        if !is_sep(p[p.len() - 1]) {
+            p.push(b'\\');
+        }
+        p.extend_from_slice(&name);
+        program_exists(OsString::from_vec(p))
+    };
+    let find_in = |paths: &OsStr| {
+        for d in crate::env::split_paths(paths) {
+            if let Some(p) = find(d.as_os_str()) {
+                return Some(p);
+            }
+        }
+        None
+    };
+    let ours = getenv(OsStr::new("PATH")).unwrap_or_default();
+    for s in env.iter() {
+        let b = s.as_encoded_bytes();
+        if b.len() >= 5
+            && b[..5].eq_ignore_ascii_case(b"PATH=")
+            && b[5..] != *ours.as_encoded_bytes()
+        {
+            if let Some(p) = find_in(OsStr::from_bytes(&b[5..])) {
+                return Ok(p);
+            }
+        }
+    }
+    if let Ok(exe) = current_exe() {
+        let b = exe.as_encoded_bytes();
+        if let Some(i) = b.iter().rposition(|c| is_sep(*c)) {
+            if let Some(p) = find(OsStr::from_bytes(&b[..i + 1])) {
+                return Ok(p);
+            }
+        }
+    }
+    if let Ok(d) = fill_wide(|buf, size| unsafe { GetSystemDirectoryW(buf, size) }) {
+        if let Some(p) = find(&d) {
+            return Ok(p);
+        }
+    }
+    if let Ok(d) = fill_wide(|buf, size| unsafe { GetWindowsDirectoryW(buf, size) }) {
+        if let Some(p) = find(&d) {
+            return Ok(p);
+        }
+    }
+    find_in(&ours).ok_or_else(|| Error::from_static(ErrorKind::NotFound, "program not found"))
+}
+
+// Whether program (a path) is a batch file, by its extension (the full
+// path's: Windows drops spaces and dots at the end of a name).
+fn is_batch(program: &OsStr) -> io::Result<bool> {
+    let w = wide(program)?;
+    let full = fill_wide(|buf, size| unsafe { GetFullPathNameW(w.as_ptr(), size, buf, 0) })?;
+    let b = full.as_encoded_bytes();
+    Ok(ends_with_ci(b, b".bat") || ends_with_ci(b, b".cmd"))
+}
+
+// Appends an argument quoted as cmd.exe and then a batch file's %1 take it.
+fn append_bat_arg(cmd: &mut Vec<u8>, arg: &OsStr) {
+    let a = arg.as_encoded_bytes();
+    // (Empty: it would be no argument; a \ at the end: a file's "%~1" would
+    // have its quote escaped.)
+    let mut quote = a.is_empty() || a[a.len() - 1] == b'\\';
+    for i in 0..a.len() {
+        let c = a[i];
+        // (Every ASCII character but those known to be good, and Unicode's
+        // control characters, U+0080 to U+009F.)
+        if c < 0x80 {
+            quote = quote || !(c.is_ascii_alphanumeric() || b"#$*+-./:?@\\_".contains(&c));
+        } else if c == 0xC2 && a[i + 1] < 0xA0 {
+            quote = true;
+        }
+    }
+    if quote {
+        cmd.push(b'"');
+    }
+    let mut backslashes = 0;
+    for c in a.iter() {
+        if *c == b'\\' {
+            backslashes += 1;
+        } else {
+            if *c == b'"' {
+                // (2n backslashes, and the quote doubled.)
+                for _ in 0..backslashes {
+                    cmd.push(b'\\');
+                }
+                cmd.push(b'"');
+            } else if *c == b'%' {
+                // (%cd:~,% is nothing: cmd.exe then sees no variable of the
+                // argument's to expand.)
+                cmd.extend_from_slice(b"%%cd:~,");
+            }
+            backslashes = 0;
+        }
+        cmd.push(*c);
+    }
+    if quote {
+        for _ in 0..backslashes {
+            cmd.push(b'\\');
+        }
+        cmd.push(b'"');
+    }
+}
+
+// The command line that runs the batch file script: cmd.exe parses it, by
+// other rules than the C runtime's (arguments quoted for that could run
+// commands: CVE-2024-24576), so it is cmd.exe's own, as Rust's.
+fn bat_command_line(script: &OsStr, args: &[OsString], raw: &[bool]) -> io::Result<Vec<u8>> {
+    let mut s = script.as_encoded_bytes();
+    if s.contains(&b'"') || s.ends_with(b"\\") {
+        return Err(invalid(
+            "Windows file names may not contain `\"` or end with `\\`",
+        ));
+    }
+    // (cmd.exe takes no \\?\ paths.)
+    if s.len() > 6 && s.len() < 260 && s.starts_with(b"\\\\?\\") && s[5] == b':' {
+        s = &s[4..];
+    }
+    // (/e:ON: %cd:~,% needs the extensions; the quote after /c is closed at
+    // the end.)
+    let mut cmd = b"cmd.exe /e:ON /v:OFF /d /c \"\"".to_vec();
+    cmd.extend_from_slice(s);
+    cmd.push(b'"');
+    for i in 0..args.len() {
+        cmd.push(b' ');
+        let a = args[i].as_encoded_bytes();
+        if i < raw.len() && raw[i] {
+            cmd.extend_from_slice(a);
+            continue;
+        }
+        if a.contains(&b'\r') || a.contains(&b'\n') {
+            return Err(invalid("batch file arguments are invalid"));
+        }
+        append_bat_arg(&mut cmd, &args[i]);
+    }
+    cmd.push(b'"');
+    Ok(cmd)
+}
+
 // Rust's CREATE_PROCESS_LOCK: handles are made inheritable for one
 // CreateProcessW at a time (another child would inherit them too).
 static CREATE_PROCESS_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
@@ -1302,18 +1539,26 @@ pub(crate) fn spawn_ext(
     kinds: &[u8],
     fds: &[i64],
 ) -> io::Result<(i64, i64)> {
-    let _ = program;
+    let mut app = find_program(program, env)?;
     let mut cmd: Vec<u8> = Vec::new();
-    for i in 0..argv.len() {
-        if i > 0 {
-            cmd.push(b' ');
-        }
-        if i < raw.len() && raw[i] {
-            cmd.extend_from_slice(argv[i].as_encoded_bytes());
-        } else {
-            append_arg(&mut cmd, &argv[i], i == 0);
+    if is_batch(&app)? {
+        let raw = if raw.is_empty() { raw } else { &raw[1..] };
+        cmd = bat_command_line(&app, &argv[1..], raw)?;
+        app = fill_wide(|buf, size| unsafe { GetSystemDirectoryW(buf, size) })?;
+        app.push("\\cmd.exe");
+    } else {
+        for i in 0..argv.len() {
+            if i > 0 {
+                cmd.push(b' ');
+            }
+            if i < raw.len() && raw[i] {
+                cmd.extend_from_slice(argv[i].as_encoded_bytes());
+            } else {
+                append_arg(&mut cmd, &argv[i], i == 0);
+            }
         }
     }
+    let app = wide(&app)?;
     let cmdline = wide(OsStr::from_bytes(&cmd))?;
     // The environment block: NAME=value strings (sorted by name, as
     // Command keeps them), then an empty one (UTF-16:
@@ -1370,7 +1615,7 @@ pub(crate) fn spawn_ext(
     // CREATE_UNICODE_ENVIRONMENT
     let ok = unsafe {
         CreateProcessW(
-            0,
+            app.as_ptr(),
             cmdline.as_ptr() as *mut u16,
             0,
             0,
@@ -1407,11 +1652,19 @@ pub(crate) fn spawn_ext(
     Ok((rd_u32(&pi, 16) as i64, rd_u64(&pi, 0) as i64))
 }
 
-/// Waits for a child (block: until it ends); returns its exit code and
-/// collected resource usage.
-pub(crate) fn wait(pid: i64, handle: i64, block: bool) -> io::Result<Option<(i32, ProcessUsage)>> {
+/// Waits until a child has ended.
+pub(crate) fn wait_end(pid: i64, handle: i64) -> io::Result<()> {
     let _ = pid;
-    let r = unsafe { WaitForSingleObject(handle as usize, if block { 0xffffffff } else { 0 }) };
+    if unsafe { WaitForSingleObject(handle as usize, 0xffffffff) } != 0 {
+        return Err(last());
+    }
+    Ok(())
+}
+
+/// A child's exit code and resource usage if it has ended (None: it runs).
+pub(crate) fn wait(pid: i64, handle: i64) -> io::Result<Option<(i32, ProcessUsage)>> {
+    let _ = pid;
+    let r = unsafe { WaitForSingleObject(handle as usize, 0) };
     let e = last_error();
     if r == 258 {
         return Ok(None);
@@ -1458,7 +1711,12 @@ pub(crate) fn wait(pid: i64, handle: i64, block: bool) -> io::Result<Option<(i32
 
 pub(crate) fn kill(_pid: i64, handle: i64) -> io::Result<()> {
     if unsafe { TerminateProcess(handle as usize, 1) } == 0 {
-        return Err(last());
+        let e = last_error();
+        // (ERROR_ACCESS_DENIED: also for a process that has ended.)
+        if e == 5 && unsafe { WaitForSingleObject(handle as usize, 0) } == 0 {
+            return Ok(());
+        }
+        return Err(os_err(e));
     }
     Ok(())
 }

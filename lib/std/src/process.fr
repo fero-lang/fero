@@ -72,6 +72,8 @@ pub(crate) fn code(c: ExitCode) -> i32 {
 
 // --- Child processes (asynchronous only, as tokio::process: docs/async.md) ---
 
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+use crate::sync::{LazyLock, aio::Notify};
 use crate::{
     ffi::{OsStr, OsString},
     future::{Future, poll_fn},
@@ -80,7 +82,7 @@ use crate::{
     path::{Path, PathBuf},
     pin::Pin,
     result::Result::{Err, Ok},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
     task::{Context, JoinHandle, Poll},
     time::Duration,
     vec::Vec,
@@ -501,8 +503,11 @@ impl Command {
         let (pid, handle) = self.sys_spawn(&argv, &env, cwd, &kinds, &fds)?;
         drop(theirs);
         let mut child = Child {
-            pid,
-            handle: Arc::new(ProcHandle(handle)),
+            proc: Arc::new(Proc {
+                pid,
+                handle: ProcHandle(handle),
+                ended: Mutex::new(None),
+            }),
             status: None,
             usage: None,
             waiting: None,
@@ -597,14 +602,129 @@ impl crate::ops::Drop for ProcHandle {
     }
 }
 
-/// A running (or ended) child process.
+// A child's process, shared by its Child and what waits for its end.
+struct Proc {
+    pid: i64,
+    handle: ProcHandle,
+    // How it ended, once it is reaped. Locked to reap it and to signal it: its
+    // pid may be another process's afterwards.
+    ended: Mutex<Option<(ExitStatus, ResourceUsage)>>,
+}
+
+impl Proc {
+    fn ended(&self) -> MutexGuard<Option<(ExitStatus, ResourceUsage)>> {
+        match self.ended.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        }
+    }
+
+    // How it ended if it has (reaped then).
+    fn try_wait(&self) -> io::Result<Option<(ExitStatus, ResourceUsage)>> {
+        let mut g = self.ended();
+        if g.is_none() {
+            if let Some((raw, u)) = crate::sys::wait(self.pid, self.handle.0)? {
+                *g = Some((ExitStatus { raw }, usage_from_sys(u)));
+            }
+        }
+        Ok(*g)
+    }
+
+    // Waits for its end, blocking (without the lock), and reaps it.
+    fn wait(&self) -> io::Result<(ExitStatus, ResourceUsage)> {
+        loop {
+            crate::sys::wait_end(self.pid, self.handle.0)?;
+            if let Some(e) = self.try_wait()? {
+                return Ok(e);
+            }
+            // (macOS's waitid returns at once also for a child that is only
+            // stopped, by a debugger or SIGSTOP.)
+            crate::thread::sleep(crate::time::Duration::from_millis(10));
+        }
+    }
+
+    // Kills it, unless it is reaped.
+    fn kill(&self) -> io::Result<()> {
+        let g = self.ended();
+        if g.is_some() {
+            return Ok(());
+        }
+        crate::sys::kill(self.pid, self.handle.0)
+    }
+}
+
+// The processes whose Child was dropped before they ended, waited for so that
+// they do not stay zombies (as tokio's), by one task while there are any.
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+struct Orphans {
+    procs: Vec<Arc<Proc>>,
+    reaping: bool,
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+static ORPHANS: Mutex<Orphans> = Mutex::new(Orphans {
+    procs: Vec::new(),
+    reaping: false,
+});
+
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+static NEW_ORPHAN: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+fn adopt(p: Arc<Proc>) {
+    // (An error: there is nothing to wait for.)
+    if !matches!(p.try_wait(), Ok(None)) {
+        return;
+    }
+    let start = {
+        let mut o = ORPHANS.lock().unwrap();
+        o.procs.push(p);
+        !crate::mem::replace(&mut o.reaping, true)
+    };
+    if start {
+        crate::task::spawn(reap_orphans());
+    } else {
+        NEW_ORPHAN.notify_one();
+    }
+}
+
+// (No zombies there.)
+#[cfg(any(target_os = "windows", target_os = "js"))]
+fn adopt(_p: Arc<Proc>) {}
+
+// (Looks for their ends again and again: often after a new one, which may
+// have been killed, then less and less.)
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+async fn reap_orphans() {
+    let first = Duration::from_millis(5);
+    let mut pause = first;
+    loop {
+        if crate::time::timeout(pause, NEW_ORPHAN.notified())
+            .await
+            .is_ok()
+        {
+            pause = first;
+        } else if pause < Duration::from_secs(4) {
+            pause = pause * 2;
+        }
+        let mut o = ORPHANS.lock().unwrap();
+        o.procs.retain(|p| matches!(p.try_wait(), Ok(None)));
+        if o.procs.is_empty() {
+            o.reaping = false;
+            return;
+        }
+    }
+}
+
+/// A running (or ended) child process. Dropping it leaves the process running
+/// (unless Command::kill_on_drop was set); once that ends, the runtime
+/// collects its status.
 #[derive(Debug)]
 pub struct Child {
-    pid: i64,
-    handle: Arc<ProcHandle>,
+    proc: Arc<Proc>,
     status: Option<ExitStatus>,
     usage: Option<ResourceUsage>,
-    waiting: Option<JoinHandle<io::Result<Option<(i32, crate::sys::ProcessUsage)>>>>,
+    waiting: Option<JoinHandle<io::Result<(ExitStatus, ResourceUsage)>>>,
     kill_on_drop: bool,
     /// Its standard input, if piped (dropping it closes it).
     pub stdin: Option<ChildStdin>,
@@ -614,9 +734,9 @@ pub struct Child {
     pub stderr: Option<ChildStderr>,
 }
 
-impl crate::fmt::Debug for ProcHandle {
+impl crate::fmt::Debug for Proc {
     fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
-        f.write_str("ProcHandle")
+        f.debug_struct("Proc").field("pid", &self.pid).finish()
     }
 }
 
@@ -626,7 +746,7 @@ impl Child {
         if self.status.is_some() {
             None
         } else {
-            Some(self.pid as u32)
+            Some(self.proc.pid as u32)
         }
     }
 
@@ -636,33 +756,29 @@ impl Child {
         self.usage
     }
 
-    // wait's poll: a blocking wait on the blocking pool.
+    // It ended: how, kept.
+    fn set_ended(&mut self, e: (ExitStatus, ResourceUsage)) -> ExitStatus {
+        self.status = Some(e.0);
+        self.usage = Some(e.1);
+        e.0
+    }
+
+    // wait's poll: a blocking wait on the blocking pool (which goes on if
+    // this one is given up: the next one's, or what reaps it).
     fn poll_wait(&mut self, cx: &mut Context) -> Poll<io::Result<ExitStatus>> {
         if let Some(s) = self.status {
             return Poll::Ready(Ok(s));
         }
         if self.waiting.is_none() {
-            let pid = self.pid;
-            let h = self.handle.clone();
-            self.waiting = Some(crate::task::spawn_blocking(move || {
-                crate::sys::wait(pid, h.0, true)
-            }));
+            let p = self.proc.clone();
+            self.waiting = Some(crate::task::spawn_blocking(move || p.wait()));
         }
         let Poll::Ready(r) = Pin::new(self.waiting.as_mut().unwrap()).poll(cx) else {
             return Poll::Pending;
         };
         self.waiting = None;
         match r {
-            Ok(Ok(Some((raw, u)))) => {
-                let s = ExitStatus { raw };
-                self.status = Some(s);
-                self.usage = Some(usage_from_sys(u));
-                Poll::Ready(Ok(s))
-            }
-            Ok(Ok(None)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::Other,
-                "wait returned no status",
-            ))),
+            Ok(Ok(e)) => Poll::Ready(Ok(self.set_ended(e))),
             Ok(Err(e)) => Poll::Ready(Err(e)),
             Err(e) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::Other,
@@ -689,25 +805,8 @@ impl Child {
         if let Some(s) = self.status {
             return Ok(Some(s));
         }
-        if self.waiting.is_some() {
-            // (A wait goes on: ended if it ended.)
-            if !self.waiting.as_ref().unwrap().is_finished() {
-                return Ok(None);
-            }
-            let mut cx = Context::from_waker(crate::task::Waker::noop());
-            return match self.poll_wait(&mut cx) {
-                Poll::Ready(Ok(s)) => Ok(Some(s)),
-                Poll::Ready(Err(e)) => Err(e),
-                Poll::Pending => Ok(None),
-            };
-        }
-        match crate::sys::wait(self.pid, self.handle.0, false)? {
-            Some((raw, u)) => {
-                let s = ExitStatus { raw };
-                self.status = Some(s);
-                self.usage = Some(usage_from_sys(u));
-                Ok(Some(s))
-            }
+        match self.proc.try_wait()? {
+            Some(e) => Ok(Some(self.set_ended(e))),
             None => Ok(None),
         }
     }
@@ -720,7 +819,7 @@ impl Child {
                 "invalid argument: can't kill an exited process",
             ));
         }
-        crate::sys::kill(self.pid, self.handle.0)
+        self.proc.kill()
     }
 
     /// Kills it and waits for it.
@@ -771,8 +870,15 @@ impl Child {
 
 impl crate::ops::Drop for Child {
     fn drop(&mut self) {
-        if self.kill_on_drop && self.status.is_none() {
-            let _ = crate::sys::kill(self.pid, self.handle.0);
+        if self.status.is_some() {
+            return;
+        }
+        if self.kill_on_drop {
+            let _ = self.proc.kill();
+        }
+        // (A wait going on reaps it.)
+        if self.waiting.is_none() {
+            adopt(self.proc.clone());
         }
     }
 }

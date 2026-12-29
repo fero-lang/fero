@@ -8,7 +8,8 @@ The backend (`compiler/crates/fero-backend/src/backend/`) emits lean native code
 
 - **Direct native execution**:
   - all callee-saved registers (`x19–x28` on arm64, `rbx`, `r12`, and `r14` on amd64) are available to the SSA register allocator;
-  - no runtime stack-limit checks or stack-growth stubs in function prologues (OS threads use fixed stacks guarded by OS guard pages);
+  - no runtime stack-limit checks or stack-growth stubs in function prologues: OS threads use fixed stacks guarded by OS guard pages, and a frame of 2 KiB or more (as the area a C call or callback copies its arguments to) reads one word of each page it takes, top down, so that no frame steps over the guard page (on Windows this also commits the pages);
+  - a stack overflow is reported as Rust's (`thread 'main' (id) has overflowed its stack`, then `SIGABRT`) by a `SIGSEGV`/`SIGBUS` handler on an alternate stack per thread (`lib/std/src/rt/overflow.fr`; macOS and Linux: Windows ends the program with `STATUS_STACK_OVERFLOW`, Android with its default action);
   - no loop preemption polls or implicit runtime bookkeeping in generated code;
   - locals live directly in stack frames, with lifetimes verified statically by the borrow checker (`compiler/crates/fero-frontend/src/mir/borrowck.fr`, `compiler/crates/fero-frontend/src/mir/nll.fr`).
 - **Direct C interoperability**: `extern "C"` calls and callbacks execute directly on the OS thread stack with no stack switching or scheduler state transitions.
@@ -47,7 +48,7 @@ During MIR lowering (`compiler/crates/fero-frontend/src/mir/own.fr`, `compiler/c
 For every concrete type `T` that needs drop, `Program::drop_glue(T)` synthesizes `drop_in_place::<T>(p: *mut T)`:
 
 1. If `T` implements `Drop`, call `Drop::drop(&mut *p)`.
-2. Drop subvalues in order: struct fields in declaration order, the active variant's fields for enums, elements of arrays and slices, tuple elements, and captured fields of closure environments.
+2. Drop subvalues in order: struct fields in declaration order, the active variant's fields for enums, elements of arrays and slices, tuple elements, and captured fields of closure environments. If one's drop panics, those after it are still dropped (landing pads of the shim; `std::rt::lang::drop_elems` for the elements of an array or slice).
 3. For `dyn Trait`, invoke the vtable's slot 0 via `ptr::drop_dyn`.
 
 During monomorphization, each MIR `Term::Drop` lowers to a call to the target type's `drop_in_place` shim (or a plain jump if the type does not need drop).
@@ -62,10 +63,10 @@ Fero implements a self-contained, frame-pointer-based unwinder in `lib/std/src/p
 
 ### Unwind Tables and Landing Pads
 
-1. **Unwind planning (`movecheck::plan_unwinds`)**: during monomorphization (before `Term::Drop` is lowered to calls), dataflow analysis determines for each call, drop, and assertion site which live locals and remaining partially moved fields must be dropped on unwind (in reverse declaration order), along with any required drop flags. These plans are stored on `Func.unwinds`.
+1. **Unwind planning (`movecheck::plan_unwinds`)**: during monomorphization (before `Term::Drop` is lowered to calls), dataflow analysis determines for each call, drop, and assertion site which live locals and remaining partially moved fields must be dropped on unwind (in reverse declaration order), along with any required drop flags. Parts of a `Box`'s value and of an array are places of their own there; right after, `mono::lower_parts` makes them dereferences and indexes. These plans are stored on `Func.unwinds`.
 2. **Frame preservation**: locals and drop flags referenced by any landing pad are pinned to frame slots (not promoted to SSA registers) so their stack addresses remain valid during unwinding.
 3. **Landing-pad emission**: after a function's main body and stubs, the backend emits one landing pad per unwind entry. Each pad checks drop flags from the frame, calls `drop_in_place` with each local's frame address, and finishes by calling `rt::native::unwind_resume`.
-4. **Function table (`_fero_ftab`)**: merged across all object files by `compiler/crates/fero-obj/src/merge.fr`, `_fero_ftab` maps each function's code range to its unwind record:
+4. **Function table (`_fero_ftab`)**: merged across all object files by `codegen/src/merge.fr`, `_fero_ftab` maps each function's code range to its unwind record:
    ```text
    [frame_size (u64), count (u64), (ret_offset << 32 | pad_offset) * count]
    ```
@@ -76,12 +77,12 @@ Fero implements a self-contained, frame-pointer-based unwinder in `lib/std/src/p
 When a panic begins:
 
 1. The panic hook runs (by default printing `thread '<name>' panicked at <file>:<line>:<col>:` and the panic payload to stderr, or to the test harness capture buffer).
-2. If `[profile] panic = "abort"` is configured in `fero.toml` (exposed via `_fero_panic_abort`), the process aborts immediately (`SIGABRT`) without unwinding. WebAssembly (`js-wasm32`) also uses abort semantics.
-3. If the thread is already unwinding (a panic occurred inside a `Drop` implementation during unwind), the process aborts immediately.
+2. If `[profile] panic = "abort"` is configured in `fero.toml` (exposed via `_fero_panic_abort`), the process aborts immediately (`SIGABRT`) without unwinding.
+3. If the thread is already unwinding, the panic must stay inside the `Drop` implementation that raised it: it unwinds to a `catch_unwind` that drop called (each catch record holds how many panics were unwinding when it was made), and without one the process aborts immediately. Otherwise the payload is stored into the innermost catch record.
 4. Otherwise, `panicking::unwind` walks upward along the frame-pointer chain:
    - For each frame, it looks up the return address in `_fero_ftab` (`landing_pad(ret)`).
    - If a landing pad is found, it transfers control to the pad with `_fero_unw_jump(pad, caller_fp, caller_fp - frame_size)`; after running that frame's drops, the landing pad calls `unwind_resume` to continue walking upward from the caller.
-   - If the walk crosses the innermost `std::panic::catch_unwind` frame, the unwinder stores the `Box<dyn Any + Send>` payload into the catch record and restores that frame via `_fero_setjmp` / `_fero_longjmp`, causing `catch_unwind` to return `Err(payload)`.
+   - If the walk crosses the innermost `std::panic::catch_unwind` frame, the unwinder restores that frame via `_fero_setjmp` / `_fero_longjmp`, causing `catch_unwind` to return `Err(payload)`.
    - If the walk reaches the thread stack top (`_fero_stack_top`) or a non-Fero frame without encountering `catch_unwind`, stdout is flushed and the process exits with status code `101`.
 
 ## Program Entry

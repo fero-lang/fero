@@ -151,11 +151,10 @@ Most errors during a Rust -> Fero migration fall into a small, predictable set:
 | `thread_local! { static X: RefCell<i32> = ...; }` | `#[thread_local] static X: RefCell<i32> = ...;` | Attribute on `static` |
 | `env!("CARGO_PKG_VERSION")` (and `NAME`, `AUTHORS`, etc.) | `std::build::package_version()` (and `package_name()`, etc.) | Direct typed functions; custom build vars use `std::build::var("key")` + `fero build --var key=val` |
 | `cargo:rerun-if-changed=...` / `OUT_DIR` in `build.rs` | `fero:rerun-if-changed=...` / `FERO_OUT_DIR` in `build.fr` | Include generated files via `#[path = "$OUT_DIR/gen.fr"] mod gen;` or `include_str("$OUT_DIR/...")` |
-| `#[derive(Serialize, Deserialize)]` without import | `use serde::{Serialize, Deserialize};` | Only the 8 built-in derives (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) are in the prelude |
-| Unsafe op directly inside `unsafe fn` | Wrap in an explicit `unsafe { ... }` block | Matches Rust 2024 semantics |
+| `#[derive(Serialize, Deserialize)]` without import | `use serde::{Serialize, Deserialize};` | Only the 9 built-in derives (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) are in the prelude |
+| Unsafe op directly inside `unsafe fn` | Wrap in an explicit `unsafe { ... }` block | A warning (`unsafe_op_in_unsafe_fn`), as in Rust 2024 |
+| `#[cfg(...)]` on a statement, expression or match arm; `cfg!(...)`, `cfg_attr` | `#[cfg(...)]` on two versions of a function or constant | Attributes only on items, fields and variants |
 | `cfg(debug_assertions)` | Remove or gate on an explicit feature | Single build mode; `debug_assert!` is always enabled; integer overflow wraps by default (`-d overflow` checks it) |
-| `iter.try_fold(...)` / `iter.try_for_each(...)` | Use a `for` loop with `?` | `Try` trait is not yet implemented |
-| Generic Associated Types (`type Item<'a>`) | Refactor to a trait with a lifetime parameter or concrete return type | GATs are planned; see [language.md](spec/language.md#16-generics) |
 | `#[cfg(target_arch = "wasm32")]` (browser) | `#[cfg(target_os = "js")]` | Fero's browser target is `js-wasm32` (`std::js`) |
 | `std::os::unix::ffi::OsStrExt` / `std::os::fd` | Use `std::path::Path` / `str` or `extern "C"` as needed | See [std-diff.md](spec/std-diff.md#5-temporary-differences) |
 

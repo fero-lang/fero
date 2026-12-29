@@ -11,6 +11,7 @@ use crate::{
     fmt::{Display, Formatter},
     intrinsics,
     marker::Send,
+    mem::ManuallyDrop,
     option::Option,
     panic::Location,
 };
@@ -201,21 +202,25 @@ pub(crate) fn panic_payload(payload: Box<dyn Any + Send>, loc: Location) -> ! {
 }
 
 // A catch_unwind's: where it resumes (setjmp's buffer), its frame, the one
-// outside it.
+// outside it, how many panics were unwinding when it was called (more than
+// 0: by a drop in a landing pad).
 struct Catch {
     buf: [usize; 13],
     fp: usize,
     prev: *mut Catch,
-    payload: Option<Box<dyn Any + Send>>,
+    depth: usize,
+    // Of the panic that unwinds to it. (Not dropped with it: the landing pad
+    // of catch_unwind's own frame, the last to run, drops its locals.)
+    payload: ManuallyDrop<Option<Box<dyn Any + Send>>>,
 }
 
-// A thread's panic state: the innermost catch_unwind (null: none), the
-// payload unwinding now, whether a panic is unwinding, the frame unwinding
-// stops at (its entry's), and its Thread (made on first use).
+// A thread's panic state: the innermost catch_unwind (null: none), how many
+// panics are unwinding (a drop in a landing pad may catch one of its own
+// while the first waits), the frame unwinding stops at (its entry's), and its
+// Thread (made on first use).
 pub(crate) struct Local {
     catch: *mut Catch,
-    payload: Option<Box<dyn Any + Send>>,
-    unwinding: bool,
+    unwinding: usize,
     // In a panic hook (a panic there aborts).
     in_hook: bool,
     pub(crate) top: usize,
@@ -233,8 +238,7 @@ pub(crate) fn local() -> &'static mut Local {
     }
     let l = Box::new(Local {
         catch: 0usize as *mut Catch,
-        payload: Option::None,
-        unwinding: false,
+        unwinding: 0,
         in_hook: false,
         // (The main thread's: the entry's frame; a spawned one sets its.)
         top: unsafe { *(intrinsics::data_stack_top() as *const usize) },
@@ -256,7 +260,7 @@ pub(crate) fn free_local() {
 
 /// Whether the thread is unwinding from a panic.
 pub(crate) fn panicking() -> bool {
-    local().unwinding
+    local().unwinding > 0
 }
 
 /// Unwinds the stack with payload (after the message): to the innermost
@@ -266,12 +270,18 @@ pub(crate) fn begin_unwind(payload: Box<dyn Any + Send>) -> ! {
         crate::sys::abort();
     }
     let l = local();
-    if l.unwinding {
-        put("thread panicked while processing panic. aborting.\n");
-        crate::sys::abort();
+    unsafe {
+        // (While unwinding, only to a catch_unwind the running drop called:
+        // a panic does not leave a drop then.)
+        if l.unwinding > 0 && (l.catch.is_null() || (*l.catch).depth != l.unwinding) {
+            put("thread panicked while processing panic. aborting.\n");
+            crate::sys::abort();
+        }
+        l.unwinding += 1;
+        if !l.catch.is_null() {
+            (*l.catch).payload = ManuallyDrop::new(Option::Some(payload));
+        }
     }
-    l.unwinding = true;
-    l.payload = Option::Some(payload);
     unwind(intrinsics::frame_address())
 }
 
@@ -288,8 +298,7 @@ pub(crate) fn unwind(fp: usize) -> ! {
         unsafe {
             if !l.catch.is_null() && up > (*l.catch).fp {
                 let c = l.catch;
-                (*c).payload = l.payload.take();
-                l.unwinding = false;
+                l.unwinding = (*c).depth;
                 intrinsics::resume_context(&mut (*c).buf as *mut [usize; 13] as *mut usize, 1);
             }
         }
@@ -347,18 +356,19 @@ pub(crate) fn catch_unwind<R, F: crate::ops::FnOnce() -> R>(
 ) -> crate::result::Result<R, Box<dyn Any + Send>> {
     // (f is the call's from here: when it unwinds, its frames drop what
     // it holds; nothing drops it again on the way back from save_context.)
-    let mut f = crate::mem::ManuallyDrop::new(f);
+    let mut f = ManuallyDrop::new(f);
     let l = local();
     let mut c = Catch {
         buf: [0; 13],
         fp: intrinsics::frame_address(),
         prev: l.catch,
-        payload: Option::None,
+        depth: l.unwinding,
+        payload: ManuallyDrop::new(Option::None),
     };
     unsafe {
         l.catch = &mut c as *mut Catch;
         if intrinsics::save_context(&mut c.buf as *mut [usize; 13] as *mut usize) == 0 {
-            let r = crate::mem::ManuallyDrop::take(&mut f)();
+            let r = ManuallyDrop::take(&mut f)();
             local().catch = c.prev;
             return crate::result::Result::Ok(r);
         }
@@ -439,6 +449,23 @@ fn put_thread_name(w: &mut dyn crate::fmt::Write) {
             Option::None => w.write_str("<unnamed>"),
         },
         Option::None => w.write_str("<unnamed>"),
+    };
+}
+
+/// put_thread_name for a signal handler: it makes no record, as that would
+/// allocate. A thread without one is the main thread (a spawned one starts
+/// with its record; on others std's handler has no stack to run on).
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+pub(crate) fn put_thread_name_in_handler(w: &mut dyn crate::fmt::Write) {
+    let p = LOCAL.get() as *const Local;
+    let thread = if p.is_null() {
+        &Option::None
+    } else {
+        unsafe { &(*p).thread }
+    };
+    let _ = match thread {
+        Option::Some(t) => w.write_str(t.name().unwrap_or("<unnamed>")),
+        Option::None => w.write_str("main"),
     };
 }
 

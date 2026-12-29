@@ -21,6 +21,7 @@ use crate::{
     fmt,
     future::Future,
     marker::{Send, Sync},
+    mem::ManuallyDrop,
     ops::{Drop, FnOnce},
     option::Option::{self, None, Some},
     panic::AssertUnwindSafe,
@@ -32,7 +33,7 @@ use crate::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     sys::{Event, Poller},
-    task::{Context, Poll, Wake, Waker, driver, timer},
+    task::{Context, Poll, Wake, Waker, driver, keep_waker, timer},
     time::{Duration, Instant},
     vec::Vec,
 };
@@ -215,12 +216,52 @@ impl<T> JoinState<T> {
     }
 }
 
-// A spawned future: its value (or its panic) kept for the JoinHandle; if
-// it is dropped before it finishes (aborted), the task was cancelled.
+// Runs f, once: the payload of its panic, if it panics. (Not generic: one
+// catch_unwind for all.)
+fn caught(f: &mut dyn FnMut()) -> Option<Box<dyn Any + Send>> {
+    crate::panic::catch_unwind(AssertUnwindSafe(|| f())).err()
+}
+
+// Runs f, once; a panic in it (its message was reported) ends here, one of
+// its payload's drop too.
+fn contain(f: &mut dyn FnMut()) {
+    if let Some(p) = caught(f) {
+        drop_payload(p);
+    }
+}
+
+fn drop_payload(p: Box<dyn Any + Send>) {
+    let mut p = Some(p);
+    if let Some(p) = caught(&mut || drop(p.take())) {
+        crate::mem::forget(p);
+    }
+}
+
+// A spawned future: its value (or its panic) kept for the JoinHandle, once
+// the future is dropped; if it is dropped before it finishes (aborted), the
+// task was cancelled (or its drop's panic is its result).
 struct TaskFuture<F: Future> {
-    fut: F,
+    // (Dropped by drop_fut, once: when it finishes, else with this.)
+    fut: ManuallyDrop<F>,
+    dropped: bool,
     join: Arc<JoinState<F::Output>>,
     id: u64,
+}
+
+impl<F: Future> TaskFuture<F> {
+    // Drops the future (where it is: it is pinned), unless it was: its
+    // drop's panic, if it panics.
+    fn drop_fut(&mut self) -> Option<Box<dyn Any + Send>> {
+        if self.dropped {
+            return None;
+        }
+        self.dropped = true;
+        if !crate::mem::needs_drop::<F>() {
+            return None;
+        }
+        let fut = &mut self.fut;
+        caught(&mut || unsafe { ManuallyDrop::drop(fut) })
+    }
 }
 
 impl<F: Future> Future for TaskFuture<F> {
@@ -229,31 +270,29 @@ impl<F: Future> Future for TaskFuture<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
         // (fut stays where it is: pinned with this.)
         let this = unsafe { self.get_unchecked_mut() };
-        let fut = unsafe { Pin::new_unchecked(&mut this.fut) };
-        match crate::panic::catch_unwind(AssertUnwindSafe(|| fut.poll(cx))) {
-            Ok(Poll::Ready(v)) => {
-                this.join.complete(Ok(v));
-                Poll::Ready(())
-            }
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(p) => {
-                this.join.complete(Err(JoinError {
-                    id: this.id,
-                    panic: Some(p),
-                }));
-                Poll::Ready(())
-            }
+        let fut = unsafe { Pin::new_unchecked(&mut *this.fut) };
+        let r = match crate::panic::catch_unwind(AssertUnwindSafe(|| fut.poll(cx))) {
+            Ok(Poll::Ready(v)) => Ok(v),
+            Ok(Poll::Pending) => return Poll::Pending,
+            Err(p) => Err(JoinError {
+                id: this.id,
+                panic: Some(p),
+            }),
+        };
+        // (A panic of its drop: the result stands, as tokio's.)
+        if let Some(p) = this.drop_fut() {
+            drop_payload(p);
         }
+        this.join.complete(r);
+        Poll::Ready(())
     }
 }
 
 impl<F: Future> Drop for TaskFuture<F> {
     fn drop(&mut self) {
+        let panic = self.drop_fut();
         if !self.join.done.load(Ordering::Acquire) {
-            self.join.complete(Err(JoinError {
-                id: self.id,
-                panic: None,
-            }));
+            self.join.complete(Err(JoinError { id: self.id, panic }));
         }
     }
 }
@@ -301,7 +340,8 @@ impl<T> Future for JoinHandle<T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<T, JoinError>> {
         let this = Pin::get_mut(self);
         if !this.join.done.load(Ordering::Acquire) {
-            *this.join.waker.lock().unwrap() = Some(cx.waker().clone());
+            let old = keep_waker(&mut this.join.waker.lock().unwrap(), cx.waker());
+            drop(old);
             if !this.join.done.load(Ordering::Acquire) {
                 return Poll::Pending;
             }
@@ -381,7 +421,8 @@ where
     let id = rt.ids.fetch_add(1, Ordering::Relaxed);
     let join = Arc::new(JoinState::new());
     let b: Box<dyn Future<Output = ()> + Send> = Box::new(TaskFuture {
-        fut: future,
+        fut: ManuallyDrop::new(future),
+        dropped: false,
         join: join.clone(),
         id,
     });
@@ -448,18 +489,38 @@ where
 // ----------------------------------------------------------------
 
 // The parked workers: how many wait on the condition variable, whether one
-// waits in the poller.
+// waits in the poller. While there are sleepers, one polls (or is being
+// woken to): a worker that leaves its park hands the poller over before it
+// runs a task, which may take long (hand_over).
 struct Idle {
     sleepers: usize,
+    // Of the sleepers, those notified that are not awake yet: the next
+    // task needs another worker.
+    woken: usize,
     polling: bool,
+}
+
+impl Idle {
+    // Counts one more sleeper woken: whether there is one to wake.
+    fn wake_one(&mut self) -> bool {
+        let any = self.sleepers > self.woken;
+        if any {
+            self.woken += 1;
+        }
+        any
+    }
 }
 
 pub(crate) struct Runtime {
     inject: Mutex<VecDeque<Arc<Task>>>,
     locals: Vec<Mutex<VecDeque<Arc<Task>>>>,
     idle: Mutex<Idle>,
-    // (idle.sleepers, read without the lock.)
+    // How many workers are parked and not yet notified of new work, read
+    // without the lock: those on the condition variable (idle.sleepers),
+    // and the one in the poller (in_poller). Set before a worker's last look
+    // for work, so that who queues a task sees it or is seen.
     sleeping: AtomicUsize,
+    in_poller: AtomicBool,
     wake: Condvar,
     pub(crate) poller: Poller,
     /// The registrations of the poller's descriptors (crate::task::driver).
@@ -595,9 +656,11 @@ impl Runtime {
             locals,
             idle: Mutex::new(Idle {
                 sleepers: 0,
+                woken: 0,
                 polling: false,
             }),
             sleeping: AtomicUsize::new(0),
+            in_poller: AtomicBool::new(false),
             wake: Condvar::new(),
             poller,
             io: Mutex::new(driver::Slab::new()),
@@ -627,7 +690,10 @@ impl Runtime {
             // Only wake another worker when something entered a stealable queue
             // (a task in this worker's private LIFO slot runs next on this
             // thread and cannot be stolen).
-            if pushed && self.sleeping.load(Ordering::Acquire) > 0 {
+            if pushed
+                && (self.sleeping.load(Ordering::SeqCst) > 0
+                    || self.in_poller.load(Ordering::SeqCst))
+            {
                 self.notify();
             }
             return;
@@ -637,13 +703,22 @@ impl Runtime {
     }
 
     // Wakes a parked worker: one on the condition variable, else the one
-    // in the poller.
+    // in the poller (once: it is on its way then).
     fn notify(&self) {
-        let g = self.idle.lock().unwrap();
-        if g.sleepers > 0 {
+        let mut g = self.idle.lock().unwrap();
+        if g.wake_one() {
             self.wake.notify_one();
-        } else if g.polling {
+        } else if g.polling && self.in_poller.swap(false, Ordering::SeqCst) {
             let _ = self.poller.notify();
+        }
+    }
+
+    // A worker that was parked goes to run a task: another sleeping one
+    // takes the poller if no one has it.
+    fn hand_over(&self) {
+        let mut g = self.idle.lock().unwrap();
+        if !g.polling && g.wake_one() {
+            self.wake.notify_one();
         }
     }
 
@@ -741,45 +816,45 @@ impl Runtime {
 
     // Parks worker i: in the poller if none is (until the next timer), else
     // on the condition variable; then fires the timers due.
+    // (The worker hands the poller over, if it finds a task to run after
+    // this; if not, it parks again, itself in the poller.)
     fn park(&self, i: usize, events: &mut Vec<Event>) {
         self.fire_timers();
         let mut g = self.idle.lock().unwrap();
-        if self.has_work(i) {
-            return;
-        }
         if !g.polling {
+            self.in_poller.store(true, Ordering::SeqCst);
+            if self.has_work(i) {
+                self.in_poller.store(false, Ordering::SeqCst);
+                return;
+            }
             g.polling = true;
             drop(g);
             let timeout = self.timer_timeout();
             if let Err(e) = self.poller.wait(events, timeout) {
                 crate::panic::panic!("the async runtime's poller failed: {}", e);
             }
+            self.in_poller.store(false, Ordering::SeqCst);
             self.poll_until.store(u64::MAX, Ordering::Release);
             if !events.is_empty() {
                 driver::dispatch(&self.io, events);
             }
-            let mut g = self.idle.lock().unwrap();
-            g.polling = false;
-            // Only wake another worker to take over polling if this worker now
-            // has work to run; otherwise this worker immediately re-enters the
-            // poller itself with zero thread handoff.
-            if g.sleepers > 0 && self.has_work(i) {
-                self.wake.notify_one();
-            }
-            drop(g);
+            self.idle.lock().unwrap().polling = false;
             self.fire_timers();
             return;
         }
-        g.sleepers += 1;
-        self.sleeping.fetch_add(1, Ordering::AcqRel);
-        let mut g = self.wake.wait(g).unwrap();
-        g.sleepers -= 1;
-        self.sleeping.fetch_sub(1, Ordering::AcqRel);
+        self.sleeping.fetch_add(1, Ordering::SeqCst);
+        if !self.has_work(i) {
+            g.sleepers += 1;
+            g = self.wake.wait(g).unwrap();
+            g.sleepers -= 1;
+            g.woken = g.woken.saturating_sub(1);
+        }
+        self.sleeping.fetch_sub(1, Ordering::SeqCst);
     }
 
     // A look at the poller without waiting, unless a parked worker waits
     // in it (busy workers would leave I/O events waiting: tokio's
-    // maintenance).
+    // maintenance). (One that parked meanwhile takes the poller then.)
     fn poll_now(&self, events: &mut Vec<Event>) {
         {
             let mut g = self.idle.lock().unwrap();
@@ -793,6 +868,7 @@ impl Runtime {
         if r.is_ok() && !events.is_empty() {
             driver::dispatch(&self.io, events);
         }
+        self.hand_over();
     }
 
     // --- Timers --------------------------------------------------------------
@@ -826,6 +902,12 @@ impl Runtime {
             let _ = self.poller.notify();
         }
         true
+    }
+
+    /// Takes e out of the timers, if it did not fire.
+    pub(crate) fn remove_timer(&self, e: &timer::Entry) {
+        let old = self.wheel.lock().unwrap().remove(e);
+        drop(old);
     }
 
     // How long the poller may wait: until the next timer (None: none).
@@ -881,8 +963,10 @@ fn run(t: Arc<Task>) {
     loop {
         let s = t.state.load(Ordering::Acquire);
         if done || s & CANCELLED != 0 {
-            // (Dropping the future: its JoinHandle's result, if none.)
-            *slot = None;
+            // (Dropping the future: its JoinHandle's result, if none; or a
+            // detached task's result.)
+            let mut f = slot.take();
+            contain(&mut || drop(f.take()));
             t.state.store(DONE, Ordering::Release);
             return;
         }
@@ -917,6 +1001,8 @@ fn worker(rt: &'static Runtime, i: usize) {
     WORKER.set(i + 1);
     let mut events: Vec<Event> = Vec::new();
     let mut tick = 0;
+    // Whether it was parked since the last task it ran.
+    let mut parked = false;
     loop {
         tick += 1;
         if tick % FAIRNESS == 0 {
@@ -924,8 +1010,17 @@ fn worker(rt: &'static Runtime, i: usize) {
             rt.poll_now(&mut events);
         }
         match rt.next_task(i, tick) {
-            Some(t) => run(t),
-            None => rt.park(i, &mut events),
+            Some(t) => {
+                if parked {
+                    parked = false;
+                    rt.hand_over();
+                }
+                run(t);
+            }
+            None => {
+                parked = true;
+                rt.park(i, &mut events);
+            }
         }
     }
 }
@@ -998,7 +1093,12 @@ impl Blocking {
         loop {
             if let Some(job) = g.queue.pop_front() {
                 drop(g);
-                job.run();
+                let mut job = Some(job);
+                contain(&mut || {
+                    if let Some(job) = job.take() {
+                        job.run();
+                    }
+                });
                 g = self.state.lock().unwrap();
                 continue;
             }

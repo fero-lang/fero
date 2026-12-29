@@ -13,10 +13,10 @@ By design, networking (`std::net`), subprocesses (`std::process`), and standard 
 - **`async {}` and `async move {}`**: Anonymous future types (one distinct type per expression, represented internally as `K_CLOSURE` with kind `2`), implementing `Future<Output = T>`. Futures are `!Copy`, `!Clone`, and `!Unpin`.
 - **`.await`**: Permitted only inside async contexts; awaits any type implementing `IntoFuture` and evaluates to `<F as IntoFuture>::Output`.
 - **`async fn` in traits**: Supported for both required and default trait methods via static dispatch (`impl Future` return-position types; default method hidden types are resolved via `query::trait_hidden`). Methods returning `impl Trait` cannot be invoked through `dyn Trait`.
-- **Async closures**: `async |x| ...` / `AsyncFn` traits are deferred until generic associated types (GATs) are added; use `|x| async move { ... }` in the meantime.
+- **Async closures** (same as Rust): `async |x| ...` implements `AsyncFn` / `AsyncFnMut` / `AsyncFnOnce`; the future it returns may borrow from the closure's captures.
 - **`std::pin::pin(v)`**: A compiler `#[intrinsic]` (`mir::coroutine::pin_call`) constructing `Pin { pointer: &mut <temp> }` with temporary lifetime extension matching `&mut` operands, so `let f = pin::pin(fut);` keeps the temporary alive through the enclosing block.
 
-### MIR Coroutine Transformation (`compiler/src/mir/coroutine.fr`)
+### MIR Coroutine Transformation (`compiler/crates/fero-frontend/src/mir/coroutine.fr`)
 
 1. **MIR construction**: An async body is lowered as a closure-like function taking `(env, &mut Context)` and holding `(state, env)`. Each `.await` lowers to a poll loop:
 
@@ -63,8 +63,8 @@ By design, networking (`std::net`), subprocesses (`std::process`), and standard 
 
 - **Initialization**: Lazily spawns `FERO_WORKERS` worker threads (named `async-worker`, defaulting to the host CPU count) on first use; workers live for the duration of the process.
 - **Scheduling**: Each worker maintains a local queue and a LIFO "next-run" slot (capped at 3 consecutive uses to prevent starving the queue), alongside a global injection queue for submissions from non-worker threads. Every 61 polled tasks, a worker checks the global queue, timers, and the OS poller non-blockingly. When empty, a worker steals half of another worker's local queue.
-- **Parking**: When idle, one worker blocks on the OS event poller (with timeout set to the next timer deadline) while remaining idle workers sleep on a condition variable. Newly spawned work wakes a sleeping worker first, or wakes the poller if none are sleeping; when the poller returns, another sleeping worker takes over polling.
-- **Tasks and handles**: Each spawned task is an `Arc<Task>` holding an atomic state word (queued, running, woken-while-running, finished, cancelled) and a type-erased `Pin<Box<dyn Future<Output = ()> + Send>>`. Polling runs under `catch_unwind`; the result, panic payload, or cancellation status is written into shared `JoinState` read by `JoinHandle` (`abort`, `is_finished`, `abort_handle`, `id`). Calling `block_on` from a worker thread panics.
+- **Parking**: When idle, one worker blocks on the OS event poller (with timeout set to the next timer deadline) while remaining idle workers sleep on a condition variable. Newly spawned work wakes a sleeping worker first, or wakes the worker in the poller if none are sleeping. A worker that leaves its park to run a task hands the poller over to a sleeping one first, so that timers and I/O events are served however long the task takes.
+- **Tasks and handles**: Each spawned task is an `Arc<Task>` holding an atomic state word (queued, running, woken-while-running, finished, cancelled) and a type-erased `Pin<Box<dyn Future<Output = ()> + Send>>`. Polling runs under `catch_unwind`, and so does dropping the future (a panic of the drop is the `JoinError` of an aborted task, and does not end the worker); the result, panic payload, or cancellation status is written into shared `JoinState` read by `JoinHandle` (`abort`, `is_finished`, `abort_handle`, `id`). Calling `block_on` from a worker thread panics. `block_on` parks on a parker of its own, so code in its future may park the thread (`thread::park`, `thread::scope`).
 - **Blocking pool**: `task::spawn_blocking` dispatches blocking closures onto a dedicated thread pool (up to 512 threads, exiting after 10 seconds idle).
 
 ### Event Poller (`lib/std/src/sys/poller.fr`) and I/O Driver (`lib/std/src/task/driver.fr`)
@@ -78,7 +78,7 @@ By design, networking (`std::net`), subprocesses (`std::process`), and standard 
 ### Hierarchical Timing Wheel (`lib/std/src/task/timer.fr`)
 
 - 6 levels × 64 slots at 1 ms resolution with per-level occupancy bitmaps.
-- Provides `std::time::sleep`, `sleep_until`, `Sleep::reset`, `timeout`, `timeout_at` (`Elapsed`), `interval`, and `interval_at` (burst mode for missed ticks). Registering a timer earlier than the poller's current deadline wakes the poller immediately.
+- Provides `std::time::sleep`, `sleep_until`, `Sleep::reset`, `timeout`, `timeout_at` (`Elapsed`), `interval`, and `interval_at` (burst mode for missed ticks). Registering a timer earlier than the poller's current deadline wakes the poller immediately. A timer dropped before it fires (a `timeout` whose future was ready) leaves the wheel at once. Deadlines past what the clock can tell are some 30 years away.
 
 ## 4. Asynchronous I/O and Synchronization
 
@@ -94,6 +94,8 @@ Async types whose names collide with blocking counterparts live under `std::io::
   - Non-blocking sockets on Unix (`SO_NOSIGPIPE` on macOS, `MSG_NOSIGNAL` on Linux) and Winsock (`FIONBIO`) on Windows.
 - **`std::process`**:
   - `Command` (`arg`, `args`, `env`, `envs`, `env_remove`, `env_clear`, `current_dir`, `stdin`/`stdout`/`stderr`, `kill_on_drop`, `spawn`, `status`, `output`), `Child` (`id`, `wait`, `try_wait`, `start_kill`, `kill`, `wait_with_output`), `ChildStdin`/`ChildStdout`/`ChildStderr` (convertible to `Stdio` via `TryInto`), `Stdio`, `ExitStatus`, and `Output`.
+  - `kill` and reaping hold the child's lock, so a signal never goes to a process that took over the id; `kill` of a child that ended succeeds. On Unix, a `Child` dropped before its end is reaped when it ends (a task looks at such children from time to time until they end), leaving no zombie.
+  - On Windows, a program's name is looked up as Rust's: in the child's `PATH` if it was changed, the application's directory, the system directories and `PATH`, never in the current directory. `.bat` and `.cmd` files run with `cmd.exe`, their arguments quoted for it (one with a line break is an `InvalidInput` error).
   - Process waiting runs on the blocking pool; Unix stdio pipes are registered as non-blocking descriptors with the reactor, while Windows anonymous pipes use the blocking I/O adapter (`io::blocking::Blocking`).
 - **`std::sync::aio`**:
-  - Fair FIFO `Semaphore` (`acquire`, `acquire_many`, `try_acquire`, `acquire_owned`, `close`), `Mutex`/`MutexGuard`/`OwnedMutexGuard`, `RwLock`, `Notify` (storing a permit if notified with no waiters and passing permits on drop), `oneshot`, and `mpsc` (bounded `channel(n)` and `unbounded_channel`).
+  - Fair FIFO `Semaphore` (`acquire`, `acquire_many`, `try_acquire`, `acquire_owned`, `close`), `Mutex`/`MutexGuard`/`OwnedMutexGuard`, `RwLock`, `Notify` (storing a permit if notified with no waiters and passing permits on drop; `notify_waiters` reaches every `notified()` made before it, polled or not; `Notified::enable` takes a place in line before the first poll), `oneshot`, and `mpsc` (bounded `channel(n)` and `unbounded_channel`; after `close`, or once the receiver is dropped, sends fail, and dropping the receiver drops what is queued).

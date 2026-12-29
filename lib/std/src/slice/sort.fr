@@ -15,6 +15,11 @@ use crate::{
 
 trait Less<T> {
     fn lt(&mut self, a: &T, b: &T) -> bool;
+
+    // Whether lt may panic.
+    fn may_panic(&self) -> bool {
+        true
+    }
 }
 
 struct OrdLess;
@@ -24,6 +29,24 @@ impl<T: Ord> Less<T> for OrdLess {
     fn lt(&mut self, a: &T, b: &T) -> bool {
         a.lt(b)
     }
+
+    #[inline(always)]
+    fn may_panic(&self) -> bool {
+        !is_integer::<T>()
+    }
+}
+
+macro_rules! is_one_of {
+    ($t:ty: $($p:ty)*) => {
+        false $(|| crate::intrinsics::type_id::<$t>() == crate::intrinsics::type_id::<$p>())*
+    };
+}
+
+// Whether T is an integer or char, whose comparisons cannot panic. (By
+// type_id: known when compiling.)
+#[inline(always)]
+pub(crate) fn is_integer<T>() -> bool {
+    unsafe { is_one_of!(T: u8 u16 u32 u64 usize i8 i16 i32 i64 isize char) }
 }
 
 struct FnLess<'a, F>(&'a mut F);
@@ -85,23 +108,26 @@ fn merge_sort_with<T, C: Less<T>>(v: &mut [T], cmp: &mut C) {
     drift_sort(v, buf.as_mut_ptr(), cmp, limit);
 }
 
-// Restores `buf[0..ge_len]` into the gap starting at `lt` if a comparison
-// panics during stable partitioning.
+// Ends a stable partitioning, at its end or when a comparison panics: puts
+// the pivot back where its element is, then `buf[0..ge_len]` into the gap
+// starting at `lt`.
 struct PartGuard<T> {
     buf: *const T,
     lt: *mut T,
     ge: *mut T,
-    active: bool,
+    piv: *const T,
+    piv_at: *mut T,
 }
 
 impl<T> Drop for PartGuard<T> {
     fn drop(&mut self) {
-        if self.active {
-            unsafe {
-                let ge_len = (self.ge as usize - self.buf as usize) / mem::size_of::<T>();
-                if ge_len > 0 {
-                    ptr::copy_nonoverlapping(self.buf, self.lt, ge_len);
-                }
+        unsafe {
+            if self.piv_at as *const T != self.piv {
+                ptr::copy_nonoverlapping(self.piv, self.piv_at, 1);
+            }
+            let ge_len = (self.ge as usize - self.buf as usize) / mem::size_of::<T>();
+            if ge_len > 0 {
+                ptr::copy_nonoverlapping(self.buf, self.lt, ge_len);
             }
         }
     }
@@ -166,12 +192,25 @@ fn stable_partition<T, C: Less<T>>(
         // For small non-Drop types (integers, floats, pointers), write each
         // element unconditionally to both `lt` and `ge` and advance pointers
         // by boolean flags: zero branches, zero pointer-mux data dependency,
-        // and no PartGuard stack writes.
+        // and one PartGuard update per four elements (none if
+        // the comparisons cannot panic).
         // Proof of bounds: at element index k (0 <= k < n),
         // (lt - p) + (ge - buf) == k, so both (lt - p) < n and (ge - buf) < n.
         if crate::intrinsics::is_copy_clone::<T>() && mem::size_of::<T>() <= 16 {
+            // (piv is unchanged: written over itself.)
+            let mut guard = PartGuard {
+                buf: buf as *const T,
+                lt,
+                ge,
+                piv: &*piv,
+                piv_at: &*piv as *const T as *mut T,
+            };
             if eq_right {
                 while cur < end4 {
+                    if cmp.may_panic() {
+                        guard.lt = lt;
+                        guard.ge = ge;
+                    }
                     let x0 = ManuallyDrop::new(ptr::read(cur.add(0)));
                     let x1 = ManuallyDrop::new(ptr::read(cur.add(1)));
                     let x2 = ManuallyDrop::new(ptr::read(cur.add(2)));
@@ -204,6 +243,10 @@ fn stable_partition<T, C: Less<T>>(
                     cur = cur.add(4);
                 }
                 while cur < end {
+                    if cmp.may_panic() {
+                        guard.lt = lt;
+                        guard.ge = ge;
+                    }
                     let x0 = ManuallyDrop::new(ptr::read(cur));
                     let b0 = cmp.lt(&*x0, &*piv);
                     ptr::write(lt, ptr::read(&*x0));
@@ -214,6 +257,10 @@ fn stable_partition<T, C: Less<T>>(
                 }
             } else {
                 while cur < end4 {
+                    if cmp.may_panic() {
+                        guard.lt = lt;
+                        guard.ge = ge;
+                    }
                     let x0 = ManuallyDrop::new(ptr::read(cur.add(0)));
                     let x1 = ManuallyDrop::new(ptr::read(cur.add(1)));
                     let x2 = ManuallyDrop::new(ptr::read(cur.add(2)));
@@ -246,6 +293,10 @@ fn stable_partition<T, C: Less<T>>(
                     cur = cur.add(4);
                 }
                 while cur < end {
+                    if cmp.may_panic() {
+                        guard.lt = lt;
+                        guard.ge = ge;
+                    }
                     let x0 = ManuallyDrop::new(ptr::read(cur));
                     let b0 = !cmp.lt(&*piv, &*x0);
                     ptr::write(lt, ptr::read(&*x0));
@@ -255,82 +306,87 @@ fn stable_partition<T, C: Less<T>>(
                     cur = cur.add(1);
                 }
             }
-            let lt_len = (lt as usize - p as usize) / mem::size_of::<T>();
-            let ge_len = n - lt_len;
-            if ge_len > 0 {
-                ptr::copy_nonoverlapping(buf as *const T, lt, ge_len);
-            }
-            return lt_len;
+            guard.lt = lt;
+            guard.ge = ge;
+            return (lt as usize - p as usize) / mem::size_of::<T>();
         }
 
+        // (The comparisons are with piv, not the element at pivot_idx, which
+        // goes to its side unread; at the end, and if one panics, piv is
+        // written where that element is: a comparator may change it through
+        // a Cell.)
         let mut guard = PartGuard {
             buf: buf as *const T,
             lt,
             ge,
-            active: true,
+            piv: &*piv,
+            piv_at: p.add(pivot_idx),
         };
+        let mut end = p.add(pivot_idx) as *const T;
+        loop {
+            let end4 = end.sub((end as usize - cur as usize) / mem::size_of::<T>() & 3);
+            if eq_right {
+                while cur < end4 {
+                    guard.lt = lt;
+                    guard.ge = ge;
+                    let b0 = cmp.lt(&*cur.add(0), &*piv);
+                    let b1 = cmp.lt(&*cur.add(1), &*piv);
+                    let b2 = cmp.lt(&*cur.add(2), &*piv);
+                    let b3 = cmp.lt(&*cur.add(3), &*piv);
 
-        if eq_right {
-            while cur < end4 {
-                guard.lt = lt;
-                guard.ge = ge;
-                let b0 = cmp.lt(&*cur.add(0), &*piv);
-                let b1 = cmp.lt(&*cur.add(1), &*piv);
-                let b2 = cmp.lt(&*cur.add(2), &*piv);
-                let b3 = cmp.lt(&*cur.add(3), &*piv);
+                    let d0 = if b0 { lt } else { ge };
+                    ptr::write(d0, ptr::read(cur.add(0)));
+                    lt = lt.add(b0 as usize);
+                    ge = ge.add((!b0) as usize);
 
-                let d0 = if b0 { lt } else { ge };
-                ptr::write(d0, ptr::read(cur.add(0)));
-                lt = lt.add(b0 as usize);
-                ge = ge.add((!b0) as usize);
+                    let d1 = if b1 { lt } else { ge };
+                    ptr::write(d1, ptr::read(cur.add(1)));
+                    lt = lt.add(b1 as usize);
+                    ge = ge.add((!b1) as usize);
 
-                let d1 = if b1 { lt } else { ge };
-                ptr::write(d1, ptr::read(cur.add(1)));
-                lt = lt.add(b1 as usize);
-                ge = ge.add((!b1) as usize);
+                    let d2 = if b2 { lt } else { ge };
+                    ptr::write(d2, ptr::read(cur.add(2)));
+                    lt = lt.add(b2 as usize);
+                    ge = ge.add((!b2) as usize);
 
-                let d2 = if b2 { lt } else { ge };
-                ptr::write(d2, ptr::read(cur.add(2)));
-                lt = lt.add(b2 as usize);
-                ge = ge.add((!b2) as usize);
+                    let d3 = if b3 { lt } else { ge };
+                    ptr::write(d3, ptr::read(cur.add(3)));
+                    lt = lt.add(b3 as usize);
+                    ge = ge.add((!b3) as usize);
 
-                let d3 = if b3 { lt } else { ge };
-                ptr::write(d3, ptr::read(cur.add(3)));
-                lt = lt.add(b3 as usize);
-                ge = ge.add((!b3) as usize);
-
-                cur = cur.add(4);
+                    cur = cur.add(4);
+                }
             }
             while cur < end {
                 guard.lt = lt;
                 guard.ge = ge;
-                let b0 = cmp.lt(&*cur, &*piv);
+                let b0 = if eq_right {
+                    cmp.lt(&*cur, &*piv)
+                } else {
+                    !cmp.lt(&*piv, &*cur)
+                };
                 let d0 = if b0 { lt } else { ge };
                 ptr::write(d0, ptr::read(cur));
                 lt = lt.add(b0 as usize);
                 ge = ge.add((!b0) as usize);
                 cur = cur.add(1);
             }
-        } else {
-            while cur < end {
-                guard.lt = lt;
-                guard.ge = ge;
-                let b0 = !cmp.lt(&*piv, &*cur);
-                let d0 = if b0 { lt } else { ge };
-                ptr::write(d0, ptr::read(cur));
-                lt = lt.add(b0 as usize);
-                ge = ge.add((!b0) as usize);
-                cur = cur.add(1);
+            guard.lt = lt;
+            guard.ge = ge;
+            if end == p.add(n) as *const T {
+                break;
             }
+            // The pivot itself: not less than it.
+            let d = if eq_right { ge } else { lt };
+            ptr::write(d, ptr::read(cur));
+            guard.piv_at = d;
+            lt = lt.add((!eq_right) as usize);
+            ge = ge.add(eq_right as usize);
+            cur = cur.add(1);
+            end = p.add(n) as *const T;
         }
-
-        let lt_len = (lt as usize - p as usize) / mem::size_of::<T>();
-        let ge_len = n - lt_len;
-        if ge_len > 0 {
-            ptr::copy_nonoverlapping(buf as *const T, lt, ge_len);
-        }
-        guard.active = false;
-        lt_len
+        (lt as usize - p as usize) / mem::size_of::<T>()
+        // (The guard's drop puts the right side after the left.)
     }
 }
 
@@ -533,20 +589,21 @@ fn insertion_sort_with<T, C: Less<T>>(v: &mut [T], cmp: &mut C) {
     let p = v.as_mut_ptr();
     unsafe {
         if crate::intrinsics::is_copy_clone::<T>() {
+            // (Its place is found first, then it and those after it move: a
+            // comparison that panics leaves all where they were.)
             let mut i = 1;
             while i < n {
                 let x = ptr::read(p.add(i) as *const T);
                 let mut j = i;
-                while j > 0 {
-                    let prev = ptr::read(p.add(j - 1) as *const T);
-                    if cmp.lt(&x, &prev) {
-                        ptr::write(p.add(j), prev);
-                        j -= 1;
-                    } else {
-                        break;
-                    }
+                while j > 0 && cmp.lt(&x, &*p.add(j - 1)) {
+                    j -= 1;
                 }
                 if j != i {
+                    let mut k = i;
+                    while k > j {
+                        ptr::write(p.add(k), ptr::read(p.add(k - 1) as *const T));
+                        k -= 1;
+                    }
                     ptr::write(p.add(j), x);
                 }
                 i += 1;

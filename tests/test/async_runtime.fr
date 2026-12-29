@@ -1,0 +1,419 @@
+// The async runtime under stress and at its edges: a future whose drop
+// panics, a worker busy for long while the others are idle, tasks spawned
+// by one that does not return, block_on around code that parks the thread,
+// timers that never fire; and std::sync::aio's channels and Notify when
+// ends close, are dropped or cancelled at the wrong moment.
+//
+// Some need a number of workers: they run this test binary again, only the
+// test rt_child, with FERO_RT_CHILD set to what it should do and
+// FERO_WORKERS (as env_process's).
+use std::{
+    env,
+    future::{Future, join},
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    process::Command,
+    sync::{
+        Arc,
+        aio::{Notify, Semaphore, mpsc, oneshot},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    task::{self, Context, Poll, Waker, block_on, spawn, spawn_blocking},
+    thread,
+    time::{Duration, Instant, interval, sleep, timeout},
+};
+
+const SOON: Duration = Duration::from_secs(10);
+
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            panic!("the drop panics");
+        }
+    }
+}
+
+#[test]
+fn rt_child() {
+    let Ok(mode) = env::var("FERO_RT_CHILD") else {
+        return;
+    };
+    block_on(async {
+        match mode.as_str() {
+            // Workers whose tasks' futures panic as they are dropped go on.
+            "bombs" => {
+                for _ in 0..8 {
+                    let aborted = spawn(async {
+                        let _b = Bomb;
+                        std::future::pending::<()>().await;
+                    });
+                    sleep(Duration::from_millis(5)).await;
+                    aborted.abort();
+                    let e = timeout(SOON, aborted).await.unwrap().unwrap_err();
+                    assert!(e.is_panic());
+                    let detached = spawn(async {
+                        let _b = Bomb;
+                        std::future::pending::<()>().await;
+                    });
+                    let h = detached.abort_handle();
+                    drop(detached);
+                    task::yield_now().await;
+                    h.abort();
+                    assert_eq!(timeout(SOON, spawn(async { 1 })).await.unwrap().unwrap(), 1);
+                }
+            }
+            // A blocked worker's child runs on the one that is in the
+            // poller.
+            "poller" => {
+                let started = spawn(async {
+                    for _ in 0..5 {
+                        thread::sleep(Duration::from_millis(20));
+                        let ran = Arc::new(AtomicBool::new(false));
+                        let r = ran.clone();
+                        spawn(async move { r.store(true, SeqCst) });
+                        let t = Instant::now();
+                        while !ran.load(SeqCst) {
+                            if t.elapsed() > SOON {
+                                return false;
+                            }
+                            thread::yield_now();
+                        }
+                    }
+                    true
+                });
+                assert!(started.await.unwrap());
+            }
+            // Two tasks queued at once wake both workers: the first waits,
+            // blocked, for the second.
+            "both" => {
+                for _ in 0..50 {
+                    sleep(Duration::from_millis(2)).await;
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let (r, w) = (ran.clone(), ran);
+                    let first = spawn(async move {
+                        let t = Instant::now();
+                        while !w.load(SeqCst) && t.elapsed() < SOON {
+                            thread::yield_now();
+                        }
+                        w.load(SeqCst)
+                    });
+                    spawn(async move { r.store(true, SeqCst) });
+                    assert!(first.await.unwrap());
+                }
+            }
+            _ => unreachable!(),
+        }
+    });
+    println!("child {} ok", mode);
+}
+
+fn child(mode: &str, workers: &str) {
+    let out = block_on(async {
+        timeout(
+            Duration::from_secs(60),
+            Command::new(env::current_exe().unwrap())
+                .args(["--nocapture", "rt_child"])
+                .env("FERO_RT_CHILD", mode)
+                .env("FERO_WORKERS", workers)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("the child hangs")
+        .unwrap()
+    });
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains(format!("child {} ok", mode).as_str()), "{}{}", text, String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_drop_that_panics_leaves_the_workers() {
+    child("bombs", "1");
+    child("bombs", "2");
+}
+
+#[test]
+fn a_task_spawned_by_a_blocked_one() {
+    child("poller", "2");
+}
+
+#[test]
+fn two_tasks_queued_at_once() {
+    child("both", "2");
+}
+
+#[test]
+fn a_blocking_job_that_panics() {
+    block_on(async {
+        for _ in 0..20 {
+            // (Its result, that nobody waits for once the handle is gone:
+            // dropped on the pool's thread.)
+            let (gone, wait) = std::sync::mpsc::channel::<()>();
+            drop(spawn_blocking(move || {
+                let _ = wait.recv();
+                Bomb
+            }));
+            drop(gone);
+            assert!(spawn_blocking(|| panic!("job")).await.is_err());
+        }
+        assert_eq!(timeout(SOON, spawn_blocking(|| 2)).await.unwrap().unwrap(), 2);
+    });
+}
+
+// While a task a timer woke computes for a second, the other workers fire
+// the timers and see the sockets.
+#[test]
+fn a_busy_task_and_the_others_events() {
+    block_on(async {
+        let t0 = Instant::now();
+        let busy = spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            thread::sleep(Duration::from_millis(1500));
+            t0.elapsed()
+        });
+        let timer = spawn(async move {
+            sleep(Duration::from_millis(100)).await;
+            t0.elapsed()
+        });
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut a = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (mut b, _) = l.accept().await.unwrap();
+        let socket = spawn(async move {
+            let mut buf = [0u8; 1];
+            b.read_exact(&mut buf).await.unwrap();
+            t0.elapsed()
+        });
+        thread::sleep(Duration::from_millis(200));
+        a.write_all(b"x").await.unwrap();
+        let (timer, socket) = (timer.await.unwrap(), socket.await.unwrap());
+        // (With one worker nobody else can.)
+        if thread::available_parallelism().map_or(1, |n| n.get()) > 1 {
+            assert!(timer < Duration::from_millis(1400), "{:?}", timer);
+            assert!(socket < Duration::from_millis(1400), "{:?}", socket);
+        }
+        assert!(busy.await.unwrap() >= Duration::from_millis(1550));
+    });
+}
+
+// A future that parks the thread itself (thread::scope) does not take
+// block_on's wakeups, nor block_on's the thread's.
+#[test]
+fn block_on_a_future_that_parks() {
+    block_on(async {
+        let a = sleep(Duration::from_millis(20));
+        let b = async {
+            thread::scope(|s| {
+                s.spawn(|| thread::sleep(Duration::from_millis(80)));
+            });
+        };
+        assert!(timeout(SOON, async { join(a, b).await }).await.is_ok());
+    });
+    thread::current().unpark();
+    block_on(task::yield_now());
+    let t = Instant::now();
+    thread::park_timeout(SOON);
+    assert!(t.elapsed() < SOON);
+}
+
+// Timers that do not fire go when they are dropped: many cost nothing.
+#[test]
+fn cancelled_timers() {
+    block_on(async {
+        let t = Instant::now();
+        for _ in 0..20_000 {
+            let _ = timeout(Duration::from_secs(3600), task::yield_now()).await;
+        }
+        for d in [Duration::MAX, Duration::from_secs(1 << 40)] {
+            assert_eq!(timeout(d, async { 3 }).await, Ok(3));
+            assert!(timeout(Duration::from_millis(5), sleep(d)).await.is_err());
+        }
+        let mut i = interval(Duration::MAX);
+        i.tick().await;
+        assert!(timeout(Duration::from_millis(5), i.tick()).await.is_err());
+        // (Reset: neither the old time nor lost.)
+        let mut s = Box::pin(sleep(Duration::from_secs(3600)));
+        assert!(timeout(Duration::from_millis(5), s.as_mut()).await.is_err());
+        s.as_mut().reset(Instant::now() + Duration::from_millis(5));
+        timeout(SOON, s).await.unwrap();
+        assert!(t.elapsed() < Duration::from_secs(60));
+    });
+}
+
+#[test]
+fn a_closed_channel_ends() {
+    block_on(async {
+        let (tx, mut rx) = mpsc::unbounded_channel::<i32>();
+        tx.send(1).unwrap();
+        rx.close();
+        assert!(tx.send(2).is_err());
+        assert_eq!(rx.recv().await, Some(1));
+        assert_eq!(timeout(SOON, rx.recv()).await, Ok(None));
+        let (tx, mut rx) = mpsc::channel::<i32>(1);
+        rx.close();
+        assert!(tx.send(2).await.is_err());
+        assert_eq!(timeout(SOON, rx.recv()).await, Ok(None));
+        let (tx, mut rx) = oneshot::channel::<i32>();
+        rx.close();
+        assert!(timeout(SOON, &mut rx).await.unwrap().is_err());
+        assert!(tx.send(1).is_err());
+    });
+}
+
+// What is queued as the receiver goes is dropped then, not with the last
+// sender: a request's answer channel closes.
+#[test]
+fn a_dropped_receiver_drops_what_is_queued() {
+    block_on(async {
+        let (tx, rx) = mpsc::channel::<oneshot::Sender<i32>>(4);
+        let (answer, wait) = oneshot::channel::<i32>();
+        tx.send(answer).await.unwrap();
+        drop(rx);
+        assert!(timeout(SOON, wait).await.unwrap().is_err());
+        assert!(tx.is_closed());
+    });
+}
+
+#[test]
+fn notify_waiters_and_futures_not_polled_yet() {
+    block_on(async {
+        let n = Notify::new();
+        let before = n.notified();
+        n.notify_waiters();
+        timeout(SOON, before).await.unwrap();
+        // (One made after waits.)
+        assert!(timeout(Duration::from_millis(5), n.notified()).await.is_err());
+        // enable: in line before it is polled.
+        let mut a = Box::pin(n.notified());
+        assert!(!a.as_mut().enable());
+        n.notify_one();
+        timeout(SOON, a).await.unwrap();
+        assert!(timeout(Duration::from_millis(5), n.notified()).await.is_err());
+    });
+}
+
+// A notify_one that meets the drop of the waiter it goes to is not lost.
+#[test]
+fn notify_one_and_a_cancelled_waiter() {
+    const ROUNDS: usize = 60_000;
+    let ns: Arc<Vec<Notify>> = Arc::new((0..ROUNDS).map(|_| Notify::new()).collect());
+    let turn = Arc::new(AtomicUsize::new(0));
+    let (ns2, turn2) = (ns.clone(), turn.clone());
+    let t = thread::spawn(move || {
+        for i in 0..ROUNDS {
+            while turn2.load(SeqCst) != 2 * i + 1 {
+                std::hint::spin_loop();
+            }
+            for _ in 0..i % 40 {
+                std::hint::spin_loop();
+            }
+            ns2[i].notify_one();
+            turn2.store(2 * i + 2, SeqCst);
+        }
+    });
+    let mut lost = 0;
+    let mut cx = Context::from_waker(Waker::noop());
+    for i in 0..ROUNDS {
+        let mut f = Box::pin(ns[i].notified());
+        assert!(f.as_mut().poll(&mut cx).is_pending());
+        turn.store(2 * i + 1, SeqCst);
+        for _ in 0..i / 40 % 40 {
+            std::hint::spin_loop();
+        }
+        drop(f);
+        while turn.load(SeqCst) != 2 * i + 2 {
+            std::hint::spin_loop();
+        }
+        if Box::pin(ns[i].notified()).as_mut().poll(&mut cx) != Poll::Ready(()) {
+            lost += 1;
+        }
+    }
+    t.join().unwrap();
+    assert_eq!(lost, 0);
+}
+
+// Tasks polled again with another waker, and wakers whose drop runs code
+// that uses the same channel.
+struct UsesOnDrop(mpsc::UnboundedSender<i32>, Arc<Semaphore>);
+
+impl task::Wake for UsesOnDrop {
+    fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for UsesOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(1);
+        self.1.add_permits(1);
+    }
+}
+
+#[test]
+fn a_waker_whose_drop_uses_the_channel() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let (stx, mut srx) = mpsc::unbounded_channel::<i32>();
+        let sem = Arc::new(Semaphore::new(0));
+        let w = Waker::from(Arc::new(UsesOnDrop(stx.clone(), sem.clone())));
+        let mut recv = Box::pin(srx.recv());
+        let mut acquire = Box::pin(sem.acquire());
+        assert!(recv.as_mut().poll(&mut Context::from_waker(&w)).is_pending());
+        assert!(acquire
+                .as_mut()
+                .poll(&mut Context::from_waker(&w))
+                .is_pending());
+        drop(w);
+        let mut noop = Context::from_waker(Waker::noop());
+        let _ = recv.as_mut().poll(&mut noop);
+        let _ = acquire.as_mut().poll(&mut noop);
+        assert_eq!(recv.as_mut().poll(&mut noop), Poll::Ready(Some(1)));
+        assert!(acquire.as_mut().poll(&mut noop).is_ready());
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(SOON).expect("a deadlock");
+}
+
+// Gives 1000 bytes at a time, each after a poll without any, and notes the
+// most room it was given.
+struct Slow {
+    left: usize,
+    ready: bool,
+    room: usize,
+}
+
+impl std::io::AsyncRead for Slow {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut std::io::ReadBuf,
+    ) -> Poll<std::io::Result<()>> {
+        let this = std::pin::Pin::get_mut(self);
+        this.ready = !this.ready;
+        if !this.ready {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        this.room = this.room.max(buf.remaining());
+        let n = this.left.min(1000);
+        this.left -= n;
+        buf.put_slice(&vec![7u8; n]);
+        Poll::Ready(Ok(()))
+    }
+}
+
+// read_to_end readies (zeroes) about what is read, not all that the vector
+// has room for, at each read.
+#[test]
+fn read_to_end_of_a_slow_source() {
+    let mut src = Slow {
+        left: 1_000_500,
+        ready: false,
+        room: 0,
+    };
+    let mut v: Vec<u8> = Vec::with_capacity(8 << 20);
+    v.extend_from_slice(b"ab");
+    assert_eq!(block_on(src.read_to_end(&mut v)).unwrap(), 1_000_500);
+    assert_eq!(v.len(), 1_000_502);
+    assert!(v.starts_with(b"ab\x07") && v[2..].iter().all(|b| *b == 7));
+    assert!(src.room <= 64 * 1024, "{}", src.room);
+}

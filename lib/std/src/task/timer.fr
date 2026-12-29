@@ -8,9 +8,9 @@ use crate::{
     option::Option::{self, None, Some},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    task::Waker,
+    task::{Waker, keep_waker},
     vec::Vec,
 };
 
@@ -19,16 +19,17 @@ const SLOTS: usize = 64;
 // The farthest a deadline may be from now (64^6 ticks: about 2.2 years).
 const MAX_TICKS: u64 = (1u64 << 36) - 1;
 
-// An entry's states.
-const WAITING: u8 = 0;
-const FIRED: u8 = 1;
-const CANCELLED: u8 = 2;
+const NOWHERE: usize = usize::MAX;
 
 /// A timer: its deadline (a tick) and the waker to wake then. Its owner
-/// (a Sleep) cancels it when dropped; the wheel skips it then.
+/// (a Sleep) takes it out of the wheel when dropped (Wheel::remove).
 pub(crate) struct Entry {
     pub(crate) when: AtomicU64,
-    state: AtomicU8,
+    fired: AtomicBool,
+    // Where it is in the wheel: its slot (level * SLOTS + slot; NOWHERE: not
+    // in it) and its index there, read and written with the wheel locked.
+    slot: AtomicUsize,
+    index: AtomicUsize,
     waker: Mutex<Option<Waker>>,
 }
 
@@ -36,49 +37,28 @@ impl Entry {
     pub(crate) fn new(when: u64) -> Entry {
         Entry {
             when: AtomicU64::new(when),
-            state: AtomicU8::new(WAITING),
+            fired: AtomicBool::new(false),
+            slot: AtomicUsize::new(NOWHERE),
+            index: AtomicUsize::new(0),
             waker: Mutex::new(None),
         }
     }
 
     /// Whether it fired.
     pub(crate) fn fired(&self) -> bool {
-        self.state.load(Ordering::Acquire) == FIRED
+        self.fired.load(Ordering::Acquire)
     }
 
     /// The waker to wake when it fires (the latest one given).
     pub(crate) fn set_waker(&self, w: &Waker) {
-        let mut g = self.waker.lock().unwrap();
-        let same = match &*g {
-            Some(o) => o.will_wake(w),
-            None => false,
-        };
-        if !same {
-            *g = Some(w.clone());
-        }
+        let old = keep_waker(&mut self.waker.lock().unwrap(), w);
+        drop(old);
     }
 
-    /// No longer wanted (it is not fired).
-    pub(crate) fn cancel(&self) {
-        let _ =
-            self.state
-                .compare_exchange(WAITING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
-    }
-
-    /// Fires it: its waker, to wake (outside the wheel's lock).
-    pub(crate) fn fire(&self) -> Option<Waker> {
-        if self
-            .state
-            .compare_exchange(WAITING, FIRED, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return None;
-        }
+    // Fires it: its waker, to wake (outside the wheel's lock).
+    fn fire(&self) -> Option<Waker> {
+        self.fired.store(true, Ordering::Release);
         self.waker.lock().unwrap().take()
-    }
-
-    fn cancelled(&self) -> bool {
-        self.state.load(Ordering::Acquire) == CANCELLED
     }
 }
 
@@ -140,9 +120,31 @@ impl Wheel {
         let l = level_for(self.elapsed, when);
         let s = ((when >> (6 * l) as u64) & (SLOTS as u64 - 1)) as usize;
         let lv = &mut self.levels[l];
+        e.slot.store(l * SLOTS + s, Ordering::Relaxed);
+        e.index.store(lv.slots[s].len(), Ordering::Relaxed);
         lv.slots[s].push(e);
         lv.occupied |= 1u64 << s as u64;
         true
+    }
+
+    /// Takes e out, if it is in (it did not fire): the wheel's reference to
+    /// it, to drop once the wheel is unlocked.
+    pub(crate) fn remove(&mut self, e: &Entry) -> Option<Arc<Entry>> {
+        let at = e.slot.load(Ordering::Relaxed);
+        if at == NOWHERE {
+            return None;
+        }
+        e.slot.store(NOWHERE, Ordering::Relaxed);
+        let i = e.index.load(Ordering::Relaxed);
+        let lv = &mut self.levels[at / SLOTS];
+        let slot = &mut lv.slots[at % SLOTS];
+        let old = slot.swap_remove(i);
+        if let Some(moved) = slot.get(i) {
+            moved.index.store(i, Ordering::Relaxed);
+        } else if slot.is_empty() {
+            lv.occupied &= !(1u64 << (at % SLOTS) as u64);
+        }
+        Some(old)
     }
 
     /// The next slot whose time comes: its level, slot and tick.
@@ -189,9 +191,7 @@ impl Wheel {
             let es = crate::mem::take(&mut lv.slots[s]);
             lv.occupied &= !(1u64 << s as u64);
             for e in es {
-                if e.cancelled() {
-                    continue;
-                }
+                e.slot.store(NOWHERE, Ordering::Relaxed);
                 if !self.insert(e.clone()) {
                     if let Some(w) = e.fire() {
                         wake.push(w);
