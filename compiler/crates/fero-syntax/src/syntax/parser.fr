@@ -14,14 +14,28 @@ use crate::{
 
 /// Parses one source file; errors are left in the returned Errors.
 pub fn parse_file(f: Ref<File>) -> (Ref<SourceFile>, Mut<Errors>) {
-    let bound = (2 * f.src.len() + 64) as u32;
+    let bound = id_bound(f);
     let base = reserve_ids(bound);
     let mut ids = IdGen { next: base };
     let r = parse_file_ids(f, &mut ids);
     if ids.next > base + bound {
-        panic!("parse: more nodes than ids reserved for the file");
+        return reparse_file(f, ids.next - base);
     }
     r
+}
+
+/// How many ids to reserve for the nodes of f (more than files have, but
+/// those of generated code may).
+pub fn id_bound(f: Ref<File>) -> u32 {
+    (2 * f.src.len() + 64) as u32
+}
+
+/// Parses f, whose nodes take n ids, again: more than were reserved.
+pub fn reparse_file(f: Ref<File>, n: u32) -> (Ref<SourceFile>, Mut<Errors>) {
+    let mut ids = IdGen {
+        next: reserve_ids(n),
+    };
+    parse_file_ids(f, &mut ids)
 }
 
 /// Parses one source file numbering its nodes from ids (files may be
@@ -35,7 +49,10 @@ pub fn parse_file_ids(f: Ref<File>, ids: &mut IdGen) -> (Ref<SourceFile>, Mut<Er
         i: 0,
         errs,
         no_struct_lit: false,
+        cast_type: false,
+        splits: 0,
         last_err_pos: NO_POS,
+        depth: 0,
         ids,
     };
     let attrs = p.inner_attrs();
@@ -51,13 +68,26 @@ pub fn parse_file_ids(f: Ref<File>, ids: &mut IdGen) -> (Ref<SourceFile>, Mut<Er
     )
 }
 
+/// How deeply expressions, statements and items may nest (an operator's left
+/// operand is nested in it too: a + b + c). The compiler walks trees by
+/// recursion, on threads with stacks for this (util::STACK_SIZE).
+pub const MAX_NESTING: u32 = 4000;
+/// What a type, pattern or closure in another counts for.
+const NEST_TYPE: u32 = 8;
+
 pub struct Parser<'a> {
     file: Ref<File>,
     toks: Vec<Token>,
     i: usize,
     errs: Mut<Errors>,
     no_struct_lit: bool,
+    /// In the type of a cast: x as usize << 3 is a shift.
+    cast_type: bool,
+    /// How many << split_shl made two tokens.
+    splits: usize,
     last_err_pos: Pos,
+    /// The nesting of what is being parsed (see MAX_NESTING).
+    depth: u32,
     ids: &'a mut IdGen,
 }
 
@@ -72,7 +102,8 @@ const PREC_ADD: i32 = 8;
 const PREC_MUL: i32 = 9;
 const PREC_CAST: i32 = 10;
 
-fn binary_prec(k: Kind) -> i32 {
+/// How tightly binary operator k (or as) binds; 0 if it is not one.
+pub fn binary_prec(k: Kind) -> i32 {
     match k {
         OR_OR => PREC_OR_OR,
         AND_AND => PREC_AND_AND,
@@ -198,6 +229,23 @@ impl<'a> Parser<'a> {
         self.errs.add(pos, msg);
     }
 
+    // Reports nesting over MAX_NESTING, n levels below the current one, and
+    // skips the rest of the file.
+    fn check_nesting(&mut self, n: u32) {
+        if self.depth + n > MAX_NESTING && self.kind() != EOF {
+            let p = self.pos();
+            self.errorf(p, "nested too deeply".to_string());
+            self.i = self.toks.len() - 1;
+            self.last_err_pos = self.pos();
+        }
+    }
+
+    // Enters a construct that counts for n levels.
+    fn enter(&mut self, n: u32) {
+        self.depth += n;
+        self.check_nesting(0);
+    }
+
     // A lifetime ('a: the name without the quote).
     fn lifetime(&mut self) -> Ref<Name> {
         let t = self.tok();
@@ -255,6 +303,19 @@ impl<'a> Parser<'a> {
         let i = self.i;
         self.toks[i].kind = rest;
         self.toks[i].pos += 1;
+    }
+
+    // Splits a << n tokens ahead, where a < may be, into two <:
+    // Vec<<T as Iterator>::Item>.
+    fn split_shl(&mut self, n: usize) {
+        let j = self.i + n;
+        if self.peek(n).kind == SHL {
+            self.toks[j].kind = LT;
+            let mut second = self.toks[j];
+            second.pos += 1;
+            self.toks.insert(j + 1, second);
+            self.splits += 1;
+        }
     }
 
     fn got_gt(&mut self) -> bool {
@@ -329,6 +390,12 @@ impl<'a> Parser<'a> {
             self.expect(NOT);
         }
         self.expect(L_BRACKET);
+        // #[unsafe(no_mangle)].
+        let is_unsafe = self.kind() == KW_UNSAFE && self.peek(1).kind == L_PAREN;
+        if is_unsafe {
+            self.next();
+            self.next();
+        }
         let path = self.mod_path();
         let mut args = Vec::new();
         let mut value = None;
@@ -344,6 +411,7 @@ impl<'a> Parser<'a> {
                             return alloc(Attr {
                                 hash,
                                 inner,
+                                is_unsafe,
                                 path,
                                 args,
                                 value,
@@ -370,10 +438,14 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
+        if is_unsafe {
+            self.expect(R_PAREN);
+        }
         self.expect(R_BRACKET);
         alloc(Attr {
             hash,
             inner,
+            is_unsafe,
             path,
             args,
             value,
@@ -467,11 +539,12 @@ impl<'a> Parser<'a> {
         }
         if k == KW_UNSAFE {
             let n = self.peek(1).kind;
-            return n == KW_FN || n == KW_IMPL || n == KW_TRAIT;
+            if n == KW_IMPL || n == KW_TRAIT || self.at_unsafe_extern_block() {
+                return true;
+            }
         }
-        if k == KW_ASYNC {
-            let n = self.peek(1).kind;
-            return n == KW_FN || n == KW_UNSAFE;
+        if self.at_qualified_fn() {
+            return true;
         }
         if self.at_union() || self.at_macro_rules() {
             return true;
@@ -482,7 +555,60 @@ impl<'a> Parser<'a> {
         false
     }
 
+    // const, async, unsafe and extern "C" before a function's fn.
+    fn at_qualified_fn(&self) -> bool {
+        let mut i = 0;
+        loop {
+            match self.peek(i).kind {
+                KW_CONST | KW_ASYNC | KW_UNSAFE => i += 1,
+                KW_EXTERN if self.peek(i + 1).kind == STRING => i += 2,
+                KW_EXTERN => i += 1,
+                k => return i > 0 && k == KW_FN,
+            }
+        }
+    }
+
+    // unsafe extern "C" { ... }.
+    fn at_unsafe_extern_block(&self) -> bool {
+        self.kind() == KW_UNSAFE
+            && self.peek(1).kind == KW_EXTERN
+            && (self.peek(2).kind == L_BRACE
+                || self.peek(2).kind == STRING && self.peek(3).kind == L_BRACE)
+    }
+
+    // A function with qualifiers (in the order Rust has them).
+    fn qualified_fn(&mut self, base: ItemBase) -> Mut<FnDecl> {
+        let is_const = self.got(KW_CONST);
+        let is_async = self.got(KW_ASYNC);
+        let is_unsafe = self.got(KW_UNSAFE);
+        let abi = if self.got(KW_EXTERN) {
+            self.abi(false)
+        } else {
+            String::new()
+        };
+        while self.kind() != KW_FN {
+            let t = self.next();
+            let d = self.describe(&t);
+            self.errorf(
+                t.pos,
+                format!("expected 'fn', found {} (qualifiers are written const async unsafe extern \"C\")", d),
+            );
+        }
+        let mut f = self.fn_decl(base, abi.as_str());
+        f.is_const = is_const;
+        f.is_async = is_async;
+        f.is_unsafe = is_unsafe;
+        f
+    }
+
     fn item(&mut self) -> Option<Item> {
+        self.enter(1);
+        let r = self.item_nested();
+        self.depth -= 1;
+        r
+    }
+
+    fn item_nested(&mut self) -> Option<Item> {
         let attrs = self.outer_attrs();
         let start = self.pos();
         let vis = self.visibility();
@@ -494,27 +620,20 @@ impl<'a> Parser<'a> {
             start,
         };
         let k = self.kind();
+        if k == KW_FN || self.at_qualified_fn() {
+            return Some(Item::Fn(self.qualified_fn(base)));
+        }
         match k {
-            KW_FN => return Some(Item::Fn(self.fn_decl(base, ""))),
-            KW_CONST => {
-                let n = self.peek(1).kind;
-                if n == KW_FN || n == KW_UNSAFE {
-                    self.next();
-                    let is_unsafe = self.got(KW_UNSAFE);
-                    let mut f = self.fn_decl(base, "");
-                    f.is_const = true;
-                    f.is_unsafe = is_unsafe;
-                    return Some(Item::Fn(f));
-                }
-                return Some(Item::Const(self.const_decl(base)));
-            }
+            KW_CONST => return Some(Item::Const(self.const_decl(base))),
             KW_UNSAFE => {
                 let n = self.peek(1).kind;
-                if n == KW_FN {
+                if self.at_unsafe_extern_block() {
                     self.next();
-                    let mut f = self.fn_decl(base, "");
-                    f.is_unsafe = true;
-                    return Some(Item::Fn(f));
+                    self.next();
+                    let abi = self.abi(true);
+                    let mut b = self.extern_block(base, abi.as_str(), true);
+                    b.is_unsafe = true;
+                    return Some(Item::Extern(b));
                 }
                 if n == KW_IMPL {
                     self.next();
@@ -529,25 +648,11 @@ impl<'a> Parser<'a> {
                     return Some(Item::Trait(tr));
                 }
             }
-            KW_ASYNC => {
-                let n = self.peek(1).kind;
-                if n == KW_FN || n == KW_UNSAFE {
-                    self.next();
-                    let is_unsafe = self.got(KW_UNSAFE);
-                    let mut f = self.fn_decl(base, "");
-                    f.is_async = true;
-                    f.is_unsafe = is_unsafe;
-                    return Some(Item::Fn(f));
-                }
-            }
             KW_EXTERN => {
                 self.next();
                 let abi = self.abi(self.peek(1).kind == L_BRACE);
                 if self.kind() == L_BRACE {
-                    return Some(Item::Extern(self.extern_block(base, abi.as_str())));
-                }
-                if self.kind() == KW_FN {
-                    return Some(Item::Fn(self.fn_decl(base, abi.as_str())));
+                    return Some(Item::Extern(self.extern_block(base, abi.as_str(), false)));
                 }
                 let t = self.tok();
                 let d = self.describe(&t);
@@ -735,12 +840,24 @@ impl<'a> Parser<'a> {
         self.next();
         let mut rules: Vec<Ref<MacroRule>> = Vec::new();
         while self.kind() != close && self.kind() != EOF {
+            let errs = self.errs.len();
+            let at = self.tok().pos;
             let (_, pat) = self.balanced_tokens();
             self.expect(FAT_ARROW);
             let (tdelim, tmpl) = self.balanced_tokens();
             rules.push(alloc(MacroRule { pat, tmpl }));
             if !self.got(SEMI) && tdelim != 2 && self.kind() != close {
                 self.expect(SEMI);
+            }
+            // (After an error: no more rules.)
+            if self.errs.len() > errs || self.tok().pos == at {
+                while self.kind() != close && self.kind() != EOF {
+                    if matches!(self.kind(), L_PAREN | L_BRACKET | L_BRACE) {
+                        self.balanced_tokens();
+                    } else {
+                        self.next();
+                    }
+                }
             }
         }
         self.expect(close);
@@ -780,22 +897,31 @@ impl<'a> Parser<'a> {
         if !self.got(KW_PUB) {
             return Vis::Private;
         }
-        if self.kind() == L_PAREN {
-            let n = self.peek(1).kind;
-            if n == KW_CRATE {
-                self.next();
-                self.next();
-                self.expect(R_PAREN);
-                return Vis::Crate;
-            }
-            if n == KW_SUPER {
-                self.next();
-                self.next();
-                self.expect(R_PAREN);
-                return Vis::Super;
-            }
+        if self.kind() != L_PAREN {
+            return Vis::Pub;
         }
-        Vis::Pub
+        // pub(in crate::a).
+        if self.peek(1).kind == KW_IN {
+            self.next();
+            self.next();
+            let p = self.mod_path();
+            self.expect(R_PAREN);
+            return Vis::In(p);
+        }
+        // (A tuple field's type may start as they do: pub (crate::T).)
+        if self.peek(2).kind != R_PAREN {
+            return Vis::Pub;
+        }
+        let vis = match self.peek(1).kind {
+            KW_CRATE => Vis::Crate,
+            KW_SUPER => Vis::Super,
+            KW_SELF_VALUE => Vis::SelfMod,
+            _ => return Vis::Pub,
+        };
+        for _ in 0..3 {
+            self.next();
+        }
+        vis
     }
 
     // An extern's ABI: "C", or "js" (blocks of declarations an attribute
@@ -969,11 +1095,15 @@ impl<'a> Parser<'a> {
                 let nm = self.name();
                 self.expect(COLON);
                 let t = self.typ();
+                let mut default = None;
+                if self.got(EQ) {
+                    default = Some(self.generic_arg());
+                }
                 g.params.push(alloc(GenericParam {
                     id: self.id(),
                     name: nm,
                     bounds: Vec::new(),
-                    default: None,
+                    default,
                     ty: Some(t),
                 }));
                 if !self.got(COMMA) {
@@ -985,7 +1115,7 @@ impl<'a> Parser<'a> {
             let mut bounds = Vec::new();
             let mut default = None;
             if self.got(COLON) {
-                bounds = self.bounds();
+                bounds = self.opt_bounds();
             }
             if self.got(EQ) {
                 default = Some(self.typ());
@@ -1005,13 +1135,22 @@ impl<'a> Parser<'a> {
         g
     }
 
-    // Trait + 'a + ?Sized + for<'b> Fn(&'b T).
+    // The bounds after a :, none of which there may be (T: = u8, where T:,).
+    fn opt_bounds(&mut self) -> Vec<Ref<Bound>> {
+        match self.kind() {
+            COMMA | GT | SHR | GE | SHR_EQ | EQ | SEMI | L_BRACE | KW_WHERE => Vec::new(),
+            _ => self.bounds(),
+        }
+    }
+
+    // Trait + 'a + ?Sized + for<'b> Fn(&'b T) + (Trait).
     fn bounds(&mut self) -> Vec<Ref<Bound>> {
         let mut bs = Vec::new();
         loop {
             if self.kind() == LIFETIME {
                 bs.push(alloc(Bound::Lifetime(self.lifetime())));
             } else {
+                let paren = self.got(L_PAREN);
                 let mut binder = Vec::new();
                 if self.got(KW_FOR) {
                     binder = self.binder();
@@ -1022,6 +1161,9 @@ impl<'a> Parser<'a> {
                     maybe,
                     path: self.type_path(),
                 }));
+                if paren {
+                    self.expect(R_PAREN);
+                }
             }
             if !self.got(PLUS) {
                 return bs;
@@ -1045,7 +1187,8 @@ impl<'a> Parser<'a> {
         if !self.got(KW_WHERE) {
             return;
         }
-        while self.kind() != L_BRACE && self.kind() != SEMI && self.kind() != EOF {
+        // (= after a type alias's.)
+        while !matches!(self.kind(), L_BRACE | SEMI | EQ | EOF) {
             if self.kind() == LIFETIME {
                 let nm = self.lifetime();
                 self.expect(COLON);
@@ -1059,7 +1202,7 @@ impl<'a> Parser<'a> {
                 }
                 let t = self.typ();
                 self.expect(COLON);
-                let bounds = self.bounds();
+                let bounds = self.opt_bounds();
                 g.wheres.push(alloc(WherePredicate::Type {
                     binder,
                     ty: t,
@@ -1227,7 +1370,7 @@ impl<'a> Parser<'a> {
             ty: None,
         });
         if self.got(COLON) {
-            t.bounds = self.bounds();
+            t.bounds = self.opt_bounds();
         }
         self.where_clause(t.generics);
         if self.got(EQ) {
@@ -1337,7 +1480,7 @@ impl<'a> Parser<'a> {
             items: Vec::new(),
         });
         if self.got(COLON) {
-            t.supers = self.bounds();
+            t.supers = self.opt_bounds();
         }
         self.where_clause(t.generics);
         self.expect(L_BRACE);
@@ -1377,6 +1520,13 @@ impl<'a> Parser<'a> {
     }
 
     fn use_tree(&mut self) -> Ref<UseTree> {
+        self.enter(1);
+        let r = self.use_tree_nested();
+        self.depth -= 1;
+        r
+    }
+
+    fn use_tree_nested(&mut self) -> Ref<UseTree> {
         let mut t = UseTree {
             prefix: None,
             alias: None,
@@ -1395,18 +1545,25 @@ impl<'a> Parser<'a> {
             return alloc(t);
         }
         let mut segs = Vec::new();
-        if self.kind() == PATH_SEP {
-            let at = self.next().pos;
+        let mut root = self.kind() == PATH_SEP;
+        if root {
             segs.push(alloc(PathSegment {
-                name: name(at, ""),
+                name: name(self.pos(), ""),
                 args: None,
             }));
         }
         loop {
-            segs.push(alloc(PathSegment {
-                name: self.path_name(),
-                args: None,
-            }));
+            // (::{a, b}: the root is the prefix.)
+            if !root || !matches!(self.peek(1).kind, STAR | L_BRACE) {
+                if root {
+                    self.next();
+                }
+                segs.push(alloc(PathSegment {
+                    name: self.path_name(),
+                    args: None,
+                }));
+            }
+            root = false;
             if self.kind() != PATH_SEP {
                 break;
             }
@@ -1450,9 +1607,10 @@ impl<'a> Parser<'a> {
         children
     }
 
-    fn extern_block(&mut self, base: ItemBase, abi: &str) -> Mut<ExternBlock> {
+    fn extern_block(&mut self, base: ItemBase, abi: &str, is_unsafe: bool) -> Mut<ExternBlock> {
         let mut b = alloc_mut(ExternBlock {
             base,
+            is_unsafe,
             abi: abi.to_string(),
             items: Vec::new(),
         });
@@ -1467,10 +1625,24 @@ impl<'a> Parser<'a> {
                 vis,
                 start,
             };
+            // unsafe fn: what every function of the block is anyway.
+            let unsafe_pos = self.pos();
+            let unsafe_fn = self.kind() == KW_UNSAFE && self.peek(1).kind == KW_FN;
+            if unsafe_fn {
+                self.next();
+                if !is_unsafe {
+                    self.errorf(
+                        unsafe_pos,
+                        "only functions of an unsafe extern block can be written unsafe"
+                            .to_string(),
+                    );
+                }
+            }
             let k = self.kind();
             match k {
                 KW_FN => {
-                    let f = self.fn_decl(ib, abi);
+                    let mut f = self.fn_decl(ib, abi);
+                    f.is_unsafe = unsafe_fn;
                     if let Some(body) = f.body {
                         self.errorf(
                             body.pos(),
@@ -1616,6 +1788,9 @@ impl<'a> Parser<'a> {
         loop {
             let seg_name = self.path_name();
             let mut seg_args = None;
+            if !turbofish && !self.cast_type {
+                self.split_shl(0);
+            }
             if !turbofish && self.kind() == LT {
                 seg_args = Some(self.generic_args());
             } else if !turbofish
@@ -1636,6 +1811,7 @@ impl<'a> Parser<'a> {
                 }));
                 break;
             }
+            self.split_shl(1);
             if self.peek(1).kind == LT {
                 self.next();
                 seg_args = Some(self.generic_args());
@@ -1717,6 +1893,7 @@ impl<'a> Parser<'a> {
 
     fn generic_args(&mut self) -> Ref<GenericArgs> {
         let lt = self.expect(LT);
+        let cast = std::mem::replace(&mut self.cast_type, false);
         let mut ga = GenericArgs {
             lt,
             lifetimes: Vec::new(),
@@ -1728,6 +1905,9 @@ impl<'a> Parser<'a> {
             let k = self.kind();
             if k == GT || k == SHR || k == GE || k == SHR_EQ || k == EOF {
                 break;
+            }
+            if k == IDENT {
+                self.split_shl(1);
             }
             match k {
                 LIFETIME => {
@@ -1755,25 +1935,25 @@ impl<'a> Parser<'a> {
                         ty: t,
                     }));
                 }
-                INT | MINUS | KW_TRUE | KW_FALSE | CHAR => {
-                    // A const argument.
-                    let x = self.unary();
-                    ga.args.push(self.mk_ty(TypeKind::Const(x)));
-                }
-                L_BRACE => {
-                    let x = self.block();
-                    ga.args.push(self.mk_ty(TypeKind::Const(x)));
-                }
-                _ => {
-                    ga.args.push(self.typ());
-                }
+                _ => ga.args.push(self.generic_arg()),
             }
             if !self.got(COMMA) {
                 break;
             }
         }
+        self.cast_type = cast;
         self.expect_gt();
         alloc(ga)
+    }
+
+    // A type or const argument.
+    fn generic_arg(&mut self) -> Ref<Type> {
+        let x = match self.kind() {
+            INT | MINUS | KW_TRUE | KW_FALSE | CHAR | BYTE => self.unary(),
+            L_BRACE => self.block(),
+            _ => return self.typ(),
+        };
+        self.mk_ty(TypeKind::Const(x))
     }
 
     // Whether the current tokens start an associated type binding:
@@ -1795,6 +1975,7 @@ impl<'a> Parser<'a> {
             let k = self.peek(j).kind;
             match k {
                 LT => depth += 1,
+                SHL => depth += 2,
                 GT => depth -= 1,
                 SHR => {
                     depth -= 2;
@@ -1828,6 +2009,14 @@ impl<'a> Parser<'a> {
     // --- Types ---------------------------------------------------------------
 
     fn typ(&mut self) -> Ref<Type> {
+        self.enter(NEST_TYPE);
+        let r = self.typ_nested();
+        self.depth -= NEST_TYPE;
+        r
+    }
+
+    fn typ_nested(&mut self) -> Ref<Type> {
+        self.split_shl(0);
         let t = self.tok();
         let k = t.kind;
         match k {
@@ -1978,7 +2167,20 @@ impl<'a> Parser<'a> {
         self.expect(KW_FN);
         self.expect(L_PAREN);
         let mut params = Vec::new();
+        let mut names = Vec::new();
         while self.kind() != R_PAREN && self.kind() != EOF {
+            // (A name says what the parameter is for: fn(len: usize).)
+            let t = self.tok();
+            if (t.kind == IDENT || t.kind == UNDERSCORE) && self.peek(1).kind == COLON {
+                self.next();
+                self.next();
+                names.resize(params.len(), None);
+                names.push(Some(name_ctx(
+                    t.pos,
+                    if t.kind == IDENT { t.text } else { "_" },
+                    t.ctx,
+                )));
+            }
             params.push(self.typ());
             if !self.got(COMMA) {
                 break;
@@ -1995,6 +2197,7 @@ impl<'a> Parser<'a> {
             is_unsafe,
             abi: abi.to_string(),
             params,
+            names,
             result,
         })
     }
@@ -2002,6 +2205,13 @@ impl<'a> Parser<'a> {
     // --- Statements and blocks -----------------------------------------------
 
     fn block(&mut self) -> Ref<Expr> {
+        self.enter(1);
+        let r = self.block_nested();
+        self.depth -= 1;
+        r
+    }
+
+    fn block_nested(&mut self) -> Ref<Expr> {
         let lbrace = self.expect(L_BRACE);
         let mut b = alloc_mut(Block {
             lbrace,
@@ -2153,7 +2363,16 @@ impl<'a> Parser<'a> {
 
     fn let_stmt(&mut self) -> Ref<LetStmt> {
         let pos = self.next().pos;
-        let pt = self.pat();
+        let or_pos = self.pos();
+        let mut pt = self.pat_no_top_alt();
+        if self.kind() == OR {
+            self.errorf(
+                or_pos,
+                "an or-pattern in a let statement needs parentheses around it".to_string(),
+            );
+            self.next();
+            pt = self.pat();
+        }
         let mut t = None;
         let mut init = None;
         let mut els = None;
@@ -2195,7 +2414,9 @@ impl<'a> Parser<'a> {
         let x = self.range_expr();
         if is_assign_op(self.kind()) {
             let t = self.next();
+            self.enter(1);
             let y = self.assign();
+            self.depth -= 1;
             return self.assign_expr(&t, x, y);
         }
         x
@@ -2209,7 +2430,9 @@ impl<'a> Parser<'a> {
         }
         if is_assign_op(self.kind()) {
             let t = self.next();
+            self.enter(1);
             let y = self.assign();
+            self.depth -= 1;
             return self.assign_expr(&t, x, y);
         }
         x
@@ -2435,6 +2658,7 @@ impl<'a> Parser<'a> {
 
     fn binary_from(&mut self, x0: Ref<Expr>, min_prec: i32) -> Ref<Expr> {
         let mut x = x0;
+        let mut n = 0;
         loop {
             let t = self.tok();
             let prec = binary_prec(t.kind);
@@ -2442,8 +2666,12 @@ impl<'a> Parser<'a> {
                 return x;
             }
             self.next();
+            n += 1;
+            self.check_nesting(n);
             if t.kind == KW_AS {
+                let prev = std::mem::replace(&mut self.cast_type, true);
                 let ct = self.typ();
+                self.cast_type = prev;
                 x = self.mk_expr(ExprKind::Cast { x, ty: ct });
                 continue;
             }
@@ -2465,6 +2693,14 @@ impl<'a> Parser<'a> {
     }
 
     fn unary(&mut self) -> Ref<Expr> {
+        self.enter(1);
+        let r = self.unary_nested();
+        self.depth -= 1;
+        r
+    }
+
+    fn unary_nested(&mut self) -> Ref<Expr> {
+        self.split_shl(0);
         let t = self.tok();
         let k = t.kind;
         if k == MINUS || k == NOT || k == STAR {
@@ -2492,7 +2728,10 @@ impl<'a> Parser<'a> {
 
     fn postfix(&mut self, x0: Ref<Expr>) -> Ref<Expr> {
         let mut x = x0;
+        let mut n = 0;
         loop {
+            n += 1;
+            self.check_nesting(n);
             let k = self.kind();
             match k {
                 DOT => {
@@ -2519,6 +2758,9 @@ impl<'a> Parser<'a> {
                     }
                     let nm = name_ctx(t.pos, t.text, t.ctx);
                     let mut targs = None;
+                    if self.kind() == PATH_SEP {
+                        self.split_shl(1);
+                    }
                     if self.kind() == PATH_SEP && self.peek(1).kind == LT {
                         self.next();
                         targs = Some(self.generic_args());
@@ -2740,13 +2982,11 @@ impl<'a> Parser<'a> {
         }
         let t = self.tok();
         let k = t.kind;
+        if let (Some(l), L_BRACE | KW_UNSAFE | KW_CONST) = (label, k) {
+            self.errorf(l.pos, "labels are only allowed on loops".to_string());
+        }
         match k {
-            L_BRACE => {
-                if let Some(l) = label {
-                    self.errorf(l.pos, "labels are only allowed on loops".to_string());
-                }
-                return self.block();
-            }
+            L_BRACE => return self.block(),
             KW_UNSAFE => {
                 self.next();
                 let b = self.block();
@@ -2842,6 +3082,13 @@ impl<'a> Parser<'a> {
     }
 
     fn if_expr(&mut self) -> Ref<Expr> {
+        self.enter(1);
+        let r = self.if_expr_nested();
+        self.depth -= 1;
+        r
+    }
+
+    fn if_expr_nested(&mut self) -> Ref<Expr> {
         let pos = self.expect(KW_IF);
         let cond = self.cond();
         let then = self.block();
@@ -2869,7 +3116,6 @@ impl<'a> Parser<'a> {
         self.no_struct_lit = false;
         let mut arms = Vec::new();
         while self.kind() != R_BRACE && self.kind() != EOF {
-            self.got(OR);
             let pt = self.pat();
             let mut guard = None;
             if self.got(KW_IF) {
@@ -3146,7 +3392,9 @@ impl<'a> Parser<'a> {
                 body,
             });
         }
+        self.enter(NEST_TYPE);
         let body = self.expr();
+        self.depth -= NEST_TYPE;
         self.mk_expr(ExprKind::Closure {
             pos,
             is_move,
@@ -3160,6 +3408,7 @@ impl<'a> Parser<'a> {
     // --- Patterns ------------------------------------------------------------
 
     fn pat(&mut self) -> Ref<Pat> {
+        self.got(OR);
         let first = self.pat_no_top_alt();
         if self.kind() != OR {
             return first;
@@ -3173,6 +3422,13 @@ impl<'a> Parser<'a> {
     }
 
     fn pat_no_top_alt(&mut self) -> Ref<Pat> {
+        self.enter(NEST_TYPE);
+        let r = self.pat_no_top_alt_nested();
+        self.depth -= NEST_TYPE;
+        r
+    }
+
+    fn pat_no_top_alt_nested(&mut self) -> Ref<Pat> {
         let t = self.tok();
         let k = t.kind;
         match k {
@@ -3207,9 +3463,11 @@ impl<'a> Parser<'a> {
             }
             AND | AND_AND => {
                 self.got_amp();
+                let is_mut = self.got(KW_MUT);
                 let inner = self.pat_no_top_alt();
                 return self.mk_pat(PatKind::Ref {
                     amp: t.pos,
+                    is_mut,
                     pat: inner,
                 });
             }
@@ -3420,10 +3678,7 @@ impl<'a> Parser<'a> {
             || k == FLOAT
             || k == CHAR
             || k == BYTE
-            || k == IDENT
-            || k == KW_SELF_TYPE
-            || k == KW_CRATE
-            || k == KW_SUPER
+            || is_path_begin(k)
     }
 
     fn pat_range_end(&mut self) -> Ref<Expr> {
@@ -3547,7 +3802,10 @@ pub fn parse_tokens_items(
         i: 0,
         errs,
         no_struct_lit: false,
+        cast_type: false,
+        splits: 0,
         last_err_pos: NO_POS,
+        depth: 0,
         ids: &mut ids,
     };
     let items = p.items(EOF);
@@ -3570,7 +3828,10 @@ pub fn parse_tokens_stmts(
         i: 0,
         errs,
         no_struct_lit: false,
+        cast_type: false,
+        splits: 0,
         last_err_pos: NO_POS,
+        depth: 0,
         ids: &mut ids,
     };
     let b = alloc_mut(Block {
@@ -3643,7 +3904,10 @@ pub fn parse_tokens_expr(
         i: 0,
         errs,
         no_struct_lit: false,
+        cast_type: false,
+        splits: 0,
         last_err_pos: NO_POS,
+        depth: 0,
         ids: &mut ids,
     };
     let x = p.expr();
@@ -3676,7 +3940,10 @@ pub fn parse_format_args_tokens(
         i: 0,
         errs,
         no_struct_lit: false,
+        cast_type: false,
+        splits: 0,
         last_err_pos: NO_POS,
+        depth: 0,
         ids: &mut ids,
     };
     let mut parens = 0usize;
@@ -3746,7 +4013,10 @@ pub fn parse_tokens_type(
         i: 0,
         errs,
         no_struct_lit: false,
+        cast_type: false,
+        splits: 0,
         last_err_pos: NO_POS,
+        depth: 0,
         ids: &mut ids,
     };
     let ty = p.typ();
@@ -3770,7 +4040,10 @@ pub fn parse_tokens_pat(f: Ref<File>, toks: &Vec<Token>, end_pos: Pos) -> (Ref<P
         i: 0,
         errs,
         no_struct_lit: false,
+        cast_type: false,
+        splits: 0,
         last_err_pos: NO_POS,
+        depth: 0,
         ids: &mut ids,
     };
     let pat = p.pat();
@@ -3801,7 +4074,10 @@ pub fn parse_fragment_prefix(f: Ref<File>, toks: &Vec<Token>, frag: &str) -> Opt
         i: 0,
         errs,
         no_struct_lit: false,
+        cast_type: false,
+        splits: 0,
         last_err_pos: NO_POS,
+        depth: 0,
         ids: &mut ids,
     };
     match frag {
@@ -3822,6 +4098,12 @@ pub fn parse_fragment_prefix(f: Ref<File>, toks: &Vec<Token>, frag: &str) -> Opt
                 return None;
             }
             p.pat();
+        }
+        "pat_param" => {
+            if p.kind() == EOF {
+                return None;
+            }
+            p.pat_no_top_alt();
         }
         "path" => {
             if !is_path_begin(p.kind()) {
@@ -3884,5 +4166,5 @@ pub fn parse_fragment_prefix(f: Ref<File>, toks: &Vec<Token>, frag: &str) -> Opt
     if frag != "vis" && p.i == 0 {
         return None;
     }
-    Some(p.i)
+    Some(p.i - p.splits)
 }

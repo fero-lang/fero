@@ -10,8 +10,11 @@
 //! Resolution and collection then run on these trees as on parsed ones,
 //! minus the lexing, parsing and the resolution of the bodies left out.
 //!
-//! A file: the magic, the SHA-256 of the rest, the number of source files,
-//! then for each its path in the crate, how many nodes with an id it has,
+//! A file: a magic, the stamp of the crate's key and the hash of what its
+//! users see (docs/crates.md), then the export data, and a checksum of it all
+//! (cache::write_checked: damaged data is not decoded, the crate is compiled
+//! again). The export data: a magic, the compiler's id, the number of source
+//! files, then for each its path in the crate, how many nodes with an id it has,
 //! and its part (its line starts and its tree), written alone so that the
 //! files decode on several threads, each node id from the file's own range
 //! (the ids do not depend on the threads). (A file's name is not written:
@@ -27,7 +30,7 @@ use crate::{
     syntax::{
         ast::*,
         astcodec::{Codec, Seen, new_seen},
-        source::{File, Origin, Pos},
+        source::{Directive, File, Origin, Pos},
         walk::{self, Visit},
     },
     util,
@@ -318,6 +321,14 @@ fn encode_files_opt(
             }
             None => out.u(0),
         }
+        let dirs = sf.file.line_directives();
+        out.u(dirs.len() as u32);
+        for dr in dirs.iter() {
+            out.u(dr.at as u32);
+            out.s_str(dr.file.as_str());
+            out.u(dr.line as u32);
+            out.u(dr.col as u32);
+        }
         out.u_main(e.b.len() as u32);
         out.b.extend_from_slice(e.b.as_slice());
         if track_abi {
@@ -471,6 +482,15 @@ pub fn encode_crate_with_mir_and_abi(
         for f in feats.iter() {
             h_enc.s_str(f.as_str());
         }
+        // A macro of the crate may read a --var where it is used.
+        let vars = !c.is_std
+            && c.sources
+                .values()
+                .any(|f| crate::env::names_build(f.file.src.as_str()));
+        h_enc.b(vars);
+        if vars {
+            h_enc.s_str(crate::env::build_info_key(c.name.as_str(), true).as_str());
+        }
         h_enc.u(abi_body.len() as u32);
         h_enc.b.extend_from_slice(abi_body.as_slice());
         abi_body.clear();
@@ -561,12 +581,22 @@ pub fn decode_crate_with(data: Vec<u8>, dir: &str, lazy: bool) -> Option<Mut<Pre
                 spans,
             }));
         }
+        let nd = d.u() as usize;
+        let mut dirs: Vec<Directive> = Vec::new();
+        while dirs.len() < nd && !d.bad {
+            dirs.push(Directive {
+                at: d.u() as i32,
+                file: d.s(),
+                line: d.u() as i32,
+                col: d.u() as i32,
+            });
+        }
         let len = d.u() as usize;
         if d.bad || len > d.b.len() - d.at {
             return None;
         }
         let full_name = util::path_join(dir, p.as_str());
-        file_headers.push(File::with_lines(full_name.as_str(), vec![0]));
+        file_headers.push(File::header(full_name.as_str(), dirs));
         origins.push(fo);
         by_path.insert(p.clone(), k);
         paths.push(p);
@@ -726,11 +756,8 @@ pub fn decode_crate_with(data: Vec<u8>, dir: &str, lazy: bool) -> Option<Mut<Pre
                 spans: fo.spans.clone(),
                 what: fo.what.clone(),
             });
-            let f = File::with_lines_origin(
-                file_headers[i].name.as_str(),
-                file_headers[i].line_starts().clone(),
-                o,
-            );
+            let f =
+                file_headers[i].with_line_starts(file_headers[i].line_starts().clone(), Some(o));
             file_headers[i] = f;
             let sf = out[&paths[i]];
             out.insert(
@@ -829,7 +856,16 @@ pub fn file_with_lines(pre: Mut<Preloaded>, fi: usize) -> Option<Ref<File>> {
     decode_file_with_lines(pre, fi)
 }
 
-fn decode_file_with_lines(mut pre: Mut<Preloaded>, fi: usize) -> Option<Ref<File>> {
+// Guards the full_file of every crate's parts: whichever thread first needs a
+// file's lines, there is one File of it (files are compared by identity).
+static LINES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn decode_file_with_lines(pre: Mut<Preloaded>, fi: usize) -> Option<Ref<File>> {
+    let _g = LINES_LOCK.lock().unwrap();
+    decode_file_locked(pre, fi)
+}
+
+fn decode_file_locked(mut pre: Mut<Preloaded>, fi: usize) -> Option<Ref<File>> {
     if fi >= pre.parts.len() {
         return None;
     }
@@ -848,19 +884,19 @@ fn decode_file_with_lines(mut pre: Mut<Preloaded>, fi: usize) -> Option<Ref<File
     }
     let base_file = pre.parts[fi].file;
     let origin_fi = pre.parts[fi].origin_fi;
-    let full = if origin_fi >= 0 {
-        let orig_file = decode_file_with_lines(pre, origin_fi as usize)?;
+    let origin = if origin_fi >= 0 {
+        let orig_file = decode_file_locked(pre, origin_fi as usize)?;
         let old = base_file.origin.unwrap();
-        let o = alloc(Origin {
+        Some(alloc(Origin {
             file: orig_file,
             at: old.at,
             spans: old.spans.clone(),
             what: old.what.clone(),
-        });
-        File::with_lines_origin(base_file.name.as_str(), lines, o)
+        }))
     } else {
-        File::with_lines(base_file.name.as_str(), lines)
+        None
     };
+    let full = base_file.with_line_starts(lines, origin);
     pre.parts[fi].full_file = Some(full);
     Some(full)
 }
@@ -955,9 +991,11 @@ fn decode_ast_body(d: &mut Dec, base_file: Ref<File>) -> Option<Ref<SourceFile>>
         lines.push(prev);
         li += 1;
     }
-    let file = match base_file.origin {
-        Some(o) => File::with_lines_origin(base_file.name.as_str(), lines, o),
-        None => File::with_lines(base_file.name.as_str(), lines),
+    // (One of a lazily read crate has its lines: decode_file_with_lines.)
+    let file = if base_file.line_starts().len() == lines.len() {
+        base_file
+    } else {
+        base_file.with_line_starts(lines, base_file.origin)
     };
     let na = d.u() as usize;
     let mut attrs: Vec<Ref<Attr>> = Vec::with_capacity(na);
@@ -1063,7 +1101,7 @@ fn strip_disk_header(buf: &[u8], stamp: &str) -> Option<(usize, String)> {
 pub fn load_crate(key: &str, dir: &str) -> Option<Mut<Preloaded>> {
     let p = path(key)?;
     let stamp = disk_stamp_of(key)?;
-    let raw = std::fs::read(p.as_str()).ok()?;
+    let raw = crate::cache::read_checked(p.as_str())?;
     let (off, _) = strip_disk_header(raw.as_slice(), stamp.as_str())?;
     let out = decode_crate(raw[off..].to_vec(), dir)?;
     crate::cache::mark_used(p.as_str());
@@ -1075,7 +1113,7 @@ pub fn load_crate(key: &str, dir: &str) -> Option<Mut<Preloaded>> {
 pub fn load_crate_lazy(key: &str, dir: &str) -> Option<Mut<Preloaded>> {
     let p = path(key)?;
     let stamp = disk_stamp_of(key)?;
-    let raw = std::fs::read(p.as_str()).ok()?;
+    let raw = crate::cache::read_checked(p.as_str())?;
     let (off, _) = strip_disk_header(raw.as_slice(), stamp.as_str())?;
     let out = decode_crate_with(raw[off..].to_vec(), dir, true)?;
     crate::cache::mark_used(p.as_str());
@@ -1089,14 +1127,17 @@ pub fn read_abi_hash(key: &str) -> Option<String> {
     let stamp = disk_stamp_of(key)?;
     let head = crate::cache::read_prefix(p.as_str(), 256)?;
     let (_, abi) = strip_disk_header(head.as_slice(), stamp.as_str())?;
-    if abi.len() == 0 || !crate::cache::macro_deps_valid(key) {
+    if abi.len() == 0
+        || !crate::cache::macro_deps_valid(key)
+        || !crate::cache::check_file(p.as_str())
+    {
         return None;
     }
     Some(abi)
 }
 
 /// Whether export data matching this compiler and content stamp is stored
-/// under key (and any macro-tracked external files are still unchanged).
+/// under key, undamaged (and any macro-tracked external files are still unchanged).
 pub fn exists(key: &str) -> bool {
     let Some(p) = path(key) else {
         return false;
@@ -1110,7 +1151,7 @@ pub fn exists(key: &str) -> bool {
     if strip_disk_header(head.as_slice(), stamp.as_str()).is_none() {
         return false;
     }
-    crate::cache::macro_deps_valid(key)
+    crate::cache::macro_deps_valid(key) && crate::cache::check_file(p.as_str())
 }
 
 /// Stores pre-encoded export data under its key with an ABI hash for
@@ -1132,13 +1173,7 @@ pub fn store_bytes_with_abi(key: &str, data: &Vec<u8>, abi_hash: &str) {
     wrapped.push(ab.len() as u8);
     wrapped.extend_from_slice(ab);
     wrapped.extend_from_slice(data.as_slice());
-    let tmp = format!("{}.{}", p, std::process::id());
-    if std::fs::write(tmp.as_str(), wrapped.as_slice()).is_err() {
-        return;
-    }
-    if std::fs::rename(tmp.as_str(), p.as_str()).is_err() {
-        let _ = std::fs::remove_file(tmp.as_str());
-    }
+    let _ = crate::cache::write_checked(p.as_str(), wrapped);
 }
 
 /// Stores pre-encoded export data under its key (without MIR/early-cutoff ABI).

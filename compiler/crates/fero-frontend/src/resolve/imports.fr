@@ -3,7 +3,7 @@
 use crate::{
     arena::{Mut, Ref, alloc_mut},
     resolve::*,
-    syntax::{ast::Name, source::Pos},
+    syntax::{ast::Name, hygiene, source::Pos},
 };
 
 pub type LookupStatus = u8;
@@ -35,6 +35,54 @@ pub fn module_of_res(res: &Res) -> Option<Mut<Module>> {
         return res.def.unwrap().module;
     }
     None
+}
+
+// How often an import that is bound already is looked at again (imports that
+// shadow each other in a cycle would never settle).
+const MAX_REBIND: usize = 64;
+
+fn binding(res: Res, vis: Visibility) -> Binding {
+    Binding {
+        res,
+        vis,
+        import: None,
+    }
+}
+
+// Whether b, which a module imports, is the macro old it defines itself
+// (macro_rules! m { ... } pub(crate) use m;: where m can be named from).
+fn is_own_macro(ns: Namespace, old: Mut<Binding>, b: &Binding) -> bool {
+    ns == MACRO_NS && old.import.is_none() && same_res(&old.res, &b.res)
+}
+
+// Whether glob import src::* no longer brings res by name: an item or single
+// import shadows it in src.
+fn is_shadowed(src: Mut<Module>, ns: Namespace, name: &String, res: &Res) -> bool {
+    if src.bindings[ns].contains_key(name) {
+        return true;
+    }
+    !src.globs[ns]
+        .get(name)
+        .is_some_and(|bs| bs.iter().any(|b| same_res(&b.res, res)))
+}
+
+// Adds a trait imported as _ to m, or widens where it can be named from.
+fn add_underscore(mut m: Mut<Module>, res: &Res, vis: Visibility, imp: Mut<Import>) -> bool {
+    for old in m.underscore_traits.iter_mut() {
+        if same_res(&old.res, res) {
+            if at_least(old.vis, vis) {
+                return false;
+            }
+            old.vis = vis;
+            return true;
+        }
+    }
+    m.underscore_traits.push(alloc_mut(Binding {
+        res: res.clone(),
+        vis,
+        import: Some(imp),
+    }));
+    true
 }
 
 impl Resolver {
@@ -78,13 +126,20 @@ impl Resolver {
         (None, NOT_FOUND)
     }
 
-    // import_scope resolves the first segment of a use path.
-    pub fn import_scope(&self, from: Mut<Module>, name: &str, ns: Namespace) -> Option<Res> {
+    // import_scope resolves the first segment of a use path: what it names,
+    // and from where that can be named.
+    pub fn import_scope(
+        &self,
+        from: Mut<Module>,
+        name: &str,
+        ns: Namespace,
+    ) -> Option<(Res, Visibility)> {
         let mut x: Option<Mut<Module>> = Some(from);
         while let Some(m) = x {
             let (b, st) = self.lookup_in(m, name, ns, from);
             if st == FOUND {
-                return Some(b.unwrap().res.clone());
+                let b = b.unwrap();
+                return Some((b.res.clone(), b.vis));
             }
             if !m.anonymous {
                 break;
@@ -94,14 +149,12 @@ impl Resolver {
         if ns == TYPE_NS {
             if let Some(c) = from.krate.deps.get(&name.to_string()) {
                 if let Some(root) = c.root {
-                    return Some(res_kind_def(RES_CRATE, root.def.unwrap()));
+                    return Some((res_kind_def(RES_CRATE, root.def.unwrap()), public()));
                 }
             }
             if from.krate.is_std && name == "std" {
-                return Some(res_kind_def(
-                    RES_CRATE,
-                    from.krate.root.unwrap().def.unwrap(),
-                ));
+                let root = from.krate.root.unwrap();
+                return Some((res_kind_def(RES_CRATE, root.def.unwrap()), public()));
             }
         }
         None
@@ -109,15 +162,26 @@ impl Resolver {
 
     /// The root of the crate name names from module from (a dependency, or
     /// the crate itself): what ::name::... starts at, whatever local name
-    /// name is.
-    pub fn extern_crate(&self, from: Mut<Module>, name: &str) -> Option<Mut<Module>> {
-        if let Some(c) = from.krate.deps.get(&name.to_string()) {
-            return c.root;
+    /// name is. For $crate, the crate of that name, which from's may have
+    /// under another or not depend on itself (a macro a dependency
+    /// re-exports).
+    pub fn extern_crate(&self, from: Mut<Module>, name: Ref<Name>) -> Option<Mut<Module>> {
+        let is_own = from.krate.name == name.value || (from.krate.is_std && name.value == "std");
+        let dep = from.krate.deps.get(&name.value);
+        if name.ctx == hygiene::CRATE {
+            if is_own {
+                return from.krate.root;
+            }
+            return match dep {
+                Some(c) if c.name == name.value => c.root,
+                _ => self.info.crates.iter().find(|c| c.name == name.value)?.root,
+            };
         }
-        if from.krate.name == name || (from.krate.is_std && name == "std") {
-            return from.krate.root;
+        match dep {
+            Some(c) => c.root,
+            None if is_own => from.krate.root,
+            None => None,
         }
-        None
     }
 
     /// Resolves segs to a module-like scope.
@@ -140,7 +204,7 @@ impl Resolver {
                     });
                 }
                 let cn = segs[i + 1];
-                match self.extern_crate(from, cn.value.as_str()) {
+                match self.extern_crate(from, cn) {
                     Some(r) => cur = Some(r),
                     None => {
                         return Err(PathError {
@@ -200,7 +264,7 @@ impl Resolver {
             }
             let res = if i == 0 {
                 match self.import_scope(from, v, TYPE_NS) {
-                    Some(r) => r,
+                    Some((r, _)) => r,
                     None => {
                         return Err(PathError {
                             pos: seg.pos,
@@ -249,207 +313,279 @@ impl Resolver {
     /// Resolves all use declarations to a fixed point.
     pub fn resolve_imports(&mut self) {
         let imports = self.imports.clone();
-        self.resolve_import_list(imports, true);
+        self.resolve_import_list(imports);
     }
 
     /// Resolves currently resolvable use declarations without reporting errors;
     /// returns true if any new import or glob binding was added.
     pub fn resolve_imports_step(&mut self) -> bool {
         let imports = self.imports.clone();
-        let mut any = false;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for imp in imports.iter() {
-                if imp.glob {
-                    if self.propagate_glob(*imp) {
-                        changed = true;
-                        any = true;
-                    }
-                    continue;
-                }
-                if !imp.done && self.try_single_import(*imp) {
-                    let mut mimp = *imp;
-                    mimp.done = true;
-                    changed = true;
-                    any = true;
-                }
-            }
-        }
-        any
+        self.bind_imports(&imports)
     }
 
-    pub fn resolve_import_list(&mut self, mut imports: Vec<Mut<Import>>, report_globs: bool) {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for imp in imports.iter_mut() {
-                if imp.glob {
-                    if self.propagate_glob(*imp) {
-                        changed = true;
-                    }
-                    continue;
-                }
-                if !imp.done && self.try_single_import(*imp) {
-                    imp.done = true;
-                    changed = true;
-                }
-            }
-        }
-        for imp in imports.iter_mut() {
+    /// Resolves the use declarations imports to a fixed point, with their
+    /// errors.
+    pub fn resolve_import_list(&mut self, imports: Vec<Mut<Import>>) {
+        self.bind_imports(&imports);
+        for imp in imports.iter() {
             if imp.glob {
-                if report_globs {
-                    if let Err(e) = self.module_path(imp.module, &imp.segs) {
-                        self.errorf(
-                            Some(imp.file),
-                            e.pos,
-                            format!("unresolved import: {}", e.msg),
-                        );
-                    }
+                if let Err(e) = self.module_path(imp.module, &imp.segs) {
+                    self.errorf(
+                        Some(imp.file),
+                        e.pos,
+                        format!("unresolved import: {}", e.msg),
+                    );
                 }
-                continue;
-            }
-            if !imp.done {
+            } else if imp.done {
+                self.check_import(*imp);
+            } else {
                 self.report_import(*imp);
             }
         }
     }
 
+    // Binds what imports name until nothing changes; true if anything did. An
+    // import is looked at again once bound: another may bring its name in
+    // another namespace, or an item that shadows the glob import it found.
+    fn bind_imports(&mut self, imports: &Vec<Mut<Import>>) -> bool {
+        let mut any = false;
+        let mut passes = 0;
+        loop {
+            let mut changed = false;
+            for imp in imports.iter() {
+                if imp.glob {
+                    changed |= self.propagate_glob(*imp);
+                } else if !imp.done || passes < MAX_REBIND {
+                    changed |= self.bind_single(*imp);
+                }
+            }
+            if !changed {
+                return any;
+            }
+            any = true;
+            passes += 1;
+        }
+    }
+
     // propagate_glob copies the bindings visible through a glob import into
-    // the importing module; true if anything new was added.
+    // the importing module; true if anything changed there.
     pub fn propagate_glob(&mut self, mut imp: Mut<Import>) -> bool {
         let Ok(src) = self.module_path(imp.module, &imp.segs) else {
             return false;
         };
         imp.done = true;
         let mut dst = imp.module;
-        let mut added = false;
-        let mut ns = 0;
-        while ns < NS_COUNT {
+        if src.is(dst) {
+            return false;
+        }
+        let mut changed = false;
+        for ns in 0..NS_COUNT {
             let mut cands: Vec<(String, Mut<Binding>)> = Vec::new();
             for (name, b) in src.bindings[ns].iter() {
                 cands.push((name.clone(), *b));
             }
             for (name, bs) in src.globs[ns].iter() {
+                // (Shadowed by an item or single import.)
+                if src.bindings[ns].contains_key(name) {
+                    continue;
+                }
                 for b in bs.iter() {
                     cands.push((name.clone(), *b));
                 }
             }
             for (name, b) in cands.iter() {
+                if let Some(olds) = dst.globs[ns].get_mut(name) {
+                    let n = olds.len();
+                    olds.retain(|old| {
+                        !old.import.is_some_and(|i| i.is(imp))
+                            || same_res(&old.res, &b.res)
+                            || !is_shadowed(src, ns, name, &old.res)
+                    });
+                    changed |= olds.len() != n;
+                }
                 if !b.vis.accessible_from(dst) {
                     continue;
                 }
-                let mut dup = false;
-                if let Some(olds) = dst.globs[ns].get(name) {
-                    for old in olds.iter() {
+                let vis = narrower(b.vis, imp.vis);
+                let mut found = false;
+                if let Some(olds) = dst.globs[ns].get_mut(name) {
+                    for old in olds.iter_mut() {
                         if same_res(&old.res, &b.res) {
-                            dup = true;
+                            found = true;
+                            if !at_least(old.vis, vis) {
+                                old.vis = vis;
+                                old.import = Some(imp);
+                                changed = true;
+                            }
                         }
                     }
                 }
-                if dup {
+                if found {
                     continue;
                 }
                 let nb = alloc_mut(Binding {
                     res: b.res.clone(),
-                    vis: imp.vis,
+                    vis,
                     import: Some(imp),
                 });
                 if !dst.globs[ns].contains_key(name) {
                     dst.globs[ns].insert(name.clone(), Vec::new());
                 }
                 dst.globs[ns].get_mut(name).unwrap().push(nb);
-                added = true;
+                changed = true;
             }
-            ns += 1;
         }
-        added
+        for b in src.underscore_traits.iter() {
+            if b.vis.accessible_from(dst) {
+                changed |= add_underscore(dst, &b.res, narrower(b.vis, imp.vis), imp);
+            }
+        }
+        changed
     }
 
-    // try_single_import resolves a non-glob import if its target is
-    // available.
-    fn try_single_import(&mut self, imp: Mut<Import>) -> bool {
+    // What the non-glob import imp names in each namespace; none if its path
+    // does not resolve (yet).
+    fn import_hits(&self, imp: Mut<Import>) -> Option<Vec<Option<Binding>>> {
         let last = imp.segs[imp.segs.len() - 1];
-        let mut hits: Vec<Option<Mut<Binding>>> = Vec::new();
-        while hits.len() < NS_COUNT {
+        let mut hits: Vec<Option<Binding>> = Vec::new();
+        for _ in 0..NS_COUNT {
             hits.push(None);
         }
         if imp.segs.len() == 2 && imp.segs[0].value == "" {
             // use ::name: the crate.
-            match self.extern_crate(imp.module, last.value.as_str()) {
-                Some(m) => {
-                    hits[TYPE_NS] = Some(alloc_mut(Binding {
-                        res: res_def(m.def.unwrap()),
-                        vis: public(),
-                        import: None,
-                    }))
-                }
-                None => return false,
-            }
-        } else if imp.segs.len() == 1 || is_module_keyword(last.value.as_str()) {
-            if is_module_keyword(last.value.as_str()) {
-                let Ok(m) = self.module_path(imp.module, &imp.segs) else {
-                    return false;
-                };
-                hits[TYPE_NS] = Some(alloc_mut(Binding {
-                    res: res_def(m.def.unwrap()),
-                    vis: public(),
-                    import: None,
-                }));
-            } else {
-                for ns in 0..NS_COUNT {
-                    if let Some(res) = self.import_scope(imp.module, last.value.as_str(), ns) {
-                        hits[ns] = Some(alloc_mut(Binding {
-                            res,
-                            vis: public(),
-                            import: None,
-                        }));
-                    }
+            let m = self.extern_crate(imp.module, last)?;
+            hits[TYPE_NS] = Some(binding(res_def(m.def.unwrap()), public()));
+        } else if is_module_keyword(last.value.as_str()) {
+            let m = self.module_path(imp.module, &imp.segs).ok()?;
+            hits[TYPE_NS] = Some(binding(res_def(m.def.unwrap()), public()));
+        } else if imp.segs.len() == 1 {
+            for ns in 0..NS_COUNT {
+                if let Some((res, vis)) = self.import_scope(imp.module, last.value.as_str(), ns) {
+                    hits[ns] = Some(binding(res, vis));
                 }
             }
         } else {
             let mut prefix = imp.segs.clone();
             prefix.pop();
-            let Ok(src) = self.module_path(imp.module, &prefix) else {
-                return false;
-            };
+            let src = self.module_path(imp.module, &prefix).ok()?;
             for ns in 0..NS_COUNT {
                 let (b, st) = self.lookup_in(src, last.value.as_str(), ns, imp.module);
                 if st == FOUND {
-                    hits[ns] = b;
+                    let b = b.unwrap();
+                    hits[ns] = Some(binding(b.res.clone(), b.vis));
                 }
             }
         }
-        let mut m = imp.module;
-        let mut any = false;
-        for ns in 0..NS_COUNT {
-            if let Some(b) = hits[ns] {
-                any = true;
-                if imp.name == "_" {
-                    if b.res.kind == RES_DEF && b.res.def.unwrap().kind == DEF_TRAIT {
-                        m.underscore_traits.push(b.res.def.unwrap());
-                    }
-                } else if let Some(old) = m.r().bindings[ns].get(&imp.name) {
-                    if !same_res(&old.res, &b.res) {
-                        self.errorf(
-                            Some(imp.file),
-                            imp.pos,
-                            format!("the name {} is defined multiple times in {}", imp.name, m.path()),
-                        );
-                    }
-                } else {
-                    m.bindings[ns].insert(
-                        imp.name.clone(),
-                        alloc_mut(Binding {
-                            res: b.res.clone(),
-                            vis: imp.vis,
-                            import: Some(imp),
-                        }),
+        if imp.type_only {
+            hits[VALUE_NS] = None;
+            hits[MACRO_NS] = None;
+        }
+        for h in hits.iter_mut() {
+            if let Some(b) = h {
+                // (A macro_rules! macro without pub can be named in its module
+                // only, but re-exported in the crate, as Rust's.)
+                if b.res.kind == RES_DEF && b.res.def.unwrap().kind == DEF_MACRO {
+                    b.vis = wider(
+                        b.vis,
+                        Visibility {
+                            restricted: imp.module.krate.root,
+                        },
                     );
                 }
             }
         }
-        any
+        Some(hits)
+    }
+
+    // Binds what the non-glob import imp names in its module; true if
+    // anything changed there.
+    fn bind_single(&mut self, mut imp: Mut<Import>) -> bool {
+        let Some(hits) = self.import_hits(imp) else {
+            return false;
+        };
+        let mut m = imp.module;
+        let mut changed = false;
+        for ns in 0..NS_COUNT {
+            let Some(b) = &hits[ns] else {
+                continue;
+            };
+            imp.done = true;
+            let vis = narrower(b.vis, imp.vis);
+            if imp.name == "_" {
+                if b.res.kind == RES_DEF && b.res.def.unwrap().kind == DEF_TRAIT {
+                    changed |= add_underscore(m, &b.res, vis, imp);
+                }
+            } else if let Some(old) = m.bindings[ns].get_mut(&imp.name) {
+                // (One of something else: check_import.)
+                let same = same_res(&old.res, &b.res);
+                let more = !at_least(old.vis, vis);
+                if old.import.is_some_and(|i| i.is(imp)) && (!same || more)
+                    || is_own_macro(ns, *old, b) && more
+                {
+                    old.res = b.res.clone();
+                    old.vis = vis;
+                    changed = true;
+                }
+            } else {
+                m.bindings[ns].insert(
+                    imp.name.clone(),
+                    alloc_mut(Binding {
+                        res: b.res.clone(),
+                        vis,
+                        import: Some(imp),
+                    }),
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    // Reports a non-glob import whose name its module has for something else,
+    // or that makes what it names visible further than that is.
+    fn check_import(&mut self, imp: Mut<Import>) {
+        let Some(hits) = self.import_hits(imp) else {
+            return;
+        };
+        let mut narrow: Option<Visibility> = None;
+        let mut exported = false;
+        for ns in 0..NS_COUNT {
+            let Some(b) = &hits[ns] else {
+                continue;
+            };
+            if at_least(b.vis, imp.vis) {
+                exported = true;
+            } else if narrow.is_none() {
+                narrow = Some(b.vis);
+            }
+            if let Some(old) = imp.module.bindings[ns].get(&imp.name) {
+                if !old.import.is_some_and(|i| i.is(imp)) && !is_own_macro(ns, *old, b) {
+                    self.errorf(
+                        Some(imp.file),
+                        imp.pos,
+                        format!("the name {} is defined multiple times in {}", imp.name, imp.module.path()),
+                    );
+                    return;
+                }
+            }
+        }
+        let Some(v) = narrow else {
+            return;
+        };
+        if exported {
+            return;
+        }
+        let last = imp.segs[imp.segs.len() - 1];
+        let how = if v.restricted.is_some_and(|r| r.parent.is_none()) {
+            "only visible in the crate"
+        } else {
+            "private"
+        };
+        self.errorf(
+            Some(imp.file),
+            imp.pos,
+            format!("{} is {}, and cannot be re-exported", last.value, how),
+        );
     }
 
     // report_import explains why a single import could not be resolved.

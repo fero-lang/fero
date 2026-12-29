@@ -29,8 +29,8 @@ pub fn route(args: &Attr, item: &Item) -> Result<Code, Error> {
     };
     let method = args.arg(0)?.raw();            // GET
     let path: String = args.arg(1)?.string()?;  // "/users/:id"
-    let name = f.ident();
-    let reg = Ident::with_pos(&format!("__route_{}", f.name()), args.pos);
+    let name = f.name();
+    let reg = Ident::with_pos(&format!("__route_{}", name), args.pos);
     Ok(quote! {
         #[register(::web::ROUTES)]
         static #reg: ::web::Route = ::web::Route {
@@ -61,14 +61,14 @@ pub enum Item {
 }
 ```
 
-- **`FnInfo`**: name and `ident()`, visibility, enclosing module path, generics and bounds, parameters (pattern name, `TypeRef`, attributes), receiver (`None`, `Value`, `Ref`, `RefMut`), return type (`Option<TypeRef>`), attributes, docs, `unsafe` flag, whether a body is present, and source span.
+- **`FnInfo`**: `name()` (an `Ident`), visibility, enclosing module path, generics and bounds, parameters (pattern name, `TypeRef`, attributes), receiver (`None`, `Value`, `Ref`, `RefMut`), return type (`Option<TypeRef>`), attributes, docs, `unsafe` flag, whether a body is present, and source span.
 - **`ImplInfo`**: self type (`TypeRef`), optional trait path, generics and `where` clause, items (`Vec<FnInfo>`, plus associated type and constant names), and attributes.
 - **`ExternInfo`**: ABI string (`"C"`, `"js"`, etc.), attributes (such as `#[link(...)]`), and declared functions (`Vec<FnInfo>`).
 - **`TypeInfo`**: same representation used by derive macros.
 
-All metadata types are plain serializable data encoded identically on the compiler side (`compiler/src/macros/info.fr`) and in `std::macros`.
+All metadata types are plain serializable data encoded identically on the compiler side (`compiler/crates/fero-syntax/src/macros/info.fr`) and in `std::macros`.
 
-Helper utilities such as `f.path()`, `f.call(args)`, `quote!`, `Code`, `Error::at`, `FromAttrs`, and `impl_for` work identically to derive macros.
+Helper utilities such as `f.path()`, `quote!`, `Code`, `Error::at`, `FromAttrs`, and `impl_for` work identically to derive macros.
 
 ## Capabilities of Generated Code
 
@@ -100,21 +100,21 @@ for r in ROUTES.items() {
 - **Implementation**: During expansion (`resolve/expand.fr`, `expand_register`), each `#[register(P)] static X` generates a companion static:
 
   ```fero
-  static __FERO_REGISTER_X: () = ::std::registry::Registry::add(&P, "<path of X>", X);
+  static __FERO_REGISTER_X: () = unsafe { ::std::registry::Registry::add(&P, "<path of X>", &X) };
   ```
 
   Because static initialization respects dependency order, both `P` and `X` are initialized before `__FERO_REGISTER_X` runs, inserting `X` at its sorted position by symbol path.
-- **Root preservation**: Even though no user code references `__FERO_REGISTER_*` directly, the driver treats them as MIR/codegen roots, and object merging (`compiler/src/merge.fr`) retains them by name.
+- **Root preservation**: Even though no user code references `__FERO_REGISTER_*` directly, the driver treats them as MIR/codegen roots, and object merging (`codegen/src/merge.fr`) retains them by name.
 - **Determinism and reachability**: Entries in unlinked crates or stripped by `#[cfg]` are excluded. Entries are ordered by full symbol path regardless of compilation or initialization order. Registration completes during static initialization before `main`; reading a registry during static initialization may observe only a subset of entries.
 - Users may also write `#[register]` by hand without using a macro.
 
 ## Expansion Pipeline
 
-Attribute macros expand syntactically before function bodies are name-resolved (`compiler/src/resolve/expand.fr`):
+Attribute macros expand syntactically before function bodies are name-resolved (`compiler/crates/fero-frontend/src/resolve/expand.fr`):
 
 1. `#[cfg]` runs first; disabled items are never expanded.
 2. Once crate items are collected and all `use` imports across crates are resolved, attributes on items are looked up in `MACRO_NS` (skipping compiler-built-in attributes such as `inline`, `cfg`, `test`, etc.).
-3. Any unknown attribute not claimed by a macro's `attrs = [...]` list is reported as an error.
+3. Any unknown attribute not claimed by a macro's `attrs = [...]` list is reported as an error (except on a type in a function body that derives nothing: a macro's tests take the `TypeInfo::of` such a type).
 4. Each macro crate is compiled into a host executable (shared between derive and attribute macros; its generated `main` invokes `std::macros::serve_all`) and receives all requests for that crate in one batch.
 5. Returned `Code` is parsed as a synthetic source file named `<orig>[attr X on f@pos]` whose spans map back to the user's file, and its items are collected into the annotated item's module.
 6. Expansion proceeds in rounds (up to 8 rounds) so generated items can themselves invoke derive or attribute macros.

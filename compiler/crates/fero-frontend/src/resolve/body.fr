@@ -205,6 +205,8 @@ impl Resolver {
                 pending: Vec::new(),
                 attr_items: Vec::new(),
                 js_decls: Vec::new(),
+                macro_calls: HashMap::new(),
+                macro_depth: 0,
                 hydrated: Vec::new(),
             }));
             k += 1;
@@ -321,20 +323,34 @@ impl Resolver {
         s.file = old;
     }
 
+    // Makes Self the struct or enum it, in its fields; the Self around it.
+    fn set_self_type(&mut self, s: &mut Scope, it: &Item) -> Option<Res> {
+        let old = s.self_res.clone();
+        s.self_res = self
+            .info
+            .def_of
+            .get(&it.id())
+            .map(|d| res_kind_def(RES_SELF_TY, *d));
+        old
+    }
+
     fn resolve_item_in(&mut self, s: &mut Scope, it: &Item) {
         match it {
             Item::Fn(f) => self.resolve_fn(s, *f),
             Item::Struct(st) => {
                 s.push();
                 self.generic_params(s, st.generics);
+                let old = self.set_self_type(s, it);
                 for f in st.fields.iter() {
                     self.resolve_type(s, f.ty);
                 }
+                s.self_res = old;
                 s.pop();
             }
             Item::Enum(e) => {
                 s.push();
                 self.generic_params(s, e.generics);
+                let old = self.set_self_type(s, it);
                 for v in e.variants.iter() {
                     for f in v.fields.iter() {
                         self.resolve_type(s, f.ty);
@@ -345,6 +361,7 @@ impl Resolver {
                         }
                     }
                 }
+                s.self_res = old;
                 s.pop();
             }
             Item::TypeAlias(t) => {
@@ -375,7 +392,10 @@ impl Resolver {
                 }
             }
             Item::Impl(im) => {
-                let d = self.info.def_of[&it.id()];
+                // (None for one inside an impl or trait: a syntax error.)
+                let Some(d) = self.info.def_of.get(&it.id()).copied() else {
+                    return;
+                };
                 s.push();
                 self.generic_params(s, im.generics);
                 if let Some(tp) = im.trait_path {
@@ -393,7 +413,10 @@ impl Resolver {
                 s.pop();
             }
             Item::Trait(t) => {
-                let d = self.info.def_of[&it.id()];
+                // (None for one inside an impl or trait: a syntax error.)
+                let Some(d) = self.info.def_of.get(&it.id()).copied() else {
+                    return;
+                };
                 s.push();
                 let old = s.self_res.clone();
                 s.self_res = Some(res_kind_def(RES_SELF_TY, d));
@@ -487,7 +510,11 @@ impl Resolver {
             match gp.default {
                 Some(d) => {
                     saw_default = true;
-                    self.resolve_type(s, d);
+                    if gp.ty.is_some() {
+                        self.resolve_generic_arg(s, d);
+                    } else {
+                        self.resolve_type(s, d);
+                    }
                 }
                 None => {
                     if saw_default {
@@ -790,7 +817,7 @@ impl Resolver {
             self.use_lifetime(s, *l);
         }
         for t in a.args.iter() {
-            self.resolve_type(s, *t);
+            self.resolve_generic_arg(s, *t);
         }
         for b in a.bindings.iter() {
             if let Some(ga) = b.args {
@@ -798,6 +825,28 @@ impl Resolver {
             }
             self.resolve_type(s, b.ty);
         }
+    }
+
+    // A generic argument: a type, or a constant's name (read as a type's).
+    fn resolve_generic_arg(&mut self, s: &mut Scope, t: Ref<Type>) {
+        let TypeKind::Path(p) = &t.r().kind else {
+            self.resolve_type(s, t);
+            return;
+        };
+        let errs = self.errs;
+        self.errs = Sink::new();
+        self.resolve_type(s, t);
+        let mut found = self.errs;
+        if found.len() > 0 {
+            self.errs = Sink::new();
+            let r = self.resolve_path_inner(s, *p, VALUE_NS);
+            if r.kind == RES_DEF && r.rest.len() == 0 && r.def.unwrap().kind == DEF_CONST {
+                self.info.paths.insert(p.id, r);
+                found = Sink::new();
+            }
+        }
+        self.errs = errs;
+        self.errs.append(found.r());
     }
 
     fn resolve_path_inner(&mut self, s: &mut Scope, p: Ref<Path>, ns: Namespace) -> Res {
@@ -865,7 +914,7 @@ impl Resolver {
                     return res_err();
                 }
                 let cn = segs[1].name;
-                match self.extern_crate(s.module, cn.value.as_str()) {
+                match self.extern_crate(s.module, cn) {
                     Some(m) => {
                         res = res_def(m.def.unwrap());
                     }
@@ -1263,7 +1312,13 @@ impl Resolver {
         for i in first_import..self.imports.len() {
             local.push(self.imports[i]);
         }
-        self.resolve_import_list(local, false);
+        self.resolve_import_list(local);
+        let written = m.items.len();
+        self.decide_derives();
+        self.expand_macros();
+        if m.items.len() > written {
+            crate::macro_rules::expand_generated(self, m, written);
+        }
         self.resolve_module(m);
         Some(m)
     }
@@ -1321,7 +1376,7 @@ impl Resolver {
                 self.expr(s, *recv);
                 if let Some(ta) = type_args {
                     for t in ta.args.iter() {
-                        self.resolve_type(s, *t);
+                        self.resolve_generic_arg(s, *t);
                     }
                 }
                 for a in args.iter() {
@@ -1506,18 +1561,8 @@ impl Resolver {
 
     fn enter_loop(&mut self, s: &mut Scope, lbl: Option<Ref<Name>>, node: Ref<Expr>) {
         if let Some(l) = lbl {
-            let key = hygiene::key(l.value.as_str(), l.ctx);
-            for o in s.labels.iter() {
-                if o.name == key {
-                    self.errorf(
-                        s.file,
-                        l.pos,
-                        format!("label '{} shadows a label with the same name", l.value),
-                    );
-                }
-            }
             s.labels.push(Label {
-                name: key,
+                name: hygiene::key(l.value.as_str(), l.ctx),
                 node: Node::Expr(node),
                 depth: s.ribs.len(),
             });
@@ -1690,7 +1735,8 @@ impl Resolver {
             }
             PatKind::TupleStruct { path, elems } => {
                 let res = self.resolve_path(s, *path, VALUE_NS);
-                if res.kind == RES_DEF {
+                // (Alias::Variant: type checking's.)
+                if res.kind == RES_DEF && res.rest.len() == 0 {
                     let k = res.def.unwrap().kind;
                     if !(k == DEF_STRUCT || k == DEF_VARIANT) {
                         self.errorf(

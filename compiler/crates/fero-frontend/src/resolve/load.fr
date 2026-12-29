@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicUsize, Ordering},
-    thread,
 };
 
 use crate::{
@@ -11,7 +10,7 @@ use crate::{
     resolve::*,
     syntax::{
         ast::*,
-        parser,
+        hygiene, parser,
         source::{Errors, File, Origin, Pos},
         token::{COMMA, EQ, IDENT, STRING},
     },
@@ -98,21 +97,18 @@ impl Resolver {
                     continue;
                 };
                 crate::cache::note(full.as_str(), &src);
-                let base = reserve_ids(id_bound(src.len()));
-                srcs.push(File::new(
-                    in_crate(c.dir.as_str(), p.as_str()).as_str(),
-                    src,
-                ));
+                let f = File::new(in_crate(c.dir.as_str(), p.as_str()).as_str(), src);
+                bases.push(reserve_ids(parser::id_bound(f)));
+                srcs.push(f);
                 paths.push((p.clone(), d.clone()));
-                bases.push(base);
             }
             let parsed = parse_all(&srcs, &bases);
             let mut next: Vec<(String, String)> = Vec::new();
             let mut i = 0;
             while i < parsed.len() {
-                let (sf, errs, end) = parsed[i];
-                if end > bases[i] + id_bound(srcs[i].src.len()) {
-                    panic!("parse: more nodes than ids reserved for the file");
+                let (mut sf, mut errs, end) = parsed[i];
+                if end > bases[i] + parser::id_bound(srcs[i]) {
+                    (sf, errs) = parser::reparse_file(srcs[i], end - bases[i]);
                 }
                 for d in errs.diags.iter() {
                     self.errorf(Some(sf.file), d.pos, d.msg.clone());
@@ -132,7 +128,7 @@ impl Resolver {
                     &mut found,
                 );
                 for (child, child_dir) in found.iter() {
-                    if queued.contains_key(child) {
+                    if queued.contains_key(child) || files.contains_key(child) {
                         continue;
                     }
                     queued.insert(child.clone(), true);
@@ -195,6 +191,7 @@ impl Resolver {
         }
     }
 
+    #[allow(too_many_arguments)]
     fn define(
         &mut self,
         m: Mut<Module>,
@@ -265,6 +262,13 @@ impl Resolver {
                     }
                     sm.fields = kept;
                 }
+                // (types::collect makes them; what is wrong is said here.)
+                for f in sm.fields.iter() {
+                    if !matches!(f.vis, Vis::Private | Vis::Pub | Vis::Crate) {
+                        let pos = f.name.map_or(f.ty.pos(), |n| n.pos);
+                        self.visibility_of(m, file, f.vis, pos);
+                    }
+                }
                 if s.kind == StructKind::Named {
                     self.define(m, file, it, DEF_STRUCT, s.name, &vis, &[TYPE_NS]);
                 } else {
@@ -323,10 +327,10 @@ impl Resolver {
                         c,
                     );
                     vd.vis = vis;
-                    self.bind(em, file, TYPE_NS, v.name, res_def(vd), public());
+                    self.bind(em, file, TYPE_NS, v.name, res_def(vd), vis);
                     if v.kind != StructKind::Named {
                         vd.ctor = true;
-                        self.bind(em, file, VALUE_NS, v.name, res_def(vd), public());
+                        self.bind(em, file, VALUE_NS, v.name, res_def(vd), vis);
                     }
                 }
                 self.derive(m, file, it, files);
@@ -472,11 +476,22 @@ impl Resolver {
                         p
                     }
                 };
-                let pf = match files.get(&p) {
-                    Some(f) => *f,
-                    None => return,
-                };
                 child.dir = child_dir(p.as_str(), by_attr);
+                // (Not read yet: a macro made the declaration.)
+                if !files.contains_key(&p) {
+                    self.parse_levels(c, p.as_str(), child.dir.as_str(), files);
+                }
+                let Some(pf) = files.get(&p).copied() else {
+                    return;
+                };
+                if c.files.iter().any(|f| f.is_same(pf)) {
+                    self.errorf(
+                        Some(file),
+                        md.name.pos,
+                        format!("{} is the file of another module: a file holds one module", p),
+                    );
+                    return;
+                }
                 child.path_dir = util::path_dir(p.as_str());
                 child.file = Some(pf.file);
                 c.files.push(pf);
@@ -489,9 +504,21 @@ impl Resolver {
                 self.collect_use(m, file, u.tree, &Vec::new(), &vis);
             }
             Item::MacroDef(md) => {
+                self.check_macro_def(file, *md);
                 self.define(m, file, it, DEF_MACRO, md.name, &vis, &[MACRO_NS]);
             }
-            Item::MacroCall(_) => {}
+            Item::MacroCall(_) => {
+                self.macro_calls.insert(it.id(), (file, self.macro_depth));
+            }
+        }
+    }
+
+    /// The file item-level macro call it of module m is in, and how many
+    /// expansions made it.
+    pub fn macro_call_at(&self, m: Mut<Module>, it: &Item) -> (Ref<File>, usize) {
+        match self.macro_calls.get(&it.id()) {
+            Some(c) => *c,
+            None => (m.file.unwrap(), 0),
         }
     }
 
@@ -653,6 +680,12 @@ impl Resolver {
             let mut vis = public();
             if parent.kind == DEF_IMPL && !is_trait_impl(parent.r()) {
                 vis = self.visibility(m, file, base);
+            } else if base.vis != Vis::Private {
+                self.errorf(
+                    Some(file),
+                    it.pos(),
+                    "visibility qualifiers are not permitted here: the items of a trait are as visible as it".to_string(),
+                );
             }
             if let Item::Fn(f) = it {
                 self.desugar_async_fn(file, *f);
@@ -696,8 +729,13 @@ impl Resolver {
     }
 
     pub fn visibility(&mut self, m: Mut<Module>, file: Ref<File>, base: &ItemBase) -> Visibility {
+        self.visibility_of(m, file, base.vis, base.start)
+    }
+
+    /// The visibility vis, written at pos in module m, stands for.
+    fn visibility_of(&mut self, m: Mut<Module>, file: Ref<File>, vis: Vis, pos: Pos) -> Visibility {
         let named = m.nearest_named();
-        match base.vis {
+        match vis {
             Vis::Pub => public(),
             Vis::Crate => Visibility {
                 restricted: m.krate.root,
@@ -706,7 +744,7 @@ impl Resolver {
                 None => {
                     self.errorf(
                         Some(file),
-                        base.start,
+                        pos,
                         "pub(super) is not allowed in the crate root".to_string(),
                     );
                     Visibility {
@@ -717,8 +755,20 @@ impl Resolver {
                     restricted: Some(p.nearest_named()),
                 },
             },
-            Vis::Private => Visibility {
-                restricted: Some(m),
+            // (An item of a block: the module the block is in.)
+            Vis::Private | Vis::SelfMod => Visibility {
+                restricted: Some(named),
+            },
+            Vis::In(p) => match module_around(m, p) {
+                Ok(r) => Visibility {
+                    restricted: Some(r),
+                },
+                Err(msg) => {
+                    self.errorf(Some(file), p.pos(), msg);
+                    Visibility {
+                        restricted: Some(named),
+                    }
+                }
             },
         }
     }
@@ -778,6 +828,7 @@ impl Resolver {
                 name: String::new(),
                 pos: segs[0].pos,
                 glob: true,
+                type_only: false,
                 vis: *vis,
                 done: false,
             });
@@ -792,17 +843,27 @@ impl Resolver {
             return;
         }
         let mut last = segs[segs.len() - 1];
-        if last.value == "self" {
-            if segs.len() == 1 {
-                self.errorf(
-                    Some(file),
-                    last.pos,
-                    "self import can only appear in a group with a non-empty prefix".to_string(),
-                );
-                return;
-            }
+        let type_only = last.value == "self";
+        if type_only && segs.len() > 1 {
             segs.pop();
             last = segs[segs.len() - 1];
+        }
+        let unnamed = match last.value.as_str() {
+            "crate" | "super" | "self" => true,
+            _ => segs.len() == 2 && last.ctx == hygiene::CRATE,
+        };
+        if t.alias.is_none() && unnamed {
+            let what = if last.ctx == hygiene::CRATE {
+                "$crate"
+            } else {
+                last.value.as_str()
+            };
+            self.errorf(
+                Some(file),
+                last.pos,
+                format!("an import of {} needs a name: use {} as name", what, what),
+            );
+            return;
         }
         let name = t
             .alias
@@ -814,6 +875,7 @@ impl Resolver {
             name,
             pos: last.pos,
             glob: false,
+            type_only,
             vis: *vis,
             done: false,
         }));
@@ -920,22 +982,16 @@ fn child_dir(p: &str, is_root: bool) -> String {
     util::path_join(util::path_dir(p).as_str(), stem)
 }
 
-// The ids a file of n bytes may use (a node per byte is far more than any
-// file has).
-fn id_bound(n: usize) -> u32 {
-    (2 * n + 64) as u32
-}
-
 // Parses srcs[i] with ids from bases[i], on as many threads as can run;
 // (file, errors, the id after its last) in order.
 fn parse_all(srcs: &Vec<Ref<File>>, bases: &Vec<u32>) -> Vec<(Ref<SourceFile>, Mut<Errors>, u32)> {
     let n = srcs.len();
-    let mut want = jobserver::limit();
+    let mut want = jobserver::Jobserver::limit();
     if want > n {
         want = n;
     }
     let _tokens = if want > 1 {
-        jobserver::acquire_up_to(want - 1)
+        jobserver::Jobserver::acquire_up_to(want - 1)
     } else {
         jobserver::Tokens::empty()
     };
@@ -946,21 +1002,15 @@ fn parse_all(srcs: &Vec<Ref<File>>, bases: &Vec<u32>) -> Vec<(Ref<SourceFile>, M
         done = parse_some(srcs, bases, &next);
     } else {
         let scope = crate::arena::current_scope();
-        thread::scope(|s| {
-            let next = &next;
-            let mut hs = Vec::new();
-            for _ in 0..nw {
-                hs.push(s.spawn(move || {
-                    let _sg = unsafe { crate::arena::enter_worker_scope(scope) };
-                    parse_some(srcs, bases, next)
-                }));
-            }
-            for h in hs.into_iter() {
-                for d in h.join().unwrap().iter() {
-                    done.push(*d);
-                }
-            }
+        let parts = crate::util::run_threads(nw, |_| {
+            let _sg = unsafe { crate::arena::enter_worker_scope(scope) };
+            parse_some(srcs, bases, &next)
         });
+        for p in parts.iter() {
+            for d in p.iter() {
+                done.push(*d);
+            }
+        }
     }
     let mut out: Vec<Option<(Ref<SourceFile>, Mut<Errors>, u32)>> = Vec::new();
     for _ in srcs.iter() {
@@ -1159,4 +1209,46 @@ pub fn file_wants_windows_gui(path: &str) -> bool {
         }
     }
     gui
+}
+
+/// The module path p of pub(in p) names, one around m (or m).
+pub fn module_around(m: Mut<Module>, p: Ref<Path>) -> Result<Mut<Module>, String> {
+    // The modules around, the crate's root first.
+    let mut around: Vec<Mut<Module>> = Vec::new();
+    let mut at = Some(m.nearest_named());
+    while let Some(x) = at {
+        around.insert(0, x);
+        at = x.parent.map(|y| y.nearest_named());
+    }
+    let mut depth = around.len() - 1;
+    let mut known = false;
+    for (i, seg) in p.segments.iter().enumerate() {
+        match seg.name.value.as_str() {
+            "crate" if i == 0 => depth = 0,
+            "self" if i == 0 => {}
+            "super" if i == 0 || known => {
+                if depth == 0 {
+                    return Err("there are too many leading super keywords".to_string());
+                }
+                depth -= 1;
+            }
+            _ if i == 0 => {
+                return Err(
+                    format!("the path of pub(in {}) must start with crate, self or super", crate::syntax::print::path(p)),
+                );
+            }
+            name => {
+                if depth + 1 >= around.len() || around[depth + 1].name != name {
+                    return Err(
+                        format!("pub(in {}) must name a module around the item", crate::syntax::print::path(p)),
+                    );
+                }
+                depth += 1;
+                known = false;
+                continue;
+            }
+        }
+        known = true;
+    }
+    Ok(around[depth])
 }
