@@ -58,7 +58,7 @@ Several ubiquitous Rust dependencies are built directly into Fero's language or 
 | `inventory`, `linkme` | Built-in `#[register]` + `std::registry::Registry` |
 | `num_cpus` | `std::thread::cpu_count()` |
 | `thiserror`, `anyhow` | Official `errors` crate (`#[derive(Error)]` + `Report` / `Context` / `bail!` / `ensure!`), or hand-written `Error` enum for minimal zero-dep leaf crates |
-| `pin-project` / `futures::pin_mut!` | `std::pin::pin(v)` |
+| `pin-project` / `futures::pin_mut!` | `std::pin::pin!(v)` |
 
 ### C. Use Existing Fero Registry Crates
 
@@ -146,11 +146,11 @@ Most errors during a Rust -> Fero migration fall into a small, predictable set:
 |---|---|---|
 | `#![no_std]` / `extern crate alloc;` / `core::...` / `alloc::...` | Remove `#![no_std]` and replace `core::` / `alloc::` with `std::` | Fero has a single `std` crate |
 | `#[macro_export] macro_rules! foo` | `pub macro_rules! foo` | Macros follow normal module visibility and `use` / `pub use` imports |
-| `include_str!("a.txt")` / `include_bytes!("a.bin")` | `include_str("a.txt")` / `include_bytes("a.bin")` | Built-in functions (no `!`); `include_bytes` returns `&'static [u8]` |
-| `std::pin::pin!(x)` | `std::pin::pin(x)` | Built-in function (no `!`) |
+| `include_str!("a.txt")` / `include_bytes!("a.bin")` | Same | `$OUT_DIR/` at the start of the path is the build script's output directory |
+| `std::pin::pin!(x)` | Same | |
 | `thread_local! { static X: RefCell<i32> = ...; }` | `#[thread_local] static X: RefCell<i32> = ...;` | Attribute on `static` |
 | `env!("CARGO_PKG_VERSION")` (and `NAME`, `AUTHORS`, etc.) | `std::build::package_version()` (and `package_name()`, etc.) | Direct typed functions; custom build vars use `std::build::var("key")` + `fero build --var key=val` |
-| `cargo:rerun-if-changed=...` / `OUT_DIR` in `build.rs` | `fero:rerun-if-changed=...` / `FERO_OUT_DIR` in `build.fr` | Include generated files via `#[path = "$OUT_DIR/gen.fr"] mod gen;` or `include_str("$OUT_DIR/...")` |
+| `cargo:rerun-if-changed=...` / `OUT_DIR` in `build.rs` | `fero:rerun-if-changed=...` / `FERO_OUT_DIR` in `build.fr` | Include generated files via `#[path = "$OUT_DIR/gen.fr"] mod gen;` or `include_str!("$OUT_DIR/...")` |
 | `#[derive(Serialize, Deserialize)]` without import | `use serde::{Serialize, Deserialize};` | Only the 9 built-in derives (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`, `Default`) are in the prelude |
 | Unsafe op directly inside `unsafe fn` | Wrap in an explicit `unsafe { ... }` block | A warning (`unsafe_op_in_unsafe_fn`), as in Rust 2024 |
 | `#[cfg(...)]` on a statement, expression or match arm; `cfg_attr` | `cfg_select! { ... }`, `cfg!(...)`, or `#[cfg(...)]` on two versions of a function or constant | Attributes only on items, fields and variants |

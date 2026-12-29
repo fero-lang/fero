@@ -6,15 +6,13 @@ Fero's standard library (`lib/std`) mirrors Rust's `std`: module paths, type nam
 
 | Rule | Rust | Fero | Rationale |
 |---|---|---|---|
-| Macros | `println!`, `panic!`, `assert_eq!`, `format!`, `format_args!`, `write!`, `vec!`, `matches!`, `include_str!`, `pin!`, `thread_local!`, `env!` | Formatting, printing, assertions, panicking, `dbg!`, `vec!`, `matches!`, `offset_of!`, `json!`, `quote!`, and `log*!` are provided as module-scoped `macro_rules!` (`format_args!`, `concat!`, `stringify!`, `line!`, `column!`, `file!`, `module_path!`, `cfg!`, `cfg_select!`, `compile_error!` and `quote!` are `#[builtin_macro]`); `env!` and `option_env!` are functions of `std::build` (Section 6); `include_str(path)`, `include_bytes(path)`, and `std::pin::pin(v)` are direct compiler built-in functions with no wrapper macros; `thread_local!` is the attribute `#[thread_local] static X: T = init;` | Module-scoped macros; avoid trivial 1-to-1 wrapper macros |
+| Macros | `println!`, `panic!`, `assert_eq!`, `format!`, `format_args!`, `write!`, `vec!`, `matches!`, `include_str!`, `pin!`, `thread_local!`, `env!` | Formatting, printing, assertions, panicking, `dbg!`, `vec!`, `matches!`, `offset_of!`, `json!`, `quote!`, and `log*!` are provided as module-scoped `macro_rules!` (`format_args!`, `concat!`, `stringify!`, `line!`, `column!`, `file!`, `module_path!`, `cfg!`, `cfg_select!`, `compile_error!` and `quote!` are `#[builtin_macro]`); `env!` and `option_env!` are functions of `std::build` (Section 6); `include_str!`, `include_bytes!` and `std::pin::pin!` call hidden intrinsics; `thread_local!` is the attribute `#[thread_local] static X: T = init;` | Module-scoped macros |
 | Crates | `core`, `alloc`, `std` | Single `std` crate; items from `core` and `alloc` live at the same paths under `std` | Simplicity |
 
 ## 2. Added APIs
 
 | API | Description |
 |---|---|
-| `include_str(path)`, `include_bytes(path)` | Equivalents of Rust's `include_str!` and `include_bytes!`, provided as compiler built-in functions in the prelude: take a string literal path relative to the calling file; `include_bytes` returns `&'static [u8]` (Rust returns `&'static [u8; N]`) |
-| `std::pin::pin(v)` | Equivalent of Rust's `pin!` (compiler built-in function) |
 | Async executor (`std::task::{block_on, spawn, spawn_blocking, JoinHandle}`), async I/O (`std::net`, `std::process`, `io::stdin`, `std::time` timers; see [async.md](../async.md)), `std::future::{join, select}` | Rust `std` does not bundle an executor ([language.md](language.md) Section 1.11); APIs mirror common tokio primitives (`spawn`, `spawn_blocking`, `JoinHandle`, `net::TcpListener`/`TcpStream`/`UdpSocket`, `time::sleep`/`timeout`/`interval`) |
 | `Location::args()` | Source text of call-site arguments when the callee has `#[caller_args]`; otherwise `""` |
 | `thread::cpu_count() -> usize` | Number of logical CPUs (equivalent to Go's `runtime.NumCPU`) |

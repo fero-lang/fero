@@ -14,7 +14,7 @@ By design, networking (`std::net`), subprocesses (`std::process`), and standard 
 - **`.await`**: Permitted only inside async contexts; awaits any type implementing `IntoFuture` and evaluates to `<F as IntoFuture>::Output`.
 - **`async fn` in traits**: Supported for both required and default trait methods via static dispatch (`impl Future` return-position types; default method hidden types are resolved via `query::trait_hidden`). Methods returning `impl Trait` cannot be invoked through `dyn Trait`.
 - **Async closures** (same as Rust): `async |x| ...` implements `AsyncFn` / `AsyncFnMut` / `AsyncFnOnce`; the future it returns may borrow from the closure's captures.
-- **`std::pin::pin(v)`**: A compiler `#[intrinsic]` (`mir::coroutine::pin_call`) constructing `Pin { pointer: &mut <temp> }` with temporary lifetime extension matching `&mut` operands, so `let f = pin::pin(fut);` keeps the temporary alive through the enclosing block.
+- **`std::pin::pin!(v)`**: Calls a compiler `#[intrinsic]` (`mir::coroutine::pin_call`) constructing `Pin { pointer: &mut <temp> }` with temporary lifetime extension matching `&mut` operands, so `let f = pin::pin!(fut);` keeps the temporary alive through the enclosing block.
 
 ### MIR Coroutine Transformation (`compiler/crates/fero-frontend/src/mir/coroutine.fr`)
 
@@ -49,13 +49,13 @@ By design, networking (`std::net`), subprocesses (`std::process`), and standard 
 - Supports `pat = fut => body`, `fut => body`, optional precondition guards (`, if cond`, evaluated before any branch future is created), refutable patterns (disabling a branch on mismatch), and an optional `else => body` (executed if all branches are disabled; otherwise panics via `rt::lang::select_all_disabled`).
 - Branch futures are stored as `Option<Fut>` locals and pinned directly on the coroutine stack—requiring neither `Unpin` nor heap allocation.
 - `rt::lang::select_start` chooses a randomized starting branch on each poll to prevent starvation. Once a branch completes, all losing futures are dropped before binding the pattern and executing the winning arm.
-- To reuse a future across loop iterations, pass `&mut fut` for `Unpin` futures, or pin it first with `let mut fut = std::pin::pin(fut);` and pass `&mut fut`.
+- To reuse a future across loop iterations, pass `&mut fut` for `Unpin` futures, or pin it first with `let mut fut = std::pin::pin!(fut);` and pass `&mut fut`.
 
 ## 2. Core Async Primitives
 
 - **`std::future`**: `Future`, `IntoFuture`, `ready`, `pending`, `poll_fn`, `join`, `join3`, `join_all`, and `select` (returning `Either`).
 - **`std::task`**: `Context`, `Poll`, `Waker`, `RawWaker`, `RawWakerVTable`, `Wake`, `block_on`, `spawn`, `spawn_blocking`, `yield_now`, `JoinHandle`, `AbortHandle`, `JoinError`, and `Id`.
-- **`std::pin`**: `Pin` and `pin::pin(v)`.
+- **`std::pin`**: `Pin` and `pin::pin!(v)`.
 
 ## 3. Executor, Reactor, and Timer
 

@@ -124,7 +124,7 @@ A build script writes generated `.fr` modules or data files into `FERO_OUT_DIR`.
 #[path = "$OUT_DIR/generated.fr"]
 mod generated;
 
-const DATA: &str = include_str("$OUT_DIR/data.txt");
+const DATA: &str = include_str!("$OUT_DIR/data.txt");
 ```
 
 - `#[path = "..."]` (`resolve::load::mod_path_attr`) resolves relative to the enclosing file at top level, relative to the module directory inside an inline `mod`, or as an absolute path. A `#[path]` target acts like `mod.fr`: submodules declared inside it are resolved adjacent to that file.
@@ -138,21 +138,18 @@ const DATA: &str = include_str("$OUT_DIR/data.txt");
 - The output directory hash is folded into each crate's cache key (`buildscript::key_line`), and generated files are recorded in the program cache manifest.
 - Child processes (`compile-crate`, `build --part`, `macro-build`, test runners) receive package output directories and hashes via `FERO_OUT_DIRS` and do not re-execute build scripts.
 
-## 6. `include_str` and `include_bytes`
+## 6. `include_str!` and `include_bytes!`
 
-`std` declares two compiler-recognized intrinsics in its root module and re-exports them in the prelude:
+The two macros are in the prelude, as in Rust:
 
 ```fero
-#[intrinsic]
-pub fn include_str(path: &str) -> &str;
-
-#[intrinsic]
-pub fn include_bytes(path: &str) -> &[u8];
+const HELP: &str = include_str!("help.txt");
+const ICON: &[u8] = include_bytes!(concat!("icons/", "app.png"));
 ```
 
-- **Definition-based recognition**: The compiler identifies these functions by their `std` `#[intrinsic]` definitions (`crate::include::kind`), not by name. User-defined functions with the same name or local shadowing work normally, and renamed imports (`use std::include_str as inc;`) continue to act as intrinsics.
-- **Type checking and MIR**: Arguments must be string literals. Paths are resolved relative to the calling source file (or expanded from `$OUT_DIR/`). Missing files or non-UTF-8 content (for `include_str`) produce errors at the argument span. In MIR, calls lower to read-only `C_STR` / `C_BYTES` constants identical to string and byte-string literals.
-- **Caching**: Before parsing a crate, `libcache::key` scans source files (`include::scan`) for literal arguments to `include_str(` and `include_bytes(` and folds their content hashes into the crate's cache key. The files a compilation actually reads (whatever the call looks like: a renamed import, a macro expansion) are recorded per crate with its cache entry (`<slot>.mdeps`, beside the files macros track), and the next key also hashes those the scan missed (`cache::deps_key`), so the crate and its dependents are rebuilt when they change. Read file contents are also tracked in the program cache manifest.
+- **Definition-based recognition**: The macros expand to calls of two hidden `#[intrinsic]` functions of `std` (`_include_str`, `_include_bytes`), which the compiler identifies by definition (`crate::include::kind`), not by name: macros and functions of the user's with the same names are the user's, and renamed imports (`use std::include_str as inc;`) work.
+- **Type checking and MIR**: The argument must be a string literal, or a macro that makes one (expanded first). Paths are resolved relative to the calling source file (or expanded from `$OUT_DIR/`). Missing files or non-UTF-8 content (for `include_str!`) produce errors at the argument span. `include_bytes!` is a `&'static [u8; N]`, as in Rust. In MIR, calls lower to read-only `C_STR` / `C_BYTES` constants identical to string and byte-string literals.
+- **Caching**: Before parsing a crate, `libcache::key` scans source files (`include::scan`) for literal arguments of `include_str!` and `include_bytes!` and folds their content hashes into the crate's cache key. The files a compilation actually reads (whatever the call looks like: a renamed import, a macro expansion, a path made by `concat!`) are recorded per crate with its cache entry (`<slot>.mdeps`, beside the files macros track), and the next key also hashes those the scan missed (`cache::deps_key`), so the crate and its dependents are rebuilt when they change. Read file contents are also tracked in the program cache manifest.
 - **Cross-crate and generics**: For precompiled non-generic functions, embedded bytes already live in the crate's object data. Inside generic functions and default trait methods, calls are re-checked and lowered from exported ASTs during downstream instantiation, re-reading the file relative to the defining crate's source path; because the defining crate's cache key includes the file hash, edits trigger rebuilds across both crates.
 
 ## 7. `[features]` and `[doc]`

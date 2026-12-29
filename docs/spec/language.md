@@ -4,7 +4,7 @@
 
 Guiding principle: **semantics match Rust.** Ownership, borrowing, lifetimes, `Drop`, `Send`/`Sync`, and `async`/`await` all follow Rust's rules; Rust programmers can read Fero without consulting documentation and port Rust code with minimal changes. The differences from Rust fall into three areas:
 
-- Module-scoped declarative macros (`macro_rules!`, following regular visibility and `use` imports rather than `#[macro_export]` hoisting), plus derive macros and attribute macros; compiler built-ins such as `std::pin::pin`, `include_str`, and `include_bytes` are direct functions rather than wrapper macros.
+- Module-scoped declarative macros (`macro_rules!`, following regular visibility and `use` imports rather than `#[macro_export]` hoisting), plus derive macros and attribute macros.
 - Trade-offs for compile speed and toolchain simplicity: a single build mode, dynamic-library linking only, and a custom backend and linker.
 - A minimal standard library that includes a built-in async executor and async TCP/UDP/process I/O, paired with official crates (`http`, `tls`, `json`, `toml`, `serde`, `crypto`, `regex`, ...) published on the [Fero Registry](https://fero-lang.github.io/registry/).
 
@@ -609,8 +609,8 @@ There are no separate `core` and `alloc` crates — only a single `std` crate co
      - `std::panic::{panic!, assert!, assert_eq!, assert_ne!, debug_assert!, debug_assert_eq!, debug_assert_ne!, assert_matches!, debug_assert_matches!, todo!, unimplemented!, unreachable!}` (supporting format strings, lazy evaluation, and `#[track_caller]`)
      - `std::vec::vec!`, `std::matches!`, `std::macros::quote!`, `std::mem::offset_of!`, `std::task::ready!`, `std::ptr::{addr_of!, addr_of_mut!}`
      - `std::{concat!, stringify!, line!, column!, file!, module_path!, cfg!, cfg_select!, compile_error!}`, which the compiler expands itself. A macro in an argument of `concat!` or `compile_error!`, or in the place of a format string (`println!(concat!("{}", "\n"), x)`), is expanded first. `line!`, `column!` and `file!` give the place of the outermost macro call they come from. `cfg_select!` may stand for an expression, statements, items, a type or a pattern.
-   - Pure compiler built-ins are exposed directly as functions without 1-to-1 wrapper macros: `std::pin::pin(v)`, `include_str(path)`, `include_bytes(path)`.
-   - Common macros (`format!`, `format_args!`, `write!`, `writeln!`, `vec!`, `matches!`, `assert*!`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, `print*!`, `dbg!`, `stringify!` and the group the compiler expands, but not `assert_matches!`, as in Rust) are in the prelude, where a macro a module defines or imports under the same name goes before them; submodule macros (`std::macros::quote!`, etc.) are imported by module path.
+     - `std::{include_str!, include_bytes!}` and `std::pin::pin!`, which call hidden intrinsics of `std`. (Up to v0.17.1 they were functions, `include_str(path)`, `include_bytes(path)` and `std::pin::pin(v)`.)
+   - Common macros (`format!`, `format_args!`, `write!`, `writeln!`, `vec!`, `matches!`, `assert*!`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, `print*!`, `dbg!`, `stringify!`, `include_str!`, `include_bytes!` and the group the compiler expands, but not `assert_matches!`, as in Rust) are in the prelude, where a macro a module defines or imports under the same name goes before them; submodule macros (`std::macros::quote!`, etc.) are imported by module path.
 3. **Minimal `std` + official crate ecosystem**: `std` stays minimal—core collections, OS/file I/O, browser JS/Wasm bindings (`std::js`), and a built-in async executor with async networking/process I/O (see 1.11). Higher-level libraries (`http`, `tls`, `json`, `toml`, `regex`, `log`, `cli`, `csv`, `compress`, `crypto`, `base64`, `hex`, `chrono`, `rand`, `url`, `serde`, `term`, `zip`, `semver`, `markdown`, ...) are distributed as official crates under [fero-crates](https://github.com/fero-crates) and published on the [Fero Registry](https://fero-lang.github.io/registry/) (see [std-diff.md](std-diff.md) Section 6).
 4. **Metaprogramming** uses derive macros (`#[derive(...)]`, see [derive.md](../derive.md)) and attribute macros (see [macros.md](../macros.md)), with no runtime reflection. Serialization is provided by the official `serde` crate, on which `json`, `toml`, and `csv` are built.
 5. **Every deviation from Rust** is documented in [std-diff.md](std-diff.md).
@@ -662,7 +662,7 @@ Core semantics (ownership, borrowing, lifetimes, traits, generics, `async`, `uns
 
 | Area | Rust | Fero |
 |---|---|---|
-| Macros | `macro_rules!` (`#[macro_export]` hoisted to crate root), proc macros | Module-scoped `macro_rules!` (regular `pub`/`pub(crate)`/`pub(super)` visibility and `use` imports, no `#[macro_export]`), built-in `format_args!` and `quote!`, derive macros, and attribute macros; compiler built-ins like `std::pin::pin`, `include_str`, `include_bytes` are direct functions (1.14) |
+| Macros | `macro_rules!` (`#[macro_export]` hoisted to crate root), proc macros | Module-scoped `macro_rules!` (regular `pub`/`pub(crate)`/`pub(super)` visibility and `use` imports, no `#[macro_export]`), built-in `format_args!` and `quote!`, derive macros, and attribute macros (1.14) |
 | Build mode | `debug` / `release` | Single build mode; integer overflow wraps by default (`-d overflow` enables checks) (1.2) |
 | Linking | Static libraries, object files, dynamic libraries | Dynamic libraries only, built-in linker (1.16) |
 | `std` | No executor; sync networking | Minimal `std` with built-in async executor and async I/O (1.11); higher-level libraries live in official crates on the Fero Registry (1.14) |
