@@ -108,7 +108,7 @@ Build scripts support compile-time code and data generation. Unlike Cargo's `bui
 
 ### Stdout Directives
 
-Lines written to stdout beginning with `fero:` are interpreted as build directives (unknown `fero:` directives are errors; all other stdout is shown only if the script fails):
+Lines written to stdout beginning with `fero:` are interpreted as build directives (unknown `fero:` directives are errors; stdout and stderr are hidden on success unless `-v`/`--verbose` is passed, and shown automatically if the script fails):
 
 - `fero:rerun-if-changed=<path>`: rerun only when the named file or directory changes. Once specified, Fero stops watching all files in the package by default.
 - `fero:rerun-if-env-changed=<var>`: rerun when the named environment variable's value changes.
