@@ -387,7 +387,7 @@ pub use crate::parser::Ast;                 // re-export
 - File lookup matches Rust: `mod foo;` loads `foo.fr` or `foo/mod.fr`. Unlike in Rust, a file is one module: a second `mod` naming the same file (with `#[path]`) is an error.
 - An import of a module by `crate`, `self` or `super` alone needs a name: `use crate as root;`, `use super::{self as up};` (`use crate;` is an error, as in Rust).
 - Paths start with `crate::`, `self::`, `super::`, an external crate name, or `std::`. Leading `::name::...` (matching Rust 2018) resolves from the root of crate `name` (a dependency, `std`, or the current crate) without being shadowed by local modules or imports; derive macro output must reference external crates this way (see [derive.md](../derive.md)).
-- **Conditional compilation**: `#[cfg(target_os = "windows")]` applies to items and `mod` declarations; `#![cfg(...)]` at the top of a file applies to the entire module. Supported predicates: `target_os`, `target_arch`, `target_family`, `target_pointer_width` (`"64"`), `target_endian` (`"little"`), `unix`, `windows`, `test`, `feature = "..."` (the features enabled for the package, see [packages.md](../packages.md)), `true` and `false`, combined with `all(...)`, `any(...)` and `not(...)` (there is no `cfg_attr`; because there is only one build mode, `debug_assertions` does not exist — see 1.2).
+- **Conditional compilation**: `#[cfg(target_os = "windows")]` applies to items and `mod` declarations; `#![cfg(...)]` at the top of a file applies to the entire module. Supported predicates: `target_os`, `target_arch`, `target_family`, `target_pointer_width` (`"64"`), `target_endian` (`"little"`), `unix`, `windows`, `test`, `feature = "..."` (the features enabled for the package, see [packages.md](../packages.md)), `true` and `false`, combined with `all(...)`, `any(...)` and `not(...)` (because there is only one build mode, `debug_assertions` does not exist — see 1.2). `#[cfg_attr(predicate, a, b(..))]` stands for the attributes `a` and `b(..)` where the predicate holds and for nothing elsewhere, wherever an attribute may be, `#![cfg_attr(...)]` at the top of a file included (same as Rust).
 - **Dependencies** are declared under `[dependencies]` in `fero.toml` (Cargo syntax) as either a local path or a git repository tag/revision (omitting both `tag` and `rev` tracks the default branch):
 
   ```toml
@@ -668,7 +668,7 @@ Core semantics (ownership, borrowing, lifetimes, traits, generics, `async`, `uns
 | `std` | No executor; sync networking | Minimal `std` with built-in async executor and async I/O (1.11); higher-level libraries live in official crates on the Fero Registry (1.14) |
 | Crates | `core`, `alloc`, `std` | Single `std` crate |
 | Language features | Specialization (unstable) | No specialization |
-| Syntax not supported | | Attributes on statements, expressions, match arms, parameters and generic parameters, and `#![...]` in a function (1.15); `cfg_attr`; labeled blocks (`'a: { ... break 'a x }`); `if let` guards; bounds on associated types in place (`Iterator<Item: Copy>`); `use<...>` captures; `c"..."` literals; `safe fn` in `unsafe extern` blocks |
+| Syntax not supported | | Attributes on statements, expressions, match arms, parameters and generic parameters, and `#![...]` in a function (1.15); labeled blocks (`'a: { ... break 'a x }`); `if let` guards; bounds on associated types in place (`Iterator<Item: Copy>`); `use<...>` captures; `c"..."` literals; `safe fn` in `unsafe extern` blocks |
 
 ## 1.18 Complete Example
 

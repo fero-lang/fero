@@ -1,9 +1,13 @@
-//! #[cfg(...)] evaluation.
+//! #[cfg(...)] evaluation, and the expansion of #[cfg_attr(...)].
 
 use crate::{
-    arena::{Mut, Ref},
+    arena::{Mut, Ref, alloc},
     resolve::{Config, Crate, Resolver},
-    syntax::{ast::Attr, source::File, token::*},
+    syntax::{
+        ast::{Attr, Field, Item, SourceFile, Variant},
+        source::{File, Pos},
+        token::*,
+    },
     util,
 };
 
@@ -14,7 +18,173 @@ pub fn eval_attrs(cfg: &Config, features: &Vec<String>, attrs: &Vec<Ref<Attr>>) 
     ok
 }
 
+/// What is wrong with a #[cfg_attr]'s predicate, and where the attribute is.
+type Bad = Vec<(Pos, String)>;
+
+// attrs with each #[cfg_attr(predicate, a, b)] replaced by a and b if the
+// predicate holds, else by nothing; None if there is none.
+fn expanded(
+    cfg: &Config,
+    features: &Vec<String>,
+    attrs: &Vec<Ref<Attr>>,
+    bad: &mut Bad,
+) -> Option<Vec<Ref<Attr>>> {
+    if !attrs.iter().any(is_cfg_attr) {
+        return None;
+    }
+    let mut out: Vec<Ref<Attr>> = Vec::with_capacity(attrs.len());
+    for a in attrs.iter() {
+        if !is_cfg_attr(a) {
+            out.push(*a);
+            continue;
+        }
+        let mut p = CfgParser {
+            toks: &a.args,
+            i: 0,
+            err: String::new(),
+        };
+        let on = p.pred(cfg, features);
+        if p.err.len() == 0 && p.toks.get(p.i).is_some_and(|t| t.kind != COMMA) {
+            p.err = format!("unexpected {}", tok_text(&p.toks[p.i]));
+        }
+        if p.err.len() > 0 {
+            bad.push((a.hash, p.err));
+        } else if on {
+            match expanded(cfg, features, &a.nested, bad) {
+                Some(l) => out.extend(l),
+                None => out.extend(a.nested.iter().copied()),
+            }
+        }
+    }
+    Some(out)
+}
+
+fn is_cfg_attr(a: &Ref<Attr>) -> bool {
+    a.path.segments.len() == 1 && a.path.segments[0].name.value == "cfg_attr"
+}
+
+fn expand_fields(
+    cfg: &Config,
+    features: &Vec<String>,
+    fields: &Vec<Ref<Field>>,
+    bad: &mut Bad,
+) -> Option<Vec<Ref<Field>>> {
+    if !fields.iter().any(|f| f.attrs.iter().any(is_cfg_attr)) {
+        return None;
+    }
+    let mut out: Vec<Ref<Field>> = Vec::with_capacity(fields.len());
+    for f in fields.iter() {
+        out.push(match expanded(cfg, features, &f.attrs, bad) {
+            Some(attrs) => alloc(Field {
+                id: f.id,
+                attrs,
+                vis: f.vis,
+                name: f.name,
+                ty: f.ty,
+            }),
+            None => *f,
+        });
+    }
+    Some(out)
+}
+
+/// Expands the #[cfg_attr]s of items and of their fields, variants and
+/// items (those in function bodies: Resolver::expand_cfg_attrs), but not of
+/// what a cfg leaves out.
+pub fn expand_items(cfg: &Config, features: &Vec<String>, items: &[Item], bad: &mut Bad) {
+    for it in items.iter() {
+        if let Some(attrs) = expanded(cfg, features, &it.base().attrs, bad) {
+            it.set_attrs(attrs);
+        }
+        if !eval_attrs(cfg, features, &it.base().attrs) {
+            continue;
+        }
+        match it {
+            Item::Struct(s) => {
+                if let Some(fields) = expand_fields(cfg, features, &s.fields, bad) {
+                    s.m().fields = fields;
+                }
+            }
+            Item::Enum(e) => {
+                for i in 0..e.variants.len() {
+                    let v = e.variants[i];
+                    let attrs = expanded(cfg, features, &v.attrs, bad);
+                    let fields = expand_fields(cfg, features, &v.fields, bad);
+                    if attrs.is_none() && fields.is_none() {
+                        continue;
+                    }
+                    e.m().variants[i] = alloc(Variant {
+                        id: v.id,
+                        attrs: attrs.unwrap_or_else(|| v.attrs.clone()),
+                        name: v.name,
+                        kind: v.kind,
+                        fields: fields.unwrap_or_else(|| v.fields.clone()),
+                        discriminant: v.discriminant,
+                    });
+                }
+            }
+            Item::Impl(im) => expand_items(cfg, features, &im.items, bad),
+            Item::Trait(t) => expand_items(cfg, features, &t.items, bad),
+            Item::Extern(eb) => expand_items(cfg, features, &eb.items, bad),
+            Item::Mod(m) if m.inline => expand_items(cfg, features, &m.items, bad),
+            _ => {}
+        }
+    }
+}
+
+/// sf with the #[cfg_attr]s of the file and its items expanded.
+pub fn expand_file(
+    cfg: &Config,
+    features: &Vec<String>,
+    sf: Ref<SourceFile>,
+    bad: &mut Bad,
+) -> Ref<SourceFile> {
+    let sf = expanded(cfg, features, &sf.attrs, bad).map_or(sf, |attrs| {
+        alloc(SourceFile {
+            file: sf.file,
+            attrs,
+            items: sf.items.clone(),
+        })
+    });
+    if eval_attrs(cfg, features, &sf.attrs) {
+        expand_items(cfg, features, &sf.items, bad);
+    }
+    sf
+}
+
 impl Resolver {
+    // The configuration crate c is compiled in.
+    fn cfg_of(&self, c: Mut<Crate>) -> Config {
+        let mut cfg = self.cfg.clone();
+        cfg.test = c.name == self.test_crate;
+        cfg
+    }
+
+    fn report_cfg_attrs(&mut self, file: Ref<File>, bad: Bad) {
+        for (pos, m) in bad.iter() {
+            self.errorf(
+                Some(file),
+                *pos,
+                format!("malformed cfg_attr predicate: {}", m),
+            );
+        }
+    }
+
+    /// expand_items for items of crate c in file.
+    pub fn expand_cfg_attrs(&mut self, c: Mut<Crate>, file: Ref<File>, items: &[Item]) {
+        let mut bad: Bad = Vec::new();
+        expand_items(&self.cfg_of(c), &c.features, items, &mut bad);
+        self.report_cfg_attrs(file, bad);
+    }
+
+    /// expand_file for a file of crate c.
+    pub fn expand_file_attrs(&mut self, c: Mut<Crate>, sf: Ref<SourceFile>) -> Ref<SourceFile> {
+        let mut bad: Bad = Vec::new();
+        let out = expand_file(&self.cfg_of(c), &c.features, sf, &mut bad);
+        self.report_cfg_attrs(sf.file, bad);
+        out
+    }
+
     /// Evaluates every #[cfg] in attrs for crate `c`; malformed predicates are
     /// reported and count as false.
     pub fn cfg_enabled_for(
