@@ -163,7 +163,7 @@ If a binary or example name contains `-`, quote the table key (for example `[bin
 | `gui` | `bool` | `false` | Enables GUI desktop bundle/shortcut integration |
 | `name` | `string` | target name | Human-readable application display name |
 | `identifier` | `string` | `com.fero.<target>` | Reverse-DNS identifier (macOS `CFBundleIdentifier`, MSI deterministic GUID seed, Linux desktop ID) |
-| `icon` | `string` | *(none)* | Path to a PNG icon (resolved relative to package root, then `FERO_PKG_RESOURCES_DIR`); converted automatically to `.icns` / `.ico` / hicolor PNG |
+| `icon` | `string \| string[]` | *(none)* | Path (or array of paths for multi-resolution hand-tuned PNGs such as `16×16`, `32×32`, `1024×1024`) resolved relative to package root, then `FERO_PKG_RESOURCES_DIR`; exact pixel sizes are embedded verbatim and missing sizes are downscaled from the nearest larger input for `.icns` / `.ico` / hicolor PNG |
 | `default-locale` | `string` | `"en"` | Default / development locale tag (used as macOS `CFBundleDevelopmentRegion`) |
 | `l10n` | `table<locale, table>` | `{}` | Localized metadata tables under `[...package.l10n.<locale>]` (`name`, `description`, `copyright`) |
 | `resources` | `string[]` | `[]` | Files or directories (relative to package root, and inside it) copied into `FERO_PKG_RESOURCES_DIR` before packaging |

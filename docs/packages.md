@@ -287,6 +287,7 @@ compress = "0.2.2"
 gui = true
 name = "My App"
 identifier = "com.example.my-app"
+# Single PNG or array of hand-tuned pixel sizes (e.g. ["assets/icon-16.png", "assets/icon-32.png", "assets/icon.png"])
 icon = "assets/icon.png"
 default-locale = "en"
 resources = ["assets/data", "LICENSE"]
