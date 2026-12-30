@@ -42,7 +42,7 @@ fero package [OPTIONS] [PATH]
 | `--no-default-features` | Disable the `default` feature |
 | `--var <NAME=VALUE>` | Set a build variable read by `std::build::var` (repeatable) |
 | `-q, --quiet` | Suppress progress output |
-| `-v, --verbose` | Show `package.fr` hook script output even when it succeeds |
+| `-v, --verbose` | Show `build.fr` and `package.fr` script output even when they succeed |
 
 ### Target Selection Rules
 
