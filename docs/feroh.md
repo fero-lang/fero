@@ -40,7 +40,7 @@ In Fero's frontend, definitions (`resolve::Def`) reference AST nodes and lazily 
    - Serializes complete `Func` clusters after `simplify` and before `monomorphize` for kept bodies (generics, `#[inline]`, `async fn` / `impl Trait`, constants, and short evaluable functions), including nested closures, coroutine state machines, `coroutine_drop`, `async_once`, promoted constants, `closure_envs`, and opaque return types (`hidden`).
    - Reuses `feroh_types`'s shared `Type` DAG, cross-crate `DefRef`, and `synth_defs` so synthetic `impl Trait` type-parameter `DefId`s match `Generics` exactly.
    - Encodes cross-crate closure/coroutine `closure_id`s as crate-relative AST node IDs, remapped via the downstream `Preloaded.base_id`. Source positions decode only the file's line table (`feroh::file_with_lines`, zero AST decoding) to preserve exact `file:line:col` spans.
-4. **Pre-cut, zero-copy `.lib` objects** (`ferolib6`, `compiler/crates/fero/src/libcache.fr`):
+4. **Pre-cut, LZ4-compressed `.lib` objects** (`ferolib7`, `compiler/crates/fero/src/libcache.fr`):
    - Pre-splits sections into atoms, symbols (with `orig_idx`), relocations, `_fero_ftab`, debug `lines`/`funcs`/`frames`, `local_def`, and a sorted FNV-1a `def_index` at cache-write time.
    - Loading (`decode_lazy`) builds zero-copy offset indices over the raw byte buffer without allocating symbol `String`s or building global `HashMap`s. `codegen/src/merge.fr` (`merge::cut_lazy`) interns names and copies slices only for reachable live atoms.
 
@@ -49,7 +49,7 @@ In Fero's frontend, definitions (`resolve::Def`) reference AST nodes and lazily 
 - **Round-trip check**: `fero feroh-check` encodes and decodes `std` and checks ASTs and all collected signatures item-by-item (919 files, 18,723 signatures, `0 differ`).
 - **Source vs. cache equivalence**: `warm_cold_std_determinism` verifies that compiling the same program with `std` from source, from a cold cache, and from a warm cache produces byte-for-byte identical binaries.
 - **Self-hosting fixpoint**: Three-stage bootstrap (`stage2 == stage3`) verifies byte-for-byte identical compiler binaries.
-- **Format versioning**: Format magic (`feroh2\n` for `.feroh`, `ferolib6` for `.lib`, `dx2` for `.dx`, `mexe2` for `.mexe.sum`) and embedded compiler identity automatically invalidate stale cache entries whenever the compiler or binary layout changes.
+- **Format versioning**: Format magic (`feroh2\n` for `.feroh`, `ferolib7` for `.lib`, `dx2` for `.dx`, `mexe2` for `.mexe.sum`) and embedded compiler identity automatically invalidate stale cache entries whenever the compiler or binary layout changes.
 
 ## Milestones and Measured Gains
 

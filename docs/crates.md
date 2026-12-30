@@ -22,7 +22,7 @@ Expected benefits (measured against the same benchmark suite before and after):
 
 Each crate has two entries in the global build cache (`<key>.lib` and `<key>.feroh`):
 
-1. **Compiled object (`<key>.lib`, `ferolib6`)**: The crate's compiler identity, non-generic functions, static variables, generic instantiations using only types from this crate and its dependencies, type descriptors, vtables, frame tables (`_fero_ftab`), and debug info (`compiler/crates/fero/src/libcache.fr`).
+1. **Compiled object (`<key>.lib`, `ferolib7`)**: The crate's compiler identity, LZ4-compressed pre-cut sections, non-generic functions, static variables, generic instantiations using only types from this crate and its dependencies, type descriptors, vtables, frame tables (`_fero_ftab`), and debug info (`compiler/crates/fero/src/libcache.fr`).
 2. **Export data (`<key>.feroh`, `feroh2`)**: Downstream crates read only `.feroh` instead of re-parsing and re-checking the crate's source files (`compiler/crates/fero-frontend/src/feroh.fr`). Contents include:
    - Header: format magic (`feroh2\n`), crate metadata, and file/section indices.
    - Module tree, `pub use` re-exports, prelude, and downstream-visible items (paths, kinds, visibility, and attributes needed downstream such as `track_caller`, `inline`, `deprecated`, `must_use`, `repr`, `link`, and `export_name`).
@@ -70,7 +70,7 @@ Every dependency crate (`std`, path dependencies, git dependencies) is always co
 
 Each cached crate consists of two files:
 
-- `<key>.lib`: Pre-cut, zero-copy indexed object file (`ferolib6`, `compiler/crates/fero/src/libcache.fr`).
+- `<key>.lib`: Pre-cut, LZ4-compressed indexed object file (`ferolib7`, `compiler/crates/fero/src/libcache.fr`).
 - `<key>.feroh`: Export data (`feroh2`, `compiler/crates/fero-frontend/src/feroh.fr`, `feroh_res.fr`, `feroh_types.fr`, `feroh_mir.fr`).
 
 The cache key is computed before reading the crate's source files and hashes:
@@ -123,7 +123,7 @@ Export data v2 (`docs/feroh.md`) extended `.feroh` (`feroh2`) to also serialize 
 
 ## Self-Hosting and Determinism
 
-- Export data and cache entries are internal compiler formats: bumping the format magic (`feroh2` / `ferolib6` / `dx2` / `mexe2`) or compiler identity automatically invalidates old cache entries with no backward-compatibility burden.
+- Export data and cache entries are internal compiler formats: bumping the format magic (`feroh2` / `ferolib7` / `dx2` / `mexe2`) or compiler identity automatically invalidates old cache entries with no backward-compatibility burden.
 - Bootstrap determinism (`stage2 == stage3` byte-for-byte) is enforced in CI, and warm-cache vs. cold-cache builds (`warm_cold_std_determinism`) must produce byte-for-byte identical binaries.
 
 ## Implementation Milestones (Completed)
