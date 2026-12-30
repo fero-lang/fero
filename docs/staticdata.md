@@ -25,7 +25,7 @@ After `codegen::finish_plan` topologically orders the compilation unit's statics
   - arbitrary raw allocations, C FFI calls, closures, virtual dispatch, or side-effecting intrinsics;
   - reading `static mut` or statics containing atomic/interior-mutable state;
   - pointer-to-integer arithmetic or interior-pointer relocations with non-zero offsets (e.g., `&TABLE[3]`);
-  - runtime traps (integer overflow, division by zero, out-of-bounds indexing, over-wide shifts, NaN/out-of-range float-to-int casts, `#[track_caller]` panics), ensuring they still panic at runtime;
+  - runtime traps (integer overflow, division by zero, out-of-bounds indexing, over-wide shifts, NaN/out-of-range float-to-int casts, `#[track_caller]` panics), ensuring they still panic at runtime (in a free `const` or `static` most of them are compile errors already: the type checker's evaluator runs the initializer first, see [language.md](spec/language.md));
   - 128-bit arithmetic operations;
   - exceeding the interpreter step limit (1,000,000 steps).
 

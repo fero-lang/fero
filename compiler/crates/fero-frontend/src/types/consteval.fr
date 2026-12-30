@@ -15,6 +15,7 @@ use crate::{
         lexer,
         source::Pos,
         token,
+        walk::{self, Visit},
     },
     types::{
         collect::Collector,
@@ -31,12 +32,24 @@ pub(crate) enum Fail {
     Unknown,
     /// Reported where it is.
     Reported,
-    At(Pos, String),
+    At(Pos, String, Why),
     /// What leaves the expression, not a failure: a const fn's value, a
     /// loop's or labeled block's (by its label).
     Return(Value),
     Break(Option<String>, Value),
     Continue(Option<String>),
+}
+
+/// What Fail::At says.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum Why {
+    /// Something not evaluated here (or in no constant).
+    Limit,
+    /// The program itself fails: it panics, overflows.
+    Fails,
+    /// A const or static it reads fails, which is reported there
+    /// (check_value).
+    Other,
 }
 
 pub(crate) type Eval<T> = Result<T, Fail>;
@@ -89,7 +102,12 @@ pub(crate) fn number(ty: Ref<Type>, v: i128) -> Value {
 }
 
 pub(crate) fn at<T>(pos: Pos, msg: &str) -> Eval<T> {
-    Err(Fail::At(pos, msg.to_string()))
+    Err(Fail::At(pos, msg.to_string(), Why::Limit))
+}
+
+/// The program fails at pos.
+pub(crate) fn fails<T>(pos: Pos, msg: &str) -> Eval<T> {
+    Err(Fail::At(pos, msg.to_string(), Why::Fails))
 }
 
 impl Value {
@@ -250,7 +268,7 @@ impl Collector {
                 }
                 _ => (x.pos(), format!("mismatched types: expected {}", want)),
             },
-            Err(Fail::At(pos, m)) => (pos, m),
+            Err(Fail::At(pos, m, _)) => (pos, m),
             Err(Fail::Reported) => return (0, false),
             Err(_) => (
                 x.pos(),
@@ -538,12 +556,12 @@ impl Collector {
             } else {
                 v.checked_neg()
             };
-            return fit(
-                r.ty,
-                v,
-                pos,
-                "attempt to negate with overflow in a constant expression",
-            );
+            // (No i128 holds a u128's negation.)
+            let what = "attempt to negate with overflow in a constant expression";
+            return match fit(r.ty, v, pos, what) {
+                Err(Fail::At(..)) => fails(pos, what),
+                r => r,
+            };
         }
         if op != token::NOT {
             return Err(Fail::Unknown);
@@ -686,6 +704,7 @@ impl Collector {
                     return Err(Fail::At(
                         y.pos(),
                         format!("mismatched types: expected {}, found {}", t, u),
+                        Why::Limit,
                     ));
                 }
             } else if let Some(t) = a.ty {
@@ -756,21 +775,28 @@ impl Collector {
             _ => return Err(Fail::Unknown),
         };
         if (o == token::SLASH || o == token::PERCENT) && q == 0 {
-            return at(pos, "division by zero in a constant expression");
+            return fails(pos, "division by zero in a constant expression");
         }
         let wide = b.ty.is_some_and(is_u128) && q < 0;
         if shift && (q < 0 || q >= bits || wide) {
-            return at(
+            // (Of a type not known yet, the width is a guess.)
+            let why = if a.ty.is_some() {
+                Why::Fails
+            } else {
+                Why::Limit
+            };
+            return Err(Fail::At(
                 pos,
-                "attempt to shift with overflow in a constant expression",
-            );
+                "attempt to shift with overflow in a constant expression".to_string(),
+                why,
+            ));
         }
         match int_op(a.ty, o, p, q) {
             Some(v) => Ok(Value {
                 ty: a.ty,
                 v: Val::Num(v),
             }),
-            None => at(
+            None => fails(
                 pos,
                 "attempt to compute a constant expression with overflow",
             ),
@@ -964,9 +990,10 @@ impl Collector {
         }
         if let Some(m) = self.const_fails.get(&d.id) {
             return match m {
-                Some(m) => Err(Fail::At(
+                Some((m, why)) => Err(Fail::At(
                     pos,
                     format!("constant {} has no value: {}", d.name, m),
+                    why_named(d, *why),
                 )),
                 None => Err(Fail::Unknown),
             };
@@ -994,13 +1021,14 @@ impl Collector {
                 self.const_places.insert(d.id, p);
                 Ok(p)
             }
-            Err(Fail::At(_, m)) => {
+            Err(Fail::At(_, m, why)) => {
                 if done {
-                    self.const_fails.insert(d.id, Some(m.clone()));
+                    self.const_fails.insert(d.id, Some((m.clone(), why)));
                 }
                 Err(Fail::At(
                     pos,
                     format!("constant {} has no value: {}", d.name, m),
+                    why_named(d, why),
                 ))
             }
             Err(Fail::Reported) => Err(Fail::Reported),
@@ -1011,6 +1039,63 @@ impl Collector {
                 Err(Fail::Unknown)
             }
         }
+    }
+
+    /// Reports const or static d, whose initializer is x and has no type
+    /// error, if the program fails there: it panics, overflows, divides by
+    /// zero, indexes out of bounds. What is not evaluated here is left to
+    /// the evaluation on MIR (staticdata), and to the start of the program.
+    pub(crate) fn check_value(&mut self, d: Mut<Def>, x: Ref<Expr>) {
+        if !value_checked(d) || !self.may_fail(x) {
+            return;
+        }
+        self.info.enter();
+        let r = if self.const_places.contains_key(&d.id) {
+            Err(Fail::Unknown)
+        } else {
+            self.const_run(d, HashMap::new(), None)
+        };
+        self.info.leave();
+        if let Err(Fail::At(pos, m, Why::Fails)) = r {
+            let what = if d.name == "_" {
+                "this constant".to_string()
+            } else if d.kind == resolve::DEF_STATIC {
+                format!("static {}", d.name)
+            } else {
+                format!("constant {}", d.name)
+            };
+            self.errorf(d.file, pos, format!("{} has no value: {}", what, m));
+        }
+    }
+
+    // Whether evaluating x can fail: it computes something or names an
+    // associated constant (tables of literals are not evaluated for it).
+    fn may_fail(&self, x: Ref<Expr>) -> bool {
+        let mut found = false;
+        walk::inspect_expr(x, |v: Visit| -> bool {
+            if let Visit::Expr(e) = v {
+                found |= match &e.kind {
+                    ExprKind::Call { .. }
+                    | ExprKind::MethodCall { .. }
+                    | ExprKind::Binary { .. }
+                    | ExprKind::Index { .. } => true,
+                    ExprKind::Unary { op, x, .. } => {
+                        *op == token::MINUS && !matches!(x.kind, ExprKind::Lit { .. })
+                    }
+                    ExprKind::Path(p) => {
+                        p.qself.is_some()
+                            || self
+                                .info
+                                .res
+                                .get_path(p.id)
+                                .is_some_and(|r| r.rest.len() > 0)
+                    }
+                    _ => false,
+                };
+            }
+            !found
+        });
+        found
     }
 
     /// Evaluates constant or static d with generic arguments map and Self
@@ -1050,6 +1135,24 @@ impl Collector {
             return ci.ty;
         }
         self.const_info(d).ty
+    }
+}
+
+// Whether check_value reports d's failures: an associated constant's are
+// reported where it is used, as in Rust, those of a compiled crate were
+// when it was checked.
+fn value_checked(d: Mut<Def>) -> bool {
+    (d.kind == resolve::DEF_CONST || d.kind == resolve::DEF_STATIC)
+        && !d.krate.is_std
+        && !d.krate.preloaded
+}
+
+// why d has no value, for what reads d.
+fn why_named(d: Mut<Def>, why: Why) -> Why {
+    if why == Why::Fails && value_checked(d) {
+        Why::Other
+    } else {
+        why
     }
 }
 
