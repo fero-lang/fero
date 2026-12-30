@@ -1,0 +1,593 @@
+//! `deprecated`: uses of what is marked `#[deprecated]`, as rustc's lint: in
+//! paths, imports, method calls, fields, patterns and macro calls. An item
+//! that is deprecated itself may use what is.
+
+use crate::{
+    LintCtx,
+    arena::{Mut, Ref},
+    has_attr,
+    resolve::{self, Def, Module, Node},
+    syntax::{
+        ast::*,
+        source::{File, Pos},
+        token,
+        walk::{self, Visit},
+    },
+    types::{self, Type, body::BodyInfo},
+};
+
+const LINT: &str = "deprecated";
+
+pub fn run(cx: &mut LintCtx) {
+    let name = cx.crate_name.clone();
+    let Some(krate) = cx.info.res.crates.iter().find(|c| c.name == name).copied() else {
+        return;
+    };
+    let mut w = Walk {
+        cx,
+        starts: Vec::new(),
+    };
+    if let Some(root) = krate.root {
+        w.module(root);
+    }
+    w.macro_calls();
+}
+
+struct Walk<'a> {
+    cx: &'a mut LintCtx,
+    /// Where each item seen starts, and whether a use in it is reported (a
+    /// macro call's item is the one that starts last before it).
+    starts: Vec<(Ref<File>, Pos, bool)>,
+}
+
+impl<'a> Walk<'a> {
+    // The items of module m, then of the modules in it: in the scope of the
+    // attributes of the modules around them.
+    fn module(&mut self, m: Mut<Module>) {
+        let Some(file) = m.file else {
+            return;
+        };
+        let attrs = self
+            .cx
+            .info
+            .res
+            .crates
+            .iter()
+            .flat_map(|c| c.files.iter())
+            .find(|sf| {
+                sf.file.is_same(file)
+                    && m.parent
+                        .is_none_or(|p| p.file.is_none_or(|f| !f.is_same(file)))
+            })
+            .map(|sf| sf.attrs.clone())
+            .unwrap_or_default();
+        self.cx.scope.push_attrs(&attrs);
+        self.starts.push((file, -1, self.on()));
+        for it in m.items.clone().iter() {
+            self.item(m, file, *it);
+        }
+        self.cx.scope.pop();
+    }
+
+    fn on(&self) -> bool {
+        self.cx.scope.level(LINT) != crate::Level::Allow
+    }
+
+    fn item(&mut self, m: Mut<Module>, file: Ref<File>, it: Item) {
+        // (What a macro or a derive made is not the user's.)
+        let made = self
+            .cx
+            .info
+            .res
+            .get_def_of(it.id())
+            .and_then(|d| d.file)
+            .is_some_and(|f| f.origin.is_some());
+        if made {
+            return;
+        }
+        let base = it.base();
+        self.cx.scope.push_attrs(&base.attrs);
+        let gone = has_attr(&base.attrs, "deprecated");
+        let on = self.on() && !gone;
+        self.starts.push((file, base.start, on));
+        if on {
+            self.item_uses(m, file, it);
+        }
+        self.cx.scope.pop();
+    }
+
+    fn item_uses(&mut self, m: Mut<Module>, file: Ref<File>, it: Item) {
+        match &it {
+            Item::Mod(_) => {
+                let d = self.cx.info.res.get_def_of(it.id());
+                if let Some(child) = d.and_then(|d| d.module) {
+                    self.module(child);
+                }
+            }
+            Item::Use(u) => self.use_tree(m, file, u.tree, 0),
+            Item::Impl(im) => {
+                self.generics(file, im.generics);
+                if let Some(p) = im.trait_path {
+                    self.path(file, p);
+                }
+                self.ty(file, im.ty);
+                for sub in im.items.iter() {
+                    self.item(m, file, *sub);
+                }
+            }
+            Item::Trait(t) => {
+                self.generics(file, t.generics);
+                self.bounds(file, &t.supers);
+                for sub in t.items.iter() {
+                    self.item(m, file, *sub);
+                }
+            }
+            Item::Extern(eb) => {
+                for sub in eb.items.iter() {
+                    self.item(m, file, *sub);
+                }
+            }
+            Item::Fn(f) => {
+                self.generics(file, f.generics);
+                for p in f.params.iter() {
+                    if let Some(t) = p.ty {
+                        self.ty(file, t);
+                    }
+                }
+                if let Some(t) = f.result {
+                    self.ty(file, t);
+                }
+                if let Some(b) = f.body {
+                    self.body(m, file, it.id(), b);
+                }
+            }
+            Item::Struct(s) => {
+                self.generics(file, s.generics);
+                self.fields(file, &s.fields);
+            }
+            Item::Enum(e) => {
+                self.generics(file, e.generics);
+                for v in e.variants.iter() {
+                    if !has_attr(&v.attrs, "deprecated") {
+                        self.fields(file, &v.fields);
+                    }
+                }
+            }
+            Item::TypeAlias(t) => {
+                self.generics(file, t.generics);
+                self.bounds(file, &t.bounds);
+                if let Some(ty) = t.ty {
+                    self.ty(file, ty);
+                }
+            }
+            Item::Const(c) => {
+                self.ty(file, c.ty);
+                if let Some(v) = c.value {
+                    self.body(m, file, it.id(), v);
+                }
+            }
+            Item::Static(s) => {
+                self.ty(file, s.ty);
+                if let Some(v) = s.value {
+                    self.body(m, file, it.id(), v);
+                }
+            }
+            Item::MacroDef(_) | Item::MacroCall(_) => {}
+        }
+    }
+
+    fn fields(&mut self, file: Ref<File>, fields: &Vec<Ref<Field>>) {
+        for f in fields.iter() {
+            if !has_attr(&f.attrs, "deprecated") {
+                self.cx.scope.push_attrs(&f.attrs);
+                self.ty(file, f.ty);
+                self.cx.scope.pop();
+            }
+        }
+    }
+
+    // --- Bodies --------------------------------------------------------------
+
+    fn body(&mut self, m: Mut<Module>, file: Ref<File>, item: u32, b: Ref<Expr>) {
+        let info = self.cx.info;
+        let Some(d) = info.res.get_def_of(item) else {
+            return;
+        };
+        let Some(body) = info.bodies.get(&d.id).copied() else {
+            return;
+        };
+        let mut local: Vec<Item> = Vec::new();
+        walk::inspect_expr(b, |v: Visit| -> bool {
+            match v {
+                Visit::Expr(e) => self.expr(file, body, e),
+                Visit::Pat(p) => self.pat(file, body, p),
+                Visit::Stmt(s) => match s.r() {
+                    Stmt::Let(l) => {
+                        if let Some(t) = l.ty {
+                            self.ty(file, t);
+                        }
+                    }
+                    Stmt::Item(it) => {
+                        local.push(*it);
+                        return false;
+                    }
+                    _ => {}
+                },
+            }
+            true
+        });
+        for it in local.iter() {
+            // (An item in a block: its module is the block's.)
+            let at = info.res.get_def_of(it.id()).and_then(resolve::module_of);
+            self.item(at.unwrap_or(m), file, *it);
+        }
+    }
+
+    fn expr(&mut self, file: Ref<File>, body: Mut<BodyInfo>, e: Ref<Expr>) {
+        match &e.kind {
+            ExprKind::Path(p) => {
+                self.path(file, *p);
+                // (S::new, T::f: found while the body was checked.)
+                if let Some(c) = body.callees.get(&e.id) {
+                    let last = p.segments[p.segments.len() - 1];
+                    self.used(file, last.name.pos, c.def);
+                }
+            }
+            ExprKind::MethodCall {
+                name, type_args, ..
+            } => {
+                if let Some(c) = body.callees.get(&e.id) {
+                    self.used(file, name.pos, c.def);
+                }
+                if let Some(a) = type_args {
+                    self.args(file, *a);
+                }
+            }
+            ExprKind::Field { x, name } => {
+                if body.fields.contains_key(&e.id) {
+                    if let Some(t) = body.types.get(&x.id) {
+                        self.field_of(file, *t, *name);
+                    }
+                }
+            }
+            ExprKind::StructLit { path, fields, .. } => {
+                self.path(file, *path);
+                let d = self.variant_named(*path, body.types.get(&e.id).copied());
+                for f in fields.iter() {
+                    self.field_in(file, d, f.name);
+                }
+            }
+            ExprKind::Cast { ty, .. } => self.ty(file, *ty),
+            ExprKind::Closure { params, result, .. } => {
+                for p in params.iter() {
+                    if let Some(t) = p.ty {
+                        self.ty(file, t);
+                    }
+                }
+                if let Some(t) = result {
+                    self.ty(file, *t);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pat(&mut self, file: Ref<File>, body: Mut<BodyInfo>, p: Ref<Pat>) {
+        match &p.kind {
+            PatKind::Path(path) | PatKind::TupleStruct { path, .. } => self.path(file, *path),
+            PatKind::Struct { path, fields, .. } => {
+                self.path(file, *path);
+                let d = self.variant_named(*path, body.pats.get(&p.id).copied());
+                for f in fields.iter() {
+                    self.field_in(file, d, f.name);
+                }
+            }
+            PatKind::Ident { name, .. } => {
+                if let Some(d) = self.cx.info.res.get_pat_const(p.id).and_then(|r| r.def) {
+                    self.used(file, name.pos, d);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // --- Fields --------------------------------------------------------------
+
+    // The struct or variant a struct literal or pattern of type t names.
+    fn variant_named(&self, p: Ref<Path>, t: Option<Ref<Type>>) -> Option<Mut<Def>> {
+        if let Some(r) = self.cx.info.res.get_path(p.id) {
+            if let Some(d) = r.def {
+                if r.rest.len() == 0
+                    && (d.kind == resolve::DEF_VARIANT || d.kind == resolve::DEF_STRUCT)
+                {
+                    return Some(d);
+                }
+            }
+        }
+        t.map(peel)
+            .filter(|t| t.kind == types::K_ADT)
+            .map(|t| t.d())
+    }
+
+    fn field_in(&mut self, file: Ref<File>, d: Option<Mut<Def>>, name: Ref<Name>) {
+        let Some(d) = d else {
+            return;
+        };
+        if let Some(f) = self.field_decl(d, name.value.as_str()) {
+            self.warn(file, name.pos, "field", name.value.as_str(), &f.attrs);
+        }
+    }
+
+    // Field name of a value of type t, or of what it derefs to (a Box's or
+    // Rc's first argument).
+    fn field_of(&mut self, file: Ref<File>, t: Ref<Type>, name: Ref<Name>) {
+        let mut t = peel(t);
+        while t.kind == types::K_ADT {
+            if let Some(f) = self.field_decl(t.d(), name.value.as_str()) {
+                self.warn(file, name.pos, "field", name.value.as_str(), &f.attrs);
+                return;
+            }
+            let Some(a) = t.args.first() else {
+                return;
+            };
+            t = peel(*a);
+        }
+    }
+
+    fn field_decl(&self, d: Mut<Def>, name: &str) -> Option<Ref<Field>> {
+        resolve::ensure_loaded(self.cx.info.res, d);
+        let fields = match &d.node {
+            Node::Item(Item::Struct(s)) => &s.r().fields,
+            Node::Variant(v) => &v.r().fields,
+            _ => return None,
+        };
+        for (i, f) in fields.iter().enumerate() {
+            let same = match f.name {
+                Some(n) => n.value == name,
+                None => i.to_string() == name,
+            };
+            if same {
+                return Some(*f);
+            }
+        }
+        None
+    }
+
+    // --- Paths ---------------------------------------------------------------
+
+    fn path(&mut self, file: Ref<File>, p: Ref<Path>) {
+        for s in p.segments.iter() {
+            if let Some(a) = s.args {
+                self.args(file, a);
+            }
+        }
+        if let Some(q) = p.qself {
+            self.ty(file, q.ty);
+            if let Some(t) = q.trait_path {
+                self.path(file, t);
+            }
+        }
+        let Some(r) = self.cx.info.res.get_path(p.id) else {
+            return;
+        };
+        if let Some(d) = r.def {
+            if r.rest.len() < p.segments.len() {
+                let segs: Vec<Ref<Name>> = p.segments[..p.segments.len() - r.rest.len()]
+                    .iter()
+                    .map(|s| s.name)
+                    .collect();
+                self.named(file, &segs, d);
+            }
+        }
+    }
+
+    // Path segs, which names d, and before it the enum and modules d is in.
+    fn named(&mut self, file: Ref<File>, segs: &Vec<Ref<Name>>, d: Mut<Def>) {
+        let mut at = Some(d);
+        for (i, s) in segs.iter().rev().enumerate() {
+            let Some(d) = at else {
+                return;
+            };
+            if i > 0 && s.value != d.name {
+                return;
+            }
+            self.used(file, s.pos, d);
+            at = d.parent;
+        }
+    }
+
+    fn args(&mut self, file: Ref<File>, a: Ref<GenericArgs>) {
+        for t in a.args.iter() {
+            self.ty(file, *t);
+        }
+        for b in a.bindings.iter() {
+            self.ty(file, b.ty);
+        }
+    }
+
+    fn ty(&mut self, file: Ref<File>, t: Ref<crate::syntax::ast::Type>) {
+        match &t.kind {
+            TypeKind::Path(p) => self.path(file, *p),
+            TypeKind::Ref { elem, .. }
+            | TypeKind::Ptr { elem, .. }
+            | TypeKind::Slice { elem, .. }
+            | TypeKind::Array { elem, .. } => self.ty(file, *elem),
+            TypeKind::Tuple { elems, .. } => {
+                for e in elems.iter() {
+                    self.ty(file, *e);
+                }
+            }
+            TypeKind::Fn { params, result, .. } => {
+                for p in params.iter() {
+                    self.ty(file, *p);
+                }
+                if let Some(r) = result {
+                    self.ty(file, *r);
+                }
+            }
+            TypeKind::Dyn { bounds, .. } | TypeKind::Impl { bounds, .. } => {
+                self.bounds(file, bounds)
+            }
+            _ => {}
+        }
+    }
+
+    fn bounds(&mut self, file: Ref<File>, bounds: &Vec<Ref<Bound>>) {
+        for b in bounds.iter() {
+            if let Some(p) = b.path() {
+                self.path(file, p);
+            }
+        }
+    }
+
+    fn generics(&mut self, file: Ref<File>, g: Mut<Generics>) {
+        for p in g.params.iter() {
+            self.bounds(file, &p.bounds);
+            for t in p.default.iter().chain(p.ty.iter()) {
+                self.ty(file, *t);
+            }
+        }
+        for w in g.wheres.iter() {
+            if let WherePredicate::Type { ty, bounds, .. } = w.r() {
+                self.ty(file, *ty);
+                self.bounds(file, bounds);
+            }
+        }
+    }
+
+    // The imports of tree, those of m whose last segment is at a name of it
+    // (before: the length of the paths around it).
+    fn use_tree(&mut self, m: Mut<Module>, file: Ref<File>, tree: Ref<UseTree>, before: usize) {
+        let n = before + tree.prefix.map_or(0, |p| p.segments.len());
+        if tree.group {
+            for ch in tree.children.iter() {
+                self.use_tree(m, file, *ch, n);
+            }
+            return;
+        }
+        let Some(p) = tree.prefix else {
+            return;
+        };
+        let Some(last) = p.segments.last().copied() else {
+            return;
+        };
+        if tree.glob {
+            return;
+        }
+        let name = tree.alias.unwrap_or(last.name);
+        for ns in 0..resolve::NS_COUNT {
+            let found = m.bindings[ns].iter().find_map(|(_, b)| {
+                let i = b.import?;
+                let s = i.segs.last()?;
+                if s.pos == last.name.pos || s.pos == name.pos {
+                    b.res.def
+                } else {
+                    None
+                }
+            });
+            if let Some(d) = found {
+                self.used(file, last.name.pos, d);
+            }
+        }
+    }
+
+    // --- Macros --------------------------------------------------------------
+
+    // The calls of deprecated macros, which are expanded already.
+    fn macro_calls(&mut self) {
+        let calls = self.cx.info.res.old_macro_calls.clone();
+        for (file, pos, md) in calls.iter() {
+            let item = self
+                .starts
+                .iter()
+                .filter(|(f, at, _)| f.is_same(*file) && *at <= *pos)
+                .max_by_key(|(_, at, _)| *at);
+            if item.is_some_and(|i| i.2) {
+                let name = format!("{}!", md.name.value);
+                self.warn(*file, *pos, "macro", name.as_str(), &md.base.attrs);
+            }
+        }
+    }
+
+    // --- Reports -------------------------------------------------------------
+
+    // d is named at pos.
+    fn used(&mut self, file: Ref<File>, pos: Pos, d: Mut<Def>) {
+        resolve::ensure_loaded(self.cx.info.res, d);
+        let attrs = match &d.node {
+            Node::Item(it) => &it.base().attrs,
+            Node::Variant(v) => &v.r().attrs,
+            _ => return,
+        };
+        let what = match d.kind {
+            resolve::DEF_FN | resolve::DEF_EXTERN_FN => "function",
+            resolve::DEF_ASSOC_FN => match &d.node {
+                Node::Item(Item::Fn(f)) if f.self_param.is_some() => "method",
+                _ => "associated function",
+            },
+            resolve::DEF_STRUCT => "struct",
+            resolve::DEF_ENUM => "enum",
+            resolve::DEF_VARIANT => "variant",
+            resolve::DEF_TRAIT => "trait",
+            resolve::DEF_TYPE_ALIAS => "type alias",
+            resolve::DEF_ASSOC_TYPE => "associated type",
+            resolve::DEF_CONST => "constant",
+            resolve::DEF_ASSOC_CONST => "associated constant",
+            resolve::DEF_STATIC | resolve::DEF_EXTERN_STATIC => "static",
+            resolve::DEF_MOD => "module",
+            resolve::DEF_MACRO => "macro",
+            _ => "item",
+        };
+        self.warn(file, pos, what, d.name.as_str(), attrs);
+    }
+
+    // Reports the use at pos of what has attrs, if it is deprecated.
+    fn warn(&mut self, file: Ref<File>, pos: Pos, what: &str, name: &str, attrs: &Vec<Ref<Attr>>) {
+        let Some(a) = attrs
+            .iter()
+            .find(|a| a.path.segments.len() == 1 && a.path.segments[0].name.value == LINT)
+        else {
+            return;
+        };
+        let mut msg = format!("use of deprecated {} `{}`", what, name);
+        if let Some(n) = note(*a) {
+            msg.push_str(": ");
+            msg.push_str(n.as_str());
+        }
+        self.cx.emit_user(LINT, Some(file), pos, msg, None);
+    }
+}
+
+fn peel(t: Ref<Type>) -> Ref<Type> {
+    let mut t = t;
+    while t.kind == types::K_REF {
+        t = t.el();
+    }
+    t
+}
+
+// The note of #[deprecated(since = "..", note = "..")] or #[deprecated =
+// ".."].
+fn note(a: Ref<Attr>) -> Option<String> {
+    let text = |raw: &str| {
+        String::from_utf8(crate::syntax::lexer::unquote(raw))
+            .ok()
+            .filter(|s| s.len() > 0)
+    };
+    if let Some(v) = a.value {
+        if let ExprKind::Lit { value, .. } = &v.kind {
+            return text(value.as_str());
+        }
+        return None;
+    }
+    let i = a.args.iter().position(|t| t.text == "note")?;
+    if a.args.get(i + 1)?.kind != token::EQ {
+        return None;
+    }
+    let t = a.args.get(i + 2)?;
+    if t.kind == token::STRING {
+        text(t.text)
+    } else {
+        None
+    }
+}

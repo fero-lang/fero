@@ -639,7 +639,7 @@ There are no separate `core` and `alloc` crates — only a single `std` crate co
 | `#[export_name = "..."]`, `#[no_mangle]` | Controls exported symbol names |
 | `#[link_name = "..."]` | Symbol name used at link time for an `extern "C"` function (same as Rust) |
 | `#[intrinsic]` | Declares a compiler-implemented function (bodyless); internal to `std` |
-| `#[deprecated]`, `#[allow(...)]`, `#[warn(...)]`, `#[deny(...)]`, `#[must_use]` | Diagnostics and lints |
+| `#[deprecated]` (`(since = "..", note = "..")` or `= ".."`: uses are warned of by the lint `deprecated`), `#[allow(...)]`, `#[warn(...)]`, `#[deny(...)]`, `#[must_use]` | Diagnostics and lints |
 
 Attributes go on items (also those in a function's body), struct fields and enum variants. Unlike in Rust, statements, expressions, match arms and parameters take none; for conditional code in a body, put `#[cfg(...)]` on two versions of a function or constant, or use `cfg!(...)` (a `bool`; both branches are compiled) and `cfg_select! { predicate => { ... } _ => { ... } }` (only the code chosen is). `#[non_exhaustive]` on a struct, an enum or a variant works as in Rust: other crates cannot build such a struct or variant, need `..` in its patterns, and need a `_` arm to match such an enum.
 
