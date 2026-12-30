@@ -1,10 +1,13 @@
 //! AST-level lints: naming conventions, syntactic correctness, style,
 //! complexity, and `unused_async`.
 
+use std::collections::HashMap;
+
 use crate::{
     LintCtx,
     arena::{Mut, Ref},
     has_attr,
+    resolve::Module,
     syntax::{
         ast::*,
         source::{File, Pos},
@@ -13,18 +16,79 @@ use crate::{
 };
 
 pub fn run(cx: &mut LintCtx) {
-    let crates = cx.info.res.crates.clone();
-    for c in crates.iter() {
-        if c.name != cx.crate_name {
-            continue;
+    let target_crate = cx
+        .info
+        .res
+        .crates
+        .iter()
+        .find(|c| c.name == cx.crate_name)
+        .copied();
+    let Some(c) = target_crate else {
+        return;
+    };
+    let mut file_attrs: HashMap<String, Vec<Ref<Attr>>> = HashMap::new();
+    for sf in c.files.iter() {
+        file_attrs.insert(sf.file.name.clone(), sf.attrs.clone());
+    }
+    if let Some(root) = c.root {
+        let root_attrs = root
+            .file
+            .and_then(|f| file_attrs.get(&f.name).cloned())
+            .unwrap_or_default();
+        cx.scope.push_attrs(&root_attrs);
+        if let Some(rf) = root.file {
+            check_module_items(cx, root, rf, &file_attrs);
         }
-        let files = c.files.clone();
-        for sf in files.iter() {
-            cx.scope.push_attrs(&sf.attrs);
-            for it in sf.items.iter() {
-                check_item(cx, sf.file, *it, false);
+        cx.scope.pop();
+    }
+}
+
+fn check_module_items(
+    cx: &mut LintCtx,
+    m: Mut<Module>,
+    cur_file: Ref<File>,
+    file_attrs: &HashMap<String, Vec<Ref<Attr>>>,
+) {
+    let items = m.r().items.clone();
+    for it in items.iter() {
+        let item_file = cx
+            .info
+            .res
+            .get_def_of(it.id())
+            .and_then(|d| d.file)
+            .unwrap_or(cur_file);
+        if let Item::Mod(md) = *it {
+            let Some(def) = cx.info.res.get_def_of(md.base.id) else {
+                continue;
+            };
+            let Some(child) = def.module else {
+                continue;
+            };
+            let mod_file_attrs = if md.inline {
+                Vec::new()
+            } else {
+                child
+                    .file
+                    .and_then(|f| file_attrs.get(&f.name).cloned())
+                    .unwrap_or_default()
+            };
+            cx.scope.push_attrs(&md.base.attrs);
+            if !md.inline {
+                cx.scope.push_attrs(&mod_file_attrs);
+            }
+            check_snake_case(cx, item_file, md.name.pos, md.name.value.as_str(), "module");
+            let child_file = if md.inline {
+                item_file
+            } else {
+                child.file.unwrap_or(item_file)
+            };
+            check_module_items(cx, child, child_file, file_attrs);
+            if !md.inline {
+                cx.scope.pop();
             }
             cx.scope.pop();
+        } else {
+            check_item(cx, item_file, *it, false);
         }
     }
 }
@@ -57,12 +121,11 @@ fn check_item(cx: &mut LintCtx, file: Ref<File>, it: Item, in_trait_or_impl: boo
                 check_pat_naming(cx, file, p.pat);
             }
             if let Some(body) = f.body {
-                if !in_trait_or_impl
-                    && (f.is_async || cx.info.res.orig_async.contains_key(&f.base.id))
-                {
+                let is_async_fn = f.is_async || cx.info.res.orig_async.contains_key(&f.base.id);
+                if !in_trait_or_impl && is_async_fn {
                     check_unused_async(cx, file, f, body);
                 }
-                check_fn_body(cx, file, body);
+                check_fn_body(cx, file, body, is_async_fn);
             }
         }
         Item::Struct(s) => {
@@ -285,24 +348,32 @@ fn expr_contains_await(e: Ref<Expr>) -> bool {
     found
 }
 
-fn check_unused_async(cx: &mut LintCtx, file: Ref<File>, f: Mut<FnDecl>, body: Ref<Expr>) {
-    // Desugared `async fn` wraps its body in `{ async move { ... } }` (or
-    // directly `async move { ... }`); unwrap that outer async block so we scan
-    // the function's own statements for `.await` / `select!`.
-    let inner = match &body.kind {
+/// Unwraps `desugar_async_fn`'s `{ async move { <param lets>; <orig_body> } }`
+/// wrapper to recover the user-written `async fn` body block.
+fn unwrap_async_fn_body(body: Ref<Expr>) -> Ref<Expr> {
+    let async_blk = match &body.kind {
         ExprKind::Async { body: b, .. } => *b,
-        ExprKind::Block(blk) => {
-            if let Some(t) = blk.tail {
-                match &t.kind {
-                    ExprKind::Async { body: b, .. } => *b,
-                    _ => body,
-                }
-            } else {
-                body
+        ExprKind::Block(blk) => match blk.tail {
+            Some(t) => match &t.kind {
+                ExprKind::Async { body: b, .. } => *b,
+                _ => return body,
+            },
+            None => return body,
+        },
+        _ => return body,
+    };
+    if let ExprKind::Block(ab) = &async_blk.kind {
+        if let Some(orig) = ab.tail {
+            if matches!(orig.kind, ExprKind::Block(_)) {
+                return orig;
             }
         }
-        _ => body,
-    };
+    }
+    async_blk
+}
+
+fn check_unused_async(cx: &mut LintCtx, file: Ref<File>, f: Mut<FnDecl>, body: Ref<Expr>) {
+    let inner = unwrap_async_fn_body(body);
     if expr_contains_await(inner) {
         return;
     }
@@ -324,9 +395,9 @@ fn check_unused_async(cx: &mut LintCtx, file: Ref<File>, f: Mut<FnDecl>, body: R
     );
 }
 
-fn check_fn_body(cx: &mut LintCtx, file: Ref<File>, body: Ref<Expr>) {
+fn check_needless_return(cx: &mut LintCtx, file: Ref<File>, body: Ref<Expr>) {
     if let ExprKind::Block(blk) = &body.kind {
-        // needless_return: trailing `return expr;` at the end of a function.
+        // needless_return: trailing `return expr;` at the end of a function or closure.
         if blk.tail.is_none() && blk.stmts.len() > 0 {
             let last = blk.stmts[blk.stmts.len() - 1];
             if let Stmt::Expr { x, .. } = &*last {
@@ -362,6 +433,15 @@ fn check_fn_body(cx: &mut LintCtx, file: Ref<File>, body: Ref<Expr>) {
             }
         }
     }
+}
+
+fn check_fn_body(cx: &mut LintCtx, file: Ref<File>, body: Ref<Expr>, is_async_fn: bool) {
+    let target = if is_async_fn {
+        unwrap_async_fn_body(body)
+    } else {
+        body
+    };
+    check_needless_return(cx, file, target);
     check_expr(cx, file, body, false);
 }
 
@@ -376,6 +456,9 @@ fn check_block(cx: &mut LintCtx, file: Ref<File>, blk: Mut<Block>) {
         match &*s {
             Stmt::Let(ls) => {
                 check_pat_naming(cx, file, ls.pat);
+                if ls.els.is_some() {
+                    check_irrefutable_let(cx, file, ls.pos, ls.pat, "let ... else", true);
+                }
                 if let Some(init) = ls.init {
                     check_expr(cx, file, init, false);
                 }
@@ -601,6 +684,7 @@ fn check_expr(cx: &mut LintCtx, file: Ref<File>, e: Ref<Expr>, in_cond: bool) {
             for p in params.iter() {
                 check_pat_naming(cx, file, p.pat);
             }
+            check_needless_return(cx, file, *body);
             check_expr(cx, file, *body, false);
         }
         ExprKind::Async { body, .. } => check_expr(cx, file, *body, false),
@@ -702,6 +786,35 @@ fn has_bare_struct_lit(e: Ref<Expr>) -> bool {
     }
 }
 
+fn is_zero_float_lit(e: Ref<Expr>) -> bool {
+    let e = peel_parens_ast(e);
+    if let ExprKind::Lit {
+        kind: LitKind::Float,
+        value,
+        ..
+    } = &e.kind
+    {
+        let mut s = value.replace('_', "");
+        for suf in ["f64", "f32"].iter() {
+            if s.ends_with(*suf) {
+                s = s[..s.len() - suf.len()].to_string();
+                break;
+            }
+        }
+        if let Ok(v) = s.parse::<f64>() {
+            return v == 0.0;
+        }
+    }
+    false
+}
+
+fn peel_parens_ast(mut e: Ref<Expr>) -> Ref<Expr> {
+    while let ExprKind::Paren { x, .. } = &e.kind {
+        e = *x;
+    }
+    e
+}
+
 fn check_binary(
     cx: &mut LintCtx,
     file: Ref<File>,
@@ -710,15 +823,10 @@ fn check_binary(
     x: Ref<Expr>,
     y: Ref<Expr>,
 ) {
-    // 1. eq_op: equal operands on comparison/arithmetic/logical ops.
-    // Note: `x != x` is intentionally excluded here because IEEE-754 `f != f`
-    // is a common NaN check (handled for non-floats in type_lints if needed).
-    let is_eq_op = op == token::EQ_EQ
-        || op == token::LT
-        || op == token::GT
-        || op == token::LE
-        || op == token::GE
-        || op == token::MINUS
+    // 1. eq_op: equal operands on non-comparison arithmetic/logical ops.
+    // Comparison ops (`==`, `!=`, `<`, `<=`, `>`, `>=`) are handled in
+    // `type_lints` so float / NaN-containing types do not false-positive.
+    let is_eq_op = op == token::MINUS
         || op == token::SLASH
         || op == token::PERCENT
         || op == token::CARET
@@ -726,9 +834,7 @@ fn check_binary(
         || op == token::OR
         || op == token::AND_AND
         || op == token::OR_OR;
-    let is_nan_div = op == token::SLASH
-        && matches!(&x.kind, ExprKind::Lit { kind: LitKind::Float, value, .. } if value == "0.0")
-        && matches!(&y.kind, ExprKind::Lit { kind: LitKind::Float, value, .. } if value == "0.0");
+    let is_nan_div = op == token::SLASH && is_zero_float_lit(x) && is_zero_float_lit(y);
     if is_eq_op && !is_nan_div && is_pure_expr(x) && expr_eq(x, y) {
         cx.emit_user(
             "eq_op",
@@ -739,7 +845,7 @@ fn check_binary(
         );
     }
 
-    // 2. erasing_op: x * 0, 0 * x, x & 0, 0 & x, 0 / x.
+    // 2. erasing_op: x * 0, 0 * x, x & 0, 0 & x, 0 / x, 0 % x, 0 << x, 0 >> x.
     if op == token::STAR || op == token::AND {
         if (is_zero_int_lit(x) && is_pure_expr(y)) || (is_zero_int_lit(y) && is_pure_expr(x)) {
             cx.emit_user(
@@ -750,26 +856,37 @@ fn check_binary(
                 None,
             );
         }
-    } else if op == token::SLASH && is_zero_int_lit(x) && is_pure_expr(y) {
-        cx.emit_user(
-            "erasing_op",
-            Some(file),
-            op_pos,
-            "this division has a zero dividend and will always return zero".to_string(),
-            None,
-        );
+    } else if (op == token::SLASH || op == token::PERCENT || op == token::SHL || op == token::SHR)
+        && is_zero_int_lit(x)
+        && is_pure_expr(y)
+    {
+        let msg = if op == token::SLASH {
+            "this division has a zero dividend and will always return zero"
+        } else {
+            "this operation will always return zero"
+        };
+        cx.emit_user("erasing_op", Some(file), op_pos, msg.to_string(), None);
     }
 
-    // 3. bad_bit_mask: (a & m) == c where (c & !m) != 0.
+    // 3. bad_bit_mask: `(x & m) == c` where `(c & !m) != 0`, and `(x | m) == c` where `(m & !c) !=
+    //    0`.
     if op == token::EQ_EQ || op == token::NE {
-        if let Some((m, c)) = extract_bitmask_cmp(x, y).or_else(|| extract_bitmask_cmp(y, x)) {
-            if m >= 0 && c >= 0 && ((c as u64) & !(m as u64)) != 0 {
+        if let Some((is_or, m, c)) = extract_bitmask_cmp(x, y).or_else(|| extract_bitmask_cmp(y, x))
+        {
+            let bad = if is_or {
+                ((m as u64) & !(c as u64)) != 0
+            } else {
+                ((c as u64) & !(m as u64)) != 0
+            };
+            if bad {
+                let op_sym = if is_or { "|" } else { "&" };
                 cx.emit_user(
                     "bad_bit_mask",
                     Some(file),
                     op_pos,
                     format!(
-                        "bit mask comparison `(x & {:#x}) {} {:#x}` is always {}",
+                        "bit mask comparison `(x {} {:#x}) {} {:#x}` is always {}",
+                        op_sym,
                         m,
                         if op == token::EQ_EQ { "==" } else { "!=" },
                         c,
@@ -781,9 +898,10 @@ fn check_binary(
         }
     }
 
-    // 4. double_comparisons: (a < b || a == b), (a > b || a == b), (a < b || a
-    //    > b).
-    if op == token::OR_OR {
+    // 4. double_comparisons: `(a < b) || (a == b)`, `(a <= b) && (a >= b)`, etc.
+    if op == token::OR_OR || op == token::AND_AND {
+        let px = peel_parens_ast(x);
+        let py = peel_parens_ast(y);
         if let (
             ExprKind::Binary {
                 op: op1,
@@ -797,35 +915,74 @@ fn check_binary(
                 y: y2,
                 ..
             },
-        ) = (&x.kind, &y.kind)
+        ) = (&px.kind, &py.kind)
         {
-            if is_pure_expr(*x1) && is_pure_expr(*y1) && expr_eq(*x1, *x2) && expr_eq(*y1, *y2) {
-                let sug = if (*op1 == token::LT && *op2 == token::EQ_EQ)
-                    || (*op1 == token::EQ_EQ && *op2 == token::LT)
-                {
-                    Some("`<=`")
-                } else if (*op1 == token::GT && *op2 == token::EQ_EQ)
-                    || (*op1 == token::EQ_EQ && *op2 == token::GT)
-                {
-                    Some("`>=`")
-                } else if (*op1 == token::LT && *op2 == token::GT)
-                    || (*op1 == token::GT && *op2 == token::LT)
-                {
-                    Some("`!=`")
-                } else {
-                    None
-                };
-                if let Some(s) = sug {
-                    cx.emit_user(
-                        "double_comparisons",
-                        Some(file),
-                        op_pos,
-                        "this binary expression can be simplified".to_string(),
-                        Some(format!("consider using {}", s)),
-                    );
+            if is_pure_expr(*x1) && is_pure_expr(*y1) {
+                let same_order = expr_eq(*x1, *x2) && expr_eq(*y1, *y2);
+                let swapped = !same_order && expr_eq(*x1, *y2) && expr_eq(*y1, *x2);
+                if same_order || swapped {
+                    let norm_op2 = if swapped {
+                        flip_cmp_op(*op2)
+                    } else {
+                        Some(*op2)
+                    };
+                    if let Some(o2) = norm_op2 {
+                        let sug = if op == token::OR_OR {
+                            if (*op1 == token::LT && o2 == token::EQ_EQ)
+                                || (*op1 == token::EQ_EQ && o2 == token::LT)
+                            {
+                                Some("`<=`")
+                            } else if (*op1 == token::GT && o2 == token::EQ_EQ)
+                                || (*op1 == token::EQ_EQ && o2 == token::GT)
+                            {
+                                Some("`>=`")
+                            } else {
+                                None
+                            }
+                        } else if (*op1 == token::LE && o2 == token::GE)
+                            || (*op1 == token::GE && o2 == token::LE)
+                        {
+                            Some("`==`")
+                        } else if (*op1 == token::LE && o2 == token::NE)
+                            || (*op1 == token::NE && o2 == token::LE)
+                        {
+                            Some("`<`")
+                        } else if (*op1 == token::GE && o2 == token::NE)
+                            || (*op1 == token::NE && o2 == token::GE)
+                        {
+                            Some("`>`")
+                        } else {
+                            None
+                        };
+                        if let Some(s) = sug {
+                            cx.emit_user(
+                                "double_comparisons",
+                                Some(file),
+                                op_pos,
+                                "this binary expression can be simplified".to_string(),
+                                Some(format!("consider using {}", s)),
+                            );
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+fn flip_cmp_op(op: token::Kind) -> Option<token::Kind> {
+    if op == token::EQ_EQ || op == token::NE {
+        Some(op)
+    } else if op == token::LT {
+        Some(token::GT)
+    } else if op == token::GT {
+        Some(token::LT)
+    } else if op == token::LE {
+        Some(token::GE)
+    } else if op == token::GE {
+        Some(token::LE)
+    } else {
+        None
     }
 }
 
@@ -847,13 +1004,18 @@ fn check_if(
     if let Some(el) = els {
         if let ExprKind::Block(eb) = &el.kind {
             if let (Some(bt), Some(be)) = (block_bool_lit(then), block_bool_lit(*eb)) {
-                if bt != be && !matches!(cond.kind, ExprKind::Let { .. }) {
+                if bt != be && !has_let(cond) {
+                    let help = if bt {
+                        "return the condition directly"
+                    } else {
+                        "return the negated condition `!(...)` directly"
+                    };
                     cx.emit_user(
                         "needless_bool",
                         Some(file),
                         pos,
                         "this `if`-`else` expression returns a boolean literal".to_string(),
-                        Some("return the condition directly".to_string()),
+                        Some(help.to_string()),
                     );
                 }
             }
@@ -931,7 +1093,7 @@ fn check_if(
                 next = *els2;
             }
         }
-    } else if !matches!(cond.kind, ExprKind::Let { .. }) {
+    } else if !has_let(cond) {
         // 5. collapsible_if: `if a { if b { ... } }` with no `else`.
         let inner_if = if then.stmts.len() == 0 {
             then.tail
@@ -950,9 +1112,7 @@ fn check_if(
                 ..
             } = &ix.kind
             {
-                if !matches!(icond.kind, ExprKind::Let { .. })
-                    && !has_comment(file, then.lbrace, ix.pos())
-                {
+                if !has_let(*icond) && !has_comment(file, then.lbrace, ix.pos()) {
                     cx.emit_user(
                         "collapsible_if",
                         Some(file),
@@ -1104,9 +1264,19 @@ fn find_continue(v: crate::syntax::walk::Visit, nested: bool, found: &mut bool) 
     match &x.kind {
         ExprKind::Continue { label, .. } if !nested || label.is_some() => *found = true,
         ExprKind::Closure { .. } => return false,
-        ExprKind::Loop { body, .. } | ExprKind::While { body, .. } | ExprKind::For { body, .. }
-            if !nested =>
-        {
+        ExprKind::Loop { body, .. } if !nested => {
+            crate::syntax::walk::inspect_expr(*body, |w| find_continue(w, true, &mut *found));
+            return false;
+        }
+        ExprKind::While { cond, body, .. } if !nested => {
+            // A `continue` inside `cond` targets the OUTER loop, not the inner `while`.
+            crate::syntax::walk::inspect_expr(*cond, |w| find_continue(w, false, &mut *found));
+            crate::syntax::walk::inspect_expr(*body, |w| find_continue(w, true, &mut *found));
+            return false;
+        }
+        ExprKind::For { iter, body, .. } if !nested => {
+            // A `continue` inside `iter` targets the OUTER loop, not the inner `for`.
+            crate::syntax::walk::inspect_expr(*iter, |w| find_continue(w, false, &mut *found));
             crate::syntax::walk::inspect_expr(*body, |w| find_continue(w, true, &mut *found));
             return false;
         }
@@ -1169,8 +1339,13 @@ fn check_single_match(cx: &mut LintCtx, file: Ref<File>, pos: Pos, arms: &Vec<Re
     };
     let a1_empty_catch =
         is_catch(a1) && !is_empty_unit_expr(a0.body) && !matches!(a0.pat.kind, PatKind::Or(_));
-    let a0_empty_catch =
-        is_catch(a0) && !is_empty_unit_expr(a1.body) && !matches!(a1.pat.kind, PatKind::Or(_));
+    // When the first arm is empty (e.g. `None => {},`), the second arm can only
+    // be rewritten as `if let <pat> = ...` if `<pat>` is refutable (not `_` or
+    // a plain variable binding, which would also match `None`!).
+    let a0_empty_catch = is_catch(a0)
+        && !is_empty_unit_expr(a1.body)
+        && !matches!(a1.pat.kind, PatKind::Or(_))
+        && !is_irrefutable_pat(cx, a1.pat);
     if a1_empty_catch || a0_empty_catch {
         cx.emit_user(
             "single_match",
@@ -1219,7 +1394,7 @@ pub(crate) fn is_bool_lit(e: Ref<Expr>) -> Option<bool> {
     }
 }
 
-fn const_int_lit(e: Ref<Expr>) -> Option<i64> {
+pub(crate) fn const_int_lit(e: Ref<Expr>) -> Option<i64> {
     match &e.kind {
         ExprKind::Lit {
             kind: LitKind::Int,
@@ -1238,7 +1413,7 @@ fn const_int_lit(e: Ref<Expr>) -> Option<i64> {
 
 fn parse_int_text(raw: &str) -> Option<i64> {
     // Strip type suffix like u32, usize, i64.
-    let mut s = raw.replace("_", "");
+    let mut s = raw.replace('_', "");
     for suf in [
         "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
     ]
@@ -1264,21 +1439,14 @@ pub(crate) fn is_zero_int_lit(e: Ref<Expr>) -> bool {
     const_int_lit(e) == Some(0)
 }
 
-fn extract_bitmask_cmp(lhs: Ref<Expr>, rhs: Ref<Expr>) -> Option<(i64, i64)> {
+fn extract_bitmask_cmp(lhs: Ref<Expr>, rhs: Ref<Expr>) -> Option<(bool, i64, i64)> {
     let c = const_int_lit(rhs)?;
-    let inner = match &lhs.kind {
-        ExprKind::Paren { x, .. } => *x,
-        _ => lhs,
-    };
-    if let ExprKind::Binary {
-        op: token::AND,
-        x,
-        y,
-        ..
-    } = &inner.kind
-    {
-        if let Some(m) = const_int_lit(*y).or_else(|| const_int_lit(*x)) {
-            return Some((m, c));
+    let inner = peel_parens_ast(lhs);
+    if let ExprKind::Binary { op, x, y, .. } = &inner.kind {
+        if *op == token::AND || *op == token::OR {
+            if let Some(m) = const_int_lit(*y).or_else(|| const_int_lit(*x)) {
+                return Some((*op == token::OR, m, c));
+            }
         }
     }
     None
@@ -1317,15 +1485,12 @@ fn path_eq(a: Ref<Path>, b: Ref<Path>) -> bool {
 }
 
 pub(crate) fn expr_eq(a: Ref<Expr>, b: Ref<Expr>) -> bool {
-    let a = match &a.kind {
-        ExprKind::Paren { x, .. } => *x,
-        _ => a,
-    };
-    let b = match &b.kind {
-        ExprKind::Paren { x, .. } => *x,
-        _ => b,
-    };
+    let a = peel_parens_ast(a);
+    let b = peel_parens_ast(b);
     match (&a.kind, &b.kind) {
+        (ExprKind::Cast { x: x1, ty: t1 }, ExprKind::Cast { x: x2, ty: t2 }) => {
+            expr_eq(*x1, *x2) && crate::syntax::print::ty(*t1) == crate::syntax::print::ty(*t2)
+        }
         (
             ExprKind::Lit {
                 kind: k1,

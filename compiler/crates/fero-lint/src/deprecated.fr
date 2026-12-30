@@ -69,9 +69,12 @@ impl<'a> Walk<'a> {
                     && m.parent
                         .is_none_or(|p| p.file.is_none_or(|f| !f.is_same(file)))
             })
-            .map(|sf| sf.attrs.clone())
-            .unwrap_or_default();
+            .map_or_default(|sf| sf.attrs.clone());
         self.cx.scope.push_attrs(&attrs);
+        let mod_deprecated = has_attr(&attrs, LINT);
+        if mod_deprecated {
+            self.cx.scope.push_level(LINT, Level::Allow);
+        }
         // (Inline: its item's.)
         if m.parent
             .is_none_or(|p| p.file.is_none_or(|f| !f.is_same(file)))
@@ -85,6 +88,9 @@ impl<'a> Walk<'a> {
         }
         for it in m.items.clone().iter() {
             self.item(m, file, *it);
+        }
+        if mod_deprecated {
+            self.cx.scope.pop();
         }
         self.cx.scope.pop();
     }
@@ -103,19 +109,22 @@ impl<'a> Walk<'a> {
         }
         let base = it.base();
         self.cx.scope.push_attrs(&base.attrs);
-        let level = if has_attr(&base.attrs, LINT) {
-            Level::Allow
-        } else {
-            self.cx.scope.level(LINT)
-        };
+        let item_deprecated = has_attr(&base.attrs, LINT);
+        if item_deprecated {
+            self.cx.scope.push_level(LINT, Level::Allow);
+        }
+        let level = self.cx.scope.level(LINT);
         self.spans.push(Span {
             file,
             start: base.start,
             end: base.end,
             level,
         });
-        if level != Level::Allow {
-            self.item_uses(m, file, it);
+        // Always descend into child items/bodies so inner `#[warn(deprecated)]`
+        // or `#[deny(deprecated)]` can override an outer `#[allow(deprecated)]`.
+        self.item_uses(m, file, it);
+        if item_deprecated {
+            self.cx.scope.pop();
         }
         self.cx.scope.pop();
     }
@@ -153,6 +162,11 @@ impl<'a> Walk<'a> {
             }
             Item::Fn(f) => {
                 self.generics(file, f.generics);
+                if let Some(sp) = f.self_param {
+                    if let Some(t) = sp.ty {
+                        self.ty(file, t);
+                    }
+                }
                 for p in f.params.iter() {
                     if let Some(t) = p.ty {
                         self.ty(file, t);
@@ -172,9 +186,19 @@ impl<'a> Walk<'a> {
             Item::Enum(e) => {
                 self.generics(file, e.generics);
                 for v in e.variants.iter() {
-                    if !has_attr(&v.attrs, "deprecated") {
-                        self.fields(file, &v.fields);
+                    self.cx.scope.push_attrs(&v.attrs);
+                    let v_depr = has_attr(&v.attrs, LINT);
+                    if v_depr {
+                        self.cx.scope.push_level(LINT, Level::Allow);
                     }
+                    self.fields(file, &v.fields);
+                    if let Some(disc) = v.discriminant {
+                        self.const_expr_paths(file, disc);
+                    }
+                    if v_depr {
+                        self.cx.scope.pop();
+                    }
+                    self.cx.scope.pop();
                 }
             }
             Item::TypeAlias(t) => {
@@ -348,12 +372,11 @@ impl<'a> Walk<'a> {
     fn field_of(&mut self, file: Ref<File>, t: Ref<Type>, name: Ref<Name>) {
         let mut t = peel(t);
         for _ in 0..32 {
-            if t.kind != types::K_ADT {
-                return;
-            }
-            if let Some(f) = self.field_decl(t.d(), name.value.as_str()) {
-                self.warn(file, name.pos, "field", name.value.as_str(), &f.attrs);
-                return;
+            if t.kind == types::K_ADT {
+                if let Some(f) = self.field_decl(t.d(), name.value.as_str()) {
+                    self.warn(file, name.pos, "field", name.value.as_str(), &f.attrs);
+                    return;
+                }
             }
             let Some(to) = self.cx.info.m().deref_target(self.owner, t) else {
                 return;
@@ -438,8 +461,12 @@ impl<'a> Walk<'a> {
             TypeKind::Path(p) => self.path(file, *p),
             TypeKind::Ref { elem, .. }
             | TypeKind::Ptr { elem, .. }
-            | TypeKind::Slice { elem, .. }
-            | TypeKind::Array { elem, .. } => self.ty(file, *elem),
+            | TypeKind::Slice { elem, .. } => self.ty(file, *elem),
+            TypeKind::Array { elem, len, .. } => {
+                self.ty(file, *elem);
+                self.const_expr_paths(file, *len);
+            }
+            TypeKind::Const(e) => self.const_expr_paths(file, *e),
             TypeKind::Tuple { elems, .. } => {
                 for e in elems.iter() {
                     self.ty(file, *e);
@@ -483,13 +510,88 @@ impl<'a> Walk<'a> {
         }
     }
 
+    fn const_expr_paths(&mut self, file: Ref<File>, expr: Ref<Expr>) {
+        walk::inspect_expr(expr, |v: Visit| -> bool {
+            if let Visit::Expr(e) = v {
+                if let ExprKind::Path(p) = &e.kind {
+                    self.path(file, *p);
+                }
+            }
+            true
+        });
+    }
+
     // The imports of tree, those of m whose last segment is at a name of it
     // (before: the length of the paths around it).
     fn use_tree(&mut self, m: Mut<Module>, file: Ref<File>, tree: Ref<UseTree>, before: usize) {
-        let n = before + tree.prefix.map_or(0, |p| p.segments.len());
+        self.use_tree_at(m, m, file, tree, before);
+    }
+
+    fn use_tree_at(
+        &mut self,
+        orig_m: Mut<Module>,
+        cur_m: Mut<Module>,
+        file: Ref<File>,
+        tree: Ref<UseTree>,
+        before: usize,
+    ) {
+        let mut cur = cur_m;
+        let segs_len = tree.prefix.map_or(0, |p| p.segments.len());
+        if let Some(p) = tree.prefix {
+            let check_count = if tree.group || tree.glob {
+                p.segments.len()
+            } else if p.segments.len() > 0 {
+                p.segments.len() - 1
+            } else {
+                0
+            };
+            for i in 0..check_count {
+                let seg = p.segments[i];
+                let name = seg.name.value.as_str();
+                if before == 0 && i == 0 && name == "crate" {
+                    if let Some(root) = cur.krate.root {
+                        cur = root;
+                    }
+                    continue;
+                }
+                if name == "self" {
+                    continue;
+                }
+                if name == "super" {
+                    if let Some(parent) = cur.parent {
+                        cur = parent;
+                    }
+                    continue;
+                }
+                let next_d = cur.r().bindings[resolve::TYPE_NS]
+                    .get(&seg.name.value)
+                    .and_then(|b| b.res.def)
+                    .or_else(|| {
+                        if before == 0 && i == 0 {
+                            self.cx
+                                .info
+                                .res
+                                .crates
+                                .iter()
+                                .find(|c| c.name == seg.name.value)
+                                .and_then(|c| c.root)
+                                .and_then(|r| r.def)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(d) = next_d {
+                    self.used(file, seg.name.pos, d);
+                    if let Some(next_m) = d.module {
+                        cur = next_m;
+                    }
+                }
+            }
+        }
+        let n = before + segs_len;
         if tree.group {
             for ch in tree.children.iter() {
-                self.use_tree(m, file, *ch, n);
+                self.use_tree_at(orig_m, cur, file, *ch, n);
             }
             return;
         }
@@ -504,7 +606,7 @@ impl<'a> Walk<'a> {
         }
         let name = tree.alias.unwrap_or(last.name);
         for ns in 0..resolve::NS_COUNT {
-            let found = m.bindings[ns].iter().find_map(|(_, b)| {
+            let found = orig_m.bindings[ns].iter().find_map(|(_, b)| {
                 let i = b.import?;
                 let s = i.segs.last()?;
                 if s.pos == last.name.pos || s.pos == name.pos {
@@ -570,6 +672,29 @@ impl<'a> Walk<'a> {
             _ => "item",
         };
         self.warn(file, pos, what, d.name.as_str(), attrs);
+        // Also check inner `#![deprecated]` on out-of-line module files.
+        if d.kind == resolve::DEF_MOD {
+            let file_attrs = d.module.and_then(|m| {
+                let mf = m.file?;
+                if !m
+                    .parent
+                    .is_none_or(|p| p.file.is_none_or(|f| !f.is_same(mf)))
+                {
+                    return None;
+                }
+                self.cx
+                    .info
+                    .res
+                    .crates
+                    .iter()
+                    .flat_map(|c| c.files.iter())
+                    .find(|sf| sf.file.is_same(mf))
+                    .map(|sf| sf.attrs.clone())
+            });
+            if let Some(fa) = file_attrs {
+                self.warn(file, pos, what, d.name.as_str(), &fa);
+            }
+        }
     }
 
     // Reports the use at pos of what has attrs, if it is deprecated.

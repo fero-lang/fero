@@ -7,12 +7,12 @@ use crate::{
     LintCtx,
     arena::{Mut, Ref},
     mir::{self, Func, Operand, Place, Rvalue, Stmt, Term},
-    resolve::Def,
+    resolve::{self, Def, Module},
     syntax::{
-        ast::Item,
+        ast::{Expr, Item},
         source::{File, Pos},
     },
-    types::{self, Type, body::BodyInfo},
+    types::{self, Type, body::BodyInfo, lower},
 };
 
 pub fn run(cx: &mut LintCtx) {
@@ -24,13 +24,70 @@ pub fn run(cx: &mut LintCtx) {
     // were intentionally omitted from `info.checked_mir`.
     let mut coro_prog: Option<Mut<mir::build::Program>> = None;
 
-    let files = target_crate.files.clone();
-    for sf in files.iter() {
-        cx.scope.push_attrs(&sf.attrs);
-        for it in sf.items.iter() {
-            check_item(cx, sf.file, *it, &mut coro_prog);
+    let mut file_attrs: HashMap<String, Vec<Ref<crate::syntax::ast::Attr>>> = HashMap::new();
+    for sf in target_crate.files.iter() {
+        file_attrs.insert(sf.file.name.clone(), sf.attrs.clone());
+    }
+    if let Some(root) = target_crate.root {
+        let root_attrs = root
+            .file
+            .and_then(|f| file_attrs.get(&f.name).cloned())
+            .unwrap_or_default();
+        cx.scope.push_attrs(&root_attrs);
+        if let Some(rf) = root.file {
+            check_module_items(cx, root, rf, &file_attrs, &mut coro_prog);
         }
         cx.scope.pop();
+    }
+}
+
+fn check_module_items(
+    cx: &mut LintCtx,
+    m: Mut<Module>,
+    cur_file: Ref<File>,
+    file_attrs: &HashMap<String, Vec<Ref<crate::syntax::ast::Attr>>>,
+    coro_prog: &mut Option<Mut<mir::build::Program>>,
+) {
+    let items = m.r().items.clone();
+    for it in items.iter() {
+        let item_file = cx
+            .info
+            .res
+            .get_def_of(it.id())
+            .and_then(|d| d.file)
+            .unwrap_or(cur_file);
+        if let Item::Mod(md) = *it {
+            let Some(def) = cx.info.res.get_def_of(md.base.id) else {
+                continue;
+            };
+            let Some(child) = def.module else {
+                continue;
+            };
+            let mod_file_attrs = if md.inline {
+                Vec::new()
+            } else {
+                child
+                    .file
+                    .and_then(|f| file_attrs.get(&f.name).cloned())
+                    .unwrap_or_default()
+            };
+            cx.scope.push_attrs(&md.base.attrs);
+            if !md.inline {
+                cx.scope.push_attrs(&mod_file_attrs);
+            }
+            let child_file = if md.inline {
+                item_file
+            } else {
+                child.file.unwrap_or(item_file)
+            };
+            check_module_items(cx, child, child_file, file_attrs, coro_prog);
+            if !md.inline {
+                cx.scope.pop();
+            }
+            cx.scope.pop();
+        } else {
+            check_item(cx, item_file, *it, coro_prog);
+        }
     }
 }
 
@@ -52,24 +109,27 @@ fn check_item(
     cx.scope.push_attrs(&it.base().attrs);
     match it {
         Item::Fn(f) => {
-            if f.body.is_some() {
+            if let Some(body) = f.body {
                 if let Some(d) = cx.info.res.get_def_of(f.base.id) {
                     check_def_mir(cx, file, d, coro_prog);
                 }
+                check_local_items(cx, file, body, coro_prog);
             }
         }
         Item::Const(k) => {
-            if k.value.is_some() {
+            if let Some(val) = k.value {
                 if let Some(d) = cx.info.res.get_def_of(k.base.id) {
                     check_def_mir(cx, file, d, coro_prog);
                 }
+                check_local_items(cx, file, val, coro_prog);
             }
         }
         Item::Static(st) => {
-            if st.value.is_some() {
+            if let Some(val) = st.value {
                 if let Some(d) = cx.info.res.get_def_of(st.base.id) {
                     check_def_mir(cx, file, d, coro_prog);
                 }
+                check_local_items(cx, file, val, coro_prog);
             }
         }
         Item::Impl(im) => {
@@ -90,6 +150,27 @@ fn check_item(
         _ => {}
     }
     cx.scope.pop();
+}
+
+fn check_local_items(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    body: Ref<Expr>,
+    coro_prog: &mut Option<Mut<mir::build::Program>>,
+) {
+    let mut locals: Vec<Item> = Vec::new();
+    crate::syntax::walk::inspect_expr(body, |v| {
+        if let crate::syntax::walk::Visit::Stmt(s) = v {
+            if let crate::syntax::ast::Stmt::Item(it) = s.r() {
+                locals.push(*it);
+                return false;
+            }
+        }
+        true
+    });
+    for it in locals.iter() {
+        check_item(cx, file, *it, coro_prog);
+    }
 }
 
 fn check_def_mir(
@@ -151,11 +232,10 @@ fn check_func_mir(
         return;
     }
     let reach = compute_reachable(f);
-    let (_, live_out) = compute_liveness(f, &reach, true);
-    let (use_live_in, _) = compute_liveness(f, &reach, false);
+    let (use_live_in, use_live_out) = compute_liveness(f, &reach, false);
 
     check_unused_mut(cx, file, f, binfo);
-    check_unused_assignments(cx, f, &reach, &live_out);
+    check_unused_assignments(cx, f, &reach, &use_live_out);
     check_redundant_clone(cx, owner, f, &reach, &use_live_in);
 }
 
@@ -718,7 +798,36 @@ fn check_unused_assignments(
             continue;
         }
         live.copy_from_slice(&live_out[bi]);
-        transfer_term_back(&blk.term, &mut live, true);
+        // Also check `Term::Call { dest, .. }` assignments whose destination is
+        // never read afterwards.
+        if let Term::Call { dest, pos, .. } = &blk.term {
+            if dest.proj.len() == 0 {
+                let l = dest.local;
+                let enough_assigns = assign_count[l] >= 2 || (l <= f.nargs && assign_count[l] >= 1);
+                if l > 0 && l < nl && !addr_taken[l] && ever_read[l] && enough_assigns {
+                    let name = f.locals[l].name.as_str();
+                    if name.len() > 0
+                        && name != "self"
+                        && !name.starts_with('_')
+                        && !name.starts_with("__fero_")
+                        && !bit_get(&live, l)
+                        && *pos > 0
+                    {
+                        let (ef, ep) = f.file_pos(*pos);
+                        if ep > 0 {
+                            cx.emit_user(
+                                "unused_assignments",
+                                ef,
+                                ep,
+                                format!("value assigned to `{}` is never read", name),
+                                Some("maybe it is overwritten before being read?".to_string()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        transfer_term_back(&blk.term, &mut live, false);
         let mut si = blk.stmts.len();
         while si > 0 {
             si -= 1;
@@ -726,7 +835,9 @@ fn check_unused_assignments(
             if let Stmt::Assign { place, .. } = s {
                 if place.proj.len() == 0 {
                     let l = place.local;
-                    if l > 0 && l < nl && !addr_taken[l] && ever_read[l] && assign_count[l] >= 2 {
+                    let enough_assigns =
+                        assign_count[l] >= 2 || (l <= f.nargs && assign_count[l] >= 1);
+                    if l > 0 && l < nl && !addr_taken[l] && ever_read[l] && enough_assigns {
                         let name = f.locals[l].name.as_str();
                         if name.len() > 0
                             && name != "self"
@@ -868,7 +979,7 @@ fn check_redundant_clone(
         let Some(src) = src_local else {
             continue;
         };
-        if src == 0 || src <= f.nargs || src >= nl {
+        if src == 0 || src >= nl {
             continue;
         }
         let sloc = f.locals[src];
@@ -915,31 +1026,38 @@ fn check_redundant_clone(
 
 // --- `await_holding_lock` ----------------------------------------------------
 
-fn is_lock_guard_type(ty: Ref<Type>) -> bool {
-    if ty.kind != types::K_ADT {
-        return false;
-    }
-    let d = ty.d();
-    if !d.krate.is_std {
-        return false;
-    }
-    d.name == "MutexGuard" || d.name == "RwLockReadGuard" || d.name == "RwLockWriteGuard"
-}
-
-fn is_drop_call(fn_op: &Operand) -> bool {
-    if fn_op.is_place() {
-        return false;
-    }
-    let c = fn_op.constant();
-    if c.kind != mir::C_FN {
-        return false;
-    }
-    if let Some(fr) = c.fn_ref {
-        if let Some(d) = fr.def {
-            return d.krate.is_std && d.name == "drop";
+fn is_in_aio_module(d: Mut<Def>) -> bool {
+    let mut cur = resolve::module_of(d);
+    while let Some(m) = cur {
+        if m.name == "aio" {
+            return true;
         }
+        cur = m.parent;
     }
     false
+}
+
+/// Returns `true` if `ty` is (or contains) a blocking standard-library lock
+/// guard (excluding async-aware `std::sync::aio::*Guard`).
+fn is_lock_guard_type(ty: Ref<Type>) -> bool {
+    let mut found = false;
+    lower::visit(ty, |t| {
+        if t.kind == types::K_ADT {
+            let d = t.d();
+            if d.krate.is_std
+                && !is_in_aio_module(d)
+                && (d.name == "MutexGuard"
+                    || d.name == "RwLockReadGuard"
+                    || d.name == "RwLockWriteGuard"
+                    || d.name == "StdoutLock"
+                    || d.name == "StderrLock"
+                    || d.name == "StdinLock")
+            {
+                found = true;
+            }
+        }
+    });
+    found
 }
 
 fn is_coroutine_yield_call(fn_op: &Operand) -> bool {
@@ -956,6 +1074,43 @@ fn is_coroutine_yield_call(fn_op: &Operand) -> bool {
         }
     }
     false
+}
+
+fn transfer_guard_stmt(s: &Stmt, cur: &mut Vec<u64>, nl: usize, is_guard: &Vec<bool>) {
+    match s {
+        Stmt::Assign { place, rv } => {
+            match rv {
+                Rvalue::Use(op) => {
+                    if op.is_place() {
+                        let mp = op.place();
+                        if mp.proj.len() == 0 && mp.local < nl && is_guard[mp.local] {
+                            bit_clear(cur, mp.local);
+                        }
+                    }
+                }
+                Rvalue::Aggregate { ops, .. } => {
+                    for op in ops.iter() {
+                        if op.is_place() {
+                            let mp = op.place();
+                            if mp.proj.len() == 0 && mp.local < nl && is_guard[mp.local] {
+                                bit_clear(cur, mp.local);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if place.proj.len() == 0 && place.local < nl && is_guard[place.local] {
+                bit_set(cur, place.local);
+            }
+        }
+        Stmt::StorageDead(l) => {
+            if *l < nl && is_guard[*l] {
+                bit_clear(cur, *l);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn check_await_holding_lock(cx: &mut LintCtx, f: Mut<Func>) {
@@ -995,35 +1150,15 @@ fn check_await_holding_lock(cx: &mut LintCtx, f: Mut<Func>) {
             cur.copy_from_slice(&in_live[bi]);
             let blk = f.blocks[bi];
             for s in blk.stmts.iter() {
-                match s {
-                    Stmt::Assign { place, rv } => {
-                        if let Rvalue::Use(op) = rv {
-                            if op.is_place() {
-                                let mp = op.place();
-                                if mp.proj.len() == 0 && mp.local < nl && is_guard[mp.local] {
-                                    bit_clear(&mut cur, mp.local);
-                                }
-                            }
-                        }
-                        if place.proj.len() == 0 && place.local < nl && is_guard[place.local] {
-                            bit_set(&mut cur, place.local);
-                        }
-                    }
-                    Stmt::StorageDead(l) => {
-                        if *l < nl && is_guard[*l] {
-                            bit_clear(&mut cur, *l);
-                        }
-                    }
-                    _ => {}
-                }
+                transfer_guard_stmt(s, &mut cur, nl, &is_guard);
             }
             match &blk.term {
-                Term::Call {
-                    fn_op, args, dest, ..
-                } => {
-                    let dropping = is_drop_call(fn_op);
+                Term::Call { args, dest, .. } => {
+                    // Blocking lock guards are `!Copy`, so any by-value place
+                    // argument passed to a call (including `drop`, helpers,
+                    // `Condvar::wait`, `mem::forget`, etc.) moves/consumes it.
                     for a in args.iter() {
-                        if a.is_move() || (dropping && a.is_place()) {
+                        if a.is_place() {
                             let mp = a.place();
                             if mp.proj.len() == 0 && mp.local < nl && is_guard[mp.local] {
                                 bit_clear(&mut cur, mp.local);
@@ -1065,27 +1200,7 @@ fn check_await_holding_lock(cx: &mut LintCtx, f: Mut<Func>) {
         // Compute live guards at the end of `blk.stmts` right before the yield.
         cur.copy_from_slice(&in_live[bi]);
         for s in blk.stmts.iter() {
-            match s {
-                Stmt::Assign { place, rv } => {
-                    if let Rvalue::Use(op) = rv {
-                        if op.is_place() {
-                            let mp = op.place();
-                            if mp.proj.len() == 0 && mp.local < nl && is_guard[mp.local] {
-                                bit_clear(&mut cur, mp.local);
-                            }
-                        }
-                    }
-                    if place.proj.len() == 0 && place.local < nl && is_guard[place.local] {
-                        bit_set(&mut cur, place.local);
-                    }
-                }
-                Stmt::StorageDead(l) => {
-                    if *l < nl && is_guard[*l] {
-                        bit_clear(&mut cur, *l);
-                    }
-                }
-                _ => {}
-            }
+            transfer_guard_stmt(s, &mut cur, nl, &is_guard);
         }
         for l in 0..nl {
             if is_guard[l] && bit_get(&cur, l) {
@@ -1104,7 +1219,7 @@ fn check_await_holding_lock(cx: &mut LintCtx, f: Mut<Func>) {
                         None => 0,
                     }
                 };
-                cx.emit(
+                cx.emit_user(
                     "await_holding_lock",
                     ef,
                     report_pos,

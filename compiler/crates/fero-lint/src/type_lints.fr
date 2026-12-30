@@ -14,8 +14,8 @@ use crate::{
     LintCtx,
     arena::{Mut, Ref},
     ast_lints::{
-        expr_eq, expr_has_control_flow, expr_is_path_ending, is_bool_lit, is_pure_expr,
-        is_zero_int_lit, last_seg,
+        const_int_lit, expr_eq, expr_has_control_flow, expr_is_path_ending, is_bool_lit,
+        is_pure_expr, is_zero_int_lit, last_seg,
     },
     has_attr, layout,
     resolve::{self, Def, Module, Node, RES_LOCAL},
@@ -44,16 +44,75 @@ pub fn run(cx: &mut LintCtx) {
         check_module_imports(cx, root, &uses, &by_path);
     }
 
-    // 3. Walk all files/items in the target crate with attribute scoping for `dead_code`,
-    //    `large_enum_variant`, `ptr_arg`, and body-level type lints.
+    // 3. Walk the crate's module tree with proper lexical `LintScope` inheritance (crate root ->
+    //    outer mod attrs -> module file inner attrs) so `#[allow(...)]` propagates across files and
+    //    `#[cfg]`-disabled code is skipped.
     let mut lc = layout::new_computer(cx.info);
-    let files = target_crate.files.clone();
-    for sf in files.iter() {
-        cx.scope.push_attrs(&sf.attrs);
-        for it in sf.items.iter() {
-            check_item(cx, sf.file, *it, &used_defs, &mut lc, false);
+    let mut file_attrs: HashMap<String, Vec<Ref<Attr>>> = HashMap::new();
+    for sf in target_crate.files.iter() {
+        file_attrs.insert(sf.file.name.clone(), sf.attrs.clone());
+    }
+    if let Some(root) = target_crate.root {
+        let root_attrs = root
+            .file
+            .and_then(|f| file_attrs.get(&f.name).cloned())
+            .unwrap_or_default();
+        cx.scope.push_attrs(&root_attrs);
+        if let Some(rf) = root.file {
+            check_module_items(cx, root, rf, &used_defs, &mut lc, &file_attrs);
         }
         cx.scope.pop();
+    }
+}
+
+fn check_module_items(
+    cx: &mut LintCtx,
+    m: Mut<Module>,
+    cur_file: Ref<File>,
+    used_defs: &HashMap<u32, bool>,
+    lc: &mut Mut<layout::Computer>,
+    file_attrs: &HashMap<String, Vec<Ref<Attr>>>,
+) {
+    let items = m.r().items.clone();
+    for it in items.iter() {
+        let item_file = cx
+            .info
+            .res
+            .get_def_of(it.id())
+            .and_then(|d| d.file)
+            .unwrap_or(cur_file);
+        if let Item::Mod(md) = *it {
+            let Some(def) = cx.info.res.get_def_of(md.base.id) else {
+                continue;
+            };
+            let Some(child) = def.module else {
+                continue;
+            };
+            let mod_file_attrs = if md.inline {
+                Vec::new()
+            } else {
+                child
+                    .file
+                    .and_then(|f| file_attrs.get(&f.name).cloned())
+                    .unwrap_or_default()
+            };
+            cx.scope.push_attrs(&md.base.attrs);
+            if !md.inline {
+                cx.scope.push_attrs(&mod_file_attrs);
+            }
+            let child_file = if md.inline {
+                item_file
+            } else {
+                child.file.unwrap_or(item_file)
+            };
+            check_module_items(cx, child, child_file, used_defs, lc, file_attrs);
+            if !md.inline {
+                cx.scope.pop();
+            }
+            cx.scope.pop();
+        } else {
+            check_item(cx, item_file, *it, used_defs, lc, false);
+        }
     }
 }
 
@@ -346,6 +405,9 @@ fn mark_ast_type_uses(
 ) {
     match &t.kind {
         TypeKind::Path(p) => {
+            if let Some(qs) = p.qself {
+                mark_ast_type_uses(cx, qs.ty, owner, used);
+            }
             mark_path_res(cx, p.id, owner, used);
             for s in p.segments.iter() {
                 if let Some(a) = s.args {
@@ -358,10 +420,14 @@ fn mark_ast_type_uses(
                 }
             }
         }
-        TypeKind::Ref { elem, .. }
-        | TypeKind::Ptr { elem, .. }
-        | TypeKind::Slice { elem, .. }
-        | TypeKind::Array { elem, .. } => mark_ast_type_uses(cx, *elem, owner, used),
+        TypeKind::Ref { elem, .. } | TypeKind::Ptr { elem, .. } | TypeKind::Slice { elem, .. } => {
+            mark_ast_type_uses(cx, *elem, owner, used)
+        }
+        TypeKind::Array { elem, len, .. } => {
+            mark_ast_type_uses(cx, *elem, owner, used);
+            mark_const_expr_uses(cx, *len, owner, used);
+        }
+        TypeKind::Const(e) => mark_const_expr_uses(cx, *e, owner, used),
         TypeKind::Tuple { elems, .. } => {
             for e in elems.iter() {
                 mark_ast_type_uses(cx, *e, owner, used);
@@ -380,6 +446,18 @@ fn mark_ast_type_uses(
         }
         _ => {}
     }
+}
+
+fn mark_const_expr_uses(cx: &LintCtx, expr: Ref<Expr>, owner: u32, used: &mut HashMap<u32, bool>) {
+    crate::syntax::walk::inspect_expr(expr, |v| {
+        if let crate::syntax::walk::Visit::Expr(e) = v {
+            if let ExprKind::Path(p) = &e.kind {
+                mark_path_res(cx, p.id, owner, used);
+                mark_path_generic_uses(cx, *p, owner, used);
+            }
+        }
+        true
+    });
 }
 
 fn mark_bound_uses(
@@ -739,6 +817,11 @@ fn collect_mod_item_names(
         }
         Item::TypeAlias(t) => {
             mark_generics_first_segs(t.generics, names);
+            for b in t.bounds.iter() {
+                if let Some(p) = b.path() {
+                    mark_path_first_seg(p, names);
+                }
+            }
             if let Some(ty) = t.ty {
                 mark_type_first_segs(ty, names);
             }
@@ -904,10 +987,14 @@ fn mark_generics_first_segs(g: Mut<Generics>, names: &mut HashMap<String, bool>)
 fn mark_type_first_segs(t: Ref<crate::syntax::ast::Type>, names: &mut HashMap<String, bool>) {
     match &t.kind {
         TypeKind::Path(p) => mark_path_first_seg(*p, names),
-        TypeKind::Ref { elem, .. }
-        | TypeKind::Ptr { elem, .. }
-        | TypeKind::Slice { elem, .. }
-        | TypeKind::Array { elem, .. } => mark_type_first_segs(*elem, names),
+        TypeKind::Ref { elem, .. } | TypeKind::Ptr { elem, .. } | TypeKind::Slice { elem, .. } => {
+            mark_type_first_segs(*elem, names)
+        }
+        TypeKind::Array { elem, len, .. } => {
+            mark_type_first_segs(*elem, names);
+            mark_const_expr_first_segs(*len, names);
+        }
+        TypeKind::Const(e) => mark_const_expr_first_segs(*e, names),
         TypeKind::Tuple { elems, .. } => {
             for e in elems.iter() {
                 mark_type_first_segs(*e, names);
@@ -930,6 +1017,17 @@ fn mark_type_first_segs(t: Ref<crate::syntax::ast::Type>, names: &mut HashMap<St
         }
         _ => {}
     }
+}
+
+fn mark_const_expr_first_segs(expr: Ref<Expr>, names: &mut HashMap<String, bool>) {
+    crate::syntax::walk::inspect_expr(expr, |v| {
+        if let crate::syntax::walk::Visit::Expr(e) = v {
+            if let ExprKind::Path(p) = &e.kind {
+                mark_path_first_seg(*p, names);
+            }
+        }
+        true
+    });
 }
 
 fn check_use_tree(
@@ -1050,6 +1148,7 @@ fn check_item(
                         check_body(cx, file, d, binfo, body_expr);
                     }
                 }
+                check_local_items(cx, file, body_expr, used_defs, lc);
             }
         }
         Item::Struct(s) => {
@@ -1111,6 +1210,7 @@ fn check_item(
                         check_body(cx, file, d, binfo, val);
                     }
                 }
+                check_local_items(cx, file, val, used_defs, lc);
             }
         }
         Item::Static(st) => {
@@ -1134,6 +1234,7 @@ fn check_item(
                         check_body(cx, file, d, binfo, val);
                     }
                 }
+                check_local_items(cx, file, val, used_defs, lc);
             }
         }
         Item::Trait(tr) => {
@@ -1157,6 +1258,29 @@ fn check_item(
     }
 
     cx.scope.pop();
+}
+
+/// Checks local items (`Stmt::Item`) nested inside function/const/static bodies.
+fn check_local_items(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    body: Ref<Expr>,
+    used_defs: &HashMap<u32, bool>,
+    lc: &mut Mut<layout::Computer>,
+) {
+    let mut locals: Vec<Item> = Vec::new();
+    crate::syntax::walk::inspect_expr(body, |v| {
+        if let crate::syntax::walk::Visit::Stmt(s) = v {
+            if let Stmt::Item(it) = s.r() {
+                locals.push(*it);
+                return false;
+            }
+        }
+        true
+    });
+    for it in locals.iter() {
+        check_item(cx, file, *it, used_defs, lc, false);
+    }
 }
 
 fn check_dead_def(
@@ -1215,8 +1339,14 @@ fn check_ptr_arg(cx: &mut LintCtx, file: Ref<File>, f: Mut<FnDecl>) {
                 if needs_owner_type(cx, f, p.pat) {
                     continue;
                 }
-                let seg = last_seg(path);
-                if seg == "String" {
+                let Some(r) = cx.info.res.get_path(path.id) else {
+                    continue;
+                };
+                let Some(d) = r.def else {
+                    continue;
+                };
+                let ln = cx.info.lang_name(d);
+                if ln == "String" {
                     cx.emit_user(
                         "ptr_arg",
                         Some(file),
@@ -1224,7 +1354,7 @@ fn check_ptr_arg(cx: &mut LintCtx, file: Ref<File>, f: Mut<FnDecl>) {
                         "writing `&String` instead of `&str` involves a new object where a slice will do".to_string(),
                         Some("change the parameter type to `&str`".to_string()),
                     );
-                } else if seg == "Vec" {
+                } else if ln == "Vec" {
                     cx.emit_user(
                         "ptr_arg",
                         Some(file),
@@ -1232,14 +1362,43 @@ fn check_ptr_arg(cx: &mut LintCtx, file: Ref<File>, f: Mut<FnDecl>) {
                         "writing `&Vec<T>` instead of `&[T]` involves a new object where a slice will do".to_string(),
                         Some("change the parameter type to `&[T]`".to_string()),
                     );
+                } else if d.krate.is_std && d.name == "PathBuf" {
+                    cx.emit_user(
+                        "ptr_arg",
+                        Some(file),
+                        *amp,
+                        "writing `&PathBuf` instead of `&Path` involves a new object where a slice will do".to_string(),
+                        Some("change the parameter type to `&Path`".to_string()),
+                    );
                 }
             }
         }
     }
 }
 
-// Whether f uses the parameter pat, a &Vec or &String, as no slice can be:
-// passed on as it is, or for its capacity.
+fn is_owner_only_method(name: &str) -> bool {
+    matches!(
+        name,
+        "capacity"
+            | "clone"
+            | "as_str"
+            | "as_slice"
+            | "as_path"
+            | "as_os_str"
+            | "as_c_str"
+            | "into_boxed_str"
+            | "into_boxed_slice"
+            | "into_bytes"
+            | "into_os_string"
+            | "into_inner"
+            | "leak"
+    ) || name.starts_with("reserve")
+        || name.starts_with("try_reserve")
+        || name.starts_with("shrink")
+}
+
+// Whether f uses the parameter pat, a &Vec, &String, or &PathBuf, as no slice
+// can be: passed on as it is, unsized to `dyn`, or via owner-only methods.
 fn needs_owner_type(cx: &LintCtx, f: Mut<FnDecl>, pat: Ref<Pat>) -> bool {
     let (Some(body), Some(d), Some(loc)) = (
         f.body,
@@ -1251,8 +1410,8 @@ fn needs_owner_type(cx: &LintCtx, f: Mut<FnDecl>, pat: Ref<Pat>) -> bool {
     let Some(binfo) = cx.info.bodies.get(&d.id).map(|b| *b) else {
         return false;
     };
-    // The uses a slice allows: calling a method, indexing, iterating and
-    // formatting.
+    // The uses a slice allows: calling a non-owner-only method, indexing,
+    // iterating and formatting.
     let mut fine: HashMap<u32, bool> = HashMap::new();
     let mut other = false;
     crate::syntax::walk::inspect_expr(body, |v| {
@@ -1260,8 +1419,26 @@ fn needs_owner_type(cx: &LintCtx, f: Mut<FnDecl>, pat: Ref<Pat>) -> bool {
             return true;
         };
         match &x.kind {
-            ExprKind::MethodCall { recv, name, .. } if name.value != "capacity" => {
-                fine.insert(recv.id, true);
+            ExprKind::MethodCall { recv, name, .. } => {
+                if !is_owner_only_method(name.value.as_str()) {
+                    // Only treat as fine when the method does not resolve to an
+                    // owner-specific trait impl that the slice lacks (e.g. a
+                    // custom trait on String/Vec), or is resolved via deref/inherent
+                    // slice-compatible method.
+                    let owner_specific_trait = binfo.callees.get(&x.id).is_some_and(|c| {
+                        c.def.parent.is_some_and(|p| {
+                            p.kind == resolve::DEF_IMPL
+                                && cx.info.get_impl(p).is_some_and(|ii| {
+                                    ii.trait_ref.is_some()
+                                        && ii.self_ty.kind == types::K_ADT
+                                        && !c.def.krate.is_std
+                                })
+                        })
+                    });
+                    if !owner_specific_trait {
+                        fine.insert(recv.id, true);
+                    }
+                }
             }
             ExprKind::Index { x: base, .. } => {
                 fine.insert(base.id, true);
@@ -1275,11 +1452,13 @@ fn needs_owner_type(cx: &LintCtx, f: Mut<FnDecl>, pat: Ref<Pat>) -> bool {
                 }
             }
             ExprKind::Path(_) => {
-                if expr_is_local(cx, x, loc.id)
-                    && !fine.contains_key(&x.id)
-                    && !binfo.adjust.contains_key(&x.id)
-                {
-                    other = true;
+                if expr_is_local(cx, x, loc.id) {
+                    let adj_to_dyn = binfo.adjust.get(&x.id).is_some_and(|a| a.to_dyn.is_some());
+                    if adj_to_dyn
+                        || (!fine.contains_key(&x.id) && !binfo.adjust.contains_key(&x.id))
+                    {
+                        other = true;
+                    }
                 }
             }
             _ => {}
@@ -1411,7 +1590,37 @@ fn check_body(
     }
 
     // 2. Walk expressions in the body for type-aware lints.
-    check_body_expr(cx, file, owner, binfo, root_expr);
+    let in_const = owner_is_const(owner);
+    check_body_expr(cx, file, owner, binfo, root_expr, in_const);
+}
+
+fn owner_is_const(owner: Mut<Def>) -> bool {
+    match &owner.node {
+        Node::Item(Item::Fn(f)) => f.is_const,
+        Node::Item(Item::Const(_)) | Node::Item(Item::Static(_)) => true,
+        _ => false,
+    }
+}
+
+fn pat_has_ref_mut(p: Ref<Pat>) -> bool {
+    let mut found = false;
+    crate::syntax::walk::inspect_pat(p, |v| {
+        if let crate::syntax::walk::Visit::Pat(sub) = v {
+            if matches!(
+                sub.kind,
+                PatKind::Ident {
+                    by_ref: true,
+                    is_mut: true,
+                    ..
+                }
+            ) {
+                found = true;
+                return false;
+            }
+        }
+        true
+    });
+    found
 }
 
 // Whether the binding at pos is a field pattern's shorthand (`S { x }`).
@@ -1493,7 +1702,11 @@ fn collect_local_uses(
                 match &**s {
                     Stmt::Let(ls) => {
                         if let Some(init) = ls.init {
-                            collect_local_uses(cx, binfo, init, reads, muts);
+                            if pat_has_ref_mut(ls.pat) {
+                                mark_place_mutated(cx, binfo, init, reads, muts);
+                            } else {
+                                collect_local_uses(cx, binfo, init, reads, muts);
+                            }
                         }
                         if let Some(els) = ls.els {
                             collect_local_uses(cx, binfo, els, reads, muts);
@@ -1512,8 +1725,14 @@ fn collect_local_uses(
         | ExprKind::Try { x, .. }
         | ExprKind::Await { x, .. }
         | ExprKind::Paren { x, .. }
-        | ExprKind::Field { x, .. }
-        | ExprKind::Let { x, .. } => collect_local_uses(cx, binfo, *x, reads, muts),
+        | ExprKind::Field { x, .. } => collect_local_uses(cx, binfo, *x, reads, muts),
+        ExprKind::Let { pat, x, .. } => {
+            if pat_has_ref_mut(*pat) {
+                mark_place_mutated(cx, binfo, *x, reads, muts);
+            } else {
+                collect_local_uses(cx, binfo, *x, reads, muts);
+            }
+        }
         ExprKind::Binary { x, y, .. } => {
             collect_local_uses(cx, binfo, *x, reads, muts);
             collect_local_uses(cx, binfo, *y, reads, muts);
@@ -1565,7 +1784,11 @@ fn collect_local_uses(
             }
         }
         ExprKind::Match { x, arms, .. } => {
-            collect_local_uses(cx, binfo, *x, reads, muts);
+            if arms.iter().any(|a| pat_has_ref_mut(a.pat)) {
+                mark_place_mutated(cx, binfo, *x, reads, muts);
+            } else {
+                collect_local_uses(cx, binfo, *x, reads, muts);
+            }
             for arm in arms.iter() {
                 if let Some(g) = arm.guard {
                     collect_local_uses(cx, binfo, g, reads, muts);
@@ -1651,9 +1874,11 @@ fn check_body_expr(
     owner: Mut<Def>,
     binfo: Mut<BodyInfo>,
     e: Ref<Expr>,
+    in_const: bool,
 ) {
     match &e.kind {
         ExprKind::Block(blk) => {
+            let blk_const = in_const || blk.is_const;
             let mut diverged = false;
             let mut reported_unreachable = false;
             for s in blk.stmts.iter() {
@@ -1676,20 +1901,20 @@ fn check_body_expr(
                     Stmt::Let(ls) => {
                         if let Some(init) = ls.init {
                             check_manual_let_else(cx, file, binfo, *ls, init);
-                            check_body_expr(cx, file, owner, binfo, init);
+                            check_body_expr(cx, file, owner, binfo, init, blk_const);
                             if expr_diverges(binfo, init) {
                                 diverged = true;
                             }
                         }
                         if let Some(els) = ls.els {
-                            check_body_expr(cx, file, owner, binfo, els);
+                            check_body_expr(cx, file, owner, binfo, els, blk_const);
                         }
                     }
                     Stmt::Expr { x, semi } => {
                         if *semi {
                             check_unused_must_use(cx, file, binfo, *x);
                         }
-                        check_body_expr(cx, file, owner, binfo, *x);
+                        check_body_expr(cx, file, owner, binfo, *x, blk_const);
                         if expr_diverges(binfo, *x) {
                             diverged = true;
                         }
@@ -1707,19 +1932,25 @@ fn check_body_expr(
                         None,
                     );
                 }
-                check_body_expr(cx, file, owner, binfo, t);
+                check_body_expr(cx, file, owner, binfo, t, blk_const);
             }
         }
         ExprKind::Binary { op, op_pos, x, y } => {
-            // Non-float `x != x` is always false (`eq_op`).
-            if *op == token::NE && is_pure_expr(*x) && expr_eq(*x, *y) {
+            // Non-float comparison `x == x`, `x != x`, `x < x`, etc. (`eq_op`).
+            let is_cmp_op = *op == token::EQ_EQ
+                || *op == token::NE
+                || *op == token::LT
+                || *op == token::GT
+                || *op == token::LE
+                || *op == token::GE;
+            if is_cmp_op && is_pure_expr(*x) && expr_eq(*x, *y) {
                 if let Some(ty) = binfo.types.get(&x.id) {
-                    if ty.kind != types::K_FLOAT && ty.kind != types::K_ERROR {
+                    if !type_may_contain_float_or_param(*ty) {
                         cx.emit_user(
                             "eq_op",
                             Some(file),
                             *op_pos,
-                            "equal expressions as operands to `!=`".to_string(),
+                            "equal expressions as operands to comparison operator".to_string(),
                             None,
                         );
                     }
@@ -1727,73 +1958,107 @@ fn check_body_expr(
             }
             check_bool_comparison(cx, file, binfo, *op, *op_pos, *x, *y);
             // Type-checked `len_zero`: only warn when receiver actually has
-            // `.is_empty()`.
-            check_len_zero(cx, file, binfo, *op, *op_pos, *x, *y);
-            check_body_expr(cx, file, owner, binfo, *x);
-            check_body_expr(cx, file, owner, binfo, *y);
+            // `.is_empty()` and not in a const context.
+            if !in_const {
+                check_len_zero(cx, file, owner, binfo, *op, *op_pos, *x, *y);
+            }
+            check_body_expr(cx, file, owner, binfo, *x, in_const);
+            check_body_expr(cx, file, owner, binfo, *y, in_const);
         }
         ExprKind::Call { fun, args, lparen } => {
             check_drop_copy(cx, file, owner, binfo, e, *fun, args, *lparen);
-            check_body_expr(cx, file, owner, binfo, *fun);
+            check_body_expr(cx, file, owner, binfo, *fun, in_const);
             for a in args.iter() {
-                check_body_expr(cx, file, owner, binfo, *a);
+                check_body_expr(cx, file, owner, binfo, *a, in_const);
             }
         }
         ExprKind::MethodCall {
             recv, name, args, ..
         } => {
-            check_clone_on_copy(cx, file, owner, binfo, e, *recv, name, args);
-            check_single_char_pattern(cx, file, binfo, *recv, name, args);
-            check_single_char_add_str(cx, file, binfo, *recv, name, args);
-            check_format_push_string(cx, file, binfo, *recv, name, args);
+            let mut_recv = binfo.adjust.get(&recv.id).is_some_and(|a| a.autoref == 2);
+            if !(mut_recv
+                && matches!(recv.kind, ExprKind::MethodCall { name: rn, .. } if rn.value == "clone"))
+            {
+                check_clone_on_copy(cx, file, owner, binfo, e, *recv, name, args);
+            }
+            check_single_char_pattern(cx, file, owner, binfo, *recv, name, args);
+            check_single_char_add_str(cx, file, owner, binfo, *recv, name, args);
+            check_format_push_string(cx, file, owner, binfo, *recv, name, args);
             check_needless_collect(cx, file, binfo, *recv, name, args);
-            let emitted_map_unwrap_or = check_map_unwrap_or(cx, file, binfo, *recv, name, args);
+            let emitted_map_unwrap_or =
+                check_map_unwrap_or(cx, file, owner, binfo, *recv, name, args);
             if !emitted_map_unwrap_or {
                 check_or_fun_call(cx, file, binfo, *recv, name, args);
             }
-            check_search_is_some(cx, file, binfo, *recv, name, args);
+            check_search_is_some(cx, file, owner, binfo, *recv, name, args);
             check_filter_next(cx, file, binfo, e, *recv, name, args);
-            check_body_expr(cx, file, owner, binfo, *recv);
+            if mut_recv && is_clone_method_call(*recv) {
+                // Skip `clone_on_copy` on a mutable temporary receiver (`x.clone().mut_method()`),
+                // but still check inner subexpressions of `recv`.
+                if let ExprKind::MethodCall {
+                    recv: inner_r,
+                    args: inner_a,
+                    ..
+                } = &recv.kind
+                {
+                    check_body_expr(cx, file, owner, binfo, *inner_r, in_const);
+                    for a in inner_a.iter() {
+                        check_body_expr(cx, file, owner, binfo, *a, in_const);
+                    }
+                }
+            } else {
+                check_body_expr(cx, file, owner, binfo, *recv, in_const);
+            }
             for a in args.iter() {
-                check_body_expr(cx, file, owner, binfo, *a);
+                check_body_expr(cx, file, owner, binfo, *a, in_const);
             }
         }
         ExprKind::Match { pos, x, arms } => {
-            check_match_idioms(cx, file, owner, binfo, e, *pos, *x, arms);
-            check_body_expr(cx, file, owner, binfo, *x);
+            if !in_const {
+                check_match_idioms(cx, file, owner, binfo, e, *pos, *x, arms);
+            }
+            check_body_expr(cx, file, owner, binfo, *x, in_const);
             for arm in arms.iter() {
                 if let Some(g) = arm.guard {
-                    check_body_expr(cx, file, owner, binfo, g);
+                    check_body_expr(cx, file, owner, binfo, g, in_const);
                 }
-                check_body_expr(cx, file, owner, binfo, arm.body);
+                check_body_expr(cx, file, owner, binfo, arm.body, in_const);
             }
         }
         ExprKind::Closure {
-            pos, params, body, ..
+            pos,
+            is_async,
+            params,
+            result,
+            body,
+            ..
         } => {
-            check_redundant_closure(cx, file, binfo, *pos, params, *body);
-            check_body_expr(cx, file, owner, binfo, *body);
+            if !*is_async && result.is_none() {
+                check_redundant_closure(cx, file, binfo, *pos, params, *body);
+            }
+            check_body_expr(cx, file, owner, binfo, *body, false);
         }
         ExprKind::While {
             pos, cond, body, ..
         } => {
-            if let ExprKind::Let {
-                pos: lpos,
-                pat,
-                x: scrut,
-            } = &cond.kind
-            {
-                check_typed_let_pattern(cx, file, binfo, *lpos, *pat, *scrut, "while let");
-            }
+            check_cond_let_patterns(cx, file, owner, binfo, *cond, "while let");
             check_while_immutable_condition(cx, file, binfo, *pos, *cond, *body);
-            check_body_expr(cx, file, owner, binfo, *cond);
-            check_body_expr(cx, file, owner, binfo, *body);
+            check_body_expr(cx, file, owner, binfo, *cond, in_const);
+            check_body_expr(cx, file, owner, binfo, *body, in_const);
         }
         ExprKind::Unary { op_pos, op, x } => {
-            // `!!x` on a bool (`needless_bool`).
+            // `!!x` and `!(!x)` on a bool (`needless_bool`). Verify the source
+            // actually has `!` at `op_pos` so macro expansions like `assert!(!x)`
+            // (which expand to `if !(!x)` with `op_pos` at `assert!`) do not
+            // false-positive.
+            let inner = peel_parens(*x);
+            let src_has_bang = *op_pos >= 0
+                && (*op_pos as usize) < file.src.len()
+                && file.src.as_bytes()[*op_pos as usize] == b'!';
             if *op == token::NOT
-                && matches!(x.kind, ExprKind::Unary { op: token::NOT, .. })
-                && is_bool(binfo, *x)
+                && src_has_bang
+                && matches!(inner.kind, ExprKind::Unary { op: token::NOT, .. })
+                && is_bool(binfo, inner)
             {
                 cx.emit_user(
                     "needless_bool",
@@ -1803,49 +2068,69 @@ fn check_body_expr(
                     Some("remove the redundant `!!`".to_string()),
                 );
             }
-            check_body_expr(cx, file, owner, binfo, *x);
+            check_body_expr(cx, file, owner, binfo, *x, in_const);
         }
-        ExprKind::Ref { x, .. }
-        | ExprKind::Cast { x, .. }
+        ExprKind::Ref { is_mut, x, .. } => {
+            // `&mut x.clone()` needs the temporary copy; skip `clone_on_copy` on `*x`.
+            if *is_mut && is_clone_method_call(*x) {
+                if let ExprKind::MethodCall {
+                    recv: inner_r,
+                    args: inner_a,
+                    ..
+                } = &x.kind
+                {
+                    check_body_expr(cx, file, owner, binfo, *inner_r, in_const);
+                    for a in inner_a.iter() {
+                        check_body_expr(cx, file, owner, binfo, *a, in_const);
+                    }
+                }
+            } else {
+                check_body_expr(cx, file, owner, binfo, *x, in_const);
+            }
+        }
+        ExprKind::Cast { x, .. }
         | ExprKind::Try { x, .. }
         | ExprKind::Await { x, .. }
         | ExprKind::Paren { x, .. }
         | ExprKind::Field { x, .. }
-        | ExprKind::Let { x, .. } => check_body_expr(cx, file, owner, binfo, *x),
-        ExprKind::Assign { x, y, .. } => {
-            check_body_expr(cx, file, owner, binfo, *x);
-            check_body_expr(cx, file, owner, binfo, *y);
+        | ExprKind::Let { x, .. } => check_body_expr(cx, file, owner, binfo, *x, in_const),
+        ExprKind::Assign { op, op_pos, x, y } => {
+            if *op == token::PLUS_EQ {
+                check_string_add_assign(cx, file, owner, binfo, *op_pos, *x, *y);
+            }
+            check_body_expr(cx, file, owner, binfo, *x, in_const);
+            check_body_expr(cx, file, owner, binfo, *y, in_const);
         }
         ExprKind::Range { lo, hi, .. } => {
             if let Some(a) = lo {
-                check_body_expr(cx, file, owner, binfo, *a);
+                check_body_expr(cx, file, owner, binfo, *a, in_const);
             }
             if let Some(b) = hi {
-                check_body_expr(cx, file, owner, binfo, *b);
+                check_body_expr(cx, file, owner, binfo, *b, in_const);
             }
         }
         ExprKind::Index { x, index, .. } => {
-            check_body_expr(cx, file, owner, binfo, *x);
-            check_body_expr(cx, file, owner, binfo, *index);
+            check_body_expr(cx, file, owner, binfo, *x, in_const);
+            check_body_expr(cx, file, owner, binfo, *index, in_const);
         }
         ExprKind::StructLit { fields, base, .. } => {
             for f in fields.iter() {
-                check_body_expr(cx, file, owner, binfo, f.value);
+                check_body_expr(cx, file, owner, binfo, f.value, in_const);
             }
             if let Some(b) = base {
-                check_body_expr(cx, file, owner, binfo, *b);
+                check_body_expr(cx, file, owner, binfo, *b, in_const);
             }
         }
         ExprKind::Tuple { elems, .. }
         | ExprKind::Array { elems, .. }
         | ExprKind::FormatArgs { args: elems, .. } => {
             for a in elems.iter() {
-                check_body_expr(cx, file, owner, binfo, *a);
+                check_body_expr(cx, file, owner, binfo, *a, in_const);
             }
         }
         ExprKind::ArrayRepeat { value, count, .. } => {
-            check_body_expr(cx, file, owner, binfo, *value);
-            check_body_expr(cx, file, owner, binfo, *count);
+            check_body_expr(cx, file, owner, binfo, *value, in_const);
+            check_body_expr(cx, file, owner, binfo, *count, in_const);
         }
         ExprKind::If {
             pos,
@@ -1853,29 +2138,31 @@ fn check_body_expr(
             then,
             els,
         } => {
-            if let ExprKind::Let {
-                pos: lpos,
-                pat,
-                x: scrut,
-            } = &cond.kind
-            {
-                check_typed_let_pattern(cx, file, binfo, *lpos, *pat, *scrut, "if let");
-                if let ExprKind::Block(tb) = &then.kind {
-                    check_typed_if_let_idioms(
-                        cx, file, owner, binfo, e, *pos, *pat, *scrut, *tb, *els,
-                    );
+            check_cond_let_patterns(cx, file, owner, binfo, *cond, "if let");
+            if let ExprKind::Let { pat, x: scrut, .. } = &cond.kind {
+                if !in_const {
+                    if let ExprKind::Block(tb) = &then.kind {
+                        check_typed_if_let_idioms(
+                            cx, file, owner, binfo, e, *pos, *pat, *scrut, *tb, *els,
+                        );
+                    }
                 }
-            } else if let ExprKind::Block(tb) = &then.kind {
-                check_manual_saturating_arithmetic(cx, file, binfo, e, *pos, *cond, *tb, *els);
+            } else if !in_const {
+                if let ExprKind::Block(tb) = &then.kind {
+                    check_manual_saturating_arithmetic(cx, file, binfo, e, *pos, *cond, *tb, *els);
+                }
             }
-            check_body_expr(cx, file, owner, binfo, *cond);
-            check_body_expr(cx, file, owner, binfo, *then);
+            check_body_expr(cx, file, owner, binfo, *cond, in_const);
+            check_body_expr(cx, file, owner, binfo, *then, in_const);
             if let Some(el) = els {
-                check_body_expr(cx, file, owner, binfo, *el);
+                check_body_expr(cx, file, owner, binfo, *el, in_const);
             }
         }
-        ExprKind::Loop { body, .. } | ExprKind::Async { body, .. } => {
-            check_body_expr(cx, file, owner, binfo, *body);
+        ExprKind::Loop { body, .. } => {
+            check_body_expr(cx, file, owner, binfo, *body, in_const);
+        }
+        ExprKind::Async { body, .. } => {
+            check_body_expr(cx, file, owner, binfo, *body, false);
         }
         ExprKind::For {
             pos,
@@ -1884,29 +2171,92 @@ fn check_body_expr(
             body,
             ..
         } => {
-            check_manual_memcpy(cx, file, owner, binfo, *pos, *pat, *iter, *body);
-            check_body_expr(cx, file, owner, binfo, *iter);
-            check_body_expr(cx, file, owner, binfo, *body);
+            if !in_const {
+                check_manual_memcpy(cx, file, owner, binfo, *pos, *pat, *iter, *body);
+            }
+            check_body_expr(cx, file, owner, binfo, *iter, in_const);
+            check_body_expr(cx, file, owner, binfo, *body, in_const);
         }
         ExprKind::Break { value, .. } | ExprKind::Return { value, .. } => {
             if let Some(v) = value {
-                check_body_expr(cx, file, owner, binfo, *v);
+                check_body_expr(cx, file, owner, binfo, *v, in_const);
             }
         }
         ExprKind::Select {
             arms, else_body, ..
         } => {
             for arm in arms.iter() {
-                check_body_expr(cx, file, owner, binfo, arm.fut);
+                check_body_expr(cx, file, owner, binfo, arm.fut, in_const);
                 if let Some(g) = arm.guard {
-                    check_body_expr(cx, file, owner, binfo, g);
+                    check_body_expr(cx, file, owner, binfo, g, in_const);
                 }
-                check_body_expr(cx, file, owner, binfo, arm.body);
+                check_body_expr(cx, file, owner, binfo, arm.body, in_const);
             }
             if let Some(eb) = else_body {
-                check_body_expr(cx, file, owner, binfo, *eb);
+                check_body_expr(cx, file, owner, binfo, *eb, in_const);
             }
         }
+        _ => {}
+    }
+}
+
+fn peel_parens(mut e: Ref<Expr>) -> Ref<Expr> {
+    while let ExprKind::Paren { x, .. } = &e.kind {
+        e = *x;
+    }
+    e
+}
+
+fn is_clone_method_call(e: Ref<Expr>) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::MethodCall { name, ref args, .. } if name.value == "clone" && args.len() == 0
+    )
+}
+
+fn type_may_contain_float_or_param(ty: Ref<Type>) -> bool {
+    let mut risky = false;
+    lower::visit(ty, |t| {
+        if matches!(
+            t.kind,
+            types::K_FLOAT
+                | types::K_ERROR
+                | types::K_INFER
+                | types::K_PARAM
+                | types::K_PROJ
+                | types::K_DYN
+                | types::K_OPAQUE
+        ) {
+            risky = true;
+        }
+    });
+    risky
+}
+
+fn check_cond_let_patterns(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    owner: Mut<Def>,
+    binfo: Mut<BodyInfo>,
+    cond: Ref<Expr>,
+    what: &str,
+) {
+    match &cond.kind {
+        ExprKind::Let {
+            pos: lpos,
+            pat,
+            x: scrut,
+        } => check_typed_let_pattern(cx, file, owner, binfo, *lpos, *pat, *scrut, what),
+        ExprKind::Binary {
+            op: token::AND_AND,
+            x,
+            y,
+            ..
+        } => {
+            check_cond_let_patterns(cx, file, owner, binfo, *x, what);
+            check_cond_let_patterns(cx, file, owner, binfo, *y, what);
+        }
+        ExprKind::Paren { x, .. } => check_cond_let_patterns(cx, file, owner, binfo, *x, what),
         _ => {}
     }
 }
@@ -1954,76 +2304,193 @@ fn check_bool_comparison(
     );
 }
 
-fn len_call_recv(e: Ref<Expr>) -> Option<Ref<Expr>> {
+fn len_call_parts(e: Ref<Expr>) -> Option<(Ref<Expr>, Ref<Expr>)> {
     match &e.kind {
         ExprKind::MethodCall {
             recv, name, args, ..
-        } if name.value == "len" && args.len() == 0 => Some(*recv),
-        ExprKind::Paren { x, .. } => len_call_recv(*x),
+        } if name.value == "len" && args.len() == 0 => Some((e, *recv)),
+        ExprKind::Paren { x, .. } => len_call_parts(*x),
         _ => None,
     }
 }
 
-fn type_has_is_empty(cx: &LintCtx, ty: Ref<Type>) -> bool {
-    let mut t = ty;
-    while t.kind == types::K_REF {
-        t = t.el();
-    }
-    if t.kind == types::K_STR || t.kind == types::K_SLICE {
-        return true;
-    }
-    if t.kind == types::K_ADT {
-        let d = t.d();
-        let ln = cx.info.lang_name(d);
-        if ln == "String" || ln == "Vec" {
-            return true;
-        }
-        // Check inherent impls of this ADT for an `is_empty` method.
-        let key = "is_empty".to_string();
-        for ii in cx.info.inherent_impls_of_adt(d).iter() {
-            if ii.items.contains_key(&key) {
-                return true;
+fn is_valid_is_empty_fn(cx: &LintCtx, d: Mut<Def>) -> bool {
+    cx.info.get_fn_sig(d).is_none_or(|fs| {
+        fs.self_ty.is_some() && fs.params.len() == 0 && fs.ret.kind == types::K_BOOL
+    })
+}
+
+fn type_has_is_empty(
+    cx: &mut LintCtx,
+    owner: Mut<Def>,
+    binfo: Mut<BodyInfo>,
+    call_expr: Ref<Expr>,
+    ty: Ref<Type>,
+) -> bool {
+    // If `.len()` resolved to a trait method (e.g. `ExactSizeIterator::len`),
+    // check whether that trait also defines `is_empty(&self) -> bool`.
+    if let Some(cal) = binfo.callees.get(&call_expr.id) {
+        if let Some(parent) = cal.def.parent {
+            let trait_def = if parent.kind == resolve::DEF_TRAIT {
+                Some(parent)
+            } else if parent.kind == resolve::DEF_IMPL {
+                cx.info
+                    .get_impl(parent)
+                    .and_then(|ii| ii.trait_ref)
+                    .and_then(|tr| tr.tdef)
+            } else {
+                None
+            };
+            if let Some(td) = trait_def {
+                let key = "is_empty".to_string();
+                if let Some(ti) = cx.info.traits.get(&td.id).copied() {
+                    if let Some(mdef) = ti.items.get(&key) {
+                        if is_valid_is_empty_fn(cx, *mdef) {
+                            return true;
+                        }
+                    }
+                } else {
+                    resolve::ensure_loaded(cx.info.res, td);
+                    if let Node::Item(Item::Trait(tr)) = td.node {
+                        for sub in tr.items.iter() {
+                            if let Item::Fn(f) = *sub {
+                                if f.name.value == "is_empty"
+                                    && f.self_param.is_some()
+                                    && f.params.len() == 0
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // Walk through references and `Deref` targets (e.g. `Box<str>`, `Box<[T]>`,
+    // `Arc<[T]>`, `Cow<str>`, `OsString`, `PathBuf`, `MutexGuard<Vec<T>>`).
+    let mut t = peel_refs(ty);
+    for _ in 0..32 {
+        if t.kind == types::K_STR || t.kind == types::K_SLICE || t.kind == types::K_ARRAY {
+            return true;
+        }
+        if t.kind == types::K_ADT {
+            let d = t.d();
+            let ln = cx.info.lang_name(d);
+            if ln == "String" || ln == "Vec" {
+                return true;
+            }
+            // Check inherent impls of this ADT for a valid `is_empty(&self) -> bool`.
+            let key = "is_empty".to_string();
+            for ii in cx.info.inherent_impls_of_adt(d).iter() {
+                if let Some(mdef) = ii.items.get(&key) {
+                    if is_valid_is_empty_fn(cx, *mdef) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let Some(next) = cx.info.m().deref_target(Some(owner), t) else {
+            break;
+        };
+        let next = peel_refs(next);
+        if next.id == t.id {
+            break;
+        }
+        t = next;
     }
     false
 }
 
+#[allow(too_many_arguments)]
 fn check_len_zero(
     cx: &mut LintCtx,
     file: Ref<File>,
+    owner: Mut<Def>,
     binfo: Mut<BodyInfo>,
     op: token::Kind,
     op_pos: Pos,
     x: Ref<Expr>,
     y: Ref<Expr>,
 ) {
-    let recv = if op == token::EQ_EQ {
+    // Returns `(call_expr, recv, is_empty_check, requires_unsigned)`.
+    let matched = if op == token::EQ_EQ {
         if is_zero_int_lit(y) {
-            len_call_recv(x)
+            len_call_parts(x).map(|(c, r)| (c, r, true, false))
         } else if is_zero_int_lit(x) {
-            len_call_recv(y)
+            len_call_parts(y).map(|(c, r)| (c, r, true, false))
         } else {
             None
         }
-    } else if op == token::GT && is_zero_int_lit(y) {
-        len_call_recv(x)
-    } else if op == token::LT && is_zero_int_lit(x) {
-        len_call_recv(y)
+    } else if op == token::NE {
+        if is_zero_int_lit(y) {
+            len_call_parts(x).map(|(c, r)| (c, r, false, true))
+        } else if is_zero_int_lit(x) {
+            len_call_parts(y).map(|(c, r)| (c, r, false, true))
+        } else {
+            None
+        }
+    } else if op == token::GT {
+        if is_zero_int_lit(y) {
+            len_call_parts(x).map(|(c, r)| (c, r, false, false))
+        } else if const_int_lit(x) == Some(1) {
+            len_call_parts(y).map(|(c, r)| (c, r, true, true))
+        } else {
+            None
+        }
+    } else if op == token::LT {
+        if is_zero_int_lit(x) {
+            len_call_parts(y).map(|(c, r)| (c, r, false, false))
+        } else if const_int_lit(y) == Some(1) {
+            len_call_parts(x).map(|(c, r)| (c, r, true, true))
+        } else {
+            None
+        }
+    } else if op == token::GE {
+        if const_int_lit(y) == Some(1) {
+            len_call_parts(x).map(|(c, r)| (c, r, false, true))
+        } else if is_zero_int_lit(x) {
+            len_call_parts(y).map(|(c, r)| (c, r, true, true))
+        } else {
+            None
+        }
+    } else if op == token::LE {
+        if is_zero_int_lit(y) {
+            len_call_parts(x).map(|(c, r)| (c, r, true, true))
+        } else if const_int_lit(x) == Some(1) {
+            len_call_parts(y).map(|(c, r)| (c, r, false, true))
+        } else {
+            None
+        }
     } else {
         None
     };
-    let Some(r) = recv else {
+    let Some((call_expr, r, is_empty_check, requires_unsigned)) = matched else {
         return;
     };
+    // Avoid infinite-recursion suggestion inside `fn is_empty(&self) { self.len() == 0 }`.
+    if owner.name == "is_empty" && expr_is_path_ending(&peel_parens(r), "self") {
+        return;
+    }
+    let call_ty = match binfo.types.get(&call_expr.id) {
+        Some(t) => *t,
+        None => return,
+    };
+    if call_ty.kind != types::K_INT {
+        return;
+    }
+    if requires_unsigned && types::int_signed(call_ty.int) {
+        return;
+    }
     let rty = match binfo.types.get(&r.id) {
         Some(t) => *t,
         None => return,
     };
-    if !type_has_is_empty(cx, rty) {
+    if !type_has_is_empty(cx, owner, binfo, call_expr, rty) {
         return;
     }
-    let hint = if op == token::EQ_EQ {
+    let hint = if is_empty_check {
         "consider using `.is_empty()`"
     } else {
         "consider using `!.is_empty()`"
@@ -2103,7 +2570,9 @@ fn check_manual_let_else(
                     {
                         if let Some(et) = block_single_expr(els_blk) {
                             let et = peel_trivial(et);
-                            if !matches!(et.kind, ExprKind::Block(_)) && is_return_none(et) {
+                            if !matches!(et.kind, ExprKind::Block(_))
+                                && is_return_none(cx, binfo, et)
+                            {
                                 return;
                             }
                         }
@@ -2190,7 +2659,7 @@ fn check_manual_let_else(
                         && !matches!(nb.kind, ExprKind::Block(_))
                         && expr_is_local(cx, sb, loc_id)
                         && !binfo.adjust.contains_key(&sb.id)
-                        && is_return_none(nb)
+                        && is_return_none(cx, binfo, nb)
                     {
                         return;
                     }
@@ -2422,15 +2891,40 @@ fn extracts_pat_bindings(
     true
 }
 
+fn type_contains_lock_guard(ty: Ref<Type>) -> bool {
+    let mut found = false;
+    lower::visit(ty, |t| {
+        if t.kind == types::K_ADT {
+            let d = t.d();
+            if d.krate.is_std
+                && (d.name == "MutexGuard"
+                    || d.name == "RwLockReadGuard"
+                    || d.name == "RwLockWriteGuard"
+                    || d.name == "StdoutLock"
+                    || d.name == "StderrLock"
+                    || d.name == "StdinLock")
+            {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+#[allow(too_many_arguments)]
 fn check_typed_let_pattern(
     cx: &mut LintCtx,
     file: Ref<File>,
+    owner: Mut<Def>,
     binfo: Mut<BodyInfo>,
     pos: Pos,
     pat: Ref<Pat>,
     scrut: Ref<Expr>,
     what: &str,
 ) {
+    if defines_combinators(cx, owner) {
+        return;
+    }
     let sty = match binfo.types.get(&scrut.id) {
         Some(t) => peel_refs(*t),
         None => return,
@@ -2443,8 +2937,8 @@ fn check_typed_let_pattern(
         return;
     }
 
-    // 1. `if let Some(x) = res.ok()` -> `if_let_some_result`.
-    if what == "if let" && ln == "Option" {
+    // 1. `if let Some(x) = res.ok()` / `while let Some(x) = res.ok()` -> `if_let_some_result`.
+    if ln == "Option" {
         if let PatKind::TupleStruct { path, elems } = &pat.kind {
             if elems.len() == 1 && last_seg(path) == "Some" {
                 if let ExprKind::MethodCall {
@@ -2461,8 +2955,12 @@ fn check_typed_let_pattern(
                                     pos,
                                     "matching `Some(..)` on `.ok()` discards the error unnecessarily"
                                         .to_string(),
-                                    Some("consider using `if let Ok(..)` directly".to_string()),
+                                    Some(format!(
+                                        "consider using `{} Ok(..)` directly",
+                                        what
+                                    )),
                                 );
+                                return;
                             }
                         }
                     }
@@ -2471,10 +2969,15 @@ fn check_typed_let_pattern(
         }
     }
 
+    // Avoid changing lock-guard drop order (`if let Ok(_) = m.lock() { ... }`).
+    if type_contains_lock_guard(sty) {
+        return;
+    }
+
     // 2. `redundant_pattern_matching`: only on actual `Option`/`Result`!
     let method_hint = match &pat.kind {
         PatKind::TupleStruct { path, elems } if elems.len() == 1 => {
-            if matches!(elems[0].kind, PatKind::Wild(_)) {
+            if matches!(elems[0].kind, PatKind::Wild(_) | PatKind::Rest(_)) {
                 let seg = last_seg(path);
                 if ln == "Option" && seg == "Some" {
                     Some(".is_some()")
@@ -2574,7 +3077,7 @@ fn check_typed_if_let_idioms(
     if is_option
         && expr_is_local(cx, tt, val_loc_id)
         && !binfo.adjust.contains_key(&tt.id)
-        && is_return_none(et)
+        && is_return_none(cx, binfo, et)
     {
         cx.emit_user(
             "question_mark",
@@ -2688,18 +3191,16 @@ fn check_clone_on_copy(
     if name.value != "clone" || args.len() != 0 {
         return;
     }
-    let _ = call_expr;
+    if !callee_trait_is(cx, binfo, call_expr.id, "Clone") {
+        return;
+    }
     let rty = match binfo.types.get(&recv.id) {
         Some(t) => *t,
         None => return,
     };
     // Only warn when receiver is a direct Copy value (not `&T` where `.clone()`
     // dereferences and copies `T`).
-    if rty.kind == types::K_REF
-        || rty.kind == types::K_PTR
-        || rty.kind == types::K_ERROR
-        || rty.kind == types::K_INFER
-    {
+    if rty.kind == types::K_REF || rty.kind == types::K_ERROR || rty.kind == types::K_INFER {
         return;
     }
     if cx.info.is_copy(Some(owner), rty) {
@@ -2752,21 +3253,29 @@ fn check_drop_copy(
     }
 }
 
-fn is_str_or_string(cx: &LintCtx, ty: Ref<Type>) -> bool {
-    let mut t = ty;
-    while t.kind == types::K_REF {
-        t = t.el();
-    }
-    if t.kind == types::K_STR {
-        return true;
-    }
-    if t.kind == types::K_ADT && cx.info.lang_name(t.d()) == "String" {
-        return true;
+fn is_str_or_string(cx: &mut LintCtx, owner: Mut<Def>, ty: Ref<Type>) -> bool {
+    let mut t = peel_refs(ty);
+    for _ in 0..32 {
+        if t.kind == types::K_STR {
+            return true;
+        }
+        if t.kind == types::K_ADT && cx.info.lang_name(t.d()) == "String" {
+            return true;
+        }
+        let Some(next) = cx.info.m().deref_target(Some(owner), t) else {
+            break;
+        };
+        let next = peel_refs(next);
+        if next.id == t.id {
+            break;
+        }
+        t = next;
     }
     false
 }
 
 fn is_single_char_str_lit(e: Ref<Expr>) -> Option<char> {
+    let e = peel_parens(e);
     if let ExprKind::Lit {
         kind: LitKind::Str,
         value,
@@ -2789,6 +3298,7 @@ fn is_single_char_str_lit(e: Ref<Expr>) -> Option<char> {
 fn check_single_char_pattern(
     cx: &mut LintCtx,
     file: Ref<File>,
+    owner: Mut<Def>,
     binfo: Mut<BodyInfo>,
     recv: Ref<Expr>,
     name: &Ref<Name>,
@@ -2797,102 +3307,190 @@ fn check_single_char_pattern(
     if args.len() == 0 {
         return;
     }
-    let ok_method = match name.value.as_str() {
+    // Pattern argument indices for `str` methods taking `P: Pattern`.
+    let (idx0, idx1): (usize, Option<usize>) = match name.value.as_str() {
         "contains" | "find" | "rfind" | "starts_with" | "ends_with" | "strip_prefix"
-        | "strip_suffix" | "split" | "rsplit" | "matches" | "rmatches" | "trim_start_matches"
-        | "trim_end_matches" | "trim_matches" => true,
-        _ => false,
+        | "strip_suffix" | "trim_prefix" | "trim_suffix" | "split" | "rsplit" | "split_once"
+        | "rsplit_once" | "split_inclusive" | "split_terminator" | "rsplit_terminator"
+        | "matches" | "rmatches" | "match_indices" | "rmatch_indices" | "trim_start_matches"
+        | "trim_end_matches" | "trim_matches" | "replace" | "replacen" => (0, None),
+        "splitn" | "rsplitn" => (1, None),
+        "strip_circumfix" => (0, Some(1)),
+        _ => return,
     };
-    if !ok_method {
-        return;
-    }
     let rty = match binfo.types.get(&recv.id) {
         Some(t) => *t,
         None => return,
     };
-    if !is_str_or_string(cx, rty) {
+    if !is_str_or_string(cx, owner, rty) {
         return;
     }
-    if let Some(ch) = is_single_char_str_lit(args[0]) {
-        cx.emit_user(
-            "single_char_pattern",
-            Some(file),
-            args[0].pos(),
-            "single-character string constant used as pattern".to_string(),
-            Some(format!("consider using a `char` literal: `{:?}`", ch)),
-        );
+    if idx0 < args.len() {
+        if let Some(ch) = is_single_char_str_lit(args[idx0]) {
+            cx.emit_user(
+                "single_char_pattern",
+                Some(file),
+                args[idx0].pos(),
+                "single-character string constant used as pattern".to_string(),
+                Some(format!("consider using a `char` literal: `{:?}`", ch)),
+            );
+        }
+    }
+    if let Some(i1) = idx1 {
+        if i1 < args.len() {
+            if let Some(ch) = is_single_char_str_lit(args[i1]) {
+                cx.emit_user(
+                    "single_char_pattern",
+                    Some(file),
+                    args[i1].pos(),
+                    "single-character string constant used as pattern".to_string(),
+                    Some(format!("consider using a `char` literal: `{:?}`", ch)),
+                );
+            }
+        }
     }
 }
 
-fn is_string_type(cx: &LintCtx, ty: Ref<Type>) -> bool {
-    let base = peel_refs(ty);
-    base.kind == types::K_ADT && cx.info.lang_name(base.d()) == "String"
+fn is_string_type(cx: &mut LintCtx, owner: Mut<Def>, ty: Ref<Type>) -> bool {
+    let mut t = peel_refs(ty);
+    for _ in 0..32 {
+        if t.kind == types::K_ADT && cx.info.lang_name(t.d()) == "String" {
+            return true;
+        }
+        let Some(next) = cx.info.m().deref_target(Some(owner), t) else {
+            break;
+        };
+        let next = peel_refs(next);
+        if next.id == t.id {
+            break;
+        }
+        t = next;
+    }
+    false
 }
 
 fn check_single_char_add_str(
     cx: &mut LintCtx,
     file: Ref<File>,
+    owner: Mut<Def>,
     binfo: Mut<BodyInfo>,
     recv: Ref<Expr>,
     name: &Ref<Name>,
     args: &Vec<Ref<Expr>>,
 ) {
-    if name.value != "push_str" || args.len() != 1 {
+    let (arg_idx, hint_fn) = if name.value == "push_str" && args.len() == 1 {
+        (0, "push")
+    } else if name.value == "insert_str" && args.len() == 2 {
+        (1, "insert")
+    } else {
         return;
-    }
+    };
     let rty = match binfo.types.get(&recv.id) {
         Some(t) => *t,
         None => return,
     };
-    if !is_string_type(cx, rty) {
+    if !is_string_type(cx, owner, rty) {
         return;
     }
-    if let Some(ch) = is_single_char_str_lit(args[0]) {
+    if let Some(ch) = is_single_char_str_lit(args[arg_idx]) {
+        let help = if hint_fn == "push" {
+            format!("consider using `.push({:?})`", ch)
+        } else {
+            format!("consider using `.insert(..., {:?})`", ch)
+        };
         cx.emit_user(
             "single_char_add_str",
             Some(file),
             name.pos,
-            "calling `push_str()` using a single-character string literal".to_string(),
-            Some(format!("consider using `.push({:?})`", ch)),
+            format!(
+                "calling `{}()` using a single-character string literal",
+                name.value
+            ),
+            Some(help),
         );
     }
 }
 
-fn check_format_push_string(
-    cx: &mut LintCtx,
-    file: Ref<File>,
-    binfo: Mut<BodyInfo>,
-    recv: Ref<Expr>,
-    name: &Ref<Name>,
-    args: &Vec<Ref<Expr>>,
-) {
-    if name.value != "push_str" || args.len() != 1 {
-        return;
-    }
-    let rty = match binfo.types.get(&recv.id) {
-        Some(t) => *t,
-        None => return,
-    };
-    if !is_string_type(cx, rty) {
-        return;
-    }
-    // Check `s.push_str(&format!(...))` or `s.push_str(format!(...).as_str())`.
-    let inner = match &args[0].kind {
-        ExprKind::Ref { x, .. } => *x,
+fn is_format_str_arg(binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
+    let e = peel_parens(e);
+    let inner = match &e.kind {
+        ExprKind::Ref { x, .. } => peel_parens(*x),
         ExprKind::MethodCall {
             recv: r2,
             name: n2,
             args: a2,
             ..
-        } if n2.value == "as_str" && a2.len() == 0 => *r2,
-        _ => return,
+        } if (n2.value == "as_str" || n2.value == "as_ref") && a2.len() == 0 => peel_parens(*r2),
+        _ => return false,
     };
-    if is_format_call(binfo, inner) {
+    is_format_call(binfo, inner)
+}
+
+fn check_format_push_string(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    owner: Mut<Def>,
+    binfo: Mut<BodyInfo>,
+    recv: Ref<Expr>,
+    name: &Ref<Name>,
+    args: &Vec<Ref<Expr>>,
+) {
+    if name.value != "push_str" || args.len() != 1 {
+        return;
+    }
+    let rty = match binfo.types.get(&recv.id) {
+        Some(t) => *t,
+        None => return,
+    };
+    if !is_string_type(cx, owner, rty) {
+        return;
+    }
+    // Avoid borrow-conflict suggestion when `format!(...)` reads `recv`
+    // (e.g. `s.push_str(&format!("len={}", s.len()))`).
+    if shares_any_local(cx, recv, args[0]) {
+        return;
+    }
+    if is_format_str_arg(binfo, args[0]) {
         cx.emit_user(
             "format_push_string",
             Some(file),
             name.pos,
             "`push_str` called with `format!(...)` allocates a temporary `String`".to_string(),
+            Some("consider using `std::fmt::write(&mut s, format_args!(...))`".to_string()),
+        );
+    }
+}
+
+fn check_string_add_assign(
+    cx: &mut LintCtx,
+    file: Ref<File>,
+    owner: Mut<Def>,
+    binfo: Mut<BodyInfo>,
+    op_pos: Pos,
+    lhs: Ref<Expr>,
+    rhs: Ref<Expr>,
+) {
+    let lty = match binfo.types.get(&lhs.id) {
+        Some(t) => *t,
+        None => return,
+    };
+    if !is_string_type(cx, owner, lty) {
+        return;
+    }
+    if let Some(ch) = is_single_char_str_lit(rhs) {
+        cx.emit_user(
+            "single_char_add_str",
+            Some(file),
+            op_pos,
+            "appending a single-character string literal to a `String`".to_string(),
+            Some(format!("consider using `.push({:?})`", ch)),
+        );
+    } else if !shares_any_local(cx, lhs, rhs) && is_format_str_arg(binfo, rhs) {
+        cx.emit_user(
+            "format_push_string",
+            Some(file),
+            op_pos,
+            "`+=` with `format!(...)` allocates a temporary `String`".to_string(),
             Some("consider using `std::fmt::write(&mut s, format_args!(...))`".to_string()),
         );
     }
@@ -2942,7 +3540,10 @@ fn check_needless_collect(
         ..
     } = &recv.kind
     {
-        if rname.value == "collect" && rargs.len() == 0 {
+        if rname.value == "collect"
+            && rargs.len() == 0
+            && callee_trait_is(cx, binfo, recv.id, "Iterator")
+        {
             if let Some(ty) = binfo.types.get(&recv.id) {
                 if ty.kind == types::K_ADT && cx.info.lang_name(ty.d()) == "Vec" {
                     cx.emit_user(
@@ -2984,16 +3585,20 @@ fn callee_trait_is(cx: &LintCtx, binfo: Mut<BodyInfo>, expr_id: u32, lang_trait:
 fn check_map_unwrap_or(
     cx: &mut LintCtx,
     file: Ref<File>,
+    owner: Mut<Def>,
     binfo: Mut<BodyInfo>,
     recv: Ref<Expr>,
     name: &Ref<Name>,
     args: &Vec<Ref<Expr>>,
 ) -> bool {
-    if args.len() != 1 || (name.value != "unwrap_or" && name.value != "unwrap_or_else") {
+    let is_default = name.value == "unwrap_or_default" && args.len() == 0;
+    let is_or = name.value == "unwrap_or" && args.len() == 1;
+    let is_else = name.value == "unwrap_or_else" && args.len() == 1;
+    if !is_default && !is_or && !is_else {
         return false;
     }
     let rty = match binfo.types.get(&recv.id) {
-        Some(t) => *t,
+        Some(t) => peel_refs(*t),
         None => return false,
     };
     if rty.kind != types::K_ADT {
@@ -3003,27 +3608,47 @@ fn check_map_unwrap_or(
     if ln != "Option" && ln != "Result" {
         return false;
     }
-    let inner_recv = match &recv.kind {
+    let (inner_recv, map_arg) = match &recv.kind {
         ExprKind::MethodCall {
             recv: r2,
             name: n2,
             args: a2,
             ..
-        } if n2.value == "map" && a2.len() == 1 => *r2,
+        } if n2.value == "map" && a2.len() == 1 => (*r2, a2[0]),
         _ => return false,
     };
     let ity = match binfo.types.get(&inner_recv.id) {
-        Some(t) => *t,
+        Some(t) => peel_refs(*t),
         None => return false,
     };
     if ity.kind != types::K_ADT || cx.info.lang_name(ity.d()) != ln {
         return false;
     }
-    if name.value == "unwrap_or" {
+    if is_default {
+        cx.emit_user(
+            "map_unwrap_or",
+            Some(file),
+            name.pos,
+            "called `.map(..).unwrap_or_default()` on an `Option` or `Result`".to_string(),
+            Some("consider using `.map_or_default(...)`".to_string()),
+        );
+        return true;
+    }
+    // Avoid borrow-check conflicts when both closures/args capture the same
+    // mutable or non-Copy local (in `.map(f).unwrap_or_else(g)`, `f` drops
+    // before `g` starts, whereas `.map_or_else(g, f)` keeps both live).
+    if shares_conflicting_local(cx, binfo, owner, map_arg, args[0])
+        || shares_conflicting_local(cx, binfo, owner, args[0], map_arg)
+    {
+        return false;
+    }
+    if is_or {
         if expr_has_control_flow(args[0]) {
             return false;
         }
-        let help = if is_eager_fun_call(cx, binfo, args[0]) {
+        let help = if is_default_fun_call(cx, binfo, args[0]) {
+            "consider using `.map_or_default(...)`"
+        } else if is_eager_fun_call(cx, binfo, args[0]) {
             if ln == "Option" {
                 "consider using `.map_or_else(|| ..., ...)`"
             } else {
@@ -3060,52 +3685,86 @@ fn check_or_fun_call(
     name: &Ref<Name>,
     args: &Vec<Ref<Expr>>,
 ) {
-    if args.len() != 1 || (name.value != "unwrap_or" && name.value != "ok_or") {
+    if args.len() != 1 {
+        return;
+    }
+    let mname = name.value.as_str();
+    if !matches!(mname, "unwrap_or" | "ok_or" | "or" | "get_or_insert" | "or_insert") {
         return;
     }
     let rty = match binfo.types.get(&recv.id) {
-        Some(t) => *t,
+        Some(t) => peel_refs(*t),
         None => return,
     };
     if rty.kind != types::K_ADT {
         return;
     }
-    let ln = cx.info.lang_name(rty.d());
-    if name.value == "unwrap_or" {
-        if ln != "Option" && ln != "Result" {
-            return;
+    let d = rty.d();
+    let ln = cx.info.lang_name(d);
+    let is_entry = d.krate.is_std && d.name == "Entry";
+    match mname {
+        "unwrap_or" | "or" => {
+            if ln != "Option" && ln != "Result" {
+                return;
+            }
         }
-    } else if ln != "Option" {
-        return;
+        "ok_or" | "get_or_insert" => {
+            if ln != "Option" {
+                return;
+            }
+        }
+        "or_insert" => {
+            if !is_entry {
+                return;
+            }
+        }
+        _ => return,
     }
     let arg = args[0];
     if expr_has_control_flow(arg) || !is_eager_fun_call(cx, binfo, arg) {
         return;
     }
-    if name.value == "unwrap_or" {
-        let help = if is_default_fun_call(cx, binfo, arg) {
-            "consider using `.unwrap_or_default()`"
-        } else if ln == "Option" {
-            "consider using `.unwrap_or_else(|| ...)`"
-        } else {
-            "consider using `.unwrap_or_else(|_| ...)`"
-        };
-        cx.emit_user(
-            "or_fun_call",
-            Some(file),
-            name.pos,
-            "use of `unwrap_or` followed by a function call".to_string(),
-            Some(help.to_string()),
-        );
-    } else {
-        cx.emit_user(
-            "or_fun_call",
-            Some(file),
-            name.pos,
-            "use of `ok_or` followed by a function call".to_string(),
-            Some("consider using `.ok_or_else(|| ...)`".to_string()),
-        );
-    }
+    let help = match mname {
+        "unwrap_or" => {
+            if is_default_fun_call(cx, binfo, arg) {
+                "consider using `.unwrap_or_default()`"
+            } else if ln == "Option" {
+                "consider using `.unwrap_or_else(|| ...)`"
+            } else {
+                "consider using `.unwrap_or_else(|_| ...)`"
+            }
+        }
+        "ok_or" => "consider using `.ok_or_else(|| ...)`",
+        "or" => {
+            if ln == "Option" {
+                "consider using `.or_else(|| ...)`"
+            } else {
+                "consider using `.or_else(|_| ...)`"
+            }
+        }
+        "get_or_insert" => {
+            if is_default_fun_call(cx, binfo, arg) {
+                "consider using `.get_or_insert_default()`"
+            } else {
+                "consider using `.get_or_insert_with(|| ...)`"
+            }
+        }
+        "or_insert" => {
+            if is_default_fun_call(cx, binfo, arg) {
+                "consider using `.or_default()`"
+            } else {
+                "consider using `.or_insert_with(|| ...)`"
+            }
+        }
+        _ => return,
+    };
+    cx.emit_user(
+        "or_fun_call",
+        Some(file),
+        name.pos,
+        format!("use of `{}` followed by a function call", mname),
+        Some(help.to_string()),
+    );
 }
 
 fn is_eager_fun_call(cx: &LintCtx, binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
@@ -3155,6 +3814,13 @@ fn is_eager_fun_call(cx: &LintCtx, binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
                 }
         }
         ExprKind::Block(_) => is_format_call(binfo, e),
+        ExprKind::Binary { x, y, .. } => {
+            is_eager_fun_call(cx, binfo, *x) || is_eager_fun_call(cx, binfo, *y)
+        }
+        ExprKind::Unary { x, .. } | ExprKind::Cast { x, .. } => is_eager_fun_call(cx, binfo, *x),
+        ExprKind::Tuple { elems, .. } | ExprKind::Array { elems, .. } => {
+            elems.iter().any(|a| is_eager_fun_call(cx, binfo, *a))
+        }
         _ => false,
     }
 }
@@ -3178,8 +3844,24 @@ fn is_default_fun_call(cx: &LintCtx, binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool
     if cal.def.name == "new" && cal.def.krate.is_std {
         if let Some(ty) = binfo.types.get(&e.id) {
             if ty.kind == types::K_ADT {
-                let ln = cx.info.lang_name(ty.d());
-                if ln == "String" || ln == "Vec" {
+                let d = ty.d();
+                let ln = cx.info.lang_name(d);
+                if ln == "String"
+                    || ln == "Vec"
+                    || (d.krate.is_std
+                        && matches!(
+                            d.name.as_str(),
+                            "HashMap"
+                                | "HashSet"
+                                | "BTreeMap"
+                                | "BTreeSet"
+                                | "VecDeque"
+                                | "BinaryHeap"
+                                | "LinkedList"
+                                | "PathBuf"
+                                | "OsString"
+                        ))
+                {
                     return true;
                 }
             }
@@ -3191,6 +3873,7 @@ fn is_default_fun_call(cx: &LintCtx, binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool
 fn check_search_is_some(
     cx: &mut LintCtx,
     file: Ref<File>,
+    owner: Mut<Def>,
     binfo: Mut<BodyInfo>,
     recv: Ref<Expr>,
     name: &Ref<Name>,
@@ -3206,34 +3889,54 @@ fn check_search_is_some(
     if rty.kind != types::K_ADT || cx.info.lang_name(rty.d()) != "Option" {
         return;
     }
-    let (inner_recv, inner_name) = match &recv.kind {
+    let (inner_recv, inner_name, inner_arg) = match &recv.kind {
         ExprKind::MethodCall {
             recv: r2,
             name: n2,
             args: a2,
             ..
-        } if n2.value == "find" && a2.len() == 1 => (*r2, n2),
+        } if a2.len() == 1
+            && matches!(n2.value.as_str(), "find" | "rfind" | "position" | "rposition") =>
+        {
+            (*r2, n2, a2[0])
+        }
         _ => return,
     };
     let is_some = name.value == "is_some";
-    if let Some(ity) = binfo.types.get(&inner_recv.id) {
-        if is_str_or_string(cx, *ity) {
-            let hint = if is_some {
-                "consider using `.contains(...)`"
-            } else {
-                "consider using `!...contains(...)`"
-            };
-            cx.emit_user(
-                "search_is_some",
-                Some(file),
-                inner_name.pos,
-                format!("called `{}()` after searching a string with `find()`", name.value),
-                Some(hint.to_string()),
-            );
-            return;
+    if inner_name.value == "find" || inner_name.value == "rfind" {
+        if let Some(ity) = binfo.types.get(&inner_recv.id) {
+            if is_str_or_string(cx, owner, *ity) {
+                let hint = if is_some {
+                    "consider using `.contains(...)`"
+                } else {
+                    "consider using `!...contains(...)`"
+                };
+                cx.emit_user(
+                    "search_is_some",
+                    Some(file),
+                    inner_name.pos,
+                    format!(
+                        "called `{}()` after searching a string with `{}()`",
+                        name.value, inner_name.value
+                    ),
+                    Some(hint.to_string()),
+                );
+                return;
+            }
         }
     }
-    if callee_trait_is(cx, binfo, recv.id, "Iterator") {
+    let is_iter_search = callee_trait_is(cx, binfo, recv.id, "Iterator")
+        || (inner_name.value == "rfind" || inner_name.value == "rposition")
+            && callee_trait_is(cx, binfo, recv.id, "DoubleEndedIterator");
+    if is_iter_search {
+        // `Iterator::find` / `rfind` pass `&Self::Item` to the predicate, while
+        // `Iterator::any` passes `Self::Item` by value; skip non-closure fn
+        // paths for `find`/`rfind` so we don't suggest an incompatible signature.
+        if (inner_name.value == "find" || inner_name.value == "rfind")
+            && !matches!(inner_arg.kind, ExprKind::Closure { .. })
+        {
+            return;
+        }
         let hint = if is_some {
             "consider using `.any(...)`"
         } else {
@@ -3244,8 +3947,8 @@ fn check_search_is_some(
             Some(file),
             inner_name.pos,
             format!(
-                "called `{}()` after searching an `Iterator` with `find()`",
-                name.value
+                "called `{}()` after searching an `Iterator` with `{}()`",
+                name.value, inner_name.value
             ),
             Some(hint.to_string()),
         );
@@ -3261,16 +3964,28 @@ fn check_filter_next(
     name: &Ref<Name>,
     args: &Vec<Ref<Expr>>,
 ) {
-    if name.value != "next" || args.len() != 0 {
+    if args.len() != 0 {
         return;
     }
-    if !callee_trait_is(cx, binfo, call_expr.id, "Iterator") {
+    let is_next = name.value == "next" && callee_trait_is(cx, binfo, call_expr.id, "Iterator");
+    let is_next_back = name.value == "next_back"
+        && callee_trait_is(cx, binfo, call_expr.id, "DoubleEndedIterator");
+    if !is_next && !is_next_back {
         return;
     }
-    let inner_name = match &recv.kind {
+    let (inner_name, replacement) = match &recv.kind {
         ExprKind::MethodCall {
             name: n2, args: a2, ..
-        } if n2.value == "filter" && a2.len() == 1 => n2,
+        } if a2.len() == 1 && n2.value == "filter" => {
+            if is_next {
+                (n2, ".find(..)")
+            } else {
+                (n2, ".rfind(..)")
+            }
+        }
+        ExprKind::MethodCall {
+            name: n2, args: a2, ..
+        } if a2.len() == 1 && n2.value == "filter_map" && is_next => (n2, ".find_map(..)"),
         _ => return,
     };
     if !callee_trait_is(cx, binfo, recv.id, "Iterator") {
@@ -3280,8 +3995,8 @@ fn check_filter_next(
         "filter_next",
         Some(file),
         inner_name.pos,
-        "called `filter(..).next()` on an `Iterator`".to_string(),
-        Some("consider using `.find(..)` instead".to_string()),
+        format!("called `{}(..).{}()` on an `Iterator`", inner_name.value, name.value),
+        Some(format!("consider using `{}` instead", replacement)),
     );
 }
 
@@ -3438,7 +4153,7 @@ fn check_match_idioms(
         // `match opt { Some(v) => v, None => return None }` -> `question_mark`.
         if expr_is_local(cx, some_body, val_loc_id)
             && !binfo.adjust.contains_key(&some_body.id)
-            && is_return_none(none_body)
+            && is_return_none(cx, binfo, none_body)
         {
             cx.emit_user(
                 "question_mark",
@@ -3622,20 +4337,24 @@ fn check_option_result_pair(
 
     // 4. `manual_map`: `Some(x) => Some(expr), None => None`.
     if is_option {
-        if let ExprKind::Call { fun, args, .. } = &val_body.kind {
-            if args.len() == 1
-                && expr_is_path_ending(fun, "Some")
-                && expr_is_path_ending(&other_body, "None")
-                && !expr_has_control_flow(args[0])
-            {
-                cx.emit_user(
-                    "manual_map",
-                    Some(file),
-                    pos,
-                    "manual implementation of `Option::map`".to_string(),
-                    Some("consider using `.map(|...| ...)`".to_string()),
-                );
-                return;
+        let returns_option = whole_ty
+            .is_some_and(|wt| wt.kind == types::K_ADT && cx.info.lang_name(wt.d()) == "Option");
+        if returns_option {
+            if let ExprKind::Call { fun, args, .. } = &val_body.kind {
+                if args.len() == 1
+                    && expr_is_path_ending(fun, "Some")
+                    && expr_is_path_ending(&other_body, "None")
+                    && !expr_has_control_flow(args[0])
+                {
+                    cx.emit_user(
+                        "manual_map",
+                        Some(file),
+                        pos,
+                        "manual implementation of `Option::map`".to_string(),
+                        Some("consider using `.map(|...| ...)`".to_string()),
+                    );
+                    return;
+                }
             }
         }
     }
@@ -3806,9 +4525,16 @@ fn block_single_expr(b: Mut<Block>) -> Option<Ref<Expr>> {
     None
 }
 
-fn is_return_none(e: Ref<Expr>) -> bool {
+fn is_return_none(cx: &LintCtx, binfo: Mut<BodyInfo>, e: Ref<Expr>) -> bool {
     match &e.kind {
-        ExprKind::Return { value: Some(v), .. } => expr_is_path_ending(&peel_trivial(*v), "None"),
+        ExprKind::Return { value: Some(v), .. } => {
+            let rv = peel_trivial(*v);
+            expr_is_path_ending(&rv, "None")
+                && binfo
+                    .types
+                    .get(&rv.id)
+                    .is_some_and(|t| t.kind == types::K_ADT && cx.info.lang_name(t.d()) == "Option")
+        }
         _ => false,
     }
 }
@@ -3818,10 +4544,48 @@ fn is_return_err_local(cx: &LintCtx, binfo: Mut<BodyInfo>, e: Ref<Expr>, err_loc
         ExprKind::Return { value: Some(v), .. } => peel_trivial(*v),
         _ => return false,
     };
+    if !binfo
+        .types
+        .get(&rv.id)
+        .is_some_and(|t| t.kind == types::K_ADT && cx.info.lang_name(t.d()) == "Result")
+    {
+        return false;
+    }
     if let ExprKind::Call { fun, args, .. } = &rv.kind {
         if args.len() == 1 && expr_is_path_ending(fun, "Err") {
             let arg = peel_trivial(args[0]);
-            return expr_is_local(cx, arg, err_loc_id) && !binfo.adjust.contains_key(&args[0].id);
+            if expr_is_local(cx, arg, err_loc_id) && !binfo.adjust.contains_key(&args[0].id) {
+                return true;
+            }
+            // Also accept `Err(e.into())` / `Err(From::from(e))`.
+            if let ExprKind::MethodCall {
+                recv,
+                name,
+                args: iargs,
+                ..
+            } = &arg.kind
+            {
+                if name.value == "into"
+                    && iargs.len() == 0
+                    && expr_is_local(cx, peel_trivial(*recv), err_loc_id)
+                {
+                    return true;
+                }
+            }
+            if let ExprKind::Call {
+                fun: ffun,
+                args: fargs,
+                ..
+            } = &arg.kind
+            {
+                if fargs.len() == 1
+                    && expr_is_path_ending(ffun, "from")
+                    && callee_trait_is(cx, binfo, ffun.id, "From")
+                    && expr_is_local(cx, peel_trivial(fargs[0]), err_loc_id)
+                {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -4029,6 +4793,10 @@ fn check_redundant_closure(
     }
     let mut param_ids: Vec<u32> = Vec::new();
     for p in params.iter() {
+        // Explicit parameter type annotations may be required for inference.
+        if p.ty.is_some() {
+            return;
+        }
         if let PatKind::Ident {
             sub: None,
             is_mut: false,
@@ -4044,6 +4812,7 @@ fn check_redundant_closure(
             return;
         }
     }
+    let body = peel_trivial(body);
     let (fun, args) = match &body.kind {
         ExprKind::Call { fun, args, .. } => (*fun, args),
         _ => return,
@@ -4051,10 +4820,23 @@ fn check_redundant_closure(
     if args.len() != param_ids.len() {
         return;
     }
-    // Fun must be a plain path to a function (not a local/closure/method).
+    // Fun must be a plain path to a safe, non-extern function (or tuple ctor).
     if let ExprKind::Path(fp) = &fun.kind {
         match cx.info.res.get_path(fp.id) {
-            Some(r) if r.kind == resolve::RES_DEF => {}
+            Some(r) if r.kind == resolve::RES_DEF => {
+                if let Some(d) = r.def {
+                    if let Some(fs) = cx.info.get_fn_sig(d) {
+                        if fs.is_unsafe || fs.abi.len() > 0 {
+                            return;
+                        }
+                    } else if !d.ctor
+                        && d.kind != resolve::DEF_VARIANT
+                        && d.kind != resolve::DEF_STRUCT
+                    {
+                        return;
+                    }
+                }
+            }
             _ => return,
         }
     } else {
@@ -4174,7 +4956,7 @@ fn check_while_immutable_condition(
     let mut body_muts: HashMap<u32, bool> = HashMap::new();
     collect_local_uses(cx, binfo, body, &mut body_reads, &mut body_muts);
     for id in cond_locals.iter() {
-        if body_muts.contains_key(id) {
+        if body_muts.contains_key(id) || binfo.lent.contains_key(id) {
             return;
         }
     }
@@ -4189,34 +4971,49 @@ fn check_while_immutable_condition(
     );
 }
 
-fn slice_like_elem_ty(cx: &LintCtx, ty: Ref<Type>) -> Option<Ref<Type>> {
-    let mut t = ty;
-    while t.kind == types::K_REF {
-        t = t.el();
-    }
-    if t.kind == types::K_SLICE || t.kind == types::K_ARRAY {
-        return Some(t.el());
-    }
-    if t.kind == types::K_ADT && cx.info.lang_name(t.d()) == "Vec" && t.args.len() > 0 {
-        return Some(t.args[0]);
+fn slice_like_elem_ty(cx: &mut LintCtx, owner: Mut<Def>, ty: Ref<Type>) -> Option<Ref<Type>> {
+    let mut t = peel_refs(ty);
+    for _ in 0..32 {
+        if t.kind == types::K_SLICE || t.kind == types::K_ARRAY {
+            return Some(t.el());
+        }
+        if t.kind == types::K_ADT && cx.info.lang_name(t.d()) == "Vec" && t.args.len() > 0 {
+            return Some(t.args[0]);
+        }
+        let Some(next) = cx.info.m().deref_target(Some(owner), t) else {
+            break;
+        };
+        let next = peel_refs(next);
+        if next.id == t.id {
+            break;
+        }
+        t = next;
     }
     None
 }
 
 /// Returns `true` when `idx` is a unit-stride forward offset of `local_id`:
-/// `i`, `base + i`, `i + base`, or `i - base` (where `base` does not mention
-/// `i`). Reversals like `n - i` and strided indices like `i * 2` return
-/// `false`.
+/// `i`, `base + i`, `i + base`, or `i - base` (where `base` is pure and does
+/// not mention `i`). Reversals like `n - i` and strided indices like `i * 2`
+/// return `false`.
 fn is_unit_forward_index(cx: &LintCtx, idx: Ref<Expr>, local_id: u32) -> bool {
     match &idx.kind {
         ExprKind::Paren { x, .. } => is_unit_forward_index(cx, *x, local_id),
         ExprKind::Path(_) => expr_is_local(cx, idx, local_id),
         ExprKind::Binary { op, x, y, .. } => match *op {
             token::PLUS => {
-                (expr_is_local(cx, *x, local_id) && !expr_uses_local(cx, *y, local_id))
-                    || (expr_is_local(cx, *y, local_id) && !expr_uses_local(cx, *x, local_id))
+                (is_unit_forward_index(cx, *x, local_id)
+                    && is_pure_expr(*y)
+                    && !expr_uses_local(cx, *y, local_id))
+                    || (is_unit_forward_index(cx, *y, local_id)
+                        && is_pure_expr(*x)
+                        && !expr_uses_local(cx, *x, local_id))
             }
-            token::MINUS => expr_is_local(cx, *x, local_id) && !expr_uses_local(cx, *y, local_id),
+            token::MINUS => {
+                is_unit_forward_index(cx, *x, local_id)
+                    && is_pure_expr(*y)
+                    && !expr_uses_local(cx, *y, local_id)
+            }
             _ => false,
         },
         _ => false,
@@ -4250,6 +5047,9 @@ fn check_manual_memcpy(
     iter: Ref<Expr>,
     body: Ref<Expr>,
 ) {
+    if owner.name == "copy_from_slice" {
+        return;
+    }
     // 1. Pattern must be a simple local binding `i`.
     let PatKind::Ident { sub: None, .. } = &pat.kind else {
         return;
@@ -4322,8 +5122,8 @@ fn check_manual_memcpy(
         return;
     };
     let (Some(dst_elem), Some(src_elem)) = (
-        slice_like_elem_ty(cx, *dst_ty),
-        slice_like_elem_ty(cx, *src_ty),
+        slice_like_elem_ty(cx, owner, *dst_ty),
+        slice_like_elem_ty(cx, owner, *src_ty),
     ) else {
         return;
     };
