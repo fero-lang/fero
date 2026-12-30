@@ -1,5 +1,5 @@
 //! `fero cache` subcommands (`show`, `clean`, `dir`), unified cache scanning,
-//! stale compiler artifact detection, and automatic 5-day trimming.
+//! stale artifact and outdated package detection, and automatic 5-day trimming.
 
 use std::{
     collections::HashMap,
@@ -20,6 +20,7 @@ use serde::Serialize;
 use crate::cache;
 
 const SECS_PER_DAY: u64 = 86400;
+const TMP_STALE_SECS: u64 = 3600;
 const SHOW_DAYS: u64 = 5;
 const BAR_WIDTH: usize = 28;
 
@@ -78,9 +79,20 @@ impl Category {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum PkgKind {
+    None,
+    Registry,
+    Git(String),
+    AppImage,
+    TmpLeftover,
+    Incomplete,
+}
+
 struct Entry {
     scope: Scope,
     category: Category,
+    pkg_kind: PkgKind,
     label: String,
     pkg_version: String,
     paths: Vec<String>,
@@ -102,7 +114,16 @@ pub(crate) fn cache_command(a: &CacheArgs) -> i32 {
 
 /// Automatic 5-day eviction used by `cache::trim()`.
 pub(crate) fn trim_dir(dir: &str, now: u64) {
-    let entries = scan_all(Some(dir), None, true, false, None, false);
+    let entries = scan_all(&ScanOpts {
+        build_dir: Some(dir),
+        pkg_dir: None,
+        include_build: true,
+        include_pkg: false,
+        current_cid: None,
+        check_stale: false,
+        need_pkg_labels: false,
+        now,
+    });
     let cutoff = now.saturating_sub(5 * SECS_PER_DAY);
     for entry in entries.iter() {
         if !entry.auto_trimmable {
@@ -160,6 +181,7 @@ enum ScanTask {
     Tree {
         scope: Scope,
         category: Category,
+        pkg_kind: PkgKind,
         label: String,
         pkg_version: String,
         path: String,
@@ -202,29 +224,38 @@ struct WorkerOut {
     entries: Vec<Entry>,
 }
 
-fn scan_all(
-    build_dir: Option<&str>,
-    pkg_dir: Option<&str>,
+struct ScanOpts<'a> {
+    build_dir: Option<&'a str>,
+    pkg_dir: Option<&'a str>,
     include_build: bool,
     include_pkg: bool,
-    current_cid: Option<&str>,
+    current_cid: Option<&'a str>,
+    check_stale: bool,
     need_pkg_labels: bool,
-) -> Vec<Entry> {
+    now: u64,
+}
+
+fn scan_all(opts: &ScanOpts<'_>) -> Vec<Entry> {
     let mut tasks: Vec<ScanTask> = Vec::new();
-    if include_build {
-        if let Some(d) = build_dir {
+    if opts.include_build {
+        if let Some(d) = opts.build_dir {
             collect_build_tasks(d, &mut tasks);
         }
     }
-    if include_pkg {
-        if let Some(k) = pkg_dir {
-            collect_pkg_tasks(k, need_pkg_labels, &mut tasks);
+    if opts.include_pkg {
+        if let Some(k) = opts.pkg_dir {
+            collect_pkg_tasks(k, opts.need_pkg_labels, &mut tasks);
         }
     }
     if tasks.is_empty() {
         return Vec::new();
     }
 
+    let build_cid = if opts.check_stale {
+        opts.current_cid
+    } else {
+        None
+    };
     let n_threads = if tasks.len() < 64 {
         1
     } else {
@@ -240,13 +271,13 @@ fn scan_all(
             entries: Vec::new(),
         };
         for task in tasks.iter() {
-            run_scan_task(task, current_cid, &mut out);
+            run_scan_task(task, build_cid, &mut out);
         }
         vec![out]
     } else {
         let tasks_arc = Arc::new(tasks);
         let next = Arc::new(AtomicUsize::new(0));
-        let cid_arc: Arc<Option<String>> = Arc::new(current_cid.map(|s| s.to_string()));
+        let cid_arc: Arc<Option<String>> = Arc::new(build_cid.map(|s| s.to_string()));
         let mut handles: Vec<thread::JoinHandle<WorkerOut>> = Vec::with_capacity(n_threads);
         for _ in 0..n_threads {
             let t_ref = Arc::clone(&tasks_arc);
@@ -282,7 +313,7 @@ fn scan_all(
         outs
     };
 
-    merge_worker_outputs(worker_outs, current_cid.is_some())
+    merge_worker_outputs(worker_outs, opts.check_stale, build_cid.is_some(), opts.now)
 }
 
 fn canonical_key(path: &str) -> String {
@@ -386,6 +417,7 @@ fn collect_child_tree_tasks(
         tasks.push(ScanTask::Tree {
             scope: Scope::Build,
             category,
+            pkg_kind: PkgKind::None,
             label: name,
             pkg_version: String::new(),
             path: p,
@@ -420,13 +452,21 @@ fn collect_pkg_tasks(dir: &str, need_pkg_labels: bool, tasks: &mut Vec<ScanTask>
                     let sname = se.file_name().to_string_lossy().into_owned();
                     let sp = util::path_join(p.as_str(), sname.as_str());
                     let known_dir = se.file_type().is_ok_and(|ft| ft.is_dir());
-                    let (pkg_name, pkg_ver) = parse_registry_pkg_dir(without_tmp(sname.as_str()));
+                    let base = without_tmp(sname.as_str());
+                    let is_tmp = base != sname.as_str();
+                    let (pkg_name, pkg_ver) = parse_registry_pkg_dir(base);
                     if pkg_ver.is_empty() {
                         continue;
                     }
+                    let pkg_kind = if is_tmp {
+                        PkgKind::TmpLeftover
+                    } else {
+                        PkgKind::Registry
+                    };
                     tasks.push(ScanTask::Tree {
                         scope: Scope::Pkg,
                         category: Category::Packages,
+                        pkg_kind,
                         label: pkg_name,
                         pkg_version: pkg_ver,
                         path: sp,
@@ -453,14 +493,21 @@ fn collect_pkg_tasks(dir: &str, need_pkg_labels: bool, tasks: &mut Vec<ScanTask>
                                 };
                                 let cname = ce.file_name().to_string_lossy().into_owned();
                                 let commit = without_tmp(cname.as_str());
+                                let is_tmp = commit != cname.as_str();
                                 if commit.len() != 40 && commit.len() != 64 || !is_hex(commit) {
                                     continue;
                                 }
                                 let cp = util::path_join(rp.as_str(), cname.as_str());
                                 let known_dir = ce.file_type().is_ok_and(|ft| ft.is_dir());
+                                let pkg_kind = if is_tmp {
+                                    PkgKind::TmpLeftover
+                                } else {
+                                    PkgKind::Git(rname.clone())
+                                };
                                 tasks.push(ScanTask::Tree {
                                     scope: Scope::Pkg,
                                     category: Category::Packages,
+                                    pkg_kind,
                                     label: format!("git/{}", rname),
                                     pkg_version: format!("git:{}", &commit[..8]),
                                     path: cp,
@@ -490,6 +537,7 @@ fn collect_pkg_tasks(dir: &str, need_pkg_labels: bool, tasks: &mut Vec<ScanTask>
                 tasks.push(ScanTask::Tree {
                     scope: Scope::Pkg,
                     category: Category::Packages,
+                    pkg_kind: PkgKind::AppImage,
                     label: name.clone(),
                     pkg_version: String::new(),
                     path: util::path_join(p.as_str(), sname.as_str()),
@@ -548,6 +596,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                 out.entries.push(Entry {
                     scope: Scope::Build,
                     category: Category::Macros,
+                    pkg_kind: PkgKind::None,
                     label: name.clone(),
                     pkg_version: String::new(),
                     paths: vec![path.clone()],
@@ -565,6 +614,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                 out.entries.push(Entry {
                     scope: Scope::Build,
                     category: Category::Metadata,
+                    pkg_kind: PkgKind::None,
                     label: name.clone(),
                     pkg_version: String::new(),
                     paths: vec![path.clone()],
@@ -579,6 +629,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                 out.entries.push(Entry {
                     scope: Scope::Build,
                     category: Category::Metadata,
+                    pkg_kind: PkgKind::None,
                     label: name.clone(),
                     pkg_version: String::new(),
                     paths: vec![path.clone()],
@@ -592,6 +643,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                 out.entries.push(Entry {
                     scope: Scope::Build,
                     category: Category::Other,
+                    pkg_kind: PkgKind::None,
                     label: name.clone(),
                     pkg_version: String::new(),
                     paths: vec![path.clone()],
@@ -606,6 +658,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
         ScanTask::Tree {
             scope,
             category,
+            pkg_kind,
             label,
             pkg_version,
             path,
@@ -626,6 +679,17 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
             } else {
                 stat_tree(path.as_str())
             };
+            let effective_pkg_kind = match pkg_kind {
+                PkgKind::Registry | PkgKind::Git(_) => {
+                    let ok = util::path_join(path.as_str(), ".fero-ok");
+                    if std::path::Path::new(ok.as_str()).exists() {
+                        pkg_kind.clone()
+                    } else {
+                        PkgKind::Incomplete
+                    }
+                }
+                _ => pkg_kind.clone(),
+            };
             let final_label = if *resolve_git_name {
                 resolve_git_pkg_name(path.as_str(), git_repo_hash.as_str())
             } else {
@@ -634,6 +698,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
             out.entries.push(Entry {
                 scope: *scope,
                 category: *category,
+                pkg_kind: effective_pkg_kind,
                 label: final_label,
                 pkg_version: pkg_version.clone(),
                 paths: vec![path.clone()],
@@ -667,7 +732,12 @@ struct DxAcc {
     mtime: u64,
 }
 
-fn merge_worker_outputs(outs: Vec<WorkerOut>, check_stale: bool) -> Vec<Entry> {
+fn merge_worker_outputs(
+    outs: Vec<WorkerOut>,
+    check_stale: bool,
+    check_build_stale: bool,
+    now: u64,
+) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut slots: HashMap<String, SlotAcc> = HashMap::new();
     let mut dxs: HashMap<String, DxAcc> = HashMap::new();
@@ -736,7 +806,7 @@ fn merge_worker_outputs(outs: Vec<WorkerOut>, check_stale: bool) -> Vec<Entry> {
         } else {
             Category::BuildOutputs
         };
-        let stale = if !check_stale {
+        let stale = if !check_stale || !check_build_stale {
             false
         } else if acc.has_manifest {
             acc.manifest_stale
@@ -751,6 +821,7 @@ fn merge_worker_outputs(outs: Vec<WorkerOut>, check_stale: bool) -> Vec<Entry> {
         entries.push(Entry {
             scope: Scope::Build,
             category,
+            pkg_kind: PkgKind::None,
             label: stem,
             pkg_version: String::new(),
             paths: acc.paths,
@@ -809,6 +880,7 @@ fn merge_worker_outputs(outs: Vec<WorkerOut>, check_stale: bool) -> Vec<Entry> {
         entries.push(Entry {
             scope: Scope::Build,
             category: Category::Macros,
+            pkg_kind: PkgKind::None,
             label: stem,
             pkg_version: String::new(),
             paths: acc.paths,
@@ -820,7 +892,109 @@ fn merge_worker_outputs(outs: Vec<WorkerOut>, check_stale: bool) -> Vec<Entry> {
         });
     }
 
+    if check_stale {
+        mark_stale_packages(entries.as_mut_slice(), now);
+    }
+
     entries
+}
+
+fn first_path(e: &Entry) -> &str {
+    if e.paths.is_empty() {
+        ""
+    } else {
+        e.paths[0].as_str()
+    }
+}
+
+/// Marks outdated local package cache entries as `stale`:
+/// - Incomplete directories missing `.fero-ok` (e.g. interrupted removals) are always stale and
+///   never displace healthy versions.
+/// - Abandoned `.tmp<pid>` directories older than `TMP_STALE_SECS` (1 hour) are stale; fresh
+///   `.tmp<pid>` directories are skipped to avoid racing concurrent builds, and never displace
+///   healthy versions.
+/// - Registry packages (`$FERO_PKG/registry`): for each package name, keeps the highest semver
+///   version; if that highest version is a pre-release, also keeps the highest stable release. Ties
+///   on version keep newest `mtime`.
+/// - Git packages (`$FERO_PKG/git/<repo>/<commit>`): for each repository hash, keeps only the most
+///   recently used commit (`mtime`).
+/// - AppImage runtimes are never marked stale.
+fn mark_stale_packages(entries: &mut [Entry], now: u64) {
+    let mut reg_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut git_groups: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for (idx, e) in entries.iter_mut().enumerate() {
+        if e.scope != Scope::Pkg {
+            continue;
+        }
+        match &e.pkg_kind {
+            PkgKind::Incomplete => {
+                e.stale = true;
+            }
+            PkgKind::TmpLeftover => {
+                if e.mtime != 0 && now.saturating_sub(e.mtime) >= TMP_STALE_SECS {
+                    e.stale = true;
+                }
+            }
+            PkgKind::Registry => {
+                reg_groups
+                    .entry(e.label.clone())
+                    .or_insert_with(Vec::new)
+                    .push(idx);
+            }
+            PkgKind::Git(repo_hash) => {
+                git_groups
+                    .entry(repo_hash.clone())
+                    .or_insert_with(Vec::new)
+                    .push(idx);
+            }
+            PkgKind::AppImage | PkgKind::None => {}
+        }
+    }
+
+    for idxs in reg_groups.values_mut() {
+        if idxs.len() <= 1 {
+            continue;
+        }
+        idxs.sort_by(|&a, &b| {
+            cmp_version_desc(
+                entries[a].pkg_version.as_str(),
+                entries[b].pkg_version.as_str(),
+            )
+            .then_with(|| entries[b].mtime.cmp(&entries[a].mtime))
+            .then_with(|| first_path(&entries[b]).cmp(first_path(&entries[a])))
+        });
+        let keep_first = idxs[0];
+        let mut keep_stable: Option<usize> = None;
+        if is_prerelease_semver(entries[keep_first].pkg_version.as_str()) {
+            for &idx in idxs[1..].iter() {
+                if is_stable_semver(entries[idx].pkg_version.as_str()) {
+                    keep_stable = Some(idx);
+                    break;
+                }
+            }
+        }
+        for &idx in idxs[1..].iter() {
+            if Some(idx) != keep_stable {
+                entries[idx].stale = true;
+            }
+        }
+    }
+
+    for idxs in git_groups.values_mut() {
+        if idxs.len() <= 1 {
+            continue;
+        }
+        idxs.sort_by(|&a, &b| {
+            entries[b]
+                .mtime
+                .cmp(&entries[a].mtime)
+                .then_with(|| first_path(&entries[b]).cmp(first_path(&entries[a])))
+        });
+        for &idx in idxs[1..].iter() {
+            entries[idx].stale = true;
+        }
+    }
 }
 
 fn classify_slot_file(name: &str) -> Option<(&str, SlotKind)> {
@@ -854,9 +1028,21 @@ fn is_repo_dir(name: &str) -> bool {
 }
 
 fn parse_registry_pkg_dir(dir_name: &str) -> (String, String) {
-    // Expected format: `<name>-<version>-<16-char-sha>`
+    // Expected format: `<name>-<version>-<16-char-sha>`, where `<name>` may
+    // contain hyphens and `<version>` may contain a `-<prerelease>` suffix.
     if let Some((prefix, sha)) = dir_name.rsplit_once('-') {
         if sha.len() == 16 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            for (i, b) in prefix.bytes().enumerate() {
+                if b == b'-' && i > 0 {
+                    let name = &prefix[..i];
+                    let ver = &prefix[i + 1..];
+                    if ver.bytes().next().is_some_and(|c| c.is_ascii_digit())
+                        && parse_semver_core(ver).is_some_and(|(nums, _)| nums.len() >= 2)
+                    {
+                        return (name.to_string(), ver.to_string());
+                    }
+                }
+            }
             if let Some((name, ver)) = prefix.rsplit_once('-') {
                 if !name.is_empty() && ver.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
                     return (name.to_string(), ver.to_string());
@@ -1067,6 +1253,10 @@ struct ShowJson {
     pkg_files: u64,
     stale_bytes: u64,
     stale_files: u64,
+    stale_build_bytes: u64,
+    stale_build_files: u64,
+    stale_pkg_bytes: u64,
+    stale_pkg_files: u64,
     buckets: Vec<BucketJson>,
     categories: Vec<CategoryJson>,
     packages: Vec<PackageJson>,
@@ -1103,7 +1293,7 @@ struct GroupedPkg {
 }
 
 fn group_packages(entries: &[Entry]) -> Vec<GroupedPkg> {
-    let mut map: HashMap<String, (u64, Vec<String>)> = HashMap::new();
+    let mut map: HashMap<String, (u64, Vec<(String, u64)>)> = HashMap::new();
     for e in entries.iter() {
         if e.scope != Scope::Pkg {
             continue;
@@ -1112,18 +1302,36 @@ fn group_packages(entries: &[Entry]) -> Vec<GroupedPkg> {
             .entry(e.label.clone())
             .or_insert_with(|| (0, Vec::new()));
         acc.0 += e.bytes;
-        if !e.pkg_version.is_empty() && !acc.1.contains(&e.pkg_version) {
-            acc.1.push(e.pkg_version.clone());
+        if e.pkg_kind != PkgKind::TmpLeftover
+            && e.pkg_kind != PkgKind::Incomplete
+            && !e.pkg_version.is_empty()
+        {
+            if let Some(existing) = acc.1.iter_mut().find(|(v, _)| *v == e.pkg_version) {
+                if e.mtime > existing.1 {
+                    existing.1 = e.mtime;
+                }
+            } else {
+                acc.1.push((e.pkg_version.clone(), e.mtime));
+            }
         }
     }
     let mut out: Vec<GroupedPkg> = map
         .into_iter()
-        .map(|(name, (bytes, mut versions))| {
-            versions.sort_by(|a, b| cmp_version_desc(a.as_str(), b.as_str()));
+        .map(|(name, (bytes, mut vers))| {
+            vers.sort_by(|(va, ma), (vb, mb)| {
+                let pa = parse_semver_core(va.as_str());
+                let pb = parse_semver_core(vb.as_str());
+                match (pa, pb) {
+                    (Some(_), Some(_)) => cmp_version_desc(va.as_str(), vb.as_str()),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => mb.cmp(ma).then_with(|| vb.cmp(va)),
+                }
+            });
             GroupedPkg {
                 name,
                 bytes,
-                versions,
+                versions: vers.into_iter().map(|(v, _)| v).collect(),
             }
         })
         .collect();
@@ -1137,12 +1345,50 @@ fn cmp_version_desc(a: &str, b: &str) -> std::cmp::Ordering {
     match (pa, pb) {
         (Some((na, pre_a)), Some((nb, pre_b))) => nb
             .cmp(&na)
-            .then_with(|| pre_a.is_some().cmp(&pre_b.is_some()))
+            .then_with(|| cmp_prerelease_desc(pre_a, pre_b))
             .then_with(|| b.cmp(a)),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => b.cmp(a),
     }
+}
+
+fn cmp_prerelease_desc(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    match (a, b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(pa), Some(pb)) => {
+            let mut ia = pa.split('.');
+            let mut ib = pb.split('.');
+            loop {
+                match (ia.next(), ib.next()) {
+                    (Some(xa), Some(xb)) => {
+                        let ord = match (xa.parse::<u64>(), xb.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => nb.cmp(&na),
+                            (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+                            (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+                            (Err(_), Err(_)) => xb.cmp(xa),
+                        };
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    (Some(_), None) => return std::cmp::Ordering::Less,
+                    (None, Some(_)) => return std::cmp::Ordering::Greater,
+                    (None, None) => return std::cmp::Ordering::Equal,
+                }
+            }
+        }
+    }
+}
+
+fn is_prerelease_semver(v: &str) -> bool {
+    parse_semver_core(v).is_some_and(|(_, pre)| pre.is_some())
+}
+
+fn is_stable_semver(v: &str) -> bool {
+    parse_semver_core(v).is_some_and(|(_, pre)| pre.is_none())
 }
 
 fn parse_semver_core(v: &str) -> Option<(Vec<u64>, Option<&str>)> {
@@ -1152,7 +1398,12 @@ fn parse_semver_core(v: &str) -> Option<(Vec<u64>, Option<&str>)> {
         None => s,
     };
     let (core, pre) = match no_build.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
+        Some((c, p)) => {
+            if p.is_empty() || p.split('.').any(|seg| seg.is_empty()) {
+                return None;
+            }
+            (c, Some(p))
+        }
         None => (no_build, None),
     };
     let mut nums: Vec<u64> = Vec::new();
@@ -1218,17 +1469,23 @@ fn build_buckets(entries: &[Entry], now: u64) -> Vec<Bucket> {
 fn show_command(a: &CacheShowArgs) -> i32 {
     let build_dir = cache::resolve_build_dir();
     let pkg_dir = cache::resolve_pkg_dir();
-    let cid = cache::compiler_id();
+    let cid = if build_dir.is_some() {
+        cache::compiler_id()
+    } else {
+        None
+    };
     let now = cache::now_secs();
 
-    let entries = scan_all(
-        build_dir.as_deref(),
-        pkg_dir.as_deref(),
-        true,
-        true,
-        cid.as_deref(),
-        a.pkg || a.json,
-    );
+    let entries = scan_all(&ScanOpts {
+        build_dir: build_dir.as_deref(),
+        pkg_dir: pkg_dir.as_deref(),
+        include_build: true,
+        include_pkg: true,
+        current_cid: cid.as_deref(),
+        check_stale: true,
+        need_pkg_labels: a.pkg || a.json,
+        now,
+    });
 
     let mut total_bytes: u64 = 0;
     let mut total_files: u64 = 0;
@@ -1239,6 +1496,10 @@ fn show_command(a: &CacheShowArgs) -> i32 {
     let mut pkg_version_count: u64 = 0;
     let mut stale_bytes: u64 = 0;
     let mut stale_files: u64 = 0;
+    let mut stale_build_bytes: u64 = 0;
+    let mut stale_build_files: u64 = 0;
+    let mut stale_pkg_bytes: u64 = 0;
+    let mut stale_pkg_files: u64 = 0;
 
     let mut cat_bytes: [u64; 7] = [0; 7];
     let mut cat_files: [u64; 7] = [0; 7];
@@ -1260,6 +1521,16 @@ fn show_command(a: &CacheShowArgs) -> i32 {
         if e.stale {
             stale_bytes += e.bytes;
             stale_files += e.files;
+            match e.scope {
+                Scope::Build => {
+                    stale_build_bytes += e.bytes;
+                    stale_build_files += e.files;
+                }
+                Scope::Pkg => {
+                    stale_pkg_bytes += e.bytes;
+                    stale_pkg_files += e.files;
+                }
+            }
         }
         let ci = category_index(e.category);
         cat_bytes[ci] += e.bytes;
@@ -1282,6 +1553,10 @@ fn show_command(a: &CacheShowArgs) -> i32 {
             pkg_files,
             stale_bytes,
             stale_files,
+            stale_build_bytes,
+            stale_build_files,
+            stale_pkg_bytes,
+            stale_pkg_files,
             buckets: buckets
                 .iter()
                 .map(|b| BucketJson {
@@ -1359,14 +1634,23 @@ fn show_command(a: &CacheShowArgs) -> i32 {
         format_bytes(pkg_bytes),
     );
     if stale_bytes > 0 {
+        let stale_detail = if stale_build_bytes > 0 && stale_pkg_bytes > 0 {
+            format!(
+                "({}: {} older compiler, {} outdated packages)",
+                format_files(stale_files),
+                format_bytes(stale_build_bytes),
+                format_bytes(stale_pkg_bytes),
+            )
+        } else if stale_pkg_bytes > 0 {
+            format!("({}, outdated packages)", format_files(stale_files))
+        } else {
+            format!("({}, from older compiler versions)", format_files(stale_files))
+        };
         println!(
             "{} {} {}",
             bold.paint_if(color, "Stale:      "),
             yellow_bold.paint_if(color, format_bytes(stale_bytes).as_str()),
-            dim.paint_if(
-                color,
-                format!("({}, from older compiler versions)", format_files(stale_files)).as_str()
-            ),
+            dim.paint_if(color, stale_detail.as_str()),
         );
     }
 
@@ -1499,10 +1783,18 @@ fn show_command(a: &CacheShowArgs) -> i32 {
                 SHOW_DAYS,
             );
         } else if stale_bytes > 0 {
+            let reason = if stale_build_bytes > 0 && stale_pkg_bytes > 0 {
+                "from older compiler versions and outdated packages"
+            } else if stale_pkg_bytes > 0 {
+                "of outdated packages"
+            } else {
+                "from older compiler versions"
+            };
             println!(
-                "{} run `fero cache clean --stale` to reclaim {} from older compiler versions.",
+                "{} run `fero cache clean --stale` to reclaim {} {}.",
                 dim.paint_if(color, "Tip:"),
                 format_bytes(stale_bytes),
+                reason,
             );
         } else {
             println!(
@@ -1617,7 +1909,11 @@ fn clean_command(a: &CacheCleanArgs) -> i32 {
     let build_dir = cache::resolve_build_dir();
     let pkg_dir = cache::resolve_pkg_dir();
     let now = cache::now_secs();
-    let cid = if a.stale { cache::compiler_id() } else { None };
+    let cid = if a.stale && include_build && build_dir.is_some() {
+        cache::compiler_id()
+    } else {
+        None
+    };
 
     if include_build && !include_pkg && build_dir.is_none() {
         if std::env::var("FERO_CACHE").is_ok_and(|v| v == "off") {
@@ -1649,14 +1945,16 @@ fn clean_command(a: &CacheCleanArgs) -> i32 {
         }
     }
 
-    let entries = scan_all(
-        build_dir.as_deref(),
-        pkg_dir.as_deref(),
+    let entries = scan_all(&ScanOpts {
+        build_dir: build_dir.as_deref(),
+        pkg_dir: pkg_dir.as_deref(),
         include_build,
         include_pkg,
-        cid.as_deref(),
-        false,
-    );
+        current_cid: cid.as_deref(),
+        check_stale: a.stale,
+        need_pkg_labels: false,
+        now,
+    });
 
     let (to_remove, kept) = if has_filter {
         select_entries_to_clean(entries, a.stale, a.days, max_size_bytes, now)
@@ -1774,7 +2072,7 @@ fn print_left(dir: &str, pkg_key: Option<&str>) {
 }
 
 /// Applies cleanup filters in deterministic pipeline order:
-/// 1. `--stale`: remove entries belonging to older compiler versions
+/// 1. `--stale`: remove older compiler artifacts and outdated local packages
 /// 2. `--days N`: remove remaining entries unused for >= N days
 /// 3. `--max-size SIZE`: evict oldest remaining entries until total size <= SIZE
 fn select_entries_to_clean(
@@ -2108,6 +2406,20 @@ mod tests {
             parse_registry_pkg_dir("my-crate-1.2.3-fedcba9876543210"),
             ("my-crate".to_string(), "1.2.3".to_string())
         );
+        assert_eq!(
+            parse_registry_pkg_dir("my-crate-2.0.0-alpha.10-fedcba9876543210"),
+            ("my-crate".to_string(), "2.0.0-alpha.10".to_string())
+        );
+        assert_eq!(
+            parse_registry_pkg_dir("foo-1.0.0-beta-1-0123456789abcdef"),
+            ("foo".to_string(), "1.0.0-beta-1".to_string())
+        );
+        assert_eq!(
+            parse_registry_pkg_dir("foo-v2-1.2.3-0123456789abcdef"),
+            ("foo-v2".to_string(), "1.2.3".to_string())
+        );
+        assert!(parse_semver_core("1.0.0-").is_none());
+        assert!(parse_semver_core("1.0.0-a..b").is_none());
     }
 
     #[test]
@@ -2116,6 +2428,7 @@ mod tests {
             Entry {
                 scope: Scope::Pkg,
                 category: Category::Packages,
+                pkg_kind: PkgKind::Registry,
                 label: name.to_string(),
                 pkg_version: ver.to_string(),
                 paths: Vec::new(),
@@ -2171,6 +2484,7 @@ mod tests {
         Entry {
             scope: Scope::Build,
             category: Category::BuildOutputs,
+            pkg_kind: PkgKind::None,
             label: label.to_string(),
             pkg_version: String::new(),
             paths: Vec::new(),
@@ -2266,5 +2580,199 @@ mod tests {
         assert!(is_cid_file_stale(cid_old.as_str(), "abc123"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prerelease_semver_ordering() {
+        assert_eq!(cmp_version_desc("1.0.0", "1.0.0-rc.1"), std::cmp::Ordering::Less);
+        assert_eq!(
+            cmp_version_desc("1.0.0-alpha.10", "1.0.0-alpha.2"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            cmp_version_desc("1.0.0-beta.1", "1.0.0-alpha.9"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            cmp_version_desc("1.0.0-alpha", "1.0.0-1"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            cmp_version_desc("1.0.0-rc.1.1", "1.0.0-rc.1"),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    #[test]
+    fn mark_stale_packages_rules() {
+        let reg = |name: &str, ver: &str, path: &str, mtime: u64| -> Entry {
+            Entry {
+                scope: Scope::Pkg,
+                category: Category::Packages,
+                pkg_kind: PkgKind::Registry,
+                label: name.to_string(),
+                pkg_version: ver.to_string(),
+                paths: vec![path.to_string()],
+                bytes: 100,
+                files: 1,
+                mtime,
+                stale: false,
+                auto_trimmable: false,
+            }
+        };
+        let git = |repo: &str, ver: &str, path: &str, mtime: u64| -> Entry {
+            Entry {
+                scope: Scope::Pkg,
+                category: Category::Packages,
+                pkg_kind: PkgKind::Git(repo.to_string()),
+                label: format!("git/{}", repo),
+                pkg_version: ver.to_string(),
+                paths: vec![path.to_string()],
+                bytes: 100,
+                files: 1,
+                mtime,
+                stale: false,
+                auto_trimmable: false,
+            }
+        };
+        let mut entries = vec![
+            // Registry stable: keep 0.3.14 only
+            reg("gpu", "0.3.4", "p/gpu-0.3.4", 300),
+            reg("gpu", "0.3.14", "p/gpu-0.3.14", 100),
+            reg("gpu", "0.3.9", "p/gpu-0.3.9", 200),
+            // Registry with top pre-release: keep 2.0.0-alpha.10 AND 1.4.2
+            reg("foo", "1.3.0", "p/foo-1.3.0", 100),
+            reg("foo", "1.4.2", "p/foo-1.4.2", 200),
+            reg("foo", "2.0.0-alpha.2", "p/foo-2.0.0-alpha.2", 300),
+            reg("foo", "2.0.0-alpha.10", "p/foo-2.0.0-alpha.10", 250),
+            // Registry stable beats pre-release of same major: keep 2.0.0 only
+            reg("bar", "2.0.0", "p/bar-2.0.0", 100),
+            reg("bar", "2.0.0-rc.1", "p/bar-2.0.0-rc.1", 200),
+            // Registry same version, different sha: keep newest mtime
+            reg("dup", "1.0.0", "p/dup-1.0.0-aaa", 100),
+            reg("dup", "1.0.0", "p/dup-1.0.0-bbb", 200),
+            // Single registry version: keep
+            reg("solo", "0.1.0", "p/solo-0.1.0", 50),
+            // Git repo A: keep newest mtime only
+            git("aaaaaaaaaaaaaaaa", "git:11111111", "g/a/1", 100),
+            git("aaaaaaaaaaaaaaaa", "git:22222222", "g/a/2", 500),
+            git("aaaaaaaaaaaaaaaa", "git:33333333", "g/a/3", 300),
+            // Git repo B (single commit): keep
+            git("bbbbbbbbbbbbbbbb", "git:44444444", "g/b/4", 50),
+            // AppImage runtimes: never stale
+            Entry {
+                scope: Scope::Pkg,
+                category: Category::Packages,
+                pkg_kind: PkgKind::AppImage,
+                label: "appimage".to_string(),
+                pkg_version: String::new(),
+                paths: vec!["pkg/appimage/runtime-x86_64".to_string()],
+                bytes: 100,
+                files: 1,
+                mtime: 10,
+                stale: false,
+                auto_trimmable: false,
+            },
+            Entry {
+                scope: Scope::Pkg,
+                category: Category::Packages,
+                pkg_kind: PkgKind::AppImage,
+                label: "appimage".to_string(),
+                pkg_version: String::new(),
+                paths: vec!["pkg/appimage/runtime-aarch64".to_string()],
+                bytes: 100,
+                files: 1,
+                mtime: 20,
+                stale: false,
+                auto_trimmable: false,
+            },
+            // Abandoned .tmp leftover (>1h old): stale, must not displace solo 0.1.0
+            Entry {
+                scope: Scope::Pkg,
+                category: Category::Packages,
+                pkg_kind: PkgKind::TmpLeftover,
+                label: "solo".to_string(),
+                pkg_version: "9.9.9".to_string(),
+                paths: vec!["p/solo-9.9.9-0123456789abcdef.tmp42".to_string()],
+                bytes: 100,
+                files: 1,
+                mtime: 100,
+                stale: false,
+                auto_trimmable: false,
+            },
+            // Fresh .tmp leftover (<1h old, e.g. active build): NOT stale, must not displace solo
+            Entry {
+                scope: Scope::Pkg,
+                category: Category::Packages,
+                pkg_kind: PkgKind::TmpLeftover,
+                label: "solo".to_string(),
+                pkg_version: "9.9.8".to_string(),
+                paths: vec!["p/solo-9.9.8-0123456789abcdef.tmp99".to_string()],
+                bytes: 100,
+                files: 1,
+                mtime: 10_000 - 60,
+                stale: false,
+                auto_trimmable: false,
+            },
+            // Incomplete non-tmp dir (missing .fero-ok): stale, must not displace solo 0.1.0
+            Entry {
+                scope: Scope::Pkg,
+                category: Category::Packages,
+                pkg_kind: PkgKind::Incomplete,
+                label: "solo".to_string(),
+                pkg_version: "8.0.0".to_string(),
+                paths: vec!["p/solo-8.0.0-0123456789abcdef".to_string()],
+                bytes: 100,
+                files: 1,
+                mtime: 10_000 - 10,
+                stale: false,
+                auto_trimmable: false,
+            },
+        ];
+
+        mark_stale_packages(entries.as_mut_slice(), 10_000);
+
+        let kept: Vec<&str> = entries
+            .iter()
+            .filter(|e| !e.stale)
+            .map(|e| e.paths[0].as_str())
+            .collect();
+        let stale: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.stale)
+            .map(|e| e.paths[0].as_str())
+            .collect();
+
+        assert_eq!(
+            kept,
+            vec![
+                "p/gpu-0.3.14",
+                "p/foo-1.4.2",
+                "p/foo-2.0.0-alpha.10",
+                "p/bar-2.0.0",
+                "p/dup-1.0.0-bbb",
+                "p/solo-0.1.0",
+                "g/a/2",
+                "g/b/4",
+                "pkg/appimage/runtime-x86_64",
+                "pkg/appimage/runtime-aarch64",
+                "p/solo-9.9.8-0123456789abcdef.tmp99",
+            ]
+        );
+        assert_eq!(
+            stale,
+            vec![
+                "p/gpu-0.3.4",
+                "p/gpu-0.3.9",
+                "p/foo-1.3.0",
+                "p/foo-2.0.0-alpha.2",
+                "p/bar-2.0.0-rc.1",
+                "p/dup-1.0.0-aaa",
+                "g/a/1",
+                "g/a/3",
+                "p/solo-9.9.9-0123456789abcdef.tmp42",
+                "p/solo-8.0.0-0123456789abcdef",
+            ]
+        );
     }
 }
