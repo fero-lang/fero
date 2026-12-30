@@ -14,7 +14,6 @@ Fero's standard library (`lib/std`) mirrors Rust's `std`: module paths, type nam
 | API | Description |
 |---|---|
 | Async executor (`std::task::{block_on, spawn, spawn_blocking, JoinHandle}`), async I/O (`std::net`, `std::process`, `io::stdin`, `std::time` timers; see [async.md](../async.md)), `std::future::{join, select}` | Rust `std` does not bundle an executor ([language.md](language.md) Section 1.11); APIs mirror common tokio primitives (`spawn`, `spawn_blocking`, `JoinHandle`, `net::TcpListener`/`TcpStream`/`UdpSocket`, `time::sleep`/`timeout`/`interval`) |
-| `Location::args()` | Source text of call-site arguments when the callee has `#[caller_args]`; otherwise `""` |
 | `thread::cpu_count() -> usize` | Number of logical CPUs (equivalent to Go's `runtime.NumCPU`) |
 | `std::bench::Bencher` | Used by `fero bench` (analogous to Rust's unstable `test::Bencher`): `iter(f)` |
 | `std::any::type_name` | Same as Rust, except names omit module paths (`Vec<i32>` vs Rust's `alloc::vec::Vec<i32>`) |

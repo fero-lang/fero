@@ -631,7 +631,6 @@ There are no separate `core` and `alloc` crates — only a single `std` crate co
 | `#[cfg(...)]`, `#![cfg(...)]` | Conditional compilation |
 | `#[inline]`, `#[inline(never)]`, `#[cold]` | Inlining hints |
 | `#[track_caller]` | Implicitly passes the caller's source location |
-| `#[caller_args]` | Used with `#[track_caller]`: attaches the source text of call-site arguments (`Location::args()`); used by `assert!` to print `assertion failed: <cond>` |
 | `#[path = "file"]` (on `mod name;`) | Overrides the module file path (same as Rust); a `$OUT_DIR/` prefix resolves inside the package's build-script output directory |
 | `#[repr(C)]`, `#[repr(u8)]`, `#[repr(transparent)]` | Memory layout control |
 | `#[global_allocator]` | Placed on a `static` implementing `GlobalAlloc` to replace the global allocator (same as Rust) |
