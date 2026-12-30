@@ -332,14 +332,19 @@ fn collect_item_uses(cx: &LintCtx, it: Item, parent_owner: u32, used: &mut HashM
                         }
                         _ => {}
                     },
-                    // `let x: T = ..;`
-                    crate::syntax::walk::Visit::Stmt(st) => {
-                        if let Stmt::Let(l) = st.r() {
+                    // `let x: T = ..;` and nested `Stmt::Item`
+                    crate::syntax::walk::Visit::Stmt(st) => match st.r() {
+                        Stmt::Let(l) => {
                             if let Some(t) = l.ty {
                                 mark_ast_type_uses(cx, t, owner, used);
                             }
                         }
-                    }
+                        Stmt::Item(nested) => {
+                            collect_item_uses(cx, *nested, owner, used);
+                            return false;
+                        }
+                        _ => {}
+                    },
                     crate::syntax::walk::Visit::Pat(p) => {
                         if let Some(r) = cx.info.res.get_pat_const(p.id) {
                             if let Some(d) = r.def {
@@ -1976,11 +1981,7 @@ fn check_body_expr(
             recv, name, args, ..
         } => {
             let mut_recv = binfo.adjust.get(&recv.id).is_some_and(|a| a.autoref == 2);
-            if !(mut_recv
-                && matches!(recv.kind, ExprKind::MethodCall { name: rn, .. } if rn.value == "clone"))
-            {
-                check_clone_on_copy(cx, file, owner, binfo, e, *recv, name, args);
-            }
+            check_clone_on_copy(cx, file, owner, binfo, e, *recv, name, args);
             check_single_char_pattern(cx, file, owner, binfo, *recv, name, args);
             check_single_char_add_str(cx, file, owner, binfo, *recv, name, args);
             check_format_push_string(cx, file, owner, binfo, *recv, name, args);
@@ -1999,7 +2000,7 @@ fn check_body_expr(
                     recv: inner_r,
                     args: inner_a,
                     ..
-                } = &recv.kind
+                } = &peel_parens(*recv).kind
                 {
                     check_body_expr(cx, file, owner, binfo, *inner_r, in_const);
                     for a in inner_a.iter() {
@@ -2077,7 +2078,7 @@ fn check_body_expr(
                     recv: inner_r,
                     args: inner_a,
                     ..
-                } = &x.kind
+                } = &peel_parens(*x).kind
                 {
                     check_body_expr(cx, file, owner, binfo, *inner_r, in_const);
                     for a in inner_a.iter() {
@@ -2208,6 +2209,7 @@ fn peel_parens(mut e: Ref<Expr>) -> Ref<Expr> {
 }
 
 fn is_clone_method_call(e: Ref<Expr>) -> bool {
+    let e = peel_parens(e);
     matches!(
         e.kind,
         ExprKind::MethodCall { name, ref args, .. } if name.value == "clone" && args.len() == 0
@@ -3559,6 +3561,33 @@ fn check_needless_collect(
     }
 }
 
+fn callee_std_trait_is(cx: &LintCtx, binfo: Mut<BodyInfo>, expr_id: u32, trait_name: &str) -> bool {
+    let cal = match binfo.callees.get(&expr_id) {
+        Some(c) => *c,
+        None => return false,
+    };
+    let Some(parent) = cal.def.parent else {
+        return false;
+    };
+    let td = if parent.kind == resolve::DEF_TRAIT {
+        parent
+    } else if parent.kind == resolve::DEF_IMPL {
+        let Some(ii) = cx.info.get_impl(parent) else {
+            return false;
+        };
+        let Some(tr) = ii.trait_ref else {
+            return false;
+        };
+        match tr.tdef {
+            Some(td) => td,
+            None => return false,
+        }
+    } else {
+        return false;
+    };
+    td.krate.is_std && td.name == trait_name
+}
+
 fn callee_trait_is(cx: &LintCtx, binfo: Mut<BodyInfo>, expr_id: u32, lang_trait: &str) -> bool {
     let cal = match binfo.callees.get(&expr_id) {
         Some(c) => *c,
@@ -3927,7 +3956,7 @@ fn check_search_is_some(
     }
     let is_iter_search = callee_trait_is(cx, binfo, recv.id, "Iterator")
         || (inner_name.value == "rfind" || inner_name.value == "rposition")
-            && callee_trait_is(cx, binfo, recv.id, "DoubleEndedIterator");
+            && callee_std_trait_is(cx, binfo, recv.id, "DoubleEndedIterator");
     if is_iter_search {
         // `Iterator::find` / `rfind` pass `&Self::Item` to the predicate, while
         // `Iterator::any` passes `Self::Item` by value; skip non-closure fn
@@ -3969,7 +3998,7 @@ fn check_filter_next(
     }
     let is_next = name.value == "next" && callee_trait_is(cx, binfo, call_expr.id, "Iterator");
     let is_next_back = name.value == "next_back"
-        && callee_trait_is(cx, binfo, call_expr.id, "DoubleEndedIterator");
+        && callee_std_trait_is(cx, binfo, call_expr.id, "DoubleEndedIterator");
     if !is_next && !is_next_back {
         return;
     }
@@ -4812,7 +4841,20 @@ fn check_redundant_closure(
             return;
         }
     }
-    let body = peel_trivial(body);
+    // Unwrap safe trivial blocks/parens only (never unwrap `unsafe { ... }`).
+    let mut body = body;
+    loop {
+        match &body.kind {
+            ExprKind::Paren { x, .. } => body = *x,
+            ExprKind::Block(b) if !b.is_unsafe && !b.is_const && b.stmts.len() == 0 => {
+                match b.tail {
+                    Some(t) => body = t,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
     let (fun, args) = match &body.kind {
         ExprKind::Call { fun, args, .. } => (*fun, args),
         _ => return,
@@ -4822,22 +4864,22 @@ fn check_redundant_closure(
     }
     // Fun must be a plain path to a safe, non-extern function (or tuple ctor).
     if let ExprKind::Path(fp) = &fun.kind {
-        match cx.info.res.get_path(fp.id) {
-            Some(r) if r.kind == resolve::RES_DEF => {
-                if let Some(d) = r.def {
-                    if let Some(fs) = cx.info.get_fn_sig(d) {
-                        if fs.is_unsafe || fs.abi.len() > 0 {
-                            return;
-                        }
-                    } else if !d.ctor
-                        && d.kind != resolve::DEF_VARIANT
-                        && d.kind != resolve::DEF_STRUCT
-                    {
-                        return;
-                    }
-                }
+        let resolved_def = binfo.callees.get(&fun.id).map(|c| c.def).or_else(|| {
+            cx.info
+                .res
+                .get_path(fp.id)
+                .filter(|r| r.kind == resolve::RES_DEF)
+                .and_then(|r| r.def)
+        });
+        let Some(d) = resolved_def else {
+            return;
+        };
+        if let Some(fs) = cx.info.get_fn_sig(d) {
+            if fs.is_unsafe || fs.abi.len() > 0 {
+                return;
             }
-            _ => return,
+        } else if !d.ctor && d.kind != resolve::DEF_VARIANT && d.kind != resolve::DEF_STRUCT {
+            return;
         }
     } else {
         return;
