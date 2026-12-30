@@ -42,6 +42,7 @@ fero package [OPTIONS] [PATH]
 | `--no-default-features` | Disable the `default` feature |
 | `--var <NAME=VALUE>` | Set a build variable read by `std::build::var` (repeatable) |
 | `-q, --quiet` | Suppress progress output |
+| `-v, --verbose` | Show `package.fr` hook script output even when it succeeds |
 
 ### Target Selection Rules
 
@@ -324,15 +325,16 @@ Similar to `build.fr` for compilation, a package can include a `package.fr` scri
 - **`[package-dependencies]`**: Dependencies declared under `[package-dependencies]` are resolved and compiled **only** when `fero package` compiles the hook script—never during `fero build`, `fero run`, `fero test`, `fero doc`, or by downstream library consumers.
 - **Formatting**: `fero fmt` automatically discovers and formats `package.fr`, `examples/<name>/package.fr`, and configured `script` files.
 - The script is compiled **once** per target run and invoked for each active stage in `stages` (default `["before"]`).
+- **Output behavior**: Like `build.fr`, `package.fr`'s `stdout` and `stderr` are captured and hidden on success so `fero package` output stays clean. Pass `-v` / `--verbose` to display script output on success; if the script fails, its full `stdout` and `stderr` are always shown.
 
 ### Four Isolated Directories
 
-Every `(target-triple, kind-name)` combination receives four isolated directories:
+Every `(target-triple, kind-name)` combination receives four isolated directories. Temporary and cache directories live under the global `$FERO_CACHE/package/<hash>/` (managed by `fero cache show` / `fero cache clean` and automatic 5-day trimming, falling back to the OS temp directory when `FERO_CACHE=off`), keeping `target/package/` clean with final artifacts only:
 
 | Environment Variable | Path | Lifecycle |
 |---|---|---|
-| `FERO_PKG_TEMP_DIR` | `target/package/tmp/<os>-<arch>/<kind>-<name>` | **Cleared before every run**; scratch space for intermediate files |
-| `FERO_PKG_CACHE_DIR` | `target/package/cache/<os>-<arch>/<kind>-<name>` | **Preserved across runs**; for expensive asset caches (compressed audio, packed textures) |
+| `FERO_PKG_TEMP_DIR` | `$FERO_CACHE/package/<hash>/tmp` | **Cleared before every run and removed on success**; scratch space for intermediate files |
+| `FERO_PKG_CACHE_DIR` | `$FERO_CACHE/package/<hash>/cache` | **Preserved across runs** (managed by `fero cache`); for expensive asset caches (compressed audio, packed textures) |
 | `FERO_PKG_RESOURCES_DIR` | `<FERO_PKG_TEMP_DIR>/resources` | Staging root pre-populated with static `resources`; everything present here after `before` is bundled into the installer |
 | `FERO_PKG_OUT_DIR` | `target/package/<os>-<arch>` (or `.../examples` for examples, or `-o <DIR>`) | Final output directory where installer artifacts are written |
 

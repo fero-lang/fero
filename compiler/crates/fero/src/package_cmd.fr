@@ -11,11 +11,12 @@ use packager::{
 
 use crate::{
     arena::Ref,
+    cache, cleanup,
     cli::PackageArgs,
     deps, driver,
     manifest::{TargetPackageConfig, empty_target_package},
     project::{self, Member, Project},
-    util,
+    sha256, util,
 };
 
 struct PkgTarget {
@@ -389,22 +390,16 @@ fn package_one(
 
     let pkg_root = util::path_join(proj.root.as_str(), "target/package");
     let slot = format!("{}-{}", t.kind(), t.name);
-    let temp_dir = util::path_join(
-        util::path_join(
-            util::path_join(pkg_root.as_str(), "tmp").as_str(),
-            platform.triple.as_str(),
-        )
-        .as_str(),
-        slot.as_str(),
-    );
-    let cache_dir = util::path_join(
-        util::path_join(
-            util::path_join(pkg_root.as_str(), "cache").as_str(),
-            platform.triple.as_str(),
-        )
-        .as_str(),
-        slot.as_str(),
-    );
+    let work_id = cache::hex(&sha256::sum(
+        format!("{}\n{}\n{}", member.dir, platform.triple, slot).as_bytes(),
+    ));
+    let work_base = match cache::dir() {
+        Some(d) => util::path_join(d.as_str(), "package"),
+        None => util::path_join(std::env::temp_dir().to_str().unwrap_or("."), "fero-package"),
+    };
+    let work_dir = util::path_join(work_base.as_str(), &work_id[0..32]);
+    let temp_dir = util::path_join(work_dir.as_str(), "tmp");
+    let cache_dir = util::path_join(work_dir.as_str(), "cache");
     let resources_dir = util::path_join(temp_dir.as_str(), "resources");
     let bin_dir = util::path_join(temp_dir.as_str(), "bin");
     let out_dir = match &a.out_dir {
@@ -446,7 +441,12 @@ fn package_one(
     build_target_binary(a, member, t, platform, bin_path.as_str())?;
 
     // 2. Copy declared static resources into FERO_PKG_RESOURCES_DIR.
-    copy_declared_resources(member.dir.as_str(), &cfg.resources, resources_dir.as_str())?;
+    copy_declared_resources(
+        member.dir.as_str(),
+        &cfg.resources,
+        resources_dir.as_str(),
+        out_dir.as_str(),
+    )?;
 
     // 3. Locate and optionally compile `package.fr` hook script.
     let version = if member.info.version.len() > 0 {
@@ -477,7 +477,7 @@ fn package_one(
     let script_exe = match &script_path {
         Some(sp) if run_before || run_after => {
             let exe = compile_package_script(proj, member, sp.as_str(), cache_dir.as_str())?;
-            Some(exe)
+            Some((sp.as_str(), exe))
         }
         _ => None,
     };
@@ -498,14 +498,21 @@ fn package_one(
         out_dir: out_dir.as_str(),
     };
 
-    if let Some(exe) = &script_exe {
+    if let Some((sp, exe)) = &script_exe {
         if run_before {
             status_note(
                 a.quiet,
                 "Running",
                 format!("package script (before) for {}", t.name).as_str(),
             );
-            run_package_script(exe.as_str(), &env_ctx, "before", None)?;
+            run_package_script(
+                exe.as_str(),
+                sp,
+                &env_ctx,
+                "before",
+                None,
+                a.verbose && !a.quiet,
+            )?;
         }
     }
 
@@ -615,7 +622,7 @@ fn package_one(
     }
 
     // 6. Run `after` hook stage if configured.
-    if let Some(exe) = &script_exe {
+    if let Some((sp, exe)) = &script_exe {
         if run_after {
             status_note(
                 a.quiet,
@@ -623,11 +630,47 @@ fn package_one(
                 format!("package script (after) for {}", t.name).as_str(),
             );
             let joined = artifact_paths.join("\n");
-            run_package_script(exe.as_str(), &env_ctx, "after", Some(joined.as_str()))?;
+            run_package_script(
+                exe.as_str(),
+                sp,
+                &env_ctx,
+                "after",
+                Some(joined.as_str()),
+                a.verbose && !a.quiet,
+            )?;
         }
     }
 
+    // 7. Clean up per-run temporary staging directory now that packaging succeeded. If `cache_dir`
+    //    has cached files (e.g. compiled `package.fr` or user cache), record usage for `fero cache`
+    //    LRU/5-day trimming; otherwise remove the empty slot.
+    let _ = fs::remove_dir_all(temp_dir.as_str());
+    let cache_has_entries = fs::read_dir(cache_dir.as_str())
+        .ok()
+        .is_some_and(|mut rd| rd.next().is_some());
+    let used_mark = util::path_join(work_dir.as_str(), ".used");
+    if cache_has_entries {
+        if Path::new(used_mark.as_str()).exists() {
+            cache::mark_used(used_mark.as_str());
+        } else {
+            let _ = fs::write(used_mark.as_str(), b"ok\n");
+        }
+    } else {
+        let _ = fs::remove_file(used_mark.as_str());
+        prune_empty_dir(cache_dir.as_str());
+        prune_empty_dir(work_dir.as_str());
+        prune_empty_dir(work_base.as_str());
+    }
+
     Ok(())
+}
+
+fn prune_empty_dir(path: &str) {
+    if let Ok(mut rd) = fs::read_dir(path) {
+        if rd.next().is_none() {
+            let _ = fs::remove_dir(path);
+        }
+    }
 }
 
 fn build_target_binary(
@@ -725,7 +768,11 @@ fn copy_declared_resources(
     manifest_dir: &str,
     entries: &Vec<String>,
     resources_dir: &str,
+    out_dir: &str,
 ) -> Result<(), String> {
+    let contains = |child: &str, parent: &str| {
+        child == parent || child.starts_with(format!("{}/", parent).as_str())
+    };
     for raw in entries.iter() {
         let rel = raw.trim().trim_start_matches("./").trim_start_matches('/');
         if rel.is_empty() {
@@ -737,7 +784,7 @@ fn copy_declared_resources(
             return Err(format!("declared resource `{}` is outside the package", raw));
         }
         let src = util::path_join(manifest_dir, rel);
-        if resources_dir == src || resources_dir.starts_with(format!("{}/", src).as_str()) {
+        if contains(resources_dir, src.as_str()) || contains(out_dir, src.as_str()) {
             return Err(format!("declared resource `{}` contains the output of fero package", raw));
         }
         let src_path = Path::new(src.as_str());
@@ -896,9 +943,11 @@ struct ScriptEnv<'a> {
 
 fn run_package_script(
     exe: &str,
+    script_path: &str,
     ctx: &ScriptEnv,
     stage: &str,
     artifacts: Option<&str>,
+    verbose: bool,
 ) -> Result<(), String> {
     let mut cmd = Command::new(exe);
     cmd.current_dir(ctx.manifest_dir)
@@ -920,14 +969,48 @@ fn run_package_script(
         .env("FERO_PKG_TEMP_DIR", ctx.temp_dir)
         .env("FERO_PKG_CACHE_DIR", ctx.cache_dir)
         .env("FERO_PKG_RESOURCES_DIR", ctx.resources_dir)
-        .env("FERO_PKG_OUT_DIR", ctx.out_dir);
+        .env("FERO_PKG_OUT_DIR", ctx.out_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     if let Some(a) = artifacts {
         cmd.env("FERO_PKG_ARTIFACTS", a);
     }
-    let status = std::task::block_on(async { cmd.status().await })
-        .map_err(|e| format!("failed to run package script {}: {}", exe, e))?;
-    if !status.success() {
-        return Err(format!("package script failed during `{}` stage ({})", stage, status));
+    let res = std::task::block_on(async {
+        let (child, _running) = cleanup::spawn(&mut cmd)?;
+        child.wait_with_output().await
+    })
+    .map_err(|e| format!("failed to run package script {}: {}", exe, e))?;
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    if !res.status.success() {
+        let mut msg = format!(
+            "package script `{}` failed during `{}` stage ({})",
+            script_path, stage, res.status
+        );
+        if !stdout.is_empty() {
+            msg.push_str("\n--- stdout\n");
+            msg.push_str(stdout.as_ref());
+            if !stdout.ends_with('\n') {
+                msg.push('\n');
+            }
+        }
+        if !stderr.is_empty() {
+            msg.push_str("\n--- stderr\n");
+            msg.push_str(stderr.as_ref());
+            if !stderr.ends_with('\n') {
+                msg.push('\n');
+            }
+        }
+        return Err(msg);
+    }
+    if verbose {
+        if !stdout.is_empty() {
+            print!("{}", stdout);
+        }
+        if !stderr.is_empty() {
+            eprint!("{}", stderr);
+        }
     }
     Ok(())
 }
@@ -1229,7 +1312,7 @@ fn resolve_appimage_runtime(
     }
 
     // Choose shared Fero package cache (`$FERO_PKG/appimage/<filename>`),
-    // falling back to the project's `target/package/cache/.../appimage/`.
+    // falling back to the per-target packaging cache (`$FERO_CACHE/package/.../cache/appimage/`).
     let dir = crate::cache::pkg_dir().map_or_else(
         || util::path_join(fallback_cache_dir, "appimage"),
         |base| util::path_join(base.as_str(), "appimage"),

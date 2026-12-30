@@ -337,8 +337,9 @@ resources = ["examples/demo/assets"]
 - **Hook scripts (`package.fr`) & isolated directories**:
   - When a package contains `package.fr` (or specifies `script = "..."`), Fero compiles it once using `[package-dependencies]` (never loaded during normal `build`/`run`/`test`) and executes it for each configured stage (`before` after binary compilation and static `resources` copy; optional `after` after installers are written, receiving `FERO_PKG_ARTIFACTS`).
   - Every target and build triple receives four isolated directories passed via environment variables:
-    - `FERO_PKG_TEMP_DIR`: `target/package/tmp/<os>-<arch>/<kind>-<name>` (cleared before each run)
-    - `FERO_PKG_CACHE_DIR`: `target/package/cache/<os>-<arch>/<kind>-<name>` (preserved across runs)
+    - `FERO_PKG_TEMP_DIR`: `$FERO_CACHE/package/<hash>/tmp` (cleared before each run and removed on success)
+    - `FERO_PKG_CACHE_DIR`: `$FERO_CACHE/package/<hash>/cache` (preserved across runs and managed by `fero cache`)
     - `FERO_PKG_RESOURCES_DIR`: staging directory containing copied `resources` where `before` hooks write processed assets
     - `FERO_PKG_OUT_DIR`: `target/package/<os>-<arch>` (or `.../examples` for examples, overridable via `-o/--out-dir`)
+  - Like `build.fr`, `package.fr` output is hidden on success (pass `-v`/`--verbose` to display it) and printed in full on failure.
   - Additional metadata variables (`FERO_PKG_NAME`, `FERO_PKG_VERSION`, `FERO_PKG_DISPLAY_NAME`, `FERO_PKG_IDENTIFIER`, `FERO_PKG_OS`, `FERO_PKG_ARCH`, `FERO_PKG_TARGET`, `FERO_PKG_TARGET_KIND`, `FERO_PKG_TARGET_NAME`, `FERO_PKG_GUI`, `FERO_PKG_STAGE`, `FERO_PKG_MANIFEST_DIR`, `FERO_PKG_BIN_PATH`) are exposed to `package.fr`.
