@@ -98,7 +98,7 @@ A crate that is compiled again takes the code of its unchanged functions from it
 
 - **After monomorphization**: every function has a hash of its MIR and of the MIR of the functions that may be inlined into it. If it is that of the last build, the function skips MIR optimization and code generation. When it only moved within its file, the lines in its debug information and panic locations are moved along.
 - **Before type checking**: the bodies of plain functions (not generic, `const`, `async`, or small enough to be inlined) are hashed as text, and everything else in the crate as one signature. If the signature is as it was and the last build had no warnings, functions with unchanged bodies are not even type-checked.
-  - A body that reads a file (`include_str`, `include_bytes`, also through a macro or under another name) is always compiled.
+  - The hash of a body, and the signature, include the contents of the files read there (`include_str!`, `include_bytes!`, also through a macro or under another name).
   - A function's code can have the lines of others: those inlined into it, and of the instances only it uses. The files of those are recorded with it, and if the lines of their code (outside the bodies hashed as text) moved, the function takes the first path, which compares lines too.
 
 The result is the same as a clean build's.
