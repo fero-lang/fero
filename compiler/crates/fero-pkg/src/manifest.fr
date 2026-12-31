@@ -1044,15 +1044,17 @@ struct PendingVersionEdit {
 
 /// Scans all registry dependency requirements in `fero.toml` at `file`, asks
 /// `resolve_latest(pkg_name, include_prerelease)` for each package's latest
-/// version string, and returns `(rewritten_toml_text, upgrades)` while
-/// preserving comments, formatting, and unrelated keys.
+/// version string (`Ok(None)` skips upgrading), and returns
+/// `(original_toml_text, rewritten_toml_text, upgrades)` while preserving
+/// comments, formatting, and unrelated keys.
 pub fn upgrade_manifest_versions<F>(
     file: &str,
     dir: &str,
+    patched_registry_pkgs: &Vec<String>,
     mut resolve_latest: F,
-) -> Result<(String, Vec<UpgradedDep>), String>
+) -> Result<(String, String, Vec<UpgradedDep>), String>
 where
-    F: FnMut(&str, bool) -> Result<String, String>,
+    F: FnMut(&str, bool) -> Result<Option<String>, String>,
 {
     let raw = std::fs::read_to_string(file).map_err(|e| format!("{}: {}", file, e))?;
     let t = toml::parse(raw.as_str()).map_err(|e| format!("{}: {}", file, e))?;
@@ -1094,25 +1096,47 @@ where
 
     let mut edits: Vec<PendingVersionEdit> = Vec::new();
     for (line, key, alias, pkg, old_req) in targets.into_iter() {
+        let parsed_req = crate::registry::VersionReq::parse(old_req.as_str()).map_err(|e| {
+            format!(
+                "{}:{}: invalid version requirement {} for `{}`: {}",
+                file,
+                line,
+                util::quote(old_req.as_str()),
+                alias,
+                e
+            )
+        })?;
+        // Skip `*` (already matches all versions) and packages overridden by `[patch.registry]`.
+        if parsed_req.is_any() {
+            continue;
+        }
+        let norm_pkg = pkg.replace('-', "_");
+        if patched_registry_pkgs.iter().any(|p| *p == norm_pkg) {
+            continue;
+        }
         let include_pre = crate::registry::req_has_prerelease(old_req.as_str());
-        let latest_str = resolve_latest(pkg.as_str(), include_pre)?;
+        let Some(latest_str) = resolve_latest(pkg.as_str(), include_pre)? else {
+            continue;
+        };
         let Ok(latest_sv) = crate::registry::SemVer::parse(latest_str.as_str()) else {
             continue;
         };
-        if crate::registry::should_upgrade_req(old_req.as_str(), &latest_sv) {
+        if let Some(new_req) =
+            crate::registry::upgraded_req_string(old_req.as_str(), &latest_sv, latest_str.as_str())
+        {
             edits.push(PendingVersionEdit {
                 line,
                 key,
                 alias,
                 package: pkg,
                 old_req,
-                new_ver: latest_str,
+                new_ver: new_req,
             });
         }
     }
 
     if edits.is_empty() {
-        return Ok((raw, Vec::new()));
+        return Ok((raw.clone(), raw, Vec::new()));
     }
 
     let (bom, body) = match raw.strip_prefix('\u{FEFF}') {
@@ -1124,40 +1148,46 @@ where
 
     for ed in edits.into_iter() {
         if ed.line == 0 || ed.line > lines.len() {
-            continue;
+            return Err(format!(
+                "{}:{}: could not locate dependency `{}` for version upgrade",
+                file, ed.line, ed.alias
+            ));
         }
-        let start_idx = ed.line - 1;
-        let mut replaced = false;
-        let mut idx = start_idx;
-        while idx < lines.len() {
-            if idx > start_idx && lines[idx].trim_start().starts_with('[') {
-                break;
-            }
-            if let Some(updated) = replace_toml_value_on_line(
+        let idx = ed.line - 1;
+        let updated = if ed.key == "version" {
+            replace_version_for_alias_on_line(
                 lines[idx].as_str(),
+                ed.alias.as_str(),
+                ed.old_req.as_str(),
+                ed.new_ver.as_str(),
+            )
+        } else {
+            replace_toml_value_in_range(
+                lines[idx].as_str(),
+                0,
+                lines[idx].len(),
                 ed.key.as_str(),
                 ed.old_req.as_str(),
                 ed.new_ver.as_str(),
-            ) {
-                lines[idx] = updated;
-                replaced = true;
-                break;
-            }
-            idx += 1;
-        }
-        if replaced {
-            upgrades.push(UpgradedDep {
-                file: file.to_string(),
-                alias: ed.alias,
-                package: ed.package,
-                from: ed.old_req,
-                to: ed.new_ver,
-            });
-        }
-    }
-
-    if upgrades.is_empty() {
-        return Ok((raw, upgrades));
+            )
+        };
+        let Some(new_line) = updated else {
+            return Err(format!(
+                "{}:{}: could not rewrite dependency `{}` version {} in place",
+                file,
+                ed.line,
+                ed.alias,
+                util::quote(ed.old_req.as_str())
+            ));
+        };
+        lines[idx] = new_line;
+        upgrades.push(UpgradedDep {
+            file: file.to_string(),
+            alias: ed.alias,
+            package: ed.package,
+            from: ed.old_req,
+            to: ed.new_ver,
+        });
     }
 
     let mut out = String::with_capacity(raw.len() + 64);
@@ -1167,7 +1197,7 @@ where
     }
     // Sanity-check that the rewritten manifest still parses cleanly.
     parse(out.as_str(), file, dir)?;
-    Ok((out, upgrades))
+    Ok((raw, out, upgrades))
 }
 
 fn collect_dep_table_versions(
@@ -1229,15 +1259,25 @@ fn split_lines_preserve_endings(s: &str) -> Vec<String> {
     out
 }
 
-// Replaces the quoted string value `old_val` assigned to TOML key `key` on
-// `line` (outside comments and other string literals) with `new_val`,
-// preserving quote style, spacing, inline-table siblings, and comments.
-fn replace_toml_value_on_line(
+// Rewrites `version = "<old_val>"` for `alias` on `line`, scoping into
+// `<alias> = { ... }` when present so multi-dep inline tables on one line
+// (`dependencies = { a = { version = "0.2" }, b = { version = "0.2" } }`)
+// never rewrite the wrong sibling.
+fn replace_version_for_alias_on_line(
     line: &str,
-    key: &str,
+    alias: &str,
     old_val: &str,
     new_val: &str,
 ) -> Option<String> {
+    if let Some((bs, be)) = find_inline_table_span(line, alias) {
+        return replace_toml_value_in_range(line, bs, be, "version", old_val, new_val);
+    }
+    replace_toml_value_in_range(line, 0, line.len(), "version", old_val, new_val)
+}
+
+// Finds the byte span `(open_brace + 1, close_brace)` of `<key> = { ... }` on
+// `line` (outside strings and comments).
+fn find_inline_table_span(line: &str, key: &str) -> Option<(usize, usize)> {
     let b = line.as_bytes();
     let n = b.len();
     let mut i = 0;
@@ -1246,13 +1286,98 @@ fn replace_toml_value_on_line(
         if c == b'#' {
             break;
         }
+        let boundary = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'{' | b',' | b'.');
+        let matched_end = if c == b'"' || c == b'\'' {
+            let (val, _, _, end) = read_toml_str_span(line, i)?;
+            if boundary && val == key {
+                Some(end)
+            } else {
+                i = end;
+                continue;
+            }
+        } else if boundary && b[i..].starts_with(key.as_bytes()) {
+            let end = i + key.len();
+            if end < n && matches!(b[end], b' ' | b'\t' | b'=') {
+                Some(end)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(mut at) = matched_end {
+            while at < n && (b[at] == b' ' || b[at] == b'\t') {
+                at += 1;
+            }
+            if at < n && b[at] == b'=' {
+                at += 1;
+                while at < n && (b[at] == b' ' || b[at] == b'\t') {
+                    at += 1;
+                }
+                if at < n && b[at] == b'{' {
+                    let body_start = at + 1;
+                    let mut depth = 1usize;
+                    let mut j = body_start;
+                    while j < n {
+                        let ch = b[j];
+                        if ch == b'#' {
+                            break;
+                        }
+                        if ch == b'"' || ch == b'\'' {
+                            let (_, _, _, end) = read_toml_str_span(line, j)?;
+                            j = end;
+                            continue;
+                        }
+                        if ch == b'{' {
+                            depth += 1;
+                        } else if ch == b'}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some((body_start, j));
+                            }
+                        }
+                        j += 1;
+                    }
+                    return None;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+// Replaces the quoted string value `old_val` assigned to TOML key `key` within
+// `line[range_start..range_end]` (outside comments and other string literals)
+// with `new_val`, preserving quote style, spacing, inline-table siblings, and
+// comments.
+fn replace_toml_value_in_range(
+    line: &str,
+    range_start: usize,
+    range_end: usize,
+    key: &str,
+    old_val: &str,
+    new_val: &str,
+) -> Option<String> {
+    let b = line.as_bytes();
+    let n = range_end;
+    let mut i = range_start;
+    while i < n {
+        let c = b[i];
+        if c == b'#' {
+            break;
+        }
         if c == b'"' || c == b'\'' {
-            let boundary = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'{' | b',' | b'.');
-            let Some((val, end)) = read_toml_str_span(line, i) else {
+            let boundary =
+                i == range_start || matches!(b[i - 1], b' ' | b'\t' | b'{' | b',' | b'.');
+            let Some((val, _, _, end)) = read_toml_str_span(line, i) else {
                 return None;
             };
+            if end > n {
+                return None;
+            }
             if boundary && val == key {
-                if let Some((vs, ve)) = match_eq_and_value(line, end, old_val) {
+                if let Some((vs, ve)) = match_eq_and_value(line, end, n, old_val) {
                     let mut out = String::with_capacity(line.len() + new_val.len());
                     out.push_str(&line[..vs]);
                     out.push_str(new_val);
@@ -1263,12 +1388,12 @@ fn replace_toml_value_on_line(
             i = end;
             continue;
         }
-        let boundary = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'{' | b',' | b'.');
-        if boundary && line[i..].starts_with(key) {
+        let boundary = i == range_start || matches!(b[i - 1], b' ' | b'\t' | b'{' | b',' | b'.');
+        if boundary && b[i..n].starts_with(key.as_bytes()) {
             let end = i + key.len();
             let after_ok = end == n || matches!(b[end], b' ' | b'\t' | b'=');
             if after_ok {
-                if let Some((vs, ve)) = match_eq_and_value(line, end, old_val) {
+                if let Some((vs, ve)) = match_eq_and_value(line, end, n, old_val) {
                     let mut out = String::with_capacity(line.len() + new_val.len());
                     out.push_str(&line[..vs]);
                     out.push_str(new_val);
@@ -1282,34 +1407,44 @@ fn replace_toml_value_on_line(
     None
 }
 
-fn match_eq_and_value(line: &str, mut at: usize, want_val: &str) -> Option<(usize, usize)> {
+fn match_eq_and_value(
+    line: &str,
+    mut at: usize,
+    limit: usize,
+    want_val: &str,
+) -> Option<(usize, usize)> {
     let b = line.as_bytes();
-    let n = b.len();
-    while at < n && (b[at] == b' ' || b[at] == b'\t') {
+    while at < limit && (b[at] == b' ' || b[at] == b'\t') {
         at += 1;
     }
-    if at >= n || b[at] != b'=' {
+    if at >= limit || b[at] != b'=' {
         return None;
     }
     at += 1;
-    while at < n && (b[at] == b' ' || b[at] == b'\t') {
+    while at < limit && (b[at] == b' ' || b[at] == b'\t') {
         at += 1;
     }
-    if at >= n || (b[at] != b'"' && b[at] != b'\'') {
+    if at >= limit || (b[at] != b'"' && b[at] != b'\'') {
         return None;
     }
-    let (decoded, end) = read_toml_str_span(line, at)?;
-    if decoded == want_val {
-        Some((at + 1, end - 1))
+    let (decoded, inner_start, inner_end, end) = read_toml_str_span(line, at)?;
+    if end <= limit && decoded == want_val {
+        Some((inner_start, inner_end))
     } else {
         None
     }
 }
 
-fn read_toml_str_span(line: &str, start: usize) -> Option<(String, usize)> {
+// Parses a single-line TOML string literal (`"..."`, `'...'`, `"""..."""`, or
+// `'''...'''`) starting at `start`, returning
+// `(decoded_value, content_start, content_end, end_after_closing_quote)`.
+fn read_toml_str_span(line: &str, start: usize) -> Option<(String, usize, usize, usize)> {
     let b = line.as_bytes();
     let q = b[start];
-    let mut i = start + 1;
+    let is_triple = start + 2 < b.len() && b[start + 1] == q && b[start + 2] == q;
+    let delim_len = if is_triple { 3 } else { 1 };
+    let content_start = start + delim_len;
+    let mut i = content_start;
     let mut has_escape = false;
     while i < b.len() {
         if q == b'"' && b[i] == b'\\' {
@@ -1320,27 +1455,61 @@ fn read_toml_str_span(line: &str, start: usize) -> Option<(String, usize)> {
             i += 2;
             continue;
         }
-        if b[i] == q {
-            let raw = &line[start + 1..i];
-            if !has_escape {
-                return Some((raw.to_string(), i + 1));
-            }
-            let mut out = String::with_capacity(raw.len());
-            let mut chars = raw.chars();
-            while let Some(ch) = chars.next() {
-                if ch == '\\' {
-                    if let Some(esc) = chars.next() {
-                        out.push(esc);
-                    }
-                } else {
-                    out.push(ch);
-                }
-            }
-            return Some((out, i + 1));
+        let is_close = if is_triple {
+            i + 2 < b.len() && b[i] == q && b[i + 1] == q && b[i + 2] == q
+        } else {
+            b[i] == q
+        };
+        if is_close {
+            let raw = &line[content_start..i];
+            let decoded = if q == b'\'' || !has_escape {
+                raw.to_string()
+            } else {
+                decode_toml_basic_escapes(raw)?
+            };
+            return Some((decoded, content_start, i, i + delim_len));
         }
         i += 1;
     }
     None
+}
+
+fn decode_toml_basic_escapes(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            'b' => out.push('\u{0008}'),
+            't' => out.push('\t'),
+            'n' => out.push('\n'),
+            'f' => out.push('\u{000C}'),
+            'r' => out.push('\r'),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'u' => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    hex.push(chars.next()?);
+                }
+                let cp = u32::from_str_radix(hex.as_str(), 16).ok()?;
+                out.push(char::from_u32(cp)?);
+            }
+            'U' => {
+                let mut hex = String::with_capacity(8);
+                for _ in 0..8 {
+                    hex.push(chars.next()?);
+                }
+                let cp = u32::from_str_radix(hex.as_str(), 16).ok()?;
+                out.push(char::from_u32(cp)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 // Validates [features] entries and adds implicit features for optional
@@ -2655,9 +2824,11 @@ description = "Regenerate generated files"
         let original = "\u{FEFF}# Header comment\r\n[package]\r\nname = \"demo\"\r\nversion = \"0.1.0\"\r\n\r\n[dependencies]\r\ncompress = \"0.2.3\" # keep inline comment\r\ngpu = { version = '0.3.14', features = [\"metal\"] }\r\nmy_zip = { package = \"zip\", version = \"0.3\" }\r\nalready_new = \"0.9.0\"\r\nlocal_dep = { path = \"../local\" }\r\nws_dep = { workspace = true }\r\n\r\n[dependencies.serde]\r\nversion = \"0.1.8\"\r\nfeatures = [\"derive\"]\r\n\r\n[xtask-dependencies]\r\ncli = \"0.2.1\"\r\n";
         std::fs::write(file.as_path(), original.as_bytes()).unwrap();
 
-        let (rewritten, upgrades) = upgrade_manifest_versions(
+        let empty_patches: Vec<String> = Vec::new();
+        let (_, rewritten, upgrades) = upgrade_manifest_versions(
             file.to_string_lossy().as_ref(),
             dir.to_string_lossy().as_ref(),
+            &empty_patches,
             |pkg, _| {
                 let v = match pkg {
                     "compress" => "0.3.0",
@@ -2668,7 +2839,7 @@ description = "Regenerate generated files"
                     "cli" => "0.2.2",
                     _ => "0.1.0",
                 };
-                Ok(v.to_string())
+                Ok(Some(v.to_string()))
             },
         )
         .unwrap();
@@ -2684,6 +2855,74 @@ description = "Regenerate generated files"
         assert!(rewritten.contains("ws_dep = { workspace = true }\r\n"));
         assert!(rewritten.contains("[dependencies.serde]\r\nversion = \"0.1.9\"\r\n"));
         assert!(rewritten.contains("[xtask-dependencies]\r\ncli = \"0.2.2\"\r\n"));
+
+        // Edge cases: inline-table `[dependencies]` with two deps sharing the same old version
+        // on one line, dotted keys, quoted keys, triple-quoted strings, escaped strings,
+        // operator preservation, wildcard `*` (no resolve call), and `[patch.registry]` skip.
+        let edge_file = dir.join("edge.toml");
+        let edge_toml =
+            r#"dependencies = { keep_a = { version = "0.2.0" }, bump_b = { version = "0.2.0" } }
+
+[package]
+name = "edge"
+version = "0.1.0"
+
+[dev-dependencies]
+"quoted-dep" = "0.1.0"
+dotted.version = "^0.2.0"
+triple = { version = """0.2.0""" }
+escaped = "\u0030.2.0"
+star = "*"
+patched = "0.1.0"
+"#;
+        std::fs::write(edge_file.as_path(), edge_toml.as_bytes()).unwrap();
+        let patched_list = vec!["patched".to_string()];
+        let (_, edge_out, edge_ups) = upgrade_manifest_versions(
+            edge_file.to_string_lossy().as_ref(),
+            dir.to_string_lossy().as_ref(),
+            &patched_list,
+            |pkg, _| {
+                assert_ne!(pkg, "star", "`*` must skip resolve_latest");
+                assert_ne!(pkg, "patched", "patched dep must skip resolve_latest");
+                let v = match pkg {
+                    "keep_a" => "0.2.0",
+                    "bump_b" => "0.5.0",
+                    "quoted-dep" => "0.3.0",
+                    "dotted" => "0.4.0",
+                    "triple" => "0.6.0",
+                    "escaped" => "0.7.0",
+                    _ => "0.1.0",
+                };
+                Ok(Some(v.to_string()))
+            },
+        )
+        .unwrap();
+        assert_eq!(edge_ups.len(), 5);
+        // `keep_a` stays 0.2.0 while `bump_b` on the SAME line upgrades to 0.5.0.
+        assert!(edge_out.contains("keep_a = { version = \"0.2.0\" }, bump_b = { version = \"0.5.0\" }"));
+        assert!(edge_out.contains("\"quoted-dep\" = \"0.3.0\""));
+        assert!(edge_out.contains("dotted.version = \"^0.4.0\""));
+        assert!(edge_out.contains("triple = { version = \"\"\"0.6.0\"\"\" }"));
+        assert!(edge_out.contains("escaped = \"0.7.0\""));
+        assert!(edge_out.contains("star = \"*\""));
+        assert!(edge_out.contains("patched = \"0.1.0\""));
+
+        // Invalid version requirement returns an explicit error instead of silently skipping.
+        let bad_file = dir.join("bad.toml");
+        std::fs::write(
+            bad_file.as_path(),
+            "[package]\nname = \"bad\"\n\n[dependencies]\nfoo = \"not-a-semver\"\n",
+        )
+        .unwrap();
+        let bad_err = upgrade_manifest_versions(
+            bad_file.to_string_lossy().as_ref(),
+            dir.to_string_lossy().as_ref(),
+            &empty_patches,
+            |_, _| Ok(Some("1.0.0".to_string())),
+        )
+        .err()
+        .unwrap();
+        assert!(bad_err.contains("invalid version requirement"), "{}", bad_err);
 
         let _ = std::fs::remove_dir_all(dir.as_path());
     }

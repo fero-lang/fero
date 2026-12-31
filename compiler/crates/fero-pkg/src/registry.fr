@@ -462,6 +462,11 @@ impl VersionReq {
         Ok(VersionReq { comparators })
     }
 
+    /// Whether this requirement is an unconstrained `*` (matches any non-prerelease version).
+    pub fn is_any(&self) -> bool {
+        self.comparators.is_empty()
+    }
+
     /// Whether v matches: every comparator does, and, for a pre-release,
     /// one of them names a pre-release of the same MAJOR.MINOR.PATCH (as
     /// Cargo: a requirement does not opt in to others' pre-releases).
@@ -651,9 +656,13 @@ pub fn req_has_prerelease(req: &str) -> bool {
 }
 
 /// Resolves the highest non-yanked published version in `idx`.
-/// When `include_prerelease` is false, prefers the highest stable release and
-/// falls back to the highest pre-release only if no stable release exists.
-pub fn latest_version(idx: &CrateIndex, include_prerelease: bool) -> Result<VersionEntry, String> {
+/// When `include_prerelease` is false, returns `Ok(None)` if only pre-release
+/// versions exist (never silently opting a stable requirement into a
+/// pre-release). Returns `Err` if no non-yanked versions exist at all.
+pub fn latest_version(
+    idx: &CrateIndex,
+    include_prerelease: bool,
+) -> Result<Option<VersionEntry>, String> {
     let mut best_stable: Option<(VersionEntry, SemVer)> = None;
     let mut best_any: Option<(VersionEntry, SemVer)> = None;
     for v in idx.versions.iter() {
@@ -680,55 +689,134 @@ pub fn latest_version(idx: &CrateIndex, include_prerelease: bool) -> Result<Vers
             }
         }
     }
-    let chosen = if include_prerelease {
-        best_any
+    if best_any.is_none() {
+        return Err(format!(
+            "registry: no published versions found for '{}'",
+            idx.name
+        ));
+    }
+    if include_prerelease {
+        Ok(best_any.map(|(v, _)| v))
     } else {
-        best_stable.or(best_any)
-    };
-    chosen
-        .map(|(v, _)| v)
-        .ok_or_else(|| format!("registry: no published versions found for '{}'", idx.name))
+        Ok(best_stable.map(|(v, _)| v))
+    }
 }
 
-/// Returns whether `fero update --latest` should rewrite requirement `req` in
-/// `fero.toml` to `latest` (never downgrades a requirement already at or above
-/// `latest`).
-pub fn should_upgrade_req(req: &str, latest: &SemVer) -> bool {
+fn comparator_floor(c: &Comparator) -> Option<(SemVer, bool)> {
+    match c.op {
+        Op::Less | Op::LessEq => None,
+        Op::Greater => match (c.minor, c.patch) {
+            (None, _) => Some((
+                SemVer {
+                    major: c.major.saturating_add(1),
+                    minor: 0,
+                    patch: 0,
+                    pre: String::new(),
+                },
+                false,
+            )),
+            (Some(m), None) => Some((
+                SemVer {
+                    major: c.major,
+                    minor: m.saturating_add(1),
+                    patch: 0,
+                    pre: String::new(),
+                },
+                false,
+            )),
+            (Some(m), Some(p)) => Some((
+                SemVer {
+                    major: c.major,
+                    minor: m,
+                    patch: p,
+                    pre: c.pre.clone(),
+                },
+                true,
+            )),
+        },
+        _ => Some((
+            SemVer {
+                major: c.major,
+                minor: c.minor.unwrap_or(0),
+                patch: c.patch.unwrap_or(0),
+                pre: c.pre.clone(),
+            },
+            false,
+        )),
+    }
+}
+
+fn satisfies_floor(latest: &SemVer, floor: &SemVer, strict: bool) -> bool {
+    match latest.precedence(floor) {
+        Ordering::Greater => true,
+        Ordering::Equal => !strict,
+        Ordering::Less => false,
+    }
+}
+
+/// Computes the rewritten version requirement string for `fero update --latest`
+/// when `req` should be upgraded to `latest` (`None` if no rewrite is needed or
+/// would downgrade/narrow an already-matching open requirement).
+/// Preserves explicit single-comparator prefixes (`^`, `~`, `=`).
+pub fn upgraded_req_string(req: &str, latest: &SemVer, latest_str: &str) -> Option<String> {
     let Ok(r) = VersionReq::parse(req) else {
-        return false;
+        return None;
     };
     if r.comparators.is_empty() {
-        return false;
+        return None;
     }
-    let mut max_floor: Option<SemVer> = None;
     for c in r.comparators.iter() {
-        if matches!(c.op, Op::Less | Op::LessEq) {
-            continue;
-        }
-        let base = SemVer {
-            major: c.major,
-            minor: c.minor.unwrap_or(0),
-            patch: c.patch.unwrap_or(0),
-            pre: c.pre.clone(),
-        };
-        let better = match &max_floor {
-            Some(b) => base.precedence(b) == Ordering::Greater,
-            None => true,
-        };
-        if better {
-            max_floor = Some(base);
+        if let Some((floor, strict)) = comparator_floor(c) {
+            if !satisfies_floor(latest, &floor, strict) {
+                return None;
+            }
         }
     }
     if r.comparators.len() == 1 {
         let c = &r.comparators[0];
-        if matches!(c.op, Op::Less | Op::LessEq) {
-            !r.matches(latest)
-        } else {
-            max_floor.is_some_and(|f| latest.precedence(&f) == Ordering::Greater)
+        match c.op {
+            Op::Greater | Op::GreaterEq | Op::Wildcard | Op::Less | Op::LessEq => {
+                if r.matches(latest) {
+                    None
+                } else {
+                    Some(latest_str.to_string())
+                }
+            }
+            Op::Caret | Op::Tilde | Op::Exact => {
+                let base = SemVer {
+                    major: c.major,
+                    minor: c.minor.unwrap_or(0),
+                    patch: c.patch.unwrap_or(0),
+                    pre: c.pre.clone(),
+                };
+                if latest.precedence(&base) != Ordering::Greater {
+                    return None;
+                }
+                let trimmed = req.trim();
+                let prefix = if trimmed.starts_with('^') {
+                    "^"
+                } else if trimmed.starts_with('~') {
+                    "~"
+                } else if trimmed.starts_with('=') {
+                    "="
+                } else {
+                    ""
+                };
+                Some(format!("{}{}", prefix, latest_str))
+            }
         }
+    } else if r.matches(latest) {
+        None
     } else {
-        !r.matches(latest) && max_floor.map_or(true, |f| latest.precedence(&f) != Ordering::Less)
+        Some(latest_str.to_string())
     }
+}
+
+/// Returns whether `fero update --latest` should rewrite requirement `req` in
+/// `fero.toml` to `latest` (never downgrades a requirement already at or above
+/// `latest`, and never narrows open-ended requirements that already match).
+pub fn should_upgrade_req(req: &str, latest: &SemVer) -> bool {
+    upgraded_req_string(req, latest, "0.0.0").is_some()
 }
 
 /// Computes lowercase hex SHA-256 of `data`.
@@ -996,7 +1084,7 @@ mod tests {
 
     use super::{
         CrateIndex, SemVer, VersionEntry, cmp_pre, fetch_crate_index, latest_version,
-        req_has_prerelease, should_upgrade_req, version_matches,
+        req_has_prerelease, should_upgrade_req, upgraded_req_string, version_matches,
     };
 
     fn m(req: &str, v: &str) -> bool {
@@ -1130,16 +1218,85 @@ mod tests {
                 mk("0.4.0", true),
             ],
         };
-        assert_eq!(latest_version(&idx, false).unwrap().vers, "0.3.0");
-        assert_eq!(latest_version(&idx, true).unwrap().vers, "0.4.0-alpha.1");
+        assert_eq!(latest_version(&idx, false).unwrap().unwrap().vers, "0.3.0");
+        assert_eq!(
+            latest_version(&idx, true).unwrap().unwrap().vers,
+            "0.4.0-alpha.1"
+        );
+
+        // Pre-release-only index: stable requirement returns Ok(None), pre-release opts in.
+        let pre_only = CrateIndex {
+            name: "preonly".to_string(),
+            description: String::new(),
+            repository: String::new(),
+            homepage: String::new(),
+            license: String::new(),
+            authors: Vec::new(),
+            categories: Vec::new(),
+            keywords: Vec::new(),
+            versions: vec![mk("0.2.0", true), mk("0.3.0-alpha.1", false)],
+        };
+        assert!(latest_version(&pre_only, false).unwrap().is_none());
+        assert_eq!(
+            latest_version(&pre_only, true).unwrap().unwrap().vers,
+            "0.3.0-alpha.1"
+        );
+
+        // All-yanked index returns Err.
+        let all_yanked = CrateIndex {
+            name: "yanked".to_string(),
+            description: String::new(),
+            repository: String::new(),
+            homepage: String::new(),
+            license: String::new(),
+            authors: Vec::new(),
+            categories: Vec::new(),
+            keywords: Vec::new(),
+            versions: vec![mk("0.1.0", true)],
+        };
+        assert!(latest_version(&all_yanked, false).is_err());
 
         let v030 = SemVer::parse("0.3.0").unwrap();
-        assert!(should_upgrade_req("0.2", &v030));
-        assert!(should_upgrade_req("0.2.3", &v030));
+        let v025 = SemVer::parse("0.2.5").unwrap();
+        let v023 = SemVer::parse("0.2.3").unwrap();
+        let v150 = SemVer::parse("1.5.0").unwrap();
+        let v210 = SemVer::parse("2.1.0").unwrap();
+        assert_eq!(
+            upgraded_req_string("0.2", &v030, "0.3.0"),
+            Some("0.3.0".to_string())
+        );
+        assert_eq!(
+            upgraded_req_string("^0.2.3", &v030, "0.3.0"),
+            Some("^0.3.0".to_string())
+        );
+        assert_eq!(
+            upgraded_req_string("~0.2.3", &v030, "0.3.0"),
+            Some("~0.3.0".to_string())
+        );
+        assert_eq!(
+            upgraded_req_string("=0.2.3", &v030, "0.3.0"),
+            Some("=0.3.0".to_string())
+        );
         assert!(!should_upgrade_req("0.3.0", &v030));
         assert!(!should_upgrade_req("0.4.0", &v030));
+        assert!(!should_upgrade_req("*", &v030));
+        // Never narrow already-matching open-ended / wildcard requirements.
+        assert!(!should_upgrade_req(">=0.2.0", &v030));
+        assert!(!should_upgrade_req(">0.2.0", &v030));
+        assert!(!should_upgrade_req("1.*", &v150));
+        assert!(should_upgrade_req("1.*", &v210));
+        assert!(!should_upgrade_req("1.2.*", &SemVer::parse("1.2.9").unwrap()));
+        assert!(should_upgrade_req("1.2.*", &v150));
+        // Never downgrade strict `>` requirements (single or compound).
+        assert!(!should_upgrade_req(">0.2", &v025));
+        assert!(!should_upgrade_req(">1", &v150));
+        assert!(!should_upgrade_req(">0.2.3, <0.5", &v023));
+        assert!(!should_upgrade_req(">0.2, <0.5", &v025));
+        assert!(!should_upgrade_req(">=0.4, <0.5", &v030));
         assert!(should_upgrade_req(">=0.1, <0.3", &v030));
         assert!(!should_upgrade_req(">=0.1, <0.5", &v030));
+        assert!(should_upgrade_req("<0.3", &v030));
+        assert!(!should_upgrade_req("<=0.3", &v030));
         assert!(req_has_prerelease("0.4.0-alpha.1"));
         assert!(!req_has_prerelease("0.3.0"));
     }
