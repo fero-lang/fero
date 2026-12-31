@@ -39,7 +39,7 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 - **Cache keys**: For crates whose root lies under `src/`, `libcache::key` hashes only files under `src/` (excluding `tests/` and `target/`). Library cache keys also exclude `src/main.fr` and `src/bin/`, so editing a binary does not invalidate the library cache, unless the library itself declares those files as modules (`mod main;`, `mod bin;`).
 - **Tooling behavior**:
   - `fero doc`: documents the library when a package has one, lists all package binaries in a **Binaries** section on the crate root page, and renders a dedicated `<crate>/bin.<name>.html` page for each binary (see [doc.md](doc.md)). In a package with both a library and binaries, keep the package-root `README.md` focused solely on the library and place each binary's documentation in its own `main.fr` / `<name>.fr` top-level `//!` comments (or per-binary README).
-  - `fero fmt`: treats root files under `src/bin/` and `examples/` as crate roots, formats member targets alongside `build.fr`, `examples/<name>/build.fr`, `tests/`, `examples/`, and `benches/`, and supports `-p`, `--workspace` (`--all`), and `--exclude` while keeping standalone file/directory formatting when given explicit non-manifest paths.
+  - `fero fmt`: treats root files under `src/bin/`, `examples/`, and `xtask/` as crate roots, formats member targets alongside `build.fr`, `examples/<name>/build.fr`, `tests/`, `examples/`, `benches/`, and root `xtask/` (when formatting the project root or with `--workspace`), and supports `-p`, `--workspace` (`--all`), and `--exclude` while keeping standalone file/directory formatting when given explicit non-manifest paths.
   - LSP: analyzes the library if present, otherwise the main binary.
   - `js-wasm32`: builds only the library when present, skipping binaries.
 
@@ -55,7 +55,7 @@ Custom `[[bin]]` or `[lib]` path overrides in `fero.toml` are not currently supp
 
 ### Registry Versions and `fero.lock`
 
-- `foo = "1.2"` takes a version from the registry by Cargo's rules for requirements. `fero.lock` records, for each requirement, the version, archive and SHA-256 chosen (and for each git dependency its commit), and builds use those until `fero update` resolves everything again (including `[package-dependencies]`).
+- `foo = "1.2"` takes a version from the registry by Cargo's rules for requirements. `fero.lock` records, for each requirement, the version, archive and SHA-256 chosen (and for each git dependency its commit), and builds use those until `fero update` resolves everything again (including `[package-dependencies]`, `[xtask-dependencies]`, and `[xtask.<name>.dependencies]`).
 - A requirement that `fero.lock` does not have takes the highest version already in the program or in `fero.lock` that satisfies it, so that its crates share one crate and its types; only if there is none, the registry's highest. If other requirements also allow that version, and theirs is compatible with it (the same major version, or the same `0.x`), they move to it. Two versions of a crate are in one program only when the requirements are incompatible.
 - A `fero.lock` that cannot be read is an error, not a missing file: a build never replaces it with newer versions by itself.
 
@@ -343,3 +343,56 @@ resources = ["examples/demo/assets"]
     - `FERO_PKG_OUT_DIR`: `target/package/<os>-<arch>` (or `.../examples` for examples, overridable via `-o/--out-dir`)
   - Like `build.fr`, `package.fr` output is hidden on success (pass `-v`/`--verbose` to display it) and printed in full on failure.
   - Additional metadata variables (`FERO_PKG_NAME`, `FERO_PKG_VERSION`, `FERO_PKG_DISPLAY_NAME`, `FERO_PKG_IDENTIFIER`, `FERO_PKG_OS`, `FERO_PKG_ARCH`, `FERO_PKG_TARGET`, `FERO_PKG_TARGET_KIND`, `FERO_PKG_TARGET_NAME`, `FERO_PKG_GUI`, `FERO_PKG_STAGE`, `FERO_PKG_MANIFEST_DIR`, `FERO_PKG_BIN_PATH`) are exposed to `package.fr`.
+
+## 12. Project Tasks (`xtask/`)
+
+Instead of Cargo's `.cargo/config.toml` alias + dedicated workspace crate boilerplate, Fero natively discovers project automation tasks placed under `xtask/` at the project or workspace root:
+
+```text
+my-project/
+├── fero.toml
+└── xtask/
+    ├── common/
+    │   └── mod.fr      # shared helper module (no main.fr -> not listed as a task)
+    ├── codegen.fr      # single-file task: `fero codegen`
+    └── dist/
+        ├── main.fr     # directory task: `fero dist` (or `xtask/dist/src/main.fr`)
+        └── archive.fr  # private submodule of `dist`
+```
+
+Optional task descriptions and isolated dependencies live in the project or workspace root `fero.toml`:
+
+```toml
+[xtask-dependencies]
+# Shared by all tasks in xtask/; never loaded by normal builds, tests, or library consumers
+cli = "0.2"
+# Workspace roots can also reference [workspace.dependencies]
+# helper = { workspace = true }
+
+[xtask.codegen]
+description = "Regenerate parser tables from grammar"
+
+[xtask.dist]
+description = "Build release artifacts and verify checksums"
+
+[xtask.dist.dependencies]
+# Available only to the `dist` task
+zip = "0.4"
+```
+
+- **Discovery & shared helpers**:
+  - Tasks are discovered at `xtask/<name>.fr`, `xtask/<name>/main.fr`, and `xtask/<name>/src/main.fr` at the project root (the workspace root for workspaces, or the package directory for standalone packages), even when `fero` is invoked from a subdirectory.
+  - Subdirectories without `main.fr` or `src/main.fr` (such as `xtask/common/mod.fr`) are ignored during discovery so tasks can share helper modules via `mod common;` or `#[path = "../common/mod.fr"] mod common;`.
+  - `[xtask-dependencies]` and `[xtask.<name>]` must be declared in the workspace root `fero.toml` (not in non-root member manifests) and are validated against discovered tasks when running or checking tasks.
+- **Help listing & invocation**:
+  - Running `fero`, `fero --help`, or `fero help` inside a project with `xtask/` displays a dedicated `Tasks (xtask/):` section after `Options:`, showing each task and its optional `description` from `fero.toml`.
+  - Run any task directly with `fero <task> [args...]` (all trailing flags, including `--help` and `-d`, are passed verbatim to the task; leading compiler switches like `fero -d timing <task>` still apply to Fero).
+  - Run `fero help <task>` to print a task's description, source path, and usage.
+  - **Built-in precedence**: Built-in `fero` subcommands always take precedence over identically named tasks in `xtask/`. Use `fero xtask <task> [args...]` as an explicit fallback (tasks that shadow a built-in command are annotated with `(run via \`fero xtask <name>\`)` in help output).
+  - `fero xtask --list` lists discovered tasks; `fero xtask --check [task]` (with optional `-A`/`-W`/`-D` lint flags, e.g. `fero xtask --check -D warnings`) type-checks and lints tasks without executing them.
+- **Build caching & runtime environment**:
+  - Tasks compile into `<root>/target/xtask/<name>` and reuse Fero's global `FERO_CACHE` incremental build cache (including automatic invalidation on edits to `xtask/`, shared `xtask/common/mod.fr`, `fero.toml`, or `fero.lock`, and automatic orphan cleanup).
+  - Tasks preserve the caller's working directory and receive `FERO` (path to the running `fero` executable), `FERO_PROJECT_ROOT` (canonical project/workspace root), and `FERO_WORKSPACE_ROOT` (set in workspaces and cleared in standalone projects). On Unix, `fero` executes the task via `execv` so signals and interactive TTYs pass through natively.
+- **Tooling integration**:
+  - `[xtask-dependencies]` and `[xtask.<name>.dependencies]` are completely isolated from normal `fero build`, `fero run`, `fero test`, `fero doc`, and downstream library consumers.
+  - `fero update` updates xtask dependencies in `fero.lock`, `[patch]` overrides apply to xtask dependencies without false unused-patch warnings, and `fero fmt` formats `xtask/` when run at the project root or with `--workspace` (leaving `xtask/` untouched when formatting a single member subdirectory).
