@@ -11,8 +11,9 @@
 | `deb` | `.deb` | Linux | `linux-x64`, `linux-arm64` |
 | `rpm` | `.rpm` | Linux | `linux-x64`, `linux-arm64` |
 | `appimage` | `.AppImage` | Linux | `linux-x64`, `linux-arm64` |
+| `zip` | `.zip` | Windows, macOS, Linux | All platforms (`macos-arm64`, `macos-x64`, `macos-universal`, `linux-x64`, `linux-arm64`, `windows-x64`) |
 
-Because Fero cross-compiles natively and every installer backend is implemented in pure Fero, you can package `.msi`, `.dmg` (including Universal2 `macos-universal` combining `macos-x64` and `macos-arm64`), `.deb`, `.rpm`, and `.AppImage` from **any** host OS using `--platform` and `[...package.formats]` in `fero.toml`.
+Because Fero cross-compiles natively and every installer backend is implemented in pure Fero, you can package `.msi`, `.dmg` (including Universal2 `macos-universal` combining `macos-x64` and `macos-arm64`), `.deb`, `.rpm`, `.AppImage`, and ready-to-run portable `.zip` archives from **any** host OS using `--platform` and `[...package.formats]` in `fero.toml`.
 
 > **Note on AppImage**: On first use for a given architecture, `fero package` automatically downloads and caches the official AppImage Type 2 ELF runtime (`runtime-x86_64` or `runtime-aarch64`) from `AppImage/type2-runtime`—no manual runtime configuration is required.
 
@@ -95,9 +96,9 @@ name = "スターライト"
 description = "クロスプラットフォームデスクトップアプリ"
 
 [bin.starlight.package.formats]
-windows = ["msi"]
-macos = ["dmg"]
-linux = ["deb", "rpm"]
+windows = ["msi", "zip"]
+macos = ["dmg", "zip"]
+linux = ["deb", "rpm", "zip"]
 
 [bin.starlight.package.dmg]
 volume-name = "Starlight Installer"
@@ -135,6 +136,11 @@ categories = ["Game"]
 [bin.starlight.package.appimage]
 categories = ["Game"]
 
+[bin.starlight.package.zip]
+# Optional top-level wrapper folder inside the .zip (default: none for macOS GUI .app,
+# display name for Windows/Linux GUI, `<name>-<ver>-<os>-<arch>` for CLI)
+# root-dir = "Starlight"
+
 [example.demo.package]
 gui = false
 name = "Starlight Demo"
@@ -147,9 +153,9 @@ If a binary or example name contains `-`, quote the table key (for example `[bin
 
 `gui` controls **packaging layout and desktop integration**:
 
-- **macOS (`.dmg`)**: Packages the binary into a `<Name>.app` bundle (`Info.plist`, `.icns`, `Contents/Resources/`, Mach-O + bundle `CodeResources` ad-hoc signature).
-- **Linux (`.deb`, `.rpm`, `.AppImage`)**: Generates a `.desktop` entry with `Terminal=false` (instead of `Terminal=true`) and installs the application icon.
-- **Windows (`.msi`)**: Creates Start Menu and/or Desktop shortcuts according to `[...package.msi]`.
+- **macOS (`.dmg`, `.zip`)**: Packages the binary into a `<Name>.app` bundle (`Info.plist`, `.icns`, `Contents/Resources/`, Mach-O + bundle `CodeResources` ad-hoc signature). In `.zip`, `<Name>.app/` sits directly at the archive root so users can unzip and double-click to launch.
+- **Linux (`.deb`, `.rpm`, `.AppImage`)**: Generates a `.desktop` entry with `Terminal=false` (instead of `Terminal=true`) and installs the application icon. In `.zip`, places the executable (`0o755`) and sibling resources in a portable directory.
+- **Windows (`.msi`, `.zip`)**: Creates Start Menu and/or Desktop shortcuts in `.msi` according to `[...package.msi]`, and embeds the `.ico` icon directly into the `.exe` PE resources in both `.msi` and `.zip`.
 
 `fero package` **does not** modify the Windows PE executable subsystem. On Windows, whether an executable opens a console window remains solely controlled by `#![windows_subsystem = "windows"]` in your Fero source file.
 
@@ -177,9 +183,9 @@ Output formats must be declared explicitly for the target OS being packaged:
 
 | Key | Type | Required | Allowed Values |
 |---|---|---|---|
-| `windows` | `string[]` | Required for Windows targets | `"msi"` |
-| `macos` | `string[]` | Required for macOS targets | `"dmg"` |
-| `linux` | `string[]` | Required for Linux targets | `"deb"`, `"rpm"`, `"appimage"` |
+| `windows` | `string[]` | Required for Windows targets | `"msi"`, `"zip"` |
+| `macos` | `string[]` | Required for macOS targets | `"dmg"`, `"zip"` |
+| `linux` | `string[]` | Required for Linux targets | `"deb"`, `"rpm"`, `"appimage"`, `"zip"` |
 
 ### `[...package.dmg]` (macOS `.dmg`)
 
@@ -253,6 +259,14 @@ Output formats must be declared explicitly for the target OS being packaged:
 | `extra-desktop-entries` | `table<string, string>` | `{}` | Extra key-value lines written into the root `.desktop` file |
 
 The official AppImage Type 2 ELF runtime (`runtime-x86_64` / `runtime-aarch64`) is downloaded automatically on demand and cached under the Fero package cache (`$FERO_PKG/appimage/`). Set `FERO_APPIMAGE_RUNTIME_URL` to override the download base URL (or point to a local mirror/file path).
+
+### `[...package.zip]` (Cross-Platform Portable `.zip`)
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `root-dir` | `string` | *(auto)* | Optional top-level wrapper folder inside the `.zip` archive. Defaults to no extra wrapper for macOS GUI (`<DisplayName>.app/` at archive root), `<DisplayName>` for Windows/Linux GUI, and `<name>-<version>-<os>-<arch>` for CLI targets. Set `""` to emit entries directly at archive root. |
+
+Portable `.zip` archives are named `<name>-<version>-<os>-<arch>.zip` (for example `starlight-1.0.0-windows-x86_64.zip`, `starlight-1.0.0-macos-aarch64.zip`, `starlight-1.0.0-macos-universal.zip`, `starlight-1.0.0-linux-x86_64.zip`) so multi-platform release assets never collide. On macOS, `.app` bundle metadata (`min-system-version`, `adhoc-sign`, `category`, `copyright`, `extra-plist`) is shared with `[...package.dmg]`.
 
 ### `[...package.l10n.<locale>]` (Desktop & Bundle Localization)
 
@@ -421,7 +435,7 @@ fero package --example demo
 If you want to invoke installer generation programmatically from your own Fero tools or build pipelines, use the [`packager`](https://github.com/fero-crates/packager) crate directly (and its underlying format crates on the [Fero Registry](https://fero-lang.github.io/registry/)):
 
 - `packager` — high-level cross-platform packager (`PackageSpec`, `Packager::build`, format options with chainable builders)
-- `ar`, `tar`, `cpio`, `cfb`, `cab`, `squashfs`, `hfsplus`, `udif` — archive, container, and filesystem codecs
+- `ar`, `tar`, `cpio`, `cfb`, `cab`, `squashfs`, `hfsplus`, `udif`, `zip` — archive, container, and filesystem codecs
 - `ico`, `icns` — Windows & macOS icon codecs
 - `macho-sign` — pure-Fero Mach-O 64-bit ad-hoc & `.app` bundle signer
 - `pe-res` — Windows PE/COFF `.rsrc` icon resource embedder
