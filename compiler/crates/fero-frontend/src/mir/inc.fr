@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use crate::{
     arena::{Mut, Ref},
+    fxhash::{FxHashMap, FxHashSet, fx_map, fx_map_cap, fx_set},
     layout::{self, Computer},
     mir::{build::Program, *},
     resolve::{self, Def},
@@ -96,18 +97,6 @@ fn push_bytes(b: &mut Vec<u8>, s: &[u8]) {
     b.extend_from_slice(s);
 }
 
-fn rd_u64(b: &[u8], a: usize) -> u64 {
-    let lo = (b[a] as u32)
-        | ((b[a + 1] as u32) << 8)
-        | ((b[a + 2] as u32) << 16)
-        | ((b[a + 3] as u32) << 24);
-    let hi = (b[a + 4] as u32)
-        | ((b[a + 5] as u32) << 8)
-        | ((b[a + 6] as u32) << 16)
-        | ((b[a + 7] as u32) << 24);
-    (lo as u64) | ((hi as u64) << 32)
-}
-
 fn in_trait(d: Mut<Def>) -> bool {
     d.parent.is_some_and(|p| p.kind == resolve::DEF_TRAIT)
 }
@@ -169,30 +158,6 @@ pub fn func_origin(f: Mut<Func>) -> (u32, String) {
             (sl, df)
         }
         None => (0, String::new()),
-    }
-}
-
-// Hashes position pos of file, in f: from f's start in its own file (it may
-// move in it), as its line directives say if there are any.
-fn hash_file_pos(b: &mut Vec<u8>, f: Mut<Func>, start_line: u32, file: Ref<File>, pos: Pos) {
-    if file.remapped() {
-        let p = file.position(pos);
-        push_u8(b, 3);
-        push_str(b, p.file.as_str());
-        push_u32(b, p.line as u32);
-        push_u32(b, p.col as u32);
-        return;
-    }
-    let (line, col) = file.line_col(pos);
-    if f.file.is_some_and(|ff| ff.is_same(file)) {
-        push_u8(b, 1);
-        push_i64(b, line as i64 - start_line as i64);
-        push_u32(b, col);
-    } else {
-        push_u8(b, 2);
-        push_str(b, crate::util::display_path(file.code_name()).as_str());
-        push_u32(b, line);
-        push_u32(b, col);
     }
 }
 
@@ -270,8 +235,8 @@ fn is_eligible(f: Mut<Func>, is_tmpl: bool) -> bool {
 
 struct HashMaps<'a> {
     env_hash: u64,
-    by_id: &'a HashMap<u32, usize>,
-    by_def: &'a HashMap<u32, usize>,
+    by_id: &'a FxHashMap<u32, usize>,
+    by_def: &'a FxHashMap<u32, usize>,
     syms: &'a Vec<String>,
 }
 
@@ -280,8 +245,14 @@ struct WorkerHasher {
     info: Mut<Info>,
     lay: Mut<Computer>,
     canon: Mut<Canon>,
-    shallow: HashMap<u32, (u64, Vec<Ref<Type>>)>,
-    lay_hash: HashMap<u32, u64>,
+    shallow: FxHashMap<u32, (u64, usize)>,
+    shallow_kids: Vec<Vec<Ref<Type>>>,
+    lay_hash: FxHashMap<u32, u64>,
+    seen: FxHashSet<u32>,
+    hash_buf: Vec<u8>,
+    disp_cache: FxHashMap<usize, String>,
+    pos_hint_file: Option<Ref<File>>,
+    pos_hint: usize,
 }
 
 impl WorkerHasher {
@@ -291,14 +262,30 @@ impl WorkerHasher {
             info: p.info,
             lay: layout::new_computer(p.info),
             canon: symbols::new_canon(),
-            shallow: HashMap::new(),
-            lay_hash: HashMap::new(),
+            shallow: fx_map(),
+            shallow_kids: Vec::new(),
+            lay_hash: fx_map(),
+            seen: fx_set(),
+            hash_buf: Vec::with_capacity(1024),
+            disp_cache: fx_map(),
+            pos_hint_file: None,
+            pos_hint: 0,
         }
     }
 
-    fn shallow_type(&mut self, t0: Ref<Type>) -> (u64, Vec<Ref<Type>>) {
-        if let Some((h, kids)) = self.shallow.get(&t0.id) {
-            return (*h, kids.clone());
+    fn disp_name(&mut self, file: Ref<File>) -> String {
+        let key = file.r() as *const File as usize;
+        if let Some(s) = self.disp_cache.get(&key) {
+            return s.clone();
+        }
+        let s = crate::util::display_path(file.code_name());
+        self.disp_cache.insert(key, s.clone());
+        s
+    }
+
+    fn shallow_type(&mut self, t0: Ref<Type>) -> (u64, usize) {
+        if let Some(&(h, ki)) = self.shallow.get(&t0.id) {
+            return (h, ki);
         }
         let n = self.info.normalize(None, t0);
         let t = self.info.reveal_all(n);
@@ -312,10 +299,11 @@ impl WorkerHasher {
             || t.kind == types::K_REGION
             || t.kind == types::K_CONST
         {
-            let d = crate::sha256::sum(b.as_slice());
-            let h = rd_u64(&d, 0);
-            self.shallow.insert(t0.id, (h, kids.clone()));
-            return (h, kids);
+            let h = hash128(b.as_slice()).0;
+            let ki = self.shallow_kids.len();
+            self.shallow_kids.push(kids);
+            self.shallow.insert(t0.id, (h, ki));
+            return (h, ki);
         }
         push_bool(&mut b, self.info.needs_drop(None, t));
         let l = self.lay.of(t);
@@ -419,10 +407,11 @@ impl WorkerHasher {
             }
             _ => {}
         }
-        let d = crate::sha256::sum(b.as_slice());
-        let h = rd_u64(&d, 0);
-        self.shallow.insert(t0.id, (h, kids.clone()));
-        (h, kids)
+        let h = hash128(b.as_slice()).0;
+        let ki = self.shallow_kids.len();
+        self.shallow_kids.push(kids);
+        self.shallow.insert(t0.id, (h, ki));
+        (h, ki)
     }
 
     fn type_fingerprint(&mut self, t0: Ref<Type>) -> u64 {
@@ -432,31 +421,30 @@ impl WorkerHasher {
         // Cycle-safe deterministic BFS over all reachable types (including
         // pointees of `&T` / `*mut T` / `&[T]` and `K_ADT` / `K_DYN` fields)
         // so editing a struct's fields invalidates methods taking `&self`.
-        let mut seen: HashMap<u32, bool> = HashMap::new();
+        self.seen.clear();
         let mut queue: Vec<Ref<Type>> = Vec::new();
-        seen.insert(t0.id, true);
+        self.seen.insert(t0.id);
         queue.push(t0);
         let mut b: Vec<u8> = Vec::with_capacity(64);
         let mut head = 0usize;
         while head < queue.len() {
             let cur = queue[head];
             head += 1;
-            let (sh, kids) = self.shallow_type(cur);
+            let (sh, ki) = self.shallow_type(cur);
             push_u64(&mut b, sh);
-            for k in kids.into_iter() {
-                if !seen.contains_key(&k.id) {
-                    seen.insert(k.id, true);
+            for j in 0..self.shallow_kids[ki].len() {
+                let k = self.shallow_kids[ki][j];
+                if self.seen.insert(k.id) {
                     queue.push(k);
                 }
             }
         }
-        let d = crate::sha256::sum(b.as_slice());
-        let h = rd_u64(&d, 0);
+        let h = hash128(b.as_slice()).0;
         self.lay_hash.insert(t0.id, h);
         h
     }
 
-    fn hash_pos(&self, b: &mut Vec<u8>, f: Mut<Func>, start_line: u32, pos: Pos) {
+    fn hash_pos(&mut self, b: &mut Vec<u8>, f: Mut<Func>, start_line: u32, pos: Pos) {
         if pos == 0 {
             push_u8(b, 0);
             return;
@@ -466,7 +454,32 @@ impl WorkerHasher {
         push_i64(b, inl);
         match pf {
             None => push_u8(b, 0),
-            Some(file) => hash_file_pos(b, f, start_line, file, pp),
+            Some(file) => {
+                if file.remapped() {
+                    let p = file.position(pp);
+                    push_u8(b, 3);
+                    push_str(b, p.file.as_str());
+                    push_u32(b, p.line as u32);
+                    push_u32(b, p.col as u32);
+                    return;
+                }
+                if !self.pos_hint_file.is_some_and(|hf| hf.is_same(file)) {
+                    self.pos_hint_file = Some(file);
+                    self.pos_hint = 0;
+                }
+                let (line, col) = file.line_col_hint(pp, &mut self.pos_hint);
+                if f.file.is_some_and(|ff| ff.is_same(file)) {
+                    push_u8(b, 1);
+                    push_i64(b, line as i64 - start_line as i64);
+                    push_u32(b, col);
+                } else {
+                    push_u8(b, 2);
+                    let dn = self.disp_name(file);
+                    push_str(b, dn.as_str());
+                    push_u32(b, line);
+                    push_u32(b, col);
+                }
+            }
         }
     }
 
@@ -488,8 +501,8 @@ impl WorkerHasher {
         &mut self,
         b: &mut Vec<u8>,
         r: Ref<FnRef>,
-        by_id: &HashMap<u32, usize>,
-        by_def: &HashMap<u32, usize>,
+        by_id: &FxHashMap<u32, usize>,
+        by_def: &FxHashMap<u32, usize>,
         syms: &Vec<String>,
         callees: &mut Vec<usize>,
     ) {
@@ -573,8 +586,8 @@ impl WorkerHasher {
         &mut self,
         b: &mut Vec<u8>,
         c: Ref<Const>,
-        by_id: &HashMap<u32, usize>,
-        by_def: &HashMap<u32, usize>,
+        by_id: &FxHashMap<u32, usize>,
+        by_def: &FxHashMap<u32, usize>,
         syms: &Vec<String>,
         callees: &mut Vec<usize>,
     ) {
@@ -623,8 +636,8 @@ impl WorkerHasher {
         &mut self,
         b: &mut Vec<u8>,
         o: &Operand,
-        by_id: &HashMap<u32, usize>,
-        by_def: &HashMap<u32, usize>,
+        by_id: &FxHashMap<u32, usize>,
+        by_def: &FxHashMap<u32, usize>,
         syms: &Vec<String>,
         callees: &mut Vec<usize>,
     ) {
@@ -656,7 +669,8 @@ impl WorkerHasher {
         let by_id = maps.by_id;
         let by_def = maps.by_def;
         let syms = maps.syms;
-        let mut b: Vec<u8> = Vec::with_capacity(512);
+        let mut b = std::mem::take(&mut self.hash_buf);
+        b.clear();
         let mut callees: Vec<usize> = Vec::new();
         push_str(&mut b, "inc1");
         push_u64(&mut b, env_hash);
@@ -920,8 +934,18 @@ impl WorkerHasher {
         }
         callees.sort();
         callees.dedup();
-        (hash128(b.as_slice()), callees)
+        let h = hash128(b.as_slice());
+        self.hash_buf = b;
+        (h, callees)
     }
+}
+
+struct BfsScratch {
+    seen: Vec<u32>,
+    stamp: u32,
+    queue: Vec<(usize, u8)>,
+    reached: Vec<usize>,
+    buf: Vec<u8>,
 }
 
 /// Computes canonical pre-inline hashes for every function in `conc`, stores
@@ -938,13 +962,10 @@ pub fn plan_incremental(
     if n == 0 {
         return None;
     }
-    let mut by_id: HashMap<u32, usize> = HashMap::with_capacity(n);
-    let mut by_def: HashMap<u32, usize> = HashMap::with_capacity(n);
+    let mut by_id: FxHashMap<u32, usize> = fx_map_cap(n);
+    let mut by_def: FxHashMap<u32, usize> = fx_map_cap(n);
     let mut is_tmpl: Vec<bool> = Vec::with_capacity(n);
-    let mut syms: Vec<String> = Vec::with_capacity(n);
-    let mut origins: Vec<(u32, String)> = Vec::with_capacity(n);
     let mut mi: Vec<bool> = Vec::with_capacity(n);
-    let canon = symbols::new_canon();
     for i in 0..n {
         let f = conc[i];
         by_id.insert(f.id, i);
@@ -959,15 +980,17 @@ pub fn plan_incremental(
                 by_def.insert(d.id, i);
             }
         }
-        syms.push(func_sym(p, canon, f));
-        origins.push(func_origin(f));
         mi.push(might_inline(f));
     }
-    // Parallel per-function hashing (each worker gets its own layout computer
-    // and Canon cache; info.ctx is shared read-only).
+    // Parallel symbol/origin computation + per-function hashing (each worker
+    // reuses its own Canon cache and layout computer across both passes).
+    let mut syms: Vec<String> = Vec::with_capacity(n);
+    let mut origins: Vec<(u32, String)> = Vec::with_capacity(n);
     let mut self_hashes: Vec<(u64, u64)> = Vec::with_capacity(n);
     let mut callees: Vec<Vec<usize>> = Vec::with_capacity(n);
     for _ in 0..n {
+        syms.push(String::new());
+        origins.push((0, String::new()));
         self_hashes.push((0, 0));
         callees.push(Vec::new());
     }
@@ -979,6 +1002,12 @@ pub fn plan_incremental(
     }
     let mut ctx = p.info.ctx;
     ctx.enter_threads();
+    let sym_chunk = if n < 32 { 1 } else { 16 };
+    crate::util::par_for_w(n, sym_chunk, |w, i| {
+        let f = conc[i];
+        syms[i] = func_sym(p, workers[w].canon, f);
+        origins[i] = func_origin(f);
+    });
     let maps = HashMaps {
         env_hash,
         by_id: &by_id,
@@ -1002,50 +1031,68 @@ pub fn plan_incremental(
     p.info.flush_lazy();
 
     // Fold transitively reachable potentially-inlinable callees into each
-    // function's final 128-bit fingerprint.
+    // function's final 128-bit fingerprint (parallelized per function with
+    // per-worker reusable BFS scratch buffers).
     let mut final_hashes: Vec<(u64, u64)> = Vec::with_capacity(n);
-    let mut seen: Vec<u32> = Vec::new();
-    seen.resize(n, 0);
-    let mut stamp: u32 = 0;
-    for i in 0..n {
-        stamp += 1;
-        seen[i] = stamp;
-        let mut queue: Vec<(usize, u8)> = Vec::new();
+    let mut inl_files_out: Vec<Option<Vec<String>>> = Vec::with_capacity(n);
+    for _ in 0..n {
+        final_hashes.push((0, 0));
+        inl_files_out.push(None);
+    }
+    let mut bfs_workers: Vec<BfsScratch> = Vec::with_capacity(nw);
+    for _ in 0..nw {
+        let mut seen: Vec<u32> = Vec::new();
+        seen.resize(n, 0);
+        bfs_workers.push(BfsScratch {
+            seen,
+            stamp: 0,
+            queue: Vec::with_capacity(64),
+            reached: Vec::with_capacity(64),
+            buf: Vec::with_capacity(1024),
+        });
+    }
+    let bfs_chunk = if n < 32 { 1 } else { 16 };
+    crate::util::par_for_w(n, bfs_chunk, |w, i| {
+        let sc = &mut bfs_workers[w];
+        sc.stamp += 1;
+        let stamp = sc.stamp;
+        sc.seen[i] = stamp;
+        sc.queue.clear();
         for c in callees[i].iter() {
             let c = *c;
-            if seen[c] != stamp && (mi[c] || is_tmpl[c]) {
-                seen[c] = stamp;
-                queue.push((c, 1));
+            if sc.seen[c] != stamp && (mi[c] || is_tmpl[c]) {
+                sc.seen[c] = stamp;
+                sc.queue.push((c, 1));
             }
         }
-        let mut reached: Vec<usize> = Vec::new();
+        sc.reached.clear();
         let mut head = 0usize;
-        while head < queue.len() {
-            let (u, depth) = queue[head];
+        while head < sc.queue.len() {
+            let (u, depth) = sc.queue[head];
             head += 1;
-            reached.push(u);
+            sc.reached.push(u);
             if depth >= 6 {
                 continue;
             }
             for c in callees[u].iter() {
                 let c = *c;
-                if seen[c] != stamp && (mi[c] || is_tmpl[c]) {
-                    seen[c] = stamp;
-                    queue.push((c, depth + 1));
+                if sc.seen[c] != stamp && (mi[c] || is_tmpl[c]) {
+                    sc.seen[c] = stamp;
+                    sc.queue.push((c, depth + 1));
                 }
             }
         }
-        if reached.len() == 0 {
-            final_hashes.push(self_hashes[i]);
+        if sc.reached.len() == 0 {
+            final_hashes[i] = self_hashes[i];
         } else {
-            reached.sort_by(|a, b| syms[*a].cmp(&syms[*b]));
-            let mut buf: Vec<u8> = Vec::with_capacity(16 + reached.len() * 48);
-            push_u64(&mut buf, self_hashes[i].0);
-            push_u64(&mut buf, self_hashes[i].1);
-            for u in reached.iter() {
-                push_str(&mut buf, syms[*u].as_str());
-                push_u64(&mut buf, self_hashes[*u].0);
-                push_u64(&mut buf, self_hashes[*u].1);
+            sc.reached.sort_by(|a, b| syms[*a].cmp(&syms[*b]));
+            sc.buf.clear();
+            push_u64(&mut sc.buf, self_hashes[i].0);
+            push_u64(&mut sc.buf, self_hashes[i].1);
+            for u in sc.reached.iter() {
+                push_str(&mut sc.buf, syms[*u].as_str());
+                push_u64(&mut sc.buf, self_hashes[*u].0);
+                push_u64(&mut sc.buf, self_hashes[*u].1);
                 // Track line-shift compatibility for inlined callees:
                 // - Same file: mix relative line offset so an edit between `f` and `u` invalidates
                 //   `f` (a single scalar `line_delta` cannot shift both sides of an edit
@@ -1053,23 +1100,28 @@ pub fn plan_incremental(
                 // - Different file: mix `u`'s file + absolute start line so line shifts in another
                 //   file invalidate `f` cleanly.
                 if origins[*u].1 == origins[i].1 {
-                    push_i64(&mut buf, origins[*u].0 as i64 - origins[i].0 as i64);
+                    push_i64(&mut sc.buf, origins[*u].0 as i64 - origins[i].0 as i64);
                 } else {
-                    push_str(&mut buf, origins[*u].1.as_str());
-                    push_u32(&mut buf, origins[*u].0);
+                    push_str(&mut sc.buf, origins[*u].1.as_str());
+                    push_u32(&mut sc.buf, origins[*u].0);
                 }
             }
-            final_hashes.push(hash128(buf.as_slice()));
-        }
-        if !is_tmpl[i] {
-            if reached.len() > 0 {
+            final_hashes[i] = hash128(sc.buf.as_slice());
+            if !is_tmpl[i] {
                 let mut fs: Vec<String> = Vec::new();
-                for u in reached.iter() {
+                for u in sc.reached.iter() {
                     if origins[*u].1.len() > 0 && !fs.contains(&origins[*u].1) {
                         fs.push(origins[*u].1.clone());
                     }
                 }
                 fs.sort();
+                inl_files_out[i] = Some(fs);
+            }
+        }
+    });
+    for i in 0..n {
+        if !is_tmpl[i] {
+            if let Some(fs) = inl_files_out[i].take() {
                 p.inc_inl_files.insert(conc[i].id, fs);
             }
             let (h1, h2) = final_hashes[i];

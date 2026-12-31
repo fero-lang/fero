@@ -13,8 +13,8 @@ use crate::{
         Iterator,
     },
     marker::PhantomData,
-    mem,
-    ops::{Bound, FnMut, FnOnce, Index, RangeBounds},
+    mem::{self, MaybeUninit},
+    ops::{Bound, Drop, FnMut, FnOnce, Index, IndexMut, RangeBounds},
     option::Option::{self, None, Some},
     ptr,
     vec::Vec,
@@ -23,10 +23,203 @@ use crate::{
 // Keys a node holds: at most CAP, at least MIN but in the root.
 const CAP: usize = 11;
 const MIN: usize = 5;
+const NODE_CAP: usize = CAP + 1;
+
+// Fixed-capacity inline array backing `Node.keys` and `Node.vals` with zero
+// heap allocations and contiguous cache-line layout.
+struct InlineVec<T> {
+    len: usize,
+    data: [MaybeUninit<T>; 12],
+}
+
+impl<T> InlineVec<T> {
+    #[inline]
+    fn new() -> InlineVec<T> {
+        InlineVec {
+            len: 0,
+            data: unsafe { crate::intrinsics::uninit::<[MaybeUninit<T>; 12]>() },
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const T {
+        self.data.as_ptr() as *const T
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut T {
+        self.data.as_mut_ptr() as *mut T
+    }
+
+    #[inline]
+    fn push(&mut self, v: T) {
+        let n = self.len;
+        unsafe {
+            ptr::write(self.as_mut_ptr().add(n), v);
+        }
+        self.len = n + 1;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(unsafe { ptr::read(self.as_ptr().add(self.len)) })
+    }
+
+    #[inline]
+    fn insert(&mut self, idx: usize, v: T) {
+        let n = self.len;
+        unsafe {
+            let p = self.as_mut_ptr();
+            if idx < n {
+                ptr::copy(p.add(idx) as *const T, p.add(idx + 1), n - idx);
+            }
+            ptr::write(p.add(idx), v);
+        }
+        self.len = n + 1;
+    }
+
+    #[inline]
+    fn remove(&mut self, idx: usize) -> T {
+        let n = self.len;
+        unsafe {
+            let p = self.as_mut_ptr();
+            let v = ptr::read(p.add(idx) as *const T);
+            if idx + 1 < n {
+                ptr::copy(p.add(idx + 1) as *const T, p.add(idx), n - idx - 1);
+            }
+            self.len = n - 1;
+            v
+        }
+    }
+
+    #[inline]
+    fn split_off(&mut self, at: usize) -> InlineVec<T> {
+        let mut right = InlineVec::new();
+        let count = self.len - at;
+        if count > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(self.as_ptr().add(at), right.as_mut_ptr(), count);
+            }
+            right.len = count;
+            self.len = at;
+        }
+        right
+    }
+
+    #[inline]
+    fn append_from(&mut self, mut other: InlineVec<T>) {
+        let count = other.len;
+        if count > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(other.as_ptr(), self.as_mut_ptr().add(self.len), count);
+            }
+            self.len += count;
+            other.len = 0;
+        }
+    }
+    #[inline]
+    fn into_iter(mut self) -> InlineIter<T> {
+        let len = self.len;
+        self.len = 0;
+        let data = unsafe { ptr::read(&self.data) };
+        InlineIter {
+            idx: 0,
+            len,
+            data,
+        }
+    }
+}
+
+struct InlineIter<T> {
+    idx: usize,
+    len: usize,
+    data: [MaybeUninit<T>; 12],
+}
+
+impl<T> Iterator for InlineIter<T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        if self.idx >= self.len {
+            return None;
+        }
+        let i = self.idx;
+        self.idx = i + 1;
+        Some(unsafe { ptr::read((self.data.as_ptr() as *const T).add(i)) })
+    }
+}
+
+impl<T> Drop for InlineIter<T> {
+    fn drop(&mut self) {
+        if mem::needs_drop::<T>() && self.idx < self.len {
+            let start = self.idx;
+            let count = self.len - start;
+            self.idx = self.len;
+            let p = self.data.as_mut_ptr() as *mut T;
+            unsafe {
+                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(p.add(start), count));
+            }
+        }
+    }
+}
+
+impl<T> Index<usize> for InlineVec<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, i: usize) -> &T {
+        unsafe { &*self.as_ptr().add(i) }
+    }
+}
+
+impl<T> IndexMut<usize> for InlineVec<T> {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        unsafe { &mut *self.as_mut_ptr().add(i) }
+    }
+}
+
+impl<T: Clone> Clone for InlineVec<T> {
+    fn clone(&self) -> InlineVec<T> {
+        let mut out = InlineVec::new();
+        for i in 0..self.len {
+            out.push(self[i].clone());
+        }
+        out
+    }
+}
+
+impl<T> Drop for InlineVec<T> {
+    fn drop(&mut self) {
+        if mem::needs_drop::<T>() && self.len > 0 {
+            let p = self.as_mut_ptr();
+            let n = self.len;
+            self.len = 0;
+            unsafe {
+                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(p, n));
+            }
+        }
+    }
+}
 
 struct Node<K, V> {
-    keys: Vec<K>,
-    vals: Vec<V>,
+    keys: InlineVec<K>,
+    vals: InlineVec<V>,
     // Empty in a leaf.
     edges: Vec<Box<Node<K, V>>>,
 }
@@ -34,8 +227,8 @@ struct Node<K, V> {
 impl<K, V> Node<K, V> {
     fn leaf() -> Node<K, V> {
         Node {
-            keys: Vec::new(),
-            vals: Vec::new(),
+            keys: InlineVec::new(),
+            vals: InlineVec::new(),
             edges: Vec::new(),
         }
     }
@@ -70,7 +263,12 @@ impl<K, V> Node<K, V> {
         let re = if self.is_leaf() {
             Vec::new()
         } else {
-            self.edges.split_off(mid + 1)
+            let mut v = Vec::with_capacity(CAP + 2);
+            let tail = self.edges.split_off(mid + 1);
+            for e in tail {
+                v.push(e);
+            }
+            v
         };
         let k = self.keys.pop().unwrap();
         let v = self.vals.pop().unwrap();
@@ -195,8 +393,8 @@ impl<K, V> Node<K, V> {
         let l = &mut self.edges[j];
         l.keys.push(sk);
         l.vals.push(sv);
-        l.keys.extend(keys);
-        l.vals.extend(vals);
+        l.keys.append_from(keys);
+        l.vals.append_from(vals);
         l.edges.extend(edges);
     }
 }
@@ -561,11 +759,33 @@ impl<K: Ord, V> BTreeMap<K, V> {
 
     /// Maps k to v: the value k had, if any (the key kept is the old one).
     pub fn insert(&mut self, k: K, v: V) -> Option<V> {
-        if let Some((n, i)) = self.find(&k) {
-            return Some(mem::replace(unsafe { &mut (*n).vals[i] }, v));
+        if self.root.is_none() {
+            let mut leaf = Box::new(Node::leaf());
+            leaf.keys.push(k);
+            leaf.vals.push(v);
+            self.root = Some(leaf);
+            self.length = 1;
+            return None;
         }
-        self.insert_new(k, v);
-        None
+        let rp: &mut Node<K, V> = self.root.as_mut().unwrap();
+        match insert_or_replace_rec(rp, k, v) {
+            InsertRes::Replaced(old) => Some(old),
+            InsertRes::Inserted(split) => {
+                self.length += 1;
+                if let Some((mk, mv, right)) = split {
+                    let old = self.root.take().unwrap();
+                    let mut keys = InlineVec::new();
+                    keys.push(mk);
+                    let mut vals = InlineVec::new();
+                    vals.push(mv);
+                    let mut edges = Vec::with_capacity(CAP + 2);
+                    edges.push(old);
+                    edges.push(right);
+                    self.root = Some(Box::new(Node { keys, vals, edges }));
+                }
+                None
+            }
+        }
     }
 
     // Inserts k (not a key): the node and index of its entry.
@@ -586,11 +806,11 @@ impl<K: Ord, V> BTreeMap<K, V> {
             Some((mk, mv, right)) => {
                 // A new root over the two halves.
                 let old = self.root.take().unwrap();
-                let mut keys = Vec::new();
+                let mut keys = InlineVec::new();
                 keys.push(mk);
-                let mut vals = Vec::new();
+                let mut vals = InlineVec::new();
                 vals.push(mv);
-                let mut edges = Vec::new();
+                let mut edges = Vec::with_capacity(CAP + 2);
                 edges.push(old);
                 edges.push(right);
                 self.root = Some(Box::new(Node { keys, vals, edges }));
@@ -703,6 +923,40 @@ impl<K: Ord, V> BTreeMap<K, V> {
             _a: PhantomData,
         }
     }
+}
+
+enum InsertRes<K, V> {
+    Replaced(V),
+    Inserted(Option<(K, V, Box<Node<K, V>>)>),
+}
+
+// Single-pass insert or replace: avoids traversing the tree twice on new keys.
+fn insert_or_replace_rec<K: Ord, V>(n: &mut Node<K, V>, k: K, v: V) -> InsertRes<K, V> {
+    let i = match n.search(&k) {
+        crate::result::Result::Ok(i) => {
+            return InsertRes::Replaced(mem::replace(&mut n.vals[i], v));
+        }
+        crate::result::Result::Err(i) => i,
+    };
+    if n.is_leaf() {
+        n.keys.insert(i, k);
+        n.vals.insert(i, v);
+    } else {
+        let child: &mut Node<K, V> = &mut n.edges[i];
+        match insert_or_replace_rec(child, k, v) {
+            InsertRes::Replaced(old) => return InsertRes::Replaced(old),
+            InsertRes::Inserted(None) => return InsertRes::Inserted(None),
+            InsertRes::Inserted(Some((mk, mv, right))) => {
+                n.keys.insert(i, mk);
+                n.vals.insert(i, mv);
+                n.edges.insert(i + 1, right);
+            }
+        }
+    }
+    if n.keys.len() <= CAP {
+        return InsertRes::Inserted(None);
+    }
+    InsertRes::Inserted(Some(n.split()))
 }
 
 // Inserts k into the subtree at n (k not a key there): the split it made
@@ -1525,8 +1779,9 @@ impl<K, V> IntoIterator for BTreeMap<K, V> {
 fn drain_node<K, V>(n: Box<Node<K, V>>, out: &mut crate::collections::VecDeque<(K, V)>) {
     let Node { keys, vals, edges } = *n;
     let mut es = edges.into_iter();
+    let mut ks = keys.into_iter();
     let mut vs = vals.into_iter();
-    for k in keys {
+    while let Some(k) = ks.next() {
         if let Some(e) = es.next() {
             drain_node(e, out);
         }

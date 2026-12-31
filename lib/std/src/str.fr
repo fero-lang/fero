@@ -1025,32 +1025,106 @@ fn in_set(set: &[char], c: char) -> bool {
     false
 }
 
-// Where n is first in h at or after from. Tried at each place while that
-// takes work in proportion to the bytes passed, then found by the two-way
-// search (linear for any needle).
-fn find_bytes(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
-    if n.len() > h.len() {
+#[cfg(not(target_arch = "wasm32"))]
+extern "C" {
+    #[link_name = "memchr"]
+    fn c_memchr(s: *const u8, c: i32, n: usize) -> *const u8;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn find_byte_large(base: *const u8, from: usize, rem: usize, needle: u8) -> Option<usize> {
+    let hit = unsafe { c_memchr(base.add(from), needle as i32, rem) };
+    if hit.is_null() {
+        None
+    } else {
+        Some(hit as usize - base as usize)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn find_byte_large(_base: *const u8, _from: usize, _rem: usize, _needle: u8) -> Option<usize> {
+    None
+}
+
+// Fast first occurrence of byte `needle` in `h[from..]` (returns index in `h`).
+#[inline]
+fn find_byte(h: &[u8], needle: u8, from: usize) -> Option<usize> {
+    let len = h.len();
+    if from >= len {
         return None;
     }
-    let last = h.len() - n.len();
-    if n.is_empty() {
+    let rem = len - from;
+    let base = h.as_ptr();
+    if rem >= 64 && !cfg!(target_arch = "wasm32") {
+        return find_byte_large(base, from, rem, needle);
+    }
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mask = LO.wrapping_mul(needle as u64);
+    let mut i = from;
+    unsafe {
+        while i + 8 <= len {
+            let w = crate::ptr::read_unaligned(base.add(i) as *const u64);
+            let x = w ^ mask;
+            let hit = x.wrapping_sub(LO) & !x & HI;
+            if hit != 0 {
+                return Some(i + (hit.trailing_zeros() >> 3) as usize);
+            }
+            i += 8;
+        }
+        while i < len {
+            if *base.add(i) == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+// Where n is first in h at or after from. Uses fast first-byte scanning
+// (`find_byte`) + last-byte guard, falling back to two-way search if work
+// grows superlinearly.
+fn find_bytes(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
+    let nlen = n.len();
+    if nlen > h.len() {
+        return None;
+    }
+    let last = h.len() - nlen;
+    if nlen == 0 {
         return if from <= last { Some(from) } else { None };
     }
     let first = n[0];
-    let mut work = 0;
+    if nlen == 1 {
+        return find_byte(h, first, from);
+    }
+    let last_b = n[nlen - 1];
+    let hp = h.as_ptr();
+    let np = n.as_ptr();
+    let search_slice = &h[..last + 1];
+    let mut work = 0usize;
     let mut i = from;
     while i <= last {
-        if h[i] == first {
-            let mut k = 1;
-            while k < n.len() && h[i + k] == n[k] {
-                k += 1;
-            }
-            if k == n.len() {
-                return Some(i);
-            }
-            work += k;
-            if work > 4 * (i - from) + 256 {
-                return TwoWay::new(n).find(h, n, i + 1);
+        let Some(pos) = find_byte(search_slice, first, i) else {
+            return None;
+        };
+        i = pos;
+        unsafe {
+            if *hp.add(i + nlen - 1) == last_b {
+                let mut k = 1usize;
+                let end = nlen - 1;
+                while k < end && *hp.add(i + k) == *np.add(k) {
+                    k += 1;
+                }
+                if k == end {
+                    return Some(i);
+                }
+                work += k;
+                if work > 4 * (i - from) + 256 {
+                    return TwoWay::new(n).find(h, n, i + 1);
+                }
             }
         }
         i += 1;
@@ -1284,20 +1358,8 @@ unsafe impl Pattern for char {
     fn find_in(&mut self, s: &str, from: usize) -> Option<(usize, usize)> {
         let code = *self as u32;
         if code < 0x80 {
-            let needle = code as u8;
-            let b = s.as_bytes();
-            let n = b.len();
-            let p = b.as_ptr();
-            let mut i = from;
-            unsafe {
-                while i < n {
-                    if *p.add(i) == needle {
-                        return Some((i, i + 1));
-                    }
-                    i += 1;
-                }
-            }
-            return None;
+            let i = find_byte(s.as_bytes(), code as u8, from)?;
+            return Some((i, i + 1));
         }
         let mut buf = [0u8; 4];
         let n = crate::fmt::rt::utf8(*self, &mut buf);
@@ -3131,10 +3193,34 @@ impl FromStr for bool {
 pub fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
     // (Unicode's table 3-7, as Rust's: no overlong forms, surrogates or
     // code points past U+10FFFF.)
+    const ASCII_MASK: u64 = 0x8080_8080_8080_8080;
     let n = v.len();
+    let p = v.as_ptr();
     let mut i = 0;
     while i < n {
-        let b = v[i];
+        unsafe {
+            while i + 32 <= n {
+                let w0 = crate::ptr::read_unaligned(p.add(i) as *const u64);
+                let w1 = crate::ptr::read_unaligned(p.add(i + 8) as *const u64);
+                let w2 = crate::ptr::read_unaligned(p.add(i + 16) as *const u64);
+                let w3 = crate::ptr::read_unaligned(p.add(i + 24) as *const u64);
+                if ((w0 | w1 | w2 | w3) & ASCII_MASK) != 0 {
+                    break;
+                }
+                i += 32;
+            }
+            while i + 8 <= n {
+                let w = crate::ptr::read_unaligned(p.add(i) as *const u64);
+                if (w & ASCII_MASK) != 0 {
+                    break;
+                }
+                i += 8;
+            }
+        }
+        if i >= n {
+            break;
+        }
+        let b = unsafe { *p.add(i) };
         if b < 0x80 {
             i += 1;
             continue;

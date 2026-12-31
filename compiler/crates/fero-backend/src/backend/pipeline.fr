@@ -92,10 +92,37 @@ impl FnGen {
         }
     }
 
+    /// Fast conservative check for whether `sf` can contain any CFG cycle:
+    /// a natural loop header must have >= 2 predecessors (or be the entry
+    /// block with an incoming back-edge). Acyclic functions skip `licm`, the
+    /// redundant second `dom + cse + prove` round, `unroll`, and `vectorize`.
+    fn ssa_may_have_loop(sf: Mut<crate::ssa::Func>) -> bool {
+        if sf.blocks.len() < 2 {
+            return sf.entry.is_some_and(|e| e.preds.len() > 0);
+        }
+        // Check if any successor edge points to an equal-or-earlier block
+        // or if any block has a back-edge in a quick DFS. Since blocks are
+        // laid out near-RPO from MIR, any cycle must contain an edge `b -> s`
+        // with `s.id <= b.id` (or `entry.preds.len() > 0`).
+        if sf.entry.is_some_and(|e| e.preds.len() > 0) {
+            return true;
+        }
+        for b in sf.blocks.iter() {
+            let bid = b.id;
+            for s in b.succs.iter() {
+                if s.id <= bid {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The SSA optimizations (-d nossaopt: none).
     fn ssa_optimize(&mut self, sf: Mut<crate::ssa::Func>) {
         let f = self.f;
-        if !crate::dflags::on("noshortcircuit") {
+        let single = sf.blocks.len() <= 1;
+        if !single && !crate::dflags::on("noshortcircuit") {
             crate::ssa::opt::shortcircuit(sf);
         }
         if !crate::dflags::on("nofold") {
@@ -104,18 +131,23 @@ impl FnGen {
         // CSE keeps the blocks: one dominator tree for both.
         let d = crate::ssa::dom::dominators(sf);
         crate::ssa::opt::cse(sf, d);
-        crate::ssa::opt::prove(sf, d);
-        crate::ssa::opt::licm(sf);
-        if !crate::dflags::on("nofold") {
-            crate::ssa::opt::fold(sf, !self.g.ti.wasm);
+        if !single {
+            crate::ssa::opt::prove(sf, d);
         }
-        let d2 = crate::ssa::dom::dominators(sf);
-        crate::ssa::opt::cse(sf, d2);
-        crate::ssa::opt::prove(sf, d2);
+        let has_loop = Self::ssa_may_have_loop(sf);
+        if has_loop {
+            crate::ssa::opt::licm(sf);
+            if !crate::dflags::on("nofold") {
+                crate::ssa::opt::fold(sf, !self.g.ti.wasm);
+            }
+            let d2 = crate::ssa::dom::dominators(sf);
+            crate::ssa::opt::cse(sf, d2);
+            crate::ssa::opt::prove(sf, d2);
+        }
         if !crate::dflags::on("nofuse") {
             crate::ssa::opt::fuse(sf);
         }
-        if crate::ssa::unroll::unroll(sf, !self.g.ti.wasm) {
+        if has_loop && crate::ssa::unroll::unroll(sf, !self.g.ti.wasm) {
             let d3 = crate::ssa::dom::dominators(sf);
             crate::ssa::opt::cse(sf, d3);
         }
@@ -124,10 +156,11 @@ impl FnGen {
             let d4 = crate::ssa::dom::dominators(sf);
             crate::ssa::opt::cse(sf, d4);
         }
-        if !crate::dflags::on("noifconv") {
+        if !single && !crate::dflags::on("noifconv") {
             crate::ssa::opt::if_convert(sf);
         }
-        if !crate::dflags::on("novec")
+        if has_loop
+            && !crate::dflags::on("novec")
             && crate::ssa::vec::vectorize_with(
                 sf,
                 self.g.ti.simd_width,
@@ -141,20 +174,23 @@ impl FnGen {
                 crate::ssa::opt::fuse(sf);
             }
         }
-        // Locals whose stores may go: not the result or an argument, no
-        // pointers in the stack map.
-        let mut quiet: Vec<bool> = Vec::new();
+        // Locals whose dead stores may go: not the result or an argument.
+        // (No GC stack maps exist; only landing-pad locals when unwinding is
+        // enabled must keep their stores.)
+        let mut quiet: Vec<bool> = Vec::with_capacity(f.locals.len());
         for i in 0..f.locals.len() {
             let t = self.ltypes[i];
-            quiet.push(i > f.nargs && t.kind != types::K_NEVER && self.g.lay_of(t).ptrs.len() == 0);
+            quiet.push(i > f.nargs && t.kind != types::K_NEVER);
         }
         // What landing pads read, out of the SSA form's sight, keeps its
-        // stores.
-        for u in f.unwinds.iter() {
-            for d in u.drops.iter() {
-                quiet[d.place.local] = false;
-                if let Some(fl) = d.flag {
-                    quiet[fl] = false;
+        // stores (skipped under panic=abort where no landing pads run).
+        if !self.g.p.panic_abort {
+            for u in f.unwinds.iter() {
+                for d in u.drops.iter() {
+                    quiet[d.place.local] = false;
+                    if let Some(fl) = d.flag {
+                        quiet[fl] = false;
+                    }
                 }
             }
         }
