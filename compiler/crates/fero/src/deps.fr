@@ -630,10 +630,20 @@ fn load_unified(
         }
     }
     // (Else read when fero package compiles package.fr:
-    // load_package_script_deps.)
+    // load_package_script_deps, or when fero runs an xtask: load_xtask_deps.)
     if update {
         for m in active_roots.iter() {
             g.load_dep_entries(m.dir.as_str(), &m.manifest.package_deps)?;
+        }
+        if let Some(rm) = g.manifest_of(p.root.as_str())? {
+            if !rm.xtask_deps.is_empty() {
+                g.load_dep_entries(p.root.as_str(), &rm.xtask_deps)?;
+            }
+            for xc in rm.xtasks.iter() {
+                if !xc.deps.is_empty() {
+                    g.load_dep_entries(p.root.as_str(), &xc.deps)?;
+                }
+            }
         }
     }
     // The build scripts' [build-dependencies] (which may have scripts
@@ -826,15 +836,64 @@ pub(crate) fn load_package_script_deps(
     if m.manifest.package_deps.is_empty() {
         return Ok((vec![crate::driver::std_crate()], Vec::new()));
     }
-    unified(|u| load_package_script_deps_unified(p, m, u))
+    let empty: Vec<Ref<Dep>> = Vec::new();
+    unified(|u| {
+        load_isolated_deps_unified(
+            p.root.as_str(),
+            Some(p),
+            m.dir.as_str(),
+            &m.manifest.package_deps,
+            &empty,
+            "",
+            u,
+        )
+    })
 }
 
-fn load_package_script_deps_unified(
-    p: Ref<Project>,
-    m: Ref<Member>,
+/// Loads `[xtask-dependencies]` and `[xtask.<task_name>.dependencies]` from
+/// `root_manifest` at project root `root`, returning `(specs, deps_as_alias_eq_crate)`.
+/// Never called during normal `build`/`run`/`test`/`check`.
+pub(crate) fn load_xtask_deps(
+    root: &str,
+    root_manifest: Ref<Manifest>,
+    task_name: &str,
+) -> Result<(Vec<Ref<CrateSpec>>, Vec<String>), String> {
+    let per_deps = root_manifest
+        .xtasks
+        .iter()
+        .find(|x| x.name == task_name)
+        .map(|x| &x.deps);
+    let has_shared = !root_manifest.xtask_deps.is_empty();
+    let has_per = per_deps.is_some_and(|d| !d.is_empty());
+    if !has_shared && !has_per {
+        return Ok((vec![crate::driver::std_crate()], Vec::new()));
+    }
+    let empty: Vec<Ref<Dep>> = Vec::new();
+    let per_slice = per_deps.unwrap_or(&empty);
+    let label = format!("[xtask.{}.dependencies]", task_name);
+    unified(|u| {
+        load_isolated_deps_unified(
+            root,
+            None,
+            root,
+            &root_manifest.xtask_deps,
+            per_slice,
+            label.as_str(),
+            u,
+        )
+    })
+}
+
+fn load_isolated_deps_unified(
+    root: &str,
+    proj: Option<Ref<Project>>,
+    dep_dir: &str,
+    shared_deps: &Vec<Ref<Dep>>,
+    per_deps: &Vec<Ref<Dep>>,
+    per_label: &str,
     unify: Mut<Unify>,
 ) -> Result<(Vec<Ref<CrateSpec>>, Vec<String>), String> {
-    let lock = util::path_join(p.root.as_str(), "fero.lock");
+    let lock = util::path_join(root, "fero.lock");
     let lock_text = read_lock(lock.as_str(), false)?;
     if lock_text.len() > 0 {
         crate::cache::note(lock.as_str(), &lock_text);
@@ -859,12 +918,12 @@ fn load_package_script_deps_unified(
         used_reg: Vec::new(),
         unify,
         offline: false,
-        patch_root: p.root.clone(),
+        patch_root: root.to_string(),
         patches: Vec::new(),
         used_patches: Vec::new(),
         scripts: Vec::new(),
     };
-    if let Some(root_m) = g.manifest_of(p.root.as_str())? {
+    if let Some(root_m) = g.manifest_of(root)? {
         g.patches = root_m.patches.clone();
         for ps in g.patches.iter() {
             let mut flags: Vec<bool> = Vec::with_capacity(ps.deps.len());
@@ -875,11 +934,21 @@ fn load_package_script_deps_unified(
         }
     }
     g.names.insert("std".to_string(), true);
-    for mem in p.members.iter() {
-        g.members.insert(mem.dir.clone(), mem.name.clone());
-        g.manifests.insert(mem.dir.clone(), Some(mem.manifest));
+    if let Some(p) = proj {
+        for mem in p.members.iter() {
+            g.members.insert(mem.dir.clone(), mem.name.clone());
+            g.manifests.insert(mem.dir.clone(), Some(mem.manifest));
+        }
     }
-    let pkg_deps = g.load_dep_entries(m.dir.as_str(), &m.manifest.package_deps)?;
+    let mut out_deps = if !shared_deps.is_empty() {
+        g.load_dep_entries(dep_dir, shared_deps)?
+    } else {
+        Vec::new()
+    };
+    if !per_deps.is_empty() {
+        let extra = g.load_dep_entries(dep_dir, per_deps)?;
+        merge_extra_deps(&mut out_deps, &extra, dep_dir, per_label)?;
+    }
     let mut scripts: Vec<Ref<Script>> = Vec::new();
     let mut si = 0;
     while si < g.scripts.len() {
@@ -960,7 +1029,7 @@ fn load_package_script_deps_unified(
         });
         crate::buildscript::run_all(loaded)?;
     }
-    Ok((specs, pkg_deps))
+    Ok((specs, out_deps))
 }
 
 // Orders library specs so every dependency precedes its dependents.
@@ -2018,13 +2087,16 @@ fn str_or_empty(g: &crate::toml::Table, k: &str) -> String {
 // d ({ workspace = true } in the crate in dir) as the workspace declares
 // it, a path relative to the workspace's root.
 fn inherited(dir: &str, d: Ref<Dep>) -> Result<Ref<Dep>, String> {
-    let (root, rm, w) = match project::workspace_of(dir)? {
-        Some(x) => x,
-        None => {
-            return Err(
-                format!("{}: dependency {}: {{ workspace = true }} outside a workspace", dir, d.alias),
-            );
-        }
+    let (root, rm, w) = match crate::manifest::load(dir)? {
+        Some(m) if m.workspace.is_some() => (dir.to_string(), m, m.workspace.unwrap()),
+        _ => match project::workspace_of(dir)? {
+            Some(x) => x,
+            None => {
+                return Err(
+                    format!("{}: dependency {}: {{ workspace = true }} outside a workspace", dir, d.alias),
+                );
+            }
+        },
     };
     for wd in w.deps.iter() {
         if wd.alias != d.alias {

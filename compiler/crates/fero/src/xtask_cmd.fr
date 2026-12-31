@@ -1,0 +1,259 @@
+//! Project tasks discovered in `xtask/` (`xtask/<name>.fr`,
+//! `xtask/<name>/main.fr`, or `xtask/<name>/src/main.fr`).
+//!
+//! Tasks are surfaced in `fero --help` under a separate `Tasks (xtask/):`
+//! section (using optional descriptions from `[xtask.<name>]` in `fero.toml`)
+//! and can be invoked directly as `fero <task> [args...]` (with built-in
+//! commands taking precedence) or explicitly via `fero xtask <task> [args...]`.
+
+use crate::{
+    arena::{Ref, alloc},
+    cli::{self, XtaskArgs},
+    deps, driver,
+    manifest::Manifest,
+    project::{self, Xtask},
+    resolve::CrateSpec,
+};
+
+/// Returns `after_help` for `fero --help`, prepending a `Tasks (xtask/):`
+/// section when the current project defines tasks in `xtask/`.
+pub(crate) fn after_help_with_xtasks(base_after_help: &str) -> String {
+    let Ok(Some((_, _, tasks))) = project::find_xtasks(".", false) else {
+        return base_after_help.to_string();
+    };
+    if tasks.is_empty() {
+        return base_after_help.to_string();
+    }
+    let mut out = String::from("Tasks (xtask/):\n");
+    format_task_table(&mut out, tasks.as_slice(), true);
+    out.push('\n');
+    out.push_str(base_after_help);
+    out
+}
+
+/// Handles `fero help <task>` when `<task>` is not a built-in command but
+/// matches a discovered task in `xtask/`.
+pub(crate) fn help_for_task(task_name: &str) -> Option<i32> {
+    if cli::is_builtin_subcommand(task_name) {
+        return None;
+    }
+    let Ok(Some((_, _, tasks))) = project::find_xtasks(".", false) else {
+        return None;
+    };
+    let task = tasks.iter().find(|t| t.name == task_name)?;
+    if !task.description.is_empty() {
+        println!("{}\n", task.description);
+    }
+    println!("Usage: fero {} [ARGS...]", task.name);
+    println!("Source: {}", task.root);
+    println!(
+        "\nRun `fero {} --help` for task-specific options.",
+        task.name
+    );
+    Some(0)
+}
+
+/// Attempts top-level dispatch for `fero <name> [args...]` when `<name>` is
+/// not a built-in command and matches a task in `xtask/`.
+pub(crate) fn try_run_top_level(name: &str, args: &[String]) -> Option<i32> {
+    if name.starts_with('-') || cli::is_builtin_subcommand(name) {
+        return None;
+    }
+    let (root, rm, tasks) = match project::find_xtasks(".", false) {
+        Ok(Some(v)) => v,
+        _ => return None,
+    };
+    if !tasks.iter().any(|t| t.name == name) {
+        return None;
+    }
+    // Re-validate `[xtask]` config strictly now that we are executing a task.
+    if let Err(e) = project::find_xtasks(".", true) {
+        eprintln!("fero {}: {}", name, e);
+        return Some(1);
+    }
+    Some(run_one(root.as_str(), rm, tasks.as_slice(), name, args))
+}
+
+/// Direct dispatch for `fero xtask <task> [args...]` intercepted before `cli`
+/// parses flags so task flags such as `--help` pass through verbatim.
+pub(crate) fn run_direct(task_name: &str, args: &[String]) -> i32 {
+    let (root, rm, tasks) = match load_xtasks_strict() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fero xtask: {}", e);
+            return 1;
+        }
+    };
+    run_one(root.as_str(), rm, tasks.as_slice(), task_name, args)
+}
+
+/// Entry point for `fero xtask` parsed via `XtaskArgs` (`--list`, `--check`,
+/// or no arguments).
+pub(crate) fn xtask_command(a: &XtaskArgs) -> i32 {
+    let (root, rm, tasks) = match load_xtasks_strict() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fero xtask: {}", e);
+            return 1;
+        }
+    };
+    if a.check {
+        return check_tasks(root.as_str(), rm, tasks.as_slice(), a.task.as_deref());
+    }
+    if a.list || a.task.is_none() {
+        if tasks.is_empty() {
+            println!("no tasks found in {}/xtask/", root);
+            return 0;
+        }
+        let mut out = String::from("Tasks (xtask/):\n");
+        format_task_table(&mut out, tasks.as_slice(), true);
+        print!("{}", out);
+        return 0;
+    }
+    let task_name = a.task.as_deref().unwrap();
+    run_one(
+        root.as_str(),
+        rm,
+        tasks.as_slice(),
+        task_name,
+        a.args.as_slice(),
+    )
+}
+
+fn load_xtasks_strict() -> Result<(String, Ref<Manifest>, Vec<Xtask>), String> {
+    project::find_xtasks(".", true)?.ok_or_else(|| {
+        "could not find fero.toml in . or any directory above it (fero new or fero init makes one)"
+            .to_string()
+    })
+}
+
+fn check_tasks(root: &str, rm: Ref<Manifest>, tasks: &[Xtask], only: Option<&str>) -> i32 {
+    let selected: Vec<&Xtask> = match only {
+        Some(name) => match tasks.iter().find(|t| t.name == name) {
+            Some(t) => vec![t],
+            None => {
+                eprintln!("fero xtask: {}", unknown_task_error(name, tasks));
+                return 1;
+            }
+        },
+        None => {
+            if tasks.is_empty() {
+                eprintln!("fero xtask: no tasks found in {}/xtask/", root);
+                return 1;
+            }
+            tasks.iter().collect()
+        }
+    };
+    let mut code = 0;
+    for task in selected.iter() {
+        let specs = match build_xtask_specs(root, rm, task) {
+            Ok((_, specs)) => specs,
+            Err(e) => {
+                eprintln!("fero xtask: {}", e);
+                return 1;
+            }
+        };
+        if driver::check_xtask_specs(task.name.as_str(), &specs) != 0 {
+            code = 1;
+        }
+    }
+    code
+}
+
+fn run_one(
+    root: &str,
+    rm: Ref<Manifest>,
+    tasks: &[Xtask],
+    task_name: &str,
+    args: &[String],
+) -> i32 {
+    let Some(task) = tasks.iter().find(|t| t.name == task_name) else {
+        eprintln!("fero xtask: {}", unknown_task_error(task_name, tasks));
+        return 1;
+    };
+    let (krate_name, specs) = match build_xtask_specs(root, rm, task) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("fero xtask: {}", e);
+            return 1;
+        }
+    };
+    let out = match driver::build_xtask_unit(
+        root,
+        task.name.as_str(),
+        task.root.as_str(),
+        krate_name.as_str(),
+        specs,
+        rm.panic_abort,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            if !e.is_empty() {
+                eprintln!("fero xtask: {}", e);
+            }
+            return 1;
+        }
+    };
+    driver::exec_xtask(out.as_str(), args, root, rm.workspace.is_some())
+}
+
+fn build_xtask_specs(
+    root: &str,
+    rm: Ref<Manifest>,
+    task: &Xtask,
+) -> Result<(String, Vec<Ref<CrateSpec>>), String> {
+    let (mut specs, xdeps) = deps::load_xtask_deps(root, rm, task.name.as_str())?;
+    let krate_name = format!("__xtask__{}", task.name.replace('-', "_"));
+    specs.push(alloc(CrateSpec {
+        name: krate_name.clone(),
+        display: task.name.replace('-', "_"),
+        fs_root: root.to_string(),
+        root: task.root.clone(),
+        deps: xdeps,
+        dir: root.to_string(),
+        features: Vec::new(),
+    }));
+    Ok((krate_name, specs))
+}
+
+fn unknown_task_error(name: &str, tasks: &[Xtask]) -> String {
+    if tasks.is_empty() {
+        format!("no task `{}` (no tasks found in xtask/)", name)
+    } else {
+        let names: Vec<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
+        format!("no task `{}` in xtask/ (available: {})", name, names.join(", "))
+    }
+}
+
+fn format_task_table(out: &mut String, tasks: &[Xtask], note_shadow: bool) {
+    let mut w = 0usize;
+    for t in tasks.iter() {
+        let c = t.name.chars().count();
+        if c > w {
+            w = c;
+        }
+    }
+    for t in tasks.iter() {
+        let shadowed = note_shadow && cli::is_builtin_subcommand(t.name.as_str());
+        let desc = if shadowed {
+            if t.description.is_empty() {
+                format!("(run via `fero xtask {}`)", t.name)
+            } else {
+                format!("{} (run via `fero xtask {}`)", t.description, t.name)
+            }
+        } else {
+            t.description.clone()
+        };
+        out.push_str("  ");
+        out.push_str(t.name.as_str());
+        if !desc.is_empty() {
+            let mut k = t.name.chars().count();
+            while k < w + 2 {
+                out.push(' ');
+                k += 1;
+            }
+            out.push_str(desc.as_str());
+        }
+        out.push('\n');
+    }
+}
