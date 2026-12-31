@@ -1022,6 +1022,327 @@ pub fn parse(text: &str, file: &str, dir: &str) -> Result<Ref<Manifest>, String>
     Ok(alloc(m))
 }
 
+/// A registry dependency version requirement upgraded in `fero.toml` by
+/// `fero update --latest`.
+#[derive(Clone)]
+pub struct UpgradedDep {
+    pub file: String,
+    pub alias: String,
+    pub package: String,
+    pub from: String,
+    pub to: String,
+}
+
+struct PendingVersionEdit {
+    line: usize,
+    key: String,
+    alias: String,
+    package: String,
+    old_req: String,
+    new_ver: String,
+}
+
+/// Scans all registry dependency requirements in `fero.toml` at `file`, asks
+/// `resolve_latest(pkg_name, include_prerelease)` for each package's latest
+/// version string, and returns `(rewritten_toml_text, upgrades)` while
+/// preserving comments, formatting, and unrelated keys.
+pub fn upgrade_manifest_versions<F>(
+    file: &str,
+    dir: &str,
+    mut resolve_latest: F,
+) -> Result<(String, Vec<UpgradedDep>), String>
+where
+    F: FnMut(&str, bool) -> Result<String, String>,
+{
+    let raw = std::fs::read_to_string(file).map_err(|e| format!("{}: {}", file, e))?;
+    let t = toml::parse(raw.as_str()).map_err(|e| format!("{}: {}", file, e))?;
+
+    let mut targets: Vec<(usize, String, String, String, String)> = Vec::new();
+    collect_dep_table_versions(t.r(), "dependencies", &mut targets);
+    collect_dep_table_versions(t.r(), "dev-dependencies", &mut targets);
+    collect_dep_table_versions(t.r(), "build-dependencies", &mut targets);
+    collect_dep_table_versions(t.r(), "package-dependencies", &mut targets);
+    collect_dep_table_versions(t.r(), "bin-dependencies", &mut targets);
+    collect_dep_table_versions(t.r(), "example-dependencies", &mut targets);
+    collect_dep_table_versions(t.r(), "xtask-dependencies", &mut targets);
+
+    if let Some(wt) = t.table("workspace") {
+        collect_dep_table_versions(wt.r(), "dependencies", &mut targets);
+    }
+    if let Some(bt) = t.table("bin") {
+        for bk in bt.keys().iter() {
+            if let Some(entry) = bt.table(bk.as_str()) {
+                collect_dep_table_versions(entry.r(), "dependencies", &mut targets);
+            }
+        }
+    }
+    if let Some(et) = t.table("example") {
+        for ek in et.keys().iter() {
+            if let Some(entry) = et.table(ek.as_str()) {
+                collect_dep_table_versions(entry.r(), "dependencies", &mut targets);
+                collect_dep_table_versions(entry.r(), "build-dependencies", &mut targets);
+            }
+        }
+    }
+    if let Some(xt) = t.table("xtask") {
+        for xk in xt.keys().iter() {
+            if let Some(entry) = xt.table(xk.as_str()) {
+                collect_dep_table_versions(entry.r(), "dependencies", &mut targets);
+            }
+        }
+    }
+
+    let mut edits: Vec<PendingVersionEdit> = Vec::new();
+    for (line, key, alias, pkg, old_req) in targets.into_iter() {
+        let include_pre = crate::registry::req_has_prerelease(old_req.as_str());
+        let latest_str = resolve_latest(pkg.as_str(), include_pre)?;
+        let Ok(latest_sv) = crate::registry::SemVer::parse(latest_str.as_str()) else {
+            continue;
+        };
+        if crate::registry::should_upgrade_req(old_req.as_str(), &latest_sv) {
+            edits.push(PendingVersionEdit {
+                line,
+                key,
+                alias,
+                package: pkg,
+                old_req,
+                new_ver: latest_str,
+            });
+        }
+    }
+
+    if edits.is_empty() {
+        return Ok((raw, Vec::new()));
+    }
+
+    let (bom, body) = match raw.strip_prefix('\u{FEFF}') {
+        Some(rest) => ("\u{FEFF}", rest),
+        None => ("", raw.as_str()),
+    };
+    let mut lines: Vec<String> = split_lines_preserve_endings(body);
+    let mut upgrades: Vec<UpgradedDep> = Vec::new();
+
+    for ed in edits.into_iter() {
+        if ed.line == 0 || ed.line > lines.len() {
+            continue;
+        }
+        let start_idx = ed.line - 1;
+        let mut replaced = false;
+        let mut idx = start_idx;
+        while idx < lines.len() {
+            if idx > start_idx && lines[idx].trim_start().starts_with('[') {
+                break;
+            }
+            if let Some(updated) = replace_toml_value_on_line(
+                lines[idx].as_str(),
+                ed.key.as_str(),
+                ed.old_req.as_str(),
+                ed.new_ver.as_str(),
+            ) {
+                lines[idx] = updated;
+                replaced = true;
+                break;
+            }
+            idx += 1;
+        }
+        if replaced {
+            upgrades.push(UpgradedDep {
+                file: file.to_string(),
+                alias: ed.alias,
+                package: ed.package,
+                from: ed.old_req,
+                to: ed.new_ver,
+            });
+        }
+    }
+
+    if upgrades.is_empty() {
+        return Ok((raw, upgrades));
+    }
+
+    let mut out = String::with_capacity(raw.len() + 64);
+    out.push_str(bom);
+    for l in lines.iter() {
+        out.push_str(l.as_str());
+    }
+    // Sanity-check that the rewritten manifest still parses cleanly.
+    parse(out.as_str(), file, dir)?;
+    Ok((out, upgrades))
+}
+
+fn collect_dep_table_versions(
+    parent: &Table,
+    table_key: &str,
+    out: &mut Vec<(usize, String, String, String, String)>,
+) {
+    let Some(dt) = parent.table(table_key) else {
+        return;
+    };
+    for alias in dt.keys().iter() {
+        let dep_line = dt.line(alias.as_str()) as usize;
+        match dt.get(alias.as_str()) {
+            Some(Value::Str(req)) if !req.is_empty() => {
+                out.push((
+                    dep_line,
+                    alias.clone(),
+                    alias.clone(),
+                    alias.clone(),
+                    req.clone(),
+                ));
+            }
+            Some(Value::Table(sub)) => {
+                if sub.get("path").is_some()
+                    || sub.get("git").is_some()
+                    || sub.get("workspace").is_some()
+                {
+                    continue;
+                }
+                if let Some(Value::Str(req)) = sub.get("version") {
+                    if !req.is_empty() {
+                        let pkg = sub.str("package").unwrap_or(alias.as_str()).to_string();
+                        let vline = sub.line("version") as usize;
+                        let line = if vline > 0 { vline } else { dep_line };
+                        out.push((line, "version".to_string(), alias.clone(), pkg, req.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn split_lines_preserve_endings(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            out.push(s[start..i + 1].to_string());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push(s[start..].to_string());
+    }
+    out
+}
+
+// Replaces the quoted string value `old_val` assigned to TOML key `key` on
+// `line` (outside comments and other string literals) with `new_val`,
+// preserving quote style, spacing, inline-table siblings, and comments.
+fn replace_toml_value_on_line(
+    line: &str,
+    key: &str,
+    old_val: &str,
+    new_val: &str,
+) -> Option<String> {
+    let b = line.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        let c = b[i];
+        if c == b'#' {
+            break;
+        }
+        if c == b'"' || c == b'\'' {
+            let boundary = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'{' | b',' | b'.');
+            let Some((val, end)) = read_toml_str_span(line, i) else {
+                return None;
+            };
+            if boundary && val == key {
+                if let Some((vs, ve)) = match_eq_and_value(line, end, old_val) {
+                    let mut out = String::with_capacity(line.len() + new_val.len());
+                    out.push_str(&line[..vs]);
+                    out.push_str(new_val);
+                    out.push_str(&line[ve..]);
+                    return Some(out);
+                }
+            }
+            i = end;
+            continue;
+        }
+        let boundary = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'{' | b',' | b'.');
+        if boundary && line[i..].starts_with(key) {
+            let end = i + key.len();
+            let after_ok = end == n || matches!(b[end], b' ' | b'\t' | b'=');
+            if after_ok {
+                if let Some((vs, ve)) = match_eq_and_value(line, end, old_val) {
+                    let mut out = String::with_capacity(line.len() + new_val.len());
+                    out.push_str(&line[..vs]);
+                    out.push_str(new_val);
+                    out.push_str(&line[ve..]);
+                    return Some(out);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_eq_and_value(line: &str, mut at: usize, want_val: &str) -> Option<(usize, usize)> {
+    let b = line.as_bytes();
+    let n = b.len();
+    while at < n && (b[at] == b' ' || b[at] == b'\t') {
+        at += 1;
+    }
+    if at >= n || b[at] != b'=' {
+        return None;
+    }
+    at += 1;
+    while at < n && (b[at] == b' ' || b[at] == b'\t') {
+        at += 1;
+    }
+    if at >= n || (b[at] != b'"' && b[at] != b'\'') {
+        return None;
+    }
+    let (decoded, end) = read_toml_str_span(line, at)?;
+    if decoded == want_val {
+        Some((at + 1, end - 1))
+    } else {
+        None
+    }
+}
+
+fn read_toml_str_span(line: &str, start: usize) -> Option<(String, usize)> {
+    let b = line.as_bytes();
+    let q = b[start];
+    let mut i = start + 1;
+    let mut has_escape = false;
+    while i < b.len() {
+        if q == b'"' && b[i] == b'\\' {
+            if i + 1 >= b.len() {
+                return None;
+            }
+            has_escape = true;
+            i += 2;
+            continue;
+        }
+        if b[i] == q {
+            let raw = &line[start + 1..i];
+            if !has_escape {
+                return Some((raw.to_string(), i + 1));
+            }
+            let mut out = String::with_capacity(raw.len());
+            let mut chars = raw.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            return Some((out, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
 // Validates [features] entries and adds implicit features for optional
 // dependencies not referenced via "dep:<name>" (Cargo 1.60+ rules).
 fn finalize_features(m: &mut Manifest, file: &str) -> Result<(), String> {
@@ -2318,5 +2639,52 @@ description = "Regenerate generated files"
         assert!(e("[xtask.\"1bad\"]\ndescription = \"x\"\n").contains("invalid xtask name"));
         assert!(e("[xtask-dependencies]\na = { path = \"a\", optional = true }\n")
             .contains("optional is only allowed in [dependencies]"));
+    }
+
+    #[test]
+    fn upgrade_manifest_versions_preserves_formatting() {
+        let dir = std::env::temp_dir().join(
+            format!(
+            "fero_manifest_upgrade_{}",
+            std::process::id()
+        ),
+        );
+        let _ = std::fs::remove_dir_all(dir.as_path());
+        std::fs::create_dir_all(dir.as_path()).unwrap();
+        let file = dir.join("fero.toml");
+        let original = "\u{FEFF}# Header comment\r\n[package]\r\nname = \"demo\"\r\nversion = \"0.1.0\"\r\n\r\n[dependencies]\r\ncompress = \"0.2.3\" # keep inline comment\r\ngpu = { version = '0.3.14', features = [\"metal\"] }\r\nmy_zip = { package = \"zip\", version = \"0.3\" }\r\nalready_new = \"0.9.0\"\r\nlocal_dep = { path = \"../local\" }\r\nws_dep = { workspace = true }\r\n\r\n[dependencies.serde]\r\nversion = \"0.1.8\"\r\nfeatures = [\"derive\"]\r\n\r\n[xtask-dependencies]\r\ncli = \"0.2.1\"\r\n";
+        std::fs::write(file.as_path(), original.as_bytes()).unwrap();
+
+        let (rewritten, upgrades) = upgrade_manifest_versions(
+            file.to_string_lossy().as_ref(),
+            dir.to_string_lossy().as_ref(),
+            |pkg, _| {
+                let v = match pkg {
+                    "compress" => "0.3.0",
+                    "gpu" => "0.4.2",
+                    "zip" => "0.4.2",
+                    "already_new" => "0.5.0",
+                    "serde" => "0.1.9",
+                    "cli" => "0.2.2",
+                    _ => "0.1.0",
+                };
+                Ok(v.to_string())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(upgrades.len(), 5);
+        assert!(rewritten.starts_with("\u{FEFF}# Header comment\r\n"));
+        assert!(rewritten.contains("compress = \"0.3.0\" # keep inline comment\r\n"));
+        assert!(rewritten.contains("gpu = { version = '0.4.2', features = [\"metal\"] }\r\n"));
+        assert!(rewritten.contains("my_zip = { package = \"zip\", version = \"0.4.2\" }\r\n"));
+        // Never downgrade a newer requirement.
+        assert!(rewritten.contains("already_new = \"0.9.0\"\r\n"));
+        assert!(rewritten.contains("local_dep = { path = \"../local\" }\r\n"));
+        assert!(rewritten.contains("ws_dep = { workspace = true }\r\n"));
+        assert!(rewritten.contains("[dependencies.serde]\r\nversion = \"0.1.9\"\r\n"));
+        assert!(rewritten.contains("[xtask-dependencies]\r\ncli = \"0.2.2\"\r\n"));
+
+        let _ = std::fs::remove_dir_all(dir.as_path());
     }
 }
