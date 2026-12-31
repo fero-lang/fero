@@ -1,5 +1,5 @@
 //! `fero cache` subcommands (`show`, `clean`, `dir`), unified cache scanning,
-//! stale artifact and outdated package detection, and automatic 5-day trimming.
+//! stale/orphaned artifact and outdated package detection, and automatic trimming.
 
 use std::{
     collections::HashMap,
@@ -104,6 +104,7 @@ struct Entry {
     files: u64,
     mtime: u64,
     stale: bool,
+    orphaned: bool,
     auto_trimmable: bool,
 }
 
@@ -116,7 +117,7 @@ pub(crate) fn cache_command(a: &CacheArgs) -> i32 {
     }
 }
 
-/// Automatic 5-day eviction used by `cache::trim()`.
+/// Automatic 5-day and orphaned-source eviction used by `cache::trim()`.
 pub(crate) fn trim_dir(dir: &str, now: u64) {
     let entries = scan_all(&ScanOpts {
         build_dir: Some(dir),
@@ -125,6 +126,7 @@ pub(crate) fn trim_dir(dir: &str, now: u64) {
         include_pkg: false,
         current_cid: None,
         check_stale: false,
+        check_orphans: true,
         need_pkg_labels: false,
         now,
     });
@@ -133,7 +135,7 @@ pub(crate) fn trim_dir(dir: &str, now: u64) {
         if !entry.auto_trimmable {
             continue;
         }
-        if entry.mtime != 0 && entry.mtime < cutoff {
+        if entry.orphaned || (entry.mtime != 0 && entry.mtime < cutoff) {
             let mut n = (0u64, 0u64);
             for p in entry.paths.iter() {
                 let _ = remove_path(p.as_str(), &mut n);
@@ -202,6 +204,7 @@ enum SlotKind {
     Lib,
     Feroh,
     Mdeps,
+    Root,
     Manifest,
     Out,
     Warn,
@@ -214,6 +217,7 @@ struct SlotFile {
     bytes: u64,
     mtime: u64,
     stale: bool,
+    orphaned: bool,
 }
 
 struct DxFile {
@@ -223,6 +227,7 @@ struct DxFile {
     bytes: u64,
     mtime: u64,
     stale: bool,
+    orphaned: bool,
 }
 
 struct MexeFile {
@@ -248,6 +253,7 @@ struct ScanOpts<'a> {
     include_pkg: bool,
     current_cid: Option<&'a str>,
     check_stale: bool,
+    check_orphans: bool,
     need_pkg_labels: bool,
     now: u64,
 }
@@ -273,6 +279,7 @@ fn scan_all(opts: &ScanOpts<'_>) -> Vec<Entry> {
     } else {
         None
     };
+    let check_orphans = opts.check_orphans;
     let n_threads = if tasks.len() < 64 {
         1
     } else {
@@ -288,8 +295,9 @@ fn scan_all(opts: &ScanOpts<'_>) -> Vec<Entry> {
             mexe_files: Vec::new(),
             entries: Vec::new(),
         };
+        let mut exists_cache: HashMap<String, bool> = HashMap::new();
         for task in tasks.iter() {
-            run_scan_task(task, build_cid, &mut out);
+            run_scan_task(task, build_cid, check_orphans, &mut exists_cache, &mut out);
         }
         vec![out]
     } else {
@@ -308,6 +316,7 @@ fn scan_all(opts: &ScanOpts<'_>) -> Vec<Entry> {
                     mexe_files: Vec::new(),
                     entries: Vec::new(),
                 };
+                let mut exists_cache: HashMap<String, bool> = HashMap::new();
                 let cid = c_ref.as_deref();
                 let len = t_ref.len();
                 loop {
@@ -317,7 +326,7 @@ fn scan_all(opts: &ScanOpts<'_>) -> Vec<Entry> {
                     }
                     let end = std::cmp::min(start + 32, len);
                     for i in start..end {
-                        run_scan_task(&t_ref[i], cid, &mut out);
+                        run_scan_task(&t_ref[i], cid, check_orphans, &mut exists_cache, &mut out);
                     }
                 }
                 out
@@ -572,7 +581,13 @@ fn collect_pkg_tasks(dir: &str, need_pkg_labels: bool, tasks: &mut Vec<ScanTask>
     }
 }
 
-fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut) {
+fn run_scan_task(
+    task: &ScanTask,
+    current_cid: Option<&str>,
+    check_orphans: bool,
+    exists_cache: &mut HashMap<String, bool>,
+    out: &mut WorkerOut,
+) {
     match task {
         ScanTask::BuildFile(name, path) => {
             let Ok(meta) = std::fs::symlink_metadata(path.as_str()) else {
@@ -587,6 +602,16 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                     (Some(cid), SlotKind::Feroh) => is_feroh_stale(path.as_str(), cid),
                     _ => false,
                 };
+                let orphaned = if check_orphans {
+                    match kind {
+                        SlotKind::Manifest => is_manifest_orphaned(path.as_str(), exists_cache),
+                        SlotKind::Mdeps => is_deps_file_orphaned(path.as_str(), exists_cache),
+                        SlotKind::Root => is_root_file_orphaned(path.as_str(), exists_cache),
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
                 out.slot_files.push(SlotFile {
                     stem: stem.to_string(),
                     kind,
@@ -594,6 +619,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                     bytes,
                     mtime: mt,
                     stale,
+                    orphaned,
                 });
                 return;
             }
@@ -606,6 +632,8 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                 } else {
                     false
                 };
+                let orphaned =
+                    !is_dx && check_orphans && is_deps_file_orphaned(path.as_str(), exists_cache);
                 out.dx_files.push(DxFile {
                     stem: stem.to_string(),
                     is_dx,
@@ -613,6 +641,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                     bytes,
                     mtime: mt,
                     stale,
+                    orphaned,
                 });
                 return;
             }
@@ -641,6 +670,8 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                 .and_then(|r| r.strip_suffix(".idx"))
                 .is_some_and(is_key)
             {
+                let orphaned = check_orphans && is_kstat_orphaned(path.as_str(), exists_cache);
+                let stale = current_cid.is_some() && orphaned;
                 out.entries.push(Entry {
                     scope: Scope::Build,
                     category: Category::Metadata,
@@ -651,7 +682,8 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                     bytes,
                     files: 1,
                     mtime: mt,
-                    stale: false,
+                    stale,
+                    orphaned,
                     auto_trimmable: true,
                 });
             } else if name.strip_prefix("cid-").is_some_and(is_key) {
@@ -667,6 +699,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                     files: 1,
                     mtime: mt,
                     stale,
+                    orphaned: false,
                     auto_trimmable: true,
                 });
             } else if is_leftover(name.as_str()) {
@@ -681,6 +714,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                     files: 1,
                     mtime: mt,
                     stale: false,
+                    orphaned: false,
                     auto_trimmable: true,
                 });
             }
@@ -736,6 +770,7 @@ fn run_scan_task(task: &ScanTask, current_cid: Option<&str>, out: &mut WorkerOut
                 files,
                 mtime: mt,
                 stale: false,
+                orphaned: false,
                 auto_trimmable: *auto_trimmable,
             });
         }
@@ -750,8 +785,12 @@ struct SlotAcc {
     has_crate: bool,
     has_manifest: bool,
     manifest_stale: bool,
+    manifest_orphaned: bool,
     has_feroh: bool,
     feroh_stale: bool,
+    has_root: bool,
+    mdeps_orphaned: bool,
+    root_orphaned: bool,
     lib_path: Option<String>,
 }
 
@@ -762,6 +801,7 @@ struct DxAcc {
     mtime: u64,
     has_dx: bool,
     dx_stale: bool,
+    deps_orphaned: bool,
 }
 
 struct MexeAcc {
@@ -797,8 +837,12 @@ fn merge_worker_outputs(
                 has_crate: false,
                 has_manifest: false,
                 manifest_stale: false,
+                manifest_orphaned: false,
                 has_feroh: false,
                 feroh_stale: false,
+                has_root: false,
+                mdeps_orphaned: false,
+                root_orphaned: false,
                 lib_path: None,
             });
             match sf.kind {
@@ -813,10 +857,21 @@ fn merge_worker_outputs(
                 }
                 SlotKind::Mdeps => {
                     acc.has_crate = true;
+                    if sf.orphaned {
+                        acc.mdeps_orphaned = true;
+                    }
+                }
+                SlotKind::Root => {
+                    acc.has_crate = true;
+                    acc.has_root = true;
+                    if sf.orphaned {
+                        acc.root_orphaned = true;
+                    }
                 }
                 SlotKind::Manifest => {
                     acc.has_manifest = true;
                     acc.manifest_stale = sf.stale;
+                    acc.manifest_orphaned = sf.orphaned;
                 }
                 SlotKind::Out | SlotKind::Warn => {}
             }
@@ -835,10 +890,13 @@ fn merge_worker_outputs(
                 mtime: 0,
                 has_dx: false,
                 dx_stale: false,
+                deps_orphaned: false,
             });
             if df.is_dx {
                 acc.has_dx = true;
                 acc.dx_stale = df.stale;
+            } else if df.orphaned {
+                acc.deps_orphaned = true;
             }
             acc.paths.push(df.path);
             acc.bytes += df.bytes;
@@ -879,17 +937,21 @@ fn merge_worker_outputs(
         } else {
             Category::BuildOutputs
         };
+        let orphaned = acc.manifest_orphaned || acc.mdeps_orphaned || acc.root_orphaned;
         let stale = if !check_stale || !check_build_stale {
             false
+        } else if orphaned {
+            true
         } else if acc.has_manifest {
             acc.manifest_stale
         } else if acc.has_feroh {
             acc.feroh_stale
-        } else {
-            if let Some(lp) = &acc.lib_path {
-                lib_check_jobs.push((entries.len(), lp.clone()));
-            }
+        } else if let Some(lp) = &acc.lib_path {
+            lib_check_jobs.push((entries.len(), lp.clone()));
             false
+        } else {
+            // Dangling `.root` (or `.mdeps`) with no `.lib`, `.feroh`, or `.m`.
+            acc.has_root
         };
         entries.push(Entry {
             scope: Scope::Build,
@@ -902,6 +964,7 @@ fn merge_worker_outputs(
             files: acc.files,
             mtime: acc.mtime,
             stale,
+            orphaned,
             auto_trimmable: true,
         });
     }
@@ -954,7 +1017,8 @@ fn merge_worker_outputs(
     }
 
     for (stem, acc) in dxs.into_iter() {
-        let stale = check_stale && check_build_stale && (!acc.has_dx || acc.dx_stale);
+        let orphaned = acc.deps_orphaned;
+        let stale = check_stale && check_build_stale && (!acc.has_dx || acc.dx_stale || orphaned);
         entries.push(Entry {
             scope: Scope::Build,
             category: Category::Macros,
@@ -966,6 +1030,7 @@ fn merge_worker_outputs(
             files: acc.files,
             mtime: acc.mtime,
             stale,
+            orphaned,
             auto_trimmable: true,
         });
     }
@@ -984,6 +1049,7 @@ fn merge_worker_outputs(
             files: acc.files,
             mtime: acc.mtime,
             stale,
+            orphaned: false,
             auto_trimmable: true,
         });
     }
@@ -1102,6 +1168,7 @@ fn classify_slot_file(name: &str) -> Option<(&str, SlotKind)> {
         "lib" => SlotKind::Lib,
         "feroh" => SlotKind::Feroh,
         "mdeps" => SlotKind::Mdeps,
+        "root" => SlotKind::Root,
         "m" => SlotKind::Manifest,
         "out" => SlotKind::Out,
         "w" => SlotKind::Warn,
@@ -1373,6 +1440,115 @@ fn is_cid_file_stale(path: &str, current_cid: &str) -> bool {
     }
 }
 
+fn path_exists_cached(path: &str, cache: &mut HashMap<String, bool>) -> bool {
+    if let Some(&v) = cache.get(path) {
+        return v;
+    }
+    let v = std::path::Path::new(path).exists();
+    cache.insert(path.to_string(), v);
+    v
+}
+
+fn is_recorded_path_missing(path: &str, exists_cache: &mut HashMap<String, bool>) -> bool {
+    if path.is_empty() || !std::path::Path::new(path).is_absolute() {
+        return false;
+    }
+    !path_exists_cached(path, exists_cache)
+}
+
+fn is_manifest_orphaned(path: &str, exists_cache: &mut HashMap<String, bool>) -> bool {
+    let Some(text) = cache::read_checked_text(path) else {
+        return false;
+    };
+    for line in text.lines().skip(2) {
+        let Some((want, p)) = line.split_once(' ') else {
+            continue;
+        };
+        if want == "missing" {
+            continue;
+        }
+        if is_recorded_path_missing(p, exists_cache) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_deps_file_orphaned(path: &str, exists_cache: &mut HashMap<String, bool>) -> bool {
+    let Some(text) = cache::read_checked_text(path) else {
+        return false;
+    };
+    for line in text.lines() {
+        let Some((want, p)) = line.split_once(' ') else {
+            continue;
+        };
+        if want == "missing" {
+            continue;
+        }
+        if is_recorded_path_missing(p, exists_cache) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_root_file_orphaned(path: &str, exists_cache: &mut HashMap<String, bool>) -> bool {
+    let Some(text) = cache::read_checked_text(path) else {
+        return false;
+    };
+    let root = text.trim();
+    is_recorded_path_missing(root, exists_cache)
+}
+
+fn read_leb_u32(b: &[u8], at: &mut usize) -> Option<u32> {
+    let mut v: u32 = 0;
+    let mut shift: u32 = 0;
+    while *at < b.len() {
+        let c = b[*at];
+        *at += 1;
+        if shift >= 32 || (shift == 28 && (c & 0xf0) != 0) {
+            return None;
+        }
+        v |= ((c & 0x7f) as u32) << shift;
+        if (c & 0x80) == 0 {
+            return Some(v);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn is_kstat_orphaned(path: &str, exists_cache: &mut HashMap<String, bool>) -> bool {
+    let Some(data) = cache::read_checked(path) else {
+        return false;
+    };
+    let magic = b"kstat1\n";
+    if data.len() < magic.len() + 1 || &data[0..magic.len()] != magic {
+        return false;
+    }
+    let mut at = magic.len() + 1;
+    let Some(n_paths) = read_leb_u32(data.as_slice(), &mut at) else {
+        return false;
+    };
+    for _ in 0..n_paths {
+        let Some(len) = read_leb_u32(data.as_slice(), &mut at) else {
+            return false;
+        };
+        let end = at.saturating_add(len as usize);
+        if end > data.len() {
+            return false;
+        }
+        let Ok(p) = std::str::from_utf8(&data[at..end]) else {
+            return false;
+        };
+        at = end;
+        if is_recorded_path_missing(p, exists_cache) {
+            return true;
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // `fero cache show`
 // ---------------------------------------------------------------------------
@@ -1391,6 +1567,8 @@ struct ShowJson {
     stale_files: u64,
     stale_build_bytes: u64,
     stale_build_files: u64,
+    stale_orphan_bytes: u64,
+    stale_orphan_files: u64,
     stale_pkg_bytes: u64,
     stale_pkg_files: u64,
     buckets: Vec<BucketJson>,
@@ -1619,6 +1797,7 @@ fn show_command(a: &CacheShowArgs) -> i32 {
         include_pkg: true,
         current_cid: cid.as_deref(),
         check_stale: true,
+        check_orphans: true,
         need_pkg_labels: a.pkg || a.json,
         now,
     });
@@ -1634,6 +1813,9 @@ fn show_command(a: &CacheShowArgs) -> i32 {
     let mut stale_files: u64 = 0;
     let mut stale_build_bytes: u64 = 0;
     let mut stale_build_files: u64 = 0;
+    let mut stale_compiler_bytes: u64 = 0;
+    let mut stale_orphan_bytes: u64 = 0;
+    let mut stale_orphan_files: u64 = 0;
     let mut stale_pkg_bytes: u64 = 0;
     let mut stale_pkg_files: u64 = 0;
 
@@ -1661,6 +1843,12 @@ fn show_command(a: &CacheShowArgs) -> i32 {
                 Scope::Build => {
                     stale_build_bytes += e.bytes;
                     stale_build_files += e.files;
+                    if e.orphaned {
+                        stale_orphan_bytes += e.bytes;
+                        stale_orphan_files += e.files;
+                    } else {
+                        stale_compiler_bytes += e.bytes;
+                    }
                 }
                 Scope::Pkg => {
                     stale_pkg_bytes += e.bytes;
@@ -1691,6 +1879,8 @@ fn show_command(a: &CacheShowArgs) -> i32 {
             stale_files,
             stale_build_bytes,
             stale_build_files,
+            stale_orphan_bytes,
+            stale_orphan_files,
             stale_pkg_bytes,
             stale_pkg_files,
             buckets: buckets
@@ -1772,15 +1962,22 @@ fn show_command(a: &CacheShowArgs) -> i32 {
         format_bytes(pkg_bytes),
     );
     if stale_bytes > 0 {
-        let stale_detail = if stale_build_bytes > 0 && stale_pkg_bytes > 0 {
-            format!(
-                "({}: {} older compiler, {} outdated packages)",
-                format_files(stale_files),
-                format_bytes(stale_build_bytes),
-                format_bytes(stale_pkg_bytes),
-            )
+        let mut parts: Vec<String> = Vec::new();
+        if stale_compiler_bytes > 0 {
+            parts.push(format!("{} older compiler", format_bytes(stale_compiler_bytes)));
+        }
+        if stale_orphan_bytes > 0 {
+            parts.push(format!("{} deleted sources", format_bytes(stale_orphan_bytes)));
+        }
+        if stale_pkg_bytes > 0 {
+            parts.push(format!("{} outdated packages", format_bytes(stale_pkg_bytes)));
+        }
+        let stale_detail = if parts.len() > 1 {
+            format!("({}: {})", format_files(stale_files), parts.join(", "))
         } else if stale_pkg_bytes > 0 {
             format!("({}, outdated packages)", format_files(stale_files))
+        } else if stale_orphan_bytes > 0 {
+            format!("({}, from deleted sources)", format_files(stale_files))
         } else {
             format!("({}, from older compiler versions)", format_files(stale_files))
         };
@@ -1921,12 +2118,20 @@ fn show_command(a: &CacheShowArgs) -> i32 {
                 SHOW_DAYS,
             );
         } else if stale_bytes > 0 {
-            let reason = if stale_build_bytes > 0 && stale_pkg_bytes > 0 {
-                "from older compiler versions and outdated packages"
-            } else if stale_pkg_bytes > 0 {
-                "of outdated packages"
-            } else {
-                "from older compiler versions"
+            let reason = match (
+                stale_compiler_bytes > 0,
+                stale_orphan_bytes > 0,
+                stale_pkg_bytes > 0,
+            ) {
+                (true, true, true) => {
+                    "from older compiler versions, deleted sources, and outdated packages"
+                }
+                (true, true, false) => "from older compiler versions and deleted sources",
+                (true, false, true) => "from older compiler versions and outdated packages",
+                (false, true, true) => "from deleted sources and outdated packages",
+                (false, false, true) => "of outdated packages",
+                (false, true, false) => "from deleted sources",
+                _ => "from older compiler versions",
             };
             println!(
                 "{} run `fero cache clean --stale` to reclaim {} {}.",
@@ -2091,6 +2296,7 @@ fn clean_command(a: &CacheCleanArgs) -> i32 {
         include_pkg,
         current_cid: cid.as_deref(),
         check_stale: a.stale,
+        check_orphans: a.stale,
         need_pkg_labels: false,
         now,
     });
@@ -2212,7 +2418,8 @@ fn print_left(dir: &str, pkg_key: Option<&str>) {
 }
 
 /// Applies cleanup filters in deterministic pipeline order:
-/// 1. `--stale`: remove older compiler artifacts and outdated local packages
+/// 1. `--stale`: remove older compiler artifacts, orphaned entries from deleted sources, and
+///    outdated local packages
 /// 2. `--days N`: remove remaining entries unused for >= N days
 /// 3. `--max-size SIZE`: evict oldest remaining entries until total size <= SIZE
 fn select_entries_to_clean(
@@ -2511,11 +2718,13 @@ mod tests {
             assert!(!is_key(*not), "{}", not);
         }
         assert!(classify_slot_file(format!("{}.m", k).as_str()).is_some());
+        assert!(classify_slot_file(format!("{}.root", k).as_str()).is_some());
         for not in ["a.out", "main.m", "x.lib", "x.w"].iter() {
             assert!(classify_slot_file(*not).is_none(), "{}", not);
         }
         for ext in [
             "m.12-0.tmp",
+            "root.12-0.tmp",
             "mexe.12.0.tmp",
             "mexe.12.0.tmp.exe",
             "feroh.12",
@@ -2576,6 +2785,7 @@ mod tests {
                 files: 1,
                 mtime: 0,
                 stale: false,
+                orphaned: false,
                 auto_trimmable: false,
             }
         };
@@ -2632,6 +2842,7 @@ mod tests {
             files: 1,
             mtime,
             stale,
+            orphaned: false,
             auto_trimmable: true,
         }
     }
@@ -2816,6 +3027,7 @@ mod tests {
             include_pkg: false,
             current_cid: Some("abc123"),
             check_stale: true,
+            check_orphans: true,
             need_pkg_labels: false,
             now: 10_000,
         });
@@ -2864,6 +3076,7 @@ mod tests {
                 files: 1,
                 mtime,
                 stale: false,
+                orphaned: false,
                 auto_trimmable: false,
             }
         };
@@ -2879,6 +3092,7 @@ mod tests {
                 files: 1,
                 mtime,
                 stale: false,
+                orphaned: false,
                 auto_trimmable: false,
             }
         };
@@ -2918,6 +3132,7 @@ mod tests {
                 files: 1,
                 mtime: 10,
                 stale: false,
+                orphaned: false,
                 auto_trimmable: false,
             },
             Entry {
@@ -2931,6 +3146,7 @@ mod tests {
                 files: 1,
                 mtime: 20,
                 stale: false,
+                orphaned: false,
                 auto_trimmable: false,
             },
             // Abandoned .tmp leftover (>1h old): stale, must not displace solo 0.1.0
@@ -2945,6 +3161,7 @@ mod tests {
                 files: 1,
                 mtime: 100,
                 stale: false,
+                orphaned: false,
                 auto_trimmable: false,
             },
             // Fresh .tmp leftover (<1h old, e.g. active build): NOT stale, must not displace solo
@@ -2959,6 +3176,7 @@ mod tests {
                 files: 1,
                 mtime: 10_000 - 60,
                 stale: false,
+                orphaned: false,
                 auto_trimmable: false,
             },
             // Incomplete non-tmp dir (missing .fero-ok): stale, must not displace solo 0.1.0
@@ -2973,6 +3191,7 @@ mod tests {
                 files: 1,
                 mtime: 10_000 - 10,
                 stale: false,
+                orphaned: false,
                 auto_trimmable: false,
             },
         ];
@@ -3043,6 +3262,7 @@ mod tests {
             include_pkg: false,
             current_cid: None,
             check_stale: false,
+            check_orphans: false,
             need_pkg_labels: false,
             now,
         });
@@ -3060,5 +3280,238 @@ mod tests {
         assert!(!dir.join("package").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn encode_test_kstat(paths: &[&str]) -> Vec<u8> {
+        let mut b: Vec<u8> = Vec::new();
+        let push_u = |buf: &mut Vec<u8>, mut v: u32| {
+            loop {
+                let mut byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                buf.push(byte);
+                if v == 0 {
+                    break;
+                }
+            }
+        };
+        b.extend_from_slice(b"kstat1\n");
+        b.push(0); // uses_build
+        push_u(&mut b, paths.len() as u32);
+        for p in paths.iter() {
+            push_u(&mut b, p.len() as u32);
+            b.extend_from_slice(p.as_bytes());
+        }
+        push_u(&mut b, 0); // n_files
+        push_u(&mut b, 0); // src_text
+        b
+    }
+
+    #[test]
+    fn orphan_path_detection_and_trim() {
+        let root = std::env::temp_dir().join(format!("fero-cache-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache_dir = root.join("cache");
+        let live_dir = root.join("live");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&live_dir).unwrap();
+
+        let live_src = live_dir.join("main.fr");
+        std::fs::write(&live_src, b"fn main() {}\n").unwrap();
+        let live_str = live_src.to_string_lossy().into_owned();
+        let gone_str = root
+            .join("deleted_wt/main.fr")
+            .to_string_lossy()
+            .into_owned();
+        let gone_shader = root
+            .join("deleted_wt/shader.wgsl")
+            .to_string_lossy()
+            .into_owned();
+        let cache_s = cache_dir.to_string_lossy().into_owned();
+
+        let make_key = |ch: char| -> String { std::iter::repeat(ch).take(64).collect() };
+        let k_live_m = make_key('1');
+        let k_gone_m = make_key('2');
+        let k_gone_later_m = make_key('3');
+        let k_rel_m = make_key('4');
+        let k_mdeps_gone = make_key('5');
+        let k_root_gone = make_key('6');
+        let k_root_live = make_key('7');
+        let k_dx_gone = make_key('8');
+        let k_kstat_gone = make_key('9');
+        let k_kstat_live = make_key('a');
+        let k_kstat_rel = make_key('b');
+
+        let make_lib = |cid: &str| -> Vec<u8> {
+            let mut b: Vec<u8> = Vec::new();
+            b.extend_from_slice(&(8u64).to_le_bytes());
+            b.extend_from_slice(b"ferolib7");
+            b.extend_from_slice(&(cid.len() as u64).to_le_bytes());
+            b.extend_from_slice(cid.as_bytes());
+            b
+        };
+
+        // 1. Live manifest (plus a `missing` optional module line, which is NOT orphaned).
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), format!("{}.m", k_live_m).as_str()).as_str(),
+            format!(
+                "compiler abc123\noutput deadbeef\naaaa {}\nmissing {}\n",
+                live_str, gone_str
+            )
+            .into_bytes(),
+        ));
+        std::fs::write(
+            util::path_join(cache_s.as_str(), format!("{}.out", k_live_m).as_str()),
+            b"live-bin",
+        )
+        .unwrap();
+
+        // 2. Orphaned manifest (line 3 missing).
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), format!("{}.m", k_gone_m).as_str()).as_str(),
+            format!("compiler abc123\noutput deadbeef\naaaa {}\n", gone_str).into_bytes(),
+        ));
+        std::fs::write(
+            util::path_join(cache_s.as_str(), format!("{}.out", k_gone_m).as_str()),
+            b"gone-bin",
+        )
+        .unwrap();
+
+        // 3. Orphaned manifest (line 3 exists, line 4 is `missing`, line 5 missing).
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), format!("{}.m", k_gone_later_m).as_str()).as_str(),
+            format!(
+                "compiler abc123\noutput deadbeef\naaaa {}\nmissing /nonexistent/opt.fr\nbbbb {}\n",
+                live_str, gone_str
+            )
+            .into_bytes(),
+        ));
+        std::fs::write(
+            util::path_join(cache_s.as_str(), format!("{}.out", k_gone_later_m).as_str()),
+            b"gone-later-bin",
+        )
+        .unwrap();
+
+        // 4. Relative nonexistent path in manifest: never falsely treated as orphaned.
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), format!("{}.m", k_rel_m).as_str()).as_str(),
+            b"compiler abc123\noutput deadbeef\naaaa relative/path/main.fr\n".to_vec(),
+        ));
+
+        // 5. Compiled crate slot orphaned via `.mdeps`.
+        std::fs::write(
+            util::path_join(cache_s.as_str(), format!("{}.lib", k_mdeps_gone).as_str()),
+            make_lib("abc123").as_slice(),
+        )
+        .unwrap();
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), format!("{}.mdeps", k_mdeps_gone).as_str()).as_str(),
+            format!("cccc {}\n", gone_shader).into_bytes(),
+        ));
+
+        // 6. Compiled crate slot orphaned via `.root`.
+        std::fs::write(
+            util::path_join(cache_s.as_str(), format!("{}.lib", k_root_gone).as_str()),
+            make_lib("abc123").as_slice(),
+        )
+        .unwrap();
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), format!("{}.root", k_root_gone).as_str()).as_str(),
+            format!("{}\n", gone_str).into_bytes(),
+        ));
+
+        // 7. Live compiled crate slot with `.root`.
+        std::fs::write(
+            util::path_join(cache_s.as_str(), format!("{}.lib", k_root_live).as_str()),
+            make_lib("abc123").as_slice(),
+        )
+        .unwrap();
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), format!("{}.root", k_root_live).as_str()).as_str(),
+            format!("{}\n", live_str).into_bytes(),
+        ));
+
+        // 8. Macro `.dx` + checked `.dx.deps` orphaned.
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), format!("{}.dx", k_dx_gone).as_str()).as_str(),
+            b"dx2 abc123\nok[0:]".to_vec(),
+        ));
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), format!("{}.dx.deps", k_dx_gone).as_str()).as_str(),
+            format!("dddd {}\n", gone_str).into_bytes(),
+        ));
+
+        // 9-11. `kstat-*.idx` (orphaned abs, live abs, relative).
+        let kstat_gone_name = format!("kstat-{}.idx", k_kstat_gone);
+        let kstat_live_name = format!("kstat-{}.idx", k_kstat_live);
+        let kstat_rel_name = format!("kstat-{}.idx", k_kstat_rel);
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), kstat_gone_name.as_str()).as_str(),
+            encode_test_kstat(&[live_str.as_str(), gone_str.as_str()]),
+        ));
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), kstat_live_name.as_str()).as_str(),
+            encode_test_kstat(&[live_str.as_str()]),
+        ));
+        assert!(crate::cache::write_checked(
+            util::path_join(cache_s.as_str(), kstat_rel_name.as_str()).as_str(),
+            encode_test_kstat(&["relative/src/lib.fr"]),
+        ));
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let scanned = scan_all(&ScanOpts {
+            build_dir: Some(cache_s.as_str()),
+            pkg_dir: None,
+            include_build: true,
+            include_pkg: false,
+            current_cid: Some("abc123"),
+            check_stale: true,
+            check_orphans: true,
+            need_pkg_labels: false,
+            now,
+        });
+
+        let check_entry = |label: &str, want_orphaned: bool| {
+            let e = scanned.iter().find(|e| e.label == label).unwrap();
+            assert_eq!(e.orphaned, want_orphaned, "orphaned mismatch for {}", label);
+            assert_eq!(e.stale, want_orphaned, "stale mismatch for {}", label);
+        };
+        check_entry(k_live_m.as_str(), false);
+        check_entry(k_gone_m.as_str(), true);
+        check_entry(k_gone_later_m.as_str(), true);
+        check_entry(k_rel_m.as_str(), false);
+        check_entry(k_mdeps_gone.as_str(), true);
+        check_entry(k_root_gone.as_str(), true);
+        check_entry(k_root_live.as_str(), false);
+        check_entry(k_dx_gone.as_str(), true);
+        check_entry(kstat_gone_name.as_str(), true);
+        check_entry(kstat_live_name.as_str(), false);
+        check_entry(kstat_rel_name.as_str(), false);
+
+        // `trim_dir` removes fresh orphaned entries immediately while keeping fresh live ones.
+        trim_dir(cache_s.as_str(), now + 60);
+        assert!(cache_dir.join(format!("{}.out", k_live_m)).exists());
+        assert!(cache_dir.join(format!("{}.m", k_rel_m)).exists());
+        assert!(cache_dir.join(format!("{}.lib", k_root_live)).exists());
+        assert!(cache_dir.join(format!("{}.root", k_root_live)).exists());
+        assert!(cache_dir.join(kstat_live_name.as_str()).exists());
+        assert!(cache_dir.join(kstat_rel_name.as_str()).exists());
+
+        assert!(!cache_dir.join(format!("{}.out", k_gone_m)).exists());
+        assert!(!cache_dir.join(format!("{}.m", k_gone_m)).exists());
+        assert!(!cache_dir.join(format!("{}.out", k_gone_later_m)).exists());
+        assert!(!cache_dir.join(format!("{}.lib", k_mdeps_gone)).exists());
+        assert!(!cache_dir.join(format!("{}.mdeps", k_mdeps_gone)).exists());
+        assert!(!cache_dir.join(format!("{}.lib", k_root_gone)).exists());
+        assert!(!cache_dir.join(format!("{}.root", k_root_gone)).exists());
+        assert!(!cache_dir.join(format!("{}.dx", k_dx_gone)).exists());
+        assert!(!cache_dir.join(format!("{}.dx.deps", k_dx_gone)).exists());
+        assert!(!cache_dir.join(kstat_gone_name.as_str()).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
