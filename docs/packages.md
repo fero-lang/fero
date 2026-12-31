@@ -384,7 +384,7 @@ zip = "0.4"
 - **Discovery & shared helpers**:
   - Tasks are discovered at `xtask/<name>.fr`, `xtask/<name>/main.fr`, and `xtask/<name>/src/main.fr` at the project root (the workspace root for workspaces, or the package directory for standalone packages), even when `fero` is invoked from a subdirectory.
   - Subdirectories without `main.fr` or `src/main.fr` (such as `xtask/common/mod.fr`) are ignored during discovery so tasks can share helper modules via `mod common;` or `#[path = "../common/mod.fr"] mod common;`.
-  - `[xtask-dependencies]` and `[xtask.<name>]` must be declared in the workspace root `fero.toml` (not in non-root member manifests) and are validated against discovered tasks when running or checking tasks.
+  - `[xtask-dependencies]` and `[xtask.<name>]` must be declared in the workspace root `fero.toml` (not in non-root member manifests) and are validated against discovered tasks when running, checking, or testing tasks.
 - **Help listing & invocation**:
   - Running `fero`, `fero --help`, or `fero help` inside a project with `xtask/` displays a dedicated `Tasks (xtask/):` section after `Options:`, showing each task and its optional `description` from `fero.toml`.
   - Run any task directly with `fero <task> [args...]` (all trailing flags, including `--help` and `-d`, are passed verbatim to the task; leading compiler switches like `fero -d timing <task>` still apply to Fero).
@@ -396,5 +396,5 @@ zip = "0.4"
   - Tasks compile into `<root>/target/xtask/<name>` and reuse Fero's global `FERO_CACHE` incremental build cache (including automatic invalidation on edits to `xtask/`, shared `xtask/common/mod.fr`, `fero.toml`, or `fero.lock`, and automatic orphan cleanup).
   - Tasks preserve the caller's working directory and receive `FERO` (path to the running `fero` executable), `FERO_PROJECT_ROOT` (canonical project/workspace root), and `FERO_WORKSPACE_ROOT` (set in workspaces and cleared in standalone projects). On Unix, `fero` executes the task via `execv` so signals and interactive TTYs pass through natively.
 - **Tooling integration**:
-  - `[xtask-dependencies]` and `[xtask.<name>.dependencies]` are completely isolated from normal `fero build`, `fero run`, `fero test`, `fero doc`, and downstream library consumers.
+  - `[xtask-dependencies]` and `[xtask.<name>.dependencies]` are completely isolated from normal `fero build`, `fero run`, `fero check`, `fero test`, `fero doc`, and downstream library consumers.
   - `fero update` updates xtask dependencies in `fero.lock`, `[patch]` overrides apply to xtask dependencies without false unused-patch warnings, and `fero fmt` formats `xtask/` when run at the project root or with `--workspace` (leaving `xtask/` untouched when formatting a single member subdirectory).
