@@ -588,27 +588,58 @@ pub(crate) fn compile_crate_in_process(
     dep_keys: &std::collections::HashMap<String, String>,
     dep_abis: &std::collections::HashMap<String, String>,
 ) -> (bool, String, bool, String) {
-    let saved_keys =
-        std::mem::replace(unsafe { &mut SPLIT_KEYS }, std::collections::HashMap::new());
-    let saved_abis =
-        std::mem::replace(unsafe { &mut SPLIT_ABIS }, std::collections::HashMap::new());
-    let saved_macro_deps = std::mem::replace(unsafe { &mut crate::cache::MACRO_DEPS }, Vec::new());
-    let saved_quiet = unsafe { QUIET };
-    let saved_pipe = unsafe { PIPELINE_NOTIFY };
-    let saved_lint = unsafe { LINT_ON };
-    let saved_lint_cfg = unsafe { &mut LINT_CFG }.take();
+    struct InProcessStateGuard {
+        keys: std::collections::HashMap<String, String>,
+        abis: std::collections::HashMap<String, String>,
+        macro_deps: Vec<(String, String, String)>,
+        pending_prefetch: Vec<String>,
+        quiet: bool,
+        pipe: bool,
+        lint: bool,
+        lint_cfg: Option<crate::lint::Config>,
+    }
+    impl Drop for InProcessStateGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SPLIT_KEYS = std::mem::take(&mut self.keys);
+                SPLIT_ABIS = std::mem::take(&mut self.abis);
+                crate::cache::MACRO_DEPS = std::mem::take(&mut self.macro_deps);
+                PENDING_PREFETCH = std::mem::take(&mut self.pending_prefetch);
+                QUIET = self.quiet;
+                PIPELINE_NOTIFY = self.pipe;
+                LINT_ON = self.lint;
+                LINT_CFG = self.lint_cfg.take();
+            }
+        }
+    }
+    struct InProcessScopeGuard;
+    impl Drop for InProcessScopeGuard {
+        fn drop(&mut self) {
+            crate::feroh::clear();
+            crate::libcache::prefetch_clear();
+            crate::layout::reset();
+            crate::syntax::hygiene::reset();
+        }
+    }
+    let _state_guard = InProcessStateGuard {
+        keys: std::mem::replace(unsafe { &mut SPLIT_KEYS }, std::collections::HashMap::new()),
+        abis: std::mem::replace(unsafe { &mut SPLIT_ABIS }, std::collections::HashMap::new()),
+        macro_deps: std::mem::replace(unsafe { &mut crate::cache::MACRO_DEPS }, Vec::new()),
+        pending_prefetch: std::mem::replace(unsafe { &mut PENDING_PREFETCH }, Vec::new()),
+        quiet: unsafe { QUIET },
+        pipe: unsafe { PIPELINE_NOTIFY },
+        lint: unsafe { LINT_ON },
+        lint_cfg: unsafe { &mut LINT_CFG }.take(),
+    };
     unsafe {
         QUIET = true;
-    }
-    unsafe {
         PIPELINE_NOTIFY = false;
-    }
-    unsafe {
         LINT_ON = false;
     }
     crate::feroh::clear();
     crate::libcache::prefetch_clear();
     crate::layout::reset();
+    crate::syntax::hygiene::reset();
 
     let mut dep_abi_lines: Vec<String> = Vec::new();
     for c in specs[..specs.len() - 1].iter() {
@@ -629,6 +660,7 @@ pub(crate) fn compile_crate_in_process(
     dep_abi_lines.sort();
 
     let (ok, abi, is_pm, warn_text) = crate::arena::scope(|| {
+        let _scope_cleanup = InProcessScopeGuard;
         let mut ok = false;
         let mut abi = String::new();
         let mut is_pm = false;
@@ -723,32 +755,8 @@ pub(crate) fn compile_crate_in_process(
                 }
             }
         }
-        crate::feroh::clear();
-        crate::libcache::prefetch_clear();
-        crate::layout::reset();
         (ok, abi, is_pm, warn_text)
     });
-    unsafe {
-        SPLIT_KEYS = saved_keys;
-    }
-    unsafe {
-        SPLIT_ABIS = saved_abis;
-    }
-    unsafe {
-        crate::cache::MACRO_DEPS = saved_macro_deps;
-    }
-    unsafe {
-        QUIET = saved_quiet;
-    }
-    unsafe {
-        PIPELINE_NOTIFY = saved_pipe;
-    }
-    unsafe {
-        LINT_ON = saved_lint;
-    }
-    unsafe {
-        LINT_CFG = saved_lint_cfg;
-    }
     (ok, abi, is_pm, warn_text)
 }
 
@@ -915,6 +923,9 @@ fn check_specs_opt(
     }
     let preloaded_keys = preload_opt(&order, false, prefetch_libs && !pipelined, pipelined);
     phase("export data");
+    unsafe {
+        PENDING_PREFETCH = Vec::new();
+    }
     if prefetch_libs && !pipelined {
         crate::libcache::prefetch_start(preloaded_keys);
     }
@@ -1174,6 +1185,9 @@ fn split_keys_opt(specs: &Vec<Ref<CrateSpec>>, feroh_only: bool) -> Vec<Ref<Crat
     }
     crate::feroh::clear();
     crate::libcache::prefetch_clear();
+    unsafe {
+        PENDING_PREFETCH = Vec::new();
+    }
     crate::layout::reset();
     let mut out: Vec<Ref<CrateSpec>> = Vec::new();
     if specs.len() == 0 {
@@ -1867,7 +1881,11 @@ fn code_split(
         plan.ext_inits.push(c.name.clone());
     }
     phase("plan");
-    // Release body typecheck maps and unused checked MIR before codegen & link.
+    // Release body typecheck maps, external template MIR (after staticdata
+    // evaluation in build_plan), and unused checked MIR before codegen & link.
+    if crate::dflags::value("mirdump").is_none() {
+        plan.mir.release_templates();
+    }
     release_type_bodies(info);
     let pending_pf = std::mem::take(unsafe { &mut PENDING_PREFETCH });
     if pending_pf.len() > 0 {
@@ -2130,6 +2148,9 @@ fn compile_alone_inc(
     );
     let mut plan = crate::codegen::build_library_plan(lib, c.name.as_str(), &roots);
     plan.panic_abort = unsafe { PANIC_ABORT };
+    if crate::dflags::value("mirdump").is_none() {
+        plan.mir.release_templates();
+    }
     if release_bodies {
         release_type_bodies(info);
     }
@@ -3757,15 +3778,25 @@ fn check_unit(u: Ref<Unit>) -> Result<(), String> {
 // Builds a program unit (from the build cache if it has it); its output
 // file. An error already printed is "".
 fn build_unit(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
-    let saved_pa = unsafe { PANIC_ABORT };
+    struct BuildUnitGuard {
+        saved_pa: bool,
+    }
+    impl Drop for BuildUnitGuard {
+        fn drop(&mut self) {
+            unsafe {
+                PANIC_ABORT = self.saved_pa;
+                PENDING_PREFETCH = Vec::new();
+            }
+        }
+    }
+    let _g = BuildUnitGuard {
+        saved_pa: unsafe { PANIC_ABORT },
+    };
     unsafe {
         PANIC_ABORT = u.member.is_some_and(|m| m.manifest.panic_abort);
+        PENDING_PREFETCH = Vec::new();
     }
-    let r = build_unit_inner(u, f);
-    unsafe {
-        PANIC_ABORT = saved_pa;
-    }
-    r
+    build_unit_inner(u, f)
 }
 
 fn build_unit_inner(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
