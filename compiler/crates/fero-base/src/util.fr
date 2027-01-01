@@ -442,6 +442,149 @@ pub fn max_workers() -> usize {
     jobserver::Jobserver::limit()
 }
 
+#[derive(Clone, Copy)]
+struct ParJob {
+    func: fn(usize, usize, usize),
+    ctx: usize,
+    next: usize,
+    chunk: usize,
+    limit: usize,
+    scope: usize,
+    nw: usize,
+}
+
+struct PoolState {
+    gen: u64,
+    job: Option<ParJob>,
+    done: usize,
+    panicked: bool,
+    dead: bool,
+    spawned: usize,
+}
+
+struct ParPool {
+    mu: std::sync::Mutex<PoolState>,
+    start_cv: std::sync::Condvar,
+    done_cv: std::sync::Condvar,
+    busy: std::sync::atomic::AtomicBool,
+}
+
+struct PoolDoneGuard {
+    pool: &'static ParPool,
+    expected: usize,
+}
+
+impl Drop for PoolDoneGuard {
+    fn drop(&mut self) {
+        let mut g = self.pool.mu.lock().unwrap();
+        if std::thread::panicking() {
+            g.panicked = true;
+            g.dead = true;
+        }
+        g.done += 1;
+        if g.done == self.expected {
+            self.pool.done_cv.notify_one();
+        }
+    }
+}
+
+static PAR_POOL: std::sync::OnceLock<ParPool> = std::sync::OnceLock::new();
+
+fn par_pool() -> &'static ParPool {
+    PAR_POOL.get_or_init(|| ParPool {
+        mu: std::sync::Mutex::new(PoolState {
+            gen: 0,
+            job: None,
+            done: 0,
+            panicked: false,
+            dead: false,
+            spawned: 0,
+        }),
+        start_cv: std::sync::Condvar::new(),
+        done_cv: std::sync::Condvar::new(),
+        busy: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
+fn pool_worker_loop(pool: &'static ParPool, w: usize) {
+    let mut my_gen = 0u64;
+    loop {
+        let job = {
+            let mut g = pool.mu.lock().unwrap();
+            while g.gen == my_gen || g.job.is_none() {
+                g = pool.start_cv.wait(g).unwrap();
+            }
+            my_gen = g.gen;
+            g.job.unwrap()
+        };
+        if w >= job.nw {
+            continue;
+        }
+        let _done = PoolDoneGuard {
+            pool,
+            expected: job.nw - 1,
+        };
+        let _sg = unsafe { crate::arena::enter_worker_scope(job.scope) };
+        let next = unsafe { &*(job.next as *const std::sync::atomic::AtomicUsize) };
+        loop {
+            let start = next.fetch_add(job.chunk, std::sync::atomic::Ordering::Relaxed);
+            if start >= job.limit {
+                break;
+            }
+            let mut i = start;
+            let end = if start + job.chunk < job.limit {
+                start + job.chunk
+            } else {
+                job.limit
+            };
+            while i < end {
+                (job.func)(job.ctx, w, i);
+                i += 1;
+            }
+        }
+    }
+}
+
+struct CallerWaitGuard {
+    pool: &'static ParPool,
+    need_helpers: usize,
+    panicked: bool,
+    waited: bool,
+}
+
+impl CallerWaitGuard {
+    fn wait_now(&mut self) -> bool {
+        if self.waited {
+            return self.panicked;
+        }
+        self.waited = true;
+        let pan = {
+            let mut g = self.pool.mu.lock().unwrap();
+            while g.done < self.need_helpers {
+                g = self.pool.done_cv.wait(g).unwrap();
+            }
+            g.job = None;
+            g.panicked
+        };
+        self.panicked = pan;
+        self.pool
+            .busy
+            .store(false, std::sync::atomic::Ordering::Release);
+        pan
+    }
+}
+
+impl Drop for CallerWaitGuard {
+    fn drop(&mut self) {
+        let _ = self.wait_now();
+    }
+}
+
+fn call_par_fn<F: FnMut(usize, usize)>(ctx: usize, w: usize, i: usize) {
+    let fp = unsafe { &mut *(ctx as *mut F) };
+    fp(w, i);
+}
+
 /// par_for passing f also the number of the worker (below max_workers())
 /// that runs it, for state of the worker's own.
 pub fn par_for_w<F: FnMut(usize, usize)>(n: usize, chunk: usize, mut f: F) {
@@ -459,6 +602,7 @@ pub fn par_for_w<F: FnMut(usize, usize)>(n: usize, chunk: usize, mut f: F) {
     }
     let f_mut = crate::arena::Mut::from_mut(&mut f);
     let scope = crate::arena::current_scope();
+    let pool = par_pool();
     let mut base = 0usize;
     while base < n {
         let rem = n - base;
@@ -497,6 +641,76 @@ pub fn par_for_w<F: FnMut(usize, usize)>(n: usize, chunk: usize, mut f: F) {
             continue;
         }
         let next = std::sync::atomic::AtomicUsize::new(base);
+        let use_pool = pool
+            .busy
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok();
+        if use_pool {
+            let need_helpers = nw - 1;
+            let dead = {
+                let mut g = pool.mu.lock().unwrap();
+                if g.dead {
+                    true
+                } else {
+                    while g.spawned < need_helpers {
+                        let wid = g.spawned + 1;
+                        g.spawned += 1;
+                        let _ = spawn(move || pool_worker_loop(pool, wid));
+                    }
+                    g.gen += 1;
+                    g.done = 0;
+                    g.panicked = false;
+                    g.job = Some(ParJob {
+                        func: call_par_fn::<F>,
+                        ctx: (f_mut.m() as *mut F) as usize,
+                        next: (&next as *const std::sync::atomic::AtomicUsize) as usize,
+                        chunk,
+                        limit,
+                        scope,
+                        nw,
+                    });
+                    pool.start_cv.notify_all();
+                    false
+                }
+            };
+            if !dead {
+                let mut wait_guard = CallerWaitGuard {
+                    pool,
+                    need_helpers,
+                    panicked: false,
+                    waited: false,
+                };
+                // Calling thread runs worker 0 directly (reusing its bump chunk).
+                loop {
+                    let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                    if start >= limit {
+                        break;
+                    }
+                    let mut i = start;
+                    let end = if start + chunk < limit {
+                        start + chunk
+                    } else {
+                        limit
+                    };
+                    while i < end {
+                        f_mut.m()(0, i);
+                        i += 1;
+                    }
+                }
+                let pan = wait_guard.wait_now();
+                if pan {
+                    panic!("par_for worker panicked");
+                }
+                base = limit;
+                continue;
+            }
+            pool.busy.store(false, std::sync::atomic::Ordering::Release);
+        }
         run_threads(nw, |w| {
             let _sg = unsafe { crate::arena::enter_worker_scope(scope) };
             loop {

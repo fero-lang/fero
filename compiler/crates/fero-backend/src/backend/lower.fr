@@ -23,7 +23,7 @@
 use std::{boxed::Box, collections::HashMap, sync::Mutex};
 
 use crate::{
-    arena::{Mut, Ref, alloc, alloc_mut},
+    arena::{Mut, Ref, alloc, alloc_box, alloc_mut, free_box},
     backend::{fngen::*, machine::*, parallel::*},
     codegen::{Group, Inst, Plan},
     fxhash::{FxHashMap, fx_map},
@@ -220,6 +220,34 @@ fn link_name(d: Mut<Def>) -> String {
 
 pub(crate) fn new_gen(
     p: Mut<Plan>,
+    m: Mut<Box<dyn Machine>>,
+    tgt: TargetConv,
+    dwarf: bool,
+    lock: Ref<Mutex<()>>,
+    loc_ty: Ref<Type>,
+) -> Mut<Gen> {
+    let o = obj::new_object(m.info().arch.as_str());
+    let statics = alloc_mut(HashMap::new());
+    new_gen_inner(p, o, statics, m, tgt, dwarf, lock, loc_ty)
+}
+
+pub(crate) fn new_worker_gen(
+    p: Mut<Plan>,
+    o: Mut<Object>,
+    statics: Mut<HashMap<String, String>>,
+    m: Mut<Box<dyn Machine>>,
+    tgt: TargetConv,
+    dwarf: bool,
+    lock: Ref<Mutex<()>>,
+    loc_ty: Ref<Type>,
+) -> Mut<Gen> {
+    new_gen_inner(p, o, statics, m, tgt, dwarf, lock, loc_ty)
+}
+
+fn new_gen_inner(
+    p: Mut<Plan>,
+    o: Mut<Object>,
+    statics: Mut<HashMap<String, String>>,
     mut m: Mut<Box<dyn Machine>>,
     tgt: TargetConv,
     dwarf: bool,
@@ -242,9 +270,9 @@ pub(crate) fn new_gen(
             ));
         }
     }
-    alloc_mut(Gen {
+    alloc_box(Gen {
         p,
-        o: obj::new_object(ti.arch.as_str()),
+        o,
         m,
         tgt,
         ti,
@@ -256,7 +284,7 @@ pub(crate) fn new_gen(
         loc_ids: HashMap::new(),
         aligned: Vec::new(),
         str_ids: HashMap::new(),
-        statics: alloc_mut(HashMap::new()),
+        statics,
         c_statics: HashMap::new(),
         file_obj_ids: HashMap::new(),
         last_file_id: None,
@@ -499,6 +527,7 @@ fn generate_dyn(
     let loc_def = p.info.lang_def("Location").unwrap();
     let loc_ty = p.info.ctx.adt(loc_def, Vec::new());
     let mut g = new_gen(p, m, tgt, dwarf, lock, loc_ty);
+    let _gen_guard = GenGuard { g, is_worker: false };
     g.prev_inc = prev_inc;
     g.name_statics();
     let mut jobs = g.jobs();
@@ -575,23 +604,10 @@ fn generate_dyn(
         }
         inc_meta = Some(meta);
     }
-    // Release lowered MIR bodies before linking.
+    // Release any remaining MIR bodies before linking (most were already
+    // freed per job during `lower_all`).
     for job in jobs.iter() {
-        let mut f = job.f;
-        for b in f.blocks.iter() {
-            let mut bm = *b;
-            bm.stmts = Vec::new();
-            bm.term = crate::mir::Term::Unreachable;
-        }
-        for u in f.unwinds.iter() {
-            let mut um = *u;
-            um.drops = Vec::new();
-        }
-        f.blocks = Vec::new();
-        f.locals = Vec::new();
-        f.unwinds = Vec::new();
-        f.ext = Vec::new();
-        f.inl = Vec::new();
+        release_mir_func(job.f, 0);
     }
     if let Some(e) = g.lay.size_error() {
         g.errorf(e);
@@ -607,7 +623,58 @@ fn generate_dyn(
         return Err(errs.join("\n"));
     }
     g.report_ssa();
-    Ok((g.o, inc_meta))
+    let out_o = g.o;
+    Ok((out_o, inc_meta))
+}
+
+/// Releases heap buffers owned by a lowered MIR function. Preserves `locals`
+/// when `f.id == keep_locals_fid` (e.g. `main`, whose return type is queried
+/// by `rtgen`).
+pub(crate) fn release_mir_func(mut f: Mut<Func>, keep_locals_fid: u32) {
+    for b in f.blocks.iter() {
+        let mut bm = *b;
+        bm.stmts = Vec::new();
+        bm.term = crate::mir::Term::Unreachable;
+    }
+    for u in f.unwinds.iter() {
+        let mut um = *u;
+        um.drops = Vec::new();
+    }
+    f.blocks = Vec::new();
+    if keep_locals_fid == 0 || f.id != keep_locals_fid {
+        f.locals = Vec::new();
+    }
+    f.unwinds = Vec::new();
+    f.ext = Vec::new();
+    f.inl = Vec::new();
+    f.stmt_pos = Vec::new();
+    f.term_pos = Vec::new();
+}
+
+/// RAII guard that releases an `alloc_box`-allocated `Gen` and its owned
+/// unscoped arena sub-structures (`ssa_ra`, `ssa_cache`, `Machine`, worker `lay`).
+pub(crate) struct GenGuard {
+    pub(crate) g: Mut<Gen>,
+    pub(crate) is_worker: bool,
+}
+
+impl Drop for GenGuard {
+    fn drop(&mut self) {
+        let mut g = self.g;
+        if self.is_worker && !g.lay.is_same(g.p.lay) {
+            g.lay.clear();
+        }
+        if crate::arena::current_scope() == 0 {
+            unsafe {
+                std::ptr::drop_in_place(g.ssa_ra.m());
+                std::ptr::drop_in_place(g.ssa_cache.m());
+                std::ptr::drop_in_place(g.m.m());
+            }
+        }
+        unsafe {
+            free_box(g);
+        }
+    }
 }
 
 /// For each of meta.fe_bodies, the files (indexes into meta.fe_files) whose
