@@ -60,6 +60,160 @@ impl QLock {
     }
 }
 
+/// Numeric key for `Info::method_cache` avoiding per-lookup `String` formatting.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct MethodKey {
+    pub method: u32,
+    pub self_ty: u32,
+    pub len: u8,
+    pub inline: [u32; 4],
+    pub extra: Vec<u32>,
+}
+
+impl MethodKey {
+    pub fn new(method: u32, self_ty: u32, args: &Vec<Ref<Type>>) -> MethodKey {
+        let mut inline = [0u32; 4];
+        let mut extra = Vec::new();
+        let n = args.len();
+        for i in 0..n {
+            let id = args[i].id;
+            if i < 4 {
+                inline[i] = id;
+            } else {
+                extra.push(id);
+            }
+        }
+        MethodKey {
+            method,
+            self_ty,
+            len: if n < 255 { n as u8 } else { 255 },
+            inline,
+            extra,
+        }
+    }
+}
+
+/// Pre-indexed, read-only trait impl bucket for a single trait id.
+/// Preserves exact original crate/def ordering via `(idx, ii)` while allowing
+/// O(1) lookup by concrete head type + blanket wildcards.
+pub struct TraitImplBucket {
+    pub all: Vec<Mut<ImplInfo>>,
+    pub by_adt: FxHashMap<u32, Vec<(u32, Mut<ImplInfo>)>>,
+    pub by_kind: FxHashMap<u8, Vec<(u32, Mut<ImplInfo>)>>,
+    pub wildcards: Vec<(u32, Mut<ImplInfo>)>,
+}
+
+impl TraitImplBucket {
+    pub fn build(all: Vec<Mut<ImplInfo>>) -> TraitImplBucket {
+        let mut by_adt: FxHashMap<u32, Vec<(u32, Mut<ImplInfo>)>> = fx_map();
+        let mut by_kind: FxHashMap<u8, Vec<(u32, Mut<ImplInfo>)>> = fx_map();
+        let mut wildcards: Vec<(u32, Mut<ImplInfo>)> = Vec::new();
+        for (idx, ii) in all.iter().enumerate() {
+            if ii.trait_ref.is_none() || ii.negative {
+                continue;
+            }
+            let st = ii.trait_ref.unwrap().self_ty.unwrap();
+            let entry = (idx as u32, *ii);
+            match st.kind {
+                K_PARAM | K_PROJ | K_OPAQUE | K_INFER | K_ERROR => wildcards.push(entry),
+                K_ADT => {
+                    let id = st.d().id;
+                    if let Some(v) = by_adt.get_mut(&id) {
+                        v.push(entry);
+                    } else {
+                        by_adt.insert(id, vec![entry]);
+                    }
+                }
+                k => {
+                    let kb = k as u8;
+                    if let Some(v) = by_kind.get_mut(&kb) {
+                        v.push(entry);
+                    } else {
+                        by_kind.insert(kb, vec![entry]);
+                    }
+                }
+            }
+        }
+        TraitImplBucket {
+            all,
+            by_adt,
+            by_kind,
+            wildcards,
+        }
+    }
+
+    /// Calls `f` for every non-negative impl in `self` whose head kind can
+    /// match `self_ty`, in exact original `all` order. Stops early if `f`
+    /// returns `false`.
+    pub fn for_each_candidate<F: FnMut(Mut<ImplInfo>) -> bool>(
+        &self,
+        self_ty: Ref<Type>,
+        mut f: F,
+    ) {
+        let k = self_ty.kind;
+        if k == K_PROJ || k == K_OPAQUE || k == K_ERROR || k == K_INFER {
+            for ii in self.all.iter() {
+                if ii.trait_ref.is_none() || ii.negative {
+                    continue;
+                }
+                if !f(*ii) {
+                    return;
+                }
+            }
+            return;
+        }
+        if k == K_PARAM {
+            for (_, ii) in self.wildcards.iter() {
+                if !f(*ii) {
+                    return;
+                }
+            }
+            return;
+        }
+        let spec: Option<&Vec<(u32, Mut<ImplInfo>)>> = if k == K_ADT {
+            self.by_adt.get(&self_ty.d().id)
+        } else {
+            self.by_kind.get(&(k as u8))
+        };
+        let Some(sv) = spec else {
+            for (_, ii) in self.wildcards.iter() {
+                if !f(*ii) {
+                    return;
+                }
+            }
+            return;
+        };
+        let wv = &self.wildcards;
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < sv.len() && j < wv.len() {
+            let next = if sv[i].0 < wv[j].0 {
+                let x = sv[i].1;
+                i += 1;
+                x
+            } else {
+                let x = wv[j].1;
+                j += 1;
+                x
+            };
+            if !f(next) {
+                return;
+            }
+        }
+        while i < sv.len() {
+            if !f(sv[i].1) {
+                return;
+            }
+            i += 1;
+        }
+        while j < wv.len() {
+            if !f(wv[j].1) {
+                return;
+            }
+            j += 1;
+        }
+    }
+}
+
 /// The results of type collection and type checking.
 pub struct Info {
     pub ctx: Mut<Ctx>,
@@ -73,6 +227,10 @@ pub struct Info {
     pub aliases: HashMap<u32, Mut<AliasInfo>>,
     /// Impls by the trait they implement (INHERENT: inherent impls).
     pub impls_of: HashMap<u32, Vec<Mut<ImplInfo>>>,
+    /// True once `impls_of` is complete (after `collect_def`), allowing
+    /// `trait_impl_buckets` to cache decoded/indexed trait impls lock-free.
+    pub impls_sealed: bool,
+    pub trait_impl_buckets: Mut<Cache<u32, Ref<TraitImplBucket>>>,
     /// Well-known std items by name (Option, Iterator, Deref, ...).
     pub lang: HashMap<String, Mut<Def>>,
     /// The type-checked bodies of functions, consts and statics.
@@ -102,7 +260,7 @@ pub struct Info {
     /// Memoized instantiated environments of generic closures/coroutines,
     /// keyed by `(closure_ty.id << 32) | raw_env.id`.
     pub closure_env_inst: Mut<Cache<u64, Ref<Type>>>,
-    pub method_cache: Mut<Cache<String, Option<Mut<crate::types::query::Instance>>>>,
+    pub method_cache: Mut<Cache<MethodKey, Option<Mut<crate::types::query::Instance>>>>,
     /// While threads build MIR (ctx.shared()), the queries that check bodies
     /// lazily or fill caches hold this lock (re-entered by its owner).
     pub qlock: Ref<QLock>,
@@ -212,7 +370,7 @@ impl Info {
     pub fn lang_def(&self, name: &str) -> Option<Mut<Def>> {
         self.lang.get(&name.to_string()).copied()
     }
-    pub fn impls_of_trait(&self, id: u32) -> Vec<Mut<ImplInfo>> {
+    pub fn impls_of_trait_uncached(&self, id: u32) -> Vec<Mut<ImplInfo>> {
         // Shared (read only for eager impls; lazy crates synchronize
         // internally).
         let mut out: Vec<Mut<ImplInfo>> = Vec::new();
@@ -231,12 +389,36 @@ impl Info {
         }
         out
     }
+    pub fn trait_impl_bucket(&self, id: u32) -> Ref<TraitImplBucket> {
+        if self.impls_sealed {
+            let par = self.ctx.shared();
+            let mut cache = self.trait_impl_buckets;
+            if let Some(b) = cache.get(&id, par) {
+                return b;
+            }
+            let b = alloc(TraitImplBucket::build(self.impls_of_trait_uncached(id)));
+            cache.insert(id, b, par);
+            return b;
+        }
+        alloc(TraitImplBucket::build(self.impls_of_trait_uncached(id)))
+    }
+    pub fn impls_of_trait(&self, id: u32) -> Vec<Mut<ImplInfo>> {
+        if self.impls_sealed {
+            return self.trait_impl_bucket(id).all.clone();
+        }
+        self.impls_of_trait_uncached(id)
+    }
     pub fn inherent_impls_of_adt(&self, adt: Mut<Def>) -> Vec<Mut<ImplInfo>> {
         let k = (1u64 << 32) | adt.id as u64;
         let mut out: Vec<Mut<ImplInfo>> = Vec::new();
-        if let Some(c) = self.c {
-            if c.lazy_types_order.len() > 0 {
-                crate::feroh_types::append_lazy_inherent_impls(c, k, &mut out);
+        if adt.krate.preloaded_types {
+            if let Some(c) = self.c {
+                crate::feroh_types::append_lazy_inherent_impls_in_crate(
+                    c,
+                    adt.krate.name.as_str(),
+                    k,
+                    &mut out,
+                );
             }
         }
         if let Some(v) = self.impls_of.get(&INHERENT) {
@@ -548,6 +730,8 @@ pub fn collect_with_inc(
         consts: HashMap::new(),
         aliases: HashMap::new(),
         impls_of: HashMap::new(),
+        impls_sealed: false,
+        trait_impl_buckets: new_cache(),
         lang: HashMap::new(),
         bodies: HashMap::new(),
         hidden: HashMap::new(),
@@ -669,6 +853,22 @@ pub fn collect_with_inc(
     for d in defs.iter() {
         if !d.krate.preloaded_types {
             c.collect_def(*d);
+        }
+    }
+    info.impls_sealed = true;
+    // Pre-cache `traits_in_scope` on all named modules before checks & bodies.
+    fn precache_mod_traits(mut m: Mut<resolve::Module>) {
+        if !m.anonymous && m.cached_traits_in_scope.is_none() {
+            let v = m.traits_in_scope();
+            m.cached_traits_in_scope = Some(alloc(v));
+        }
+        for ch in m.children.iter() {
+            precache_mod_traits(*ch);
+        }
+    }
+    for cr in res.r().crates.iter() {
+        if let Some(root) = cr.root {
+            precache_mod_traits(root);
         }
     }
     for d in defs.iter() {

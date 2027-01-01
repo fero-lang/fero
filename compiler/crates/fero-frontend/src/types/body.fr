@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     arena::{Mut, Ref, alloc, alloc_box, alloc_mut, free_box},
     diag::Sink,
+    fxhash::{FxHashMap, fx_map},
     resolve::{self, Def, Local, Module, Node},
     syntax::{
         ast::{self, Expr, ExprKind, Item, Pat},
@@ -23,32 +24,32 @@ use crate::{
 /// All types are fully resolved. Maps are keyed by node (or local) id.
 pub struct BodyInfo {
     pub owner: Mut<Def>,
-    pub types: HashMap<u32, Ref<Type>>,
-    pub locals: HashMap<u32, Ref<Type>>,
+    pub types: FxHashMap<u32, Ref<Type>>,
+    pub locals: FxHashMap<u32, Ref<Type>>,
     /// What a path expression or method call refers to.
-    pub callees: HashMap<u32, Mut<Callee>>,
+    pub callees: FxHashMap<u32, Mut<Callee>>,
     /// The field index of field expressions (after autoderef).
-    pub fields: HashMap<u32, i32>,
-    pub adjust: HashMap<u32, Mut<Adjust>>,
-    pub pats: HashMap<u32, Ref<Type>>,
+    pub fields: FxHashMap<u32, i32>,
+    pub adjust: FxHashMap<u32, Mut<Adjust>>,
+    pub pats: FxHashMap<u32, Ref<Type>>,
     /// Bindings that bind by reference because a non-reference pattern
     /// matched a reference (match ergonomics).
-    pub ref_bindings: HashMap<u32, bool>,
+    pub ref_bindings: FxHashMap<u32, bool>,
     /// Whether a template string is a String or Arguments.
     /// Places of a &mut type (expressions, by id) used where a reference is
     /// expected: reborrowed (mutably: true), not moved.
-    pub reborrows: HashMap<u32, bool>,
+    pub reborrows: FxHashMap<u32, bool>,
     /// The locals (by id) borrowed mutably somewhere, or changed in a
     /// closure: what holds the borrow may change them.
-    pub lent: HashMap<u32, bool>,
-    pub templates: HashMap<u32, Ref<Type>>,
+    pub lent: FxHashMap<u32, bool>,
+    pub templates: FxHashMap<u32, Ref<Type>>,
     /// The types written in the body that name a lifetime or have a binder
     /// (RM_HOLE), by the id of what they are of: a let's or closure
     /// parameter's pattern, a cast, a closure (its result).
-    pub written: HashMap<u32, Ref<Type>>,
+    pub written: FxHashMap<u32, Ref<Type>>,
     /// The same of a path's or method call's generic arguments, by its
     /// expression: each parameter's (by def id).
-    pub written_args: HashMap<u32, Vec<(u32, Ref<Type>)>>,
+    pub written_args: FxHashMap<u32, Vec<(u32, Ref<Type>)>>,
     /// Unsafe operations occurring directly inside an `unsafe fn` outside an
     /// explicit `unsafe { ... }` block (for the `unsafe_op_in_unsafe_fn` lint).
     pub unsafe_ops_in_unsafe_fn: Vec<(Pos, String)>,
@@ -212,18 +213,18 @@ pub struct FnCtx {
 fn new_body(d: Mut<Def>) -> Mut<BodyInfo> {
     alloc_box(BodyInfo {
         owner: d,
-        types: HashMap::new(),
-        locals: HashMap::new(),
-        callees: HashMap::new(),
-        fields: HashMap::new(),
-        adjust: HashMap::new(),
-        pats: HashMap::new(),
-        ref_bindings: HashMap::new(),
-        reborrows: HashMap::new(),
-        lent: HashMap::new(),
-        templates: HashMap::new(),
-        written: HashMap::new(),
-        written_args: HashMap::new(),
+        types: fx_map(),
+        locals: fx_map(),
+        callees: fx_map(),
+        fields: fx_map(),
+        adjust: fx_map(),
+        pats: fx_map(),
+        ref_bindings: fx_map(),
+        reborrows: fx_map(),
+        lent: fx_map(),
+        templates: fx_map(),
+        written: fx_map(),
+        written_args: fx_map(),
         unsafe_ops_in_unsafe_fn: Vec::new(),
         type_order: Vec::new(),
         local_order: Vec::new(),
@@ -437,17 +438,7 @@ impl Collector {
 
     /// Checks the bodies of todo (see check_bodies).
     pub fn check_defs(&mut self, list: Vec<Mut<Def>>) {
-        let mut want = jobserver::Jobserver::limit();
-        if want > list.len() / 16 {
-            want = list.len() / 16;
-        }
-        let _tokens = if want > 1 {
-            jobserver::Jobserver::acquire_up_to(want - 1)
-        } else {
-            jobserver::Tokens::empty()
-        };
-        let nw = if want > 1 { 1 + _tokens.count() } else { want };
-        if nw <= 1 {
+        if list.len() <= 16 || crate::util::max_workers() <= 1 {
             for d in list.iter() {
                 self.check_body_of(*d);
             }
@@ -456,71 +447,70 @@ impl Collector {
         // Built once here: workers only read it.
         let unit = self.info.ctx.unit;
         self.inherent_impls(unit);
-        let todo = alloc(list);
-        let next = alloc(std::sync::atomic::AtomicUsize::new(0));
-        self.info.ctx.enter_threads();
-        let scope = crate::arena::current_scope();
-        struct CheckDefsGuard {
-            hs: Vec<std::thread::JoinHandle<Vec<(usize, Mut<Checked>)>>>,
-            next: Ref<std::sync::atomic::AtomicUsize>,
-            todo_len: usize,
-            ctx: Mut<Ctx>,
-            finished: bool,
-        }
-        impl Drop for CheckDefsGuard {
-            fn drop(&mut self) {
-                if self.finished {
-                    return;
-                }
-                self.finished = true;
-                self.next
-                    .store(self.todo_len, std::sync::atomic::Ordering::Relaxed);
-                let hs = std::mem::take(&mut self.hs);
-                for h in hs.into_iter() {
-                    let _ = h.join();
-                }
-                self.ctx.leave_threads();
+        // LPT-order largest bodies first so huge functions do not tail-stall
+        // the parallel pool, while writing results back by original index.
+        let mut order: Vec<usize> = (0..list.len()).collect();
+        order.sort_by(|a, b| {
+            let sa = body_span(list[*a]);
+            let sb = body_span(list[*b]);
+            let cmp = sb.cmp(&sa);
+            if cmp == std::cmp::Ordering::Equal {
+                a.cmp(b)
+            } else {
+                cmp
             }
-        }
-        let mut wg = CheckDefsGuard {
-            hs: Vec::new(),
-            next,
-            todo_len: todo.len(),
-            ctx: self.info.ctx,
-            finished: false,
-        };
+        });
+        let nw = crate::util::max_workers();
+        let mut workers: Vec<Mut<Collector>> = Vec::with_capacity(nw);
         for _ in 0..nw {
             let w = self.worker();
-            wg.hs.push(crate::util::spawn(move || {
-                let _sg = unsafe { crate::arena::enter_worker_scope(scope) };
-                check_some(w, todo, next)
-            }));
+            unsafe { free_box(w.errs) };
+            workers.push(w);
         }
-        let mut done: Vec<Option<Mut<Checked>>> = Vec::new();
-        for _ in todo.iter() {
-            done.push(None);
+        struct CheckWorkersGuard {
+            workers: Vec<Mut<Collector>>,
+            ctx: Mut<Ctx>,
         }
-        let mut panic_payload: Option<Box<dyn std::any::Any + Send>> = None;
-        wg.finished = true;
-        let hs = std::mem::take(&mut wg.hs);
-        for h in hs.into_iter() {
-            match h.join() {
-                Ok(items) => {
-                    for (i, r) in items.iter() {
-                        done[*i] = Some(*r);
-                    }
-                }
-                Err(p) => {
-                    if panic_payload.is_none() {
-                        panic_payload = Some(p);
-                    }
+        impl Drop for CheckWorkersGuard {
+            fn drop(&mut self) {
+                self.ctx.leave_threads();
+                for w in self.workers.iter() {
+                    unsafe { free_box(*w) };
                 }
             }
         }
-        self.info.ctx.leave_threads();
-        if let Some(p) = panic_payload {
-            std::panic::resume_unwind(p);
+        let mut done_vec: Vec<Option<Mut<Checked>>> = Vec::with_capacity(list.len());
+        for _ in 0..list.len() {
+            done_vec.push(None);
         }
+        let done = alloc_mut(done_vec);
+        self.info.ctx.enter_threads();
+        let guard = CheckWorkersGuard {
+            workers,
+            ctx: self.info.ctx,
+        };
+        let workers_ref = &guard.workers;
+        let list_ref = &list;
+        let order_ref = &order;
+        crate::util::par_for_w(list_ref.len(), 1, |w_idx, k| {
+            let orig = order_ref[k];
+            let mut w = workers_ref[w_idx];
+            w.errs = Sink::new();
+            w.new_bodies = Vec::new();
+            w.new_hidden = Vec::new();
+            w.new_auto = Vec::new();
+            w.check_body_of(list_ref[orig]);
+            let bodies = std::mem::replace(&mut w.new_bodies, Vec::new());
+            let hidden = std::mem::replace(&mut w.new_hidden, Vec::new());
+            let auto_bounds = std::mem::replace(&mut w.new_auto, Vec::new());
+            done.m()[orig] = Some(alloc_mut(Checked {
+                errs: w.errs,
+                bodies,
+                hidden,
+                auto_bounds,
+            }));
+        });
+        drop(guard);
         for r in done.iter() {
             let c = r.unwrap();
             for e in c.errs.sorted().iter() {
@@ -1220,51 +1210,23 @@ impl FnCtx {
     }
 }
 
+fn body_span(d: Mut<Def>) -> u32 {
+    match &d.node {
+        Node::Item(Item::Fn(n)) => n.body.map_or(0, |b| {
+            let blk = b.block();
+            let d = blk.rbrace - blk.lbrace;
+            if d > 0 { d as u32 } else { 0 }
+        }),
+        _ => 0,
+    }
+}
+
 /// What checking one body produced (on a worker).
 pub struct Checked {
     errs: Mut<Sink>,
     bodies: Vec<(u32, Mut<BodyInfo>)>,
     hidden: Vec<(u32, Ref<Type>)>,
     auto_bounds: Vec<AutoBound>,
-}
-
-// Checks bodies of todo, 8 at a time, until none is left.
-fn check_some(
-    mut w: Mut<Collector>,
-    todo: Ref<Vec<Mut<Def>>>,
-    next: Ref<std::sync::atomic::AtomicUsize>,
-) -> Vec<(usize, Mut<Checked>)> {
-    let mut res: Vec<(usize, Mut<Checked>)> = Vec::new();
-    // Free the worker's initial unused Sink before the per-def loop replaces it.
-    unsafe { free_box(w.errs) };
-    loop {
-        let start = next.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
-        if start >= todo.len() {
-            unsafe { free_box(w) };
-            return res;
-        }
-        let mut i = start;
-        while i < start + 8 && i < todo.len() {
-            w.errs = Sink::new();
-            w.new_bodies = Vec::new();
-            w.new_hidden = Vec::new();
-            w.new_auto = Vec::new();
-            w.check_body_of(todo[i]);
-            let bodies = std::mem::replace(&mut w.new_bodies, Vec::new());
-            let hidden = std::mem::replace(&mut w.new_hidden, Vec::new());
-            let auto_bounds = std::mem::replace(&mut w.new_auto, Vec::new());
-            res.push((
-                i,
-                alloc_mut(Checked {
-                    errs: w.errs,
-                    bodies,
-                    hidden,
-                    auto_bounds,
-                }),
-            ));
-            i += 1;
-        }
-    }
 }
 
 // Whether constant expression x is a literal or a constant's name (its

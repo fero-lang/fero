@@ -190,6 +190,100 @@ pub fn param_map(g: Option<Mut<Generics>>, args: &Vec<Ref<Type>>) -> ParamMap {
     m
 }
 
+const SUBST_MASK: u32 = (1u32 << K_PARAM as u32) | (1u32 << K_REGION as u32) | HAS_SELF;
+
+fn same_opt(a: Option<Ref<Type>>, b: Option<Ref<Type>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => same(x, y),
+        _ => false,
+    }
+}
+
+fn subst_list_changed(
+    ctx: Mut<Ctx>,
+    ts: &Vec<Ref<Type>>,
+    m: &ParamMap,
+    self_ty: Option<Ref<Type>>,
+) -> Option<Vec<Ref<Type>>> {
+    let mut out: Option<Vec<Ref<Type>>> = None;
+    for i in 0..ts.len() {
+        let old = ts[i];
+        let nw = subst(ctx, old, m, self_ty);
+        if let Some(v) = &mut out {
+            v.push(nw);
+        } else if !same(nw, old) {
+            let mut v = Vec::with_capacity(ts.len());
+            for j in 0..i {
+                v.push(ts[j]);
+            }
+            v.push(nw);
+            out = Some(v);
+        }
+    }
+    out
+}
+
+fn subst_bounds_changed(
+    ctx: Mut<Ctx>,
+    bs: &Vec<Ref<TraitRef>>,
+    m: &ParamMap,
+    self_ty: Option<Ref<Type>>,
+) -> Option<Vec<Ref<TraitRef>>> {
+    let mut out: Option<Vec<Ref<TraitRef>>> = None;
+    for i in 0..bs.len() {
+        let old = bs[i];
+        let nw = subst_trait_ref_changed(ctx, old, m, self_ty);
+        if let Some(v) = &mut out {
+            v.push(nw.unwrap_or(old));
+        } else if let Some(n) = nw {
+            let mut v = Vec::with_capacity(bs.len());
+            for j in 0..i {
+                v.push(bs[j]);
+            }
+            v.push(n);
+            out = Some(v);
+        }
+    }
+    out
+}
+
+fn subst_trait_ref_changed(
+    ctx: Mut<Ctx>,
+    tr: Ref<TraitRef>,
+    m: &ParamMap,
+    self_ty: Option<Ref<Type>>,
+) -> Option<Ref<TraitRef>> {
+    let s = subst_opt(ctx, tr.self_ty, m, self_ty);
+    let args = subst_list_changed(ctx, &tr.args, m, self_ty);
+    let mut b_changed = false;
+    for b in tr.bindings.iter() {
+        if subst_list_changed(ctx, &b.args, m, self_ty).is_some()
+            || !same(subst(ctx, b.ty, m, self_ty), b.ty)
+        {
+            b_changed = true;
+            break;
+        }
+    }
+    if same_opt(s, tr.self_ty) && args.is_none() && !b_changed {
+        return None;
+    }
+    let mut bindings = Vec::with_capacity(tr.bindings.len());
+    for b in tr.bindings.iter() {
+        bindings.push(AssocBinding {
+            name: b.name.clone(),
+            args: subst_list(ctx, &b.args, m, self_ty),
+            ty: subst(ctx, b.ty, m, self_ty),
+        });
+    }
+    Some(alloc(TraitRef {
+        tdef: Some(tr.trait_def()),
+        self_ty: s,
+        args: args.unwrap_or_else(|| tr.args.clone()),
+        bindings,
+    }))
+}
+
 /// Replaces type parameters in t according to m, and the Self parameter of
 /// traits by self_ty (when present).
 pub fn subst(
@@ -198,7 +292,10 @@ pub fn subst(
     m: &ParamMap,
     self_ty: Option<Ref<Type>>,
 ) -> Ref<Type> {
-    if m.len() == 0 && self_ty.is_none() {
+    if (t.kinds & SUBST_MASK) == 0 {
+        return t;
+    }
+    if m.len() == 0 && (self_ty.is_none() || (t.kinds & HAS_SELF) == 0) {
         return t;
     }
     match t.kind {
@@ -217,14 +314,23 @@ pub fn subst(
         K_REF => {
             let e = subst(ctx, t.el(), m, self_ty);
             let r = subst_opt(ctx, t.ret, m, self_ty);
+            if same(e, t.el()) && same_opt(r, t.ret) {
+                return t;
+            }
             ctx.reference_r(r, t.is_mut, e)
         }
         K_PTR => {
             let e = subst(ctx, t.el(), m, self_ty);
+            if same(e, t.el()) {
+                return t;
+            }
             ctx.ptr(t.is_mut, e)
         }
         K_SLICE => {
             let e = subst(ctx, t.el(), m, self_ty);
+            if same(e, t.el()) {
+                return t;
+            }
             ctx.slice(e)
         }
         K_ARRAY => {
@@ -232,44 +338,74 @@ pub fn subst(
             match t.ret {
                 Some(l) => {
                     let ln = subst(ctx, l, m, self_ty);
+                    if same(e, t.el()) && same(ln, l) {
+                        return t;
+                    }
                     ctx.array_n(e, ln)
                 }
-                None => ctx.array(e, t.len),
+                None => {
+                    if same(e, t.el()) {
+                        return t;
+                    }
+                    ctx.array(e, t.len)
+                }
             }
         }
-        K_TUPLE => {
-            let es = subst_list(ctx, &t.elems, m, self_ty);
-            ctx.tuple_overlap(es, t.len)
-        }
+        K_TUPLE => match subst_list_changed(ctx, &t.elems, m, self_ty) {
+            Some(es) => ctx.tuple_overlap(es, t.len),
+            None => t,
+        },
         K_FN => {
-            let ps = subst_list(ctx, &t.elems, m, self_ty);
-            let r = subst(ctx, t.ret.unwrap(), m, self_ty);
-            ctx.func_unsafe(ps, r, t.abi.as_str(), t.is_unsafe)
+            let ps = subst_list_changed(ctx, &t.elems, m, self_ty);
+            let old_r = t.ret.unwrap();
+            let r = subst(ctx, old_r, m, self_ty);
+            if ps.is_none() && same(r, old_r) {
+                return t;
+            }
+            ctx.func_unsafe(ps.unwrap_or_else(|| t.elems.clone()), r, t.abi.as_str(), t.is_unsafe)
         }
         K_CLOSURE => {
             let sig = subst(ctx, t.el(), m, self_ty);
-            let args = subst_list(ctx, &t.args, m, self_ty);
-            ctx.closure_like(t, sig, args)
+            let args = subst_list_changed(ctx, &t.args, m, self_ty);
+            if same(sig, t.el()) && args.is_none() {
+                return t;
+            }
+            ctx.closure_like(t, sig, args.unwrap_or_else(|| t.args.clone()))
         }
-        K_ADT => {
-            let args = subst_list(ctx, &t.args, m, self_ty);
-            ctx.adt(t.d(), args)
-        }
+        K_ADT => match subst_list_changed(ctx, &t.args, m, self_ty) {
+            Some(args) => ctx.adt(t.d(), args),
+            None => t,
+        },
         K_PROJ => {
-            let tr = subst_trait_ref(ctx, t.tr(), m, self_ty);
-            let args = subst_list(ctx, &t.args, m, self_ty);
-            ctx.proj_args(t.d(), tr, args)
+            let tr = subst_trait_ref_changed(ctx, t.tr(), m, self_ty);
+            let args = subst_list_changed(ctx, &t.args, m, self_ty);
+            if tr.is_none() && args.is_none() {
+                return t;
+            }
+            ctx.proj_args(t.d(), tr.unwrap_or_else(|| t.tr()), args.unwrap_or_else(|| t.args.clone()))
         }
         K_DYN => {
-            let bs = subst_bounds(ctx, &t.bounds, m, self_ty);
+            let bs = subst_bounds_changed(ctx, &t.bounds, m, self_ty);
             let r = subst_opt(ctx, t.ret, m, self_ty);
-            ctx.dyn_r(bs, r)
+            if bs.is_none() && same_opt(r, t.ret) {
+                return t;
+            }
+            ctx.dyn_r(bs.unwrap_or_else(|| t.bounds.clone()), r)
         }
         K_OPAQUE => {
-            let bs = subst_bounds(ctx, &t.bounds, m, self_ty);
-            let args = subst_list(ctx, &t.args, m, self_ty);
+            let bs = subst_bounds_changed(ctx, &t.bounds, m, self_ty);
+            let args = subst_list_changed(ctx, &t.args, m, self_ty);
             let r = subst_opt(ctx, t.ret, m, self_ty);
-            ctx.opaque_full(t.d(), t.index, bs, args, r)
+            if bs.is_none() && args.is_none() && same_opt(r, t.ret) {
+                return t;
+            }
+            ctx.opaque_full(
+                t.d(),
+                t.index,
+                bs.unwrap_or_else(|| t.bounds.clone()),
+                args.unwrap_or_else(|| t.args.clone()),
+                r,
+            )
         }
         _ => t,
     }
