@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use crate::{
     arena::{Mut, Ref},
-    fxhash::{FxHashMap, FxHashSet, fx_map, fx_map_cap, fx_set},
+    fxhash::{FxHashMap, fx_map, fx_map_cap},
     layout::{self, Computer},
     mir::{build::Program, *},
     resolve::{self, Def},
@@ -273,8 +273,17 @@ struct WorkerHasher {
     canon: Mut<Canon>,
     shallow: FxHashMap<u32, (u64, usize)>,
     shallow_kids: Vec<Vec<Ref<Type>>>,
+    // By a type's index in shallow_kids: its shallow hash, and its
+    // fingerprint once its component is done (type_fingerprint).
+    shallow_hs: Vec<u64>,
+    fps: Vec<u64>,
+    fp_done: Vec<bool>,
+    // Tarjan's numbering of the types being visited (0: not yet).
+    scc_index: Vec<u32>,
+    scc_low: Vec<u32>,
+    scc_on: Vec<bool>,
+    scc_count: u32,
     lay_hash: FxHashMap<u32, u64>,
-    seen: FxHashSet<u32>,
     hash_buf: Vec<u8>,
     disp_cache: FxHashMap<usize, String>,
     pos_hint_file: Option<Ref<File>>,
@@ -290,8 +299,14 @@ impl WorkerHasher {
             canon: symbols::new_canon(),
             shallow: fx_map(),
             shallow_kids: Vec::new(),
+            shallow_hs: Vec::new(),
+            fps: Vec::new(),
+            fp_done: Vec::new(),
+            scc_index: Vec::new(),
+            scc_low: Vec::new(),
+            scc_on: Vec::new(),
+            scc_count: 0,
             lay_hash: fx_map(),
-            seen: fx_set(),
             hash_buf: Vec::with_capacity(1024),
             disp_cache: fx_map(),
             pos_hint_file: None,
@@ -326,8 +341,7 @@ impl WorkerHasher {
             || t.kind == types::K_CONST
         {
             let h = hash64(b.as_slice());
-            let ki = self.shallow_kids.len();
-            self.shallow_kids.push(kids);
+            let ki = self.add_node(h, kids);
             self.shallow.insert(t0.id, (h, ki));
             return (h, ki);
         }
@@ -434,40 +448,142 @@ impl WorkerHasher {
             _ => {}
         }
         let h = hash64(b.as_slice());
-        let ki = self.shallow_kids.len();
-        self.shallow_kids.push(kids);
+        let ki = self.add_node(h, kids);
         self.shallow.insert(t0.id, (h, ki));
         (h, ki)
     }
 
+    // A type's node in the graph type_fingerprint walks.
+    fn add_node(&mut self, h: u64, kids: Vec<Ref<Type>>) -> usize {
+        let ki = self.shallow_kids.len();
+        self.shallow_kids.push(kids);
+        self.shallow_hs.push(h);
+        self.fps.push(0);
+        self.fp_done.push(false);
+        self.scc_index.push(0);
+        self.scc_low.push(0);
+        self.scc_on.push(false);
+        ki
+    }
+
+    // A hash of t0 and of every type it reaches (the pointees of `&T`,
+    // `*mut T` and `&[T]` and the fields of `K_ADT` and `K_DYN` included),
+    // so that editing a struct's fields invalidates methods taking `&self`.
+    // The types are hashed a strongly connected component at a time
+    // (Tarjan's algorithm, its stack explicit): a component's hash is of
+    // its types (each with the types it names, in order) and of the
+    // components they reach, so each type is walked once, however many
+    // types reach it.
     fn type_fingerprint(&mut self, t0: Ref<Type>) -> u64 {
         if let Some(h) = self.lay_hash.get(&t0.id) {
             return *h;
         }
-        // Cycle-safe deterministic BFS over all reachable types (including
-        // pointees of `&T` / `*mut T` / `&[T]` and `K_ADT` / `K_DYN` fields)
-        // so editing a struct's fields invalidates methods taking `&self`.
-        self.seen.clear();
-        let mut queue: Vec<Ref<Type>> = Vec::new();
-        self.seen.insert(t0.id);
-        queue.push(t0);
-        let mut b: Vec<u8> = Vec::with_capacity(64);
-        let mut head = 0usize;
-        while head < queue.len() {
-            let cur = queue[head];
-            head += 1;
-            let (sh, ki) = self.shallow_type(cur);
-            push_u64(&mut b, sh);
-            for j in 0..self.shallow_kids[ki].len() {
-                let k = self.shallow_kids[ki][j];
-                if self.seen.insert(k.id) {
-                    queue.push(k);
-                }
-            }
+        let (_, root) = self.shallow_type(t0);
+        if !self.fp_done[root] {
+            self.fingerprint_from(root);
         }
-        let h = hash64(b.as_slice());
+        let h = self.fps[root];
         self.lay_hash.insert(t0.id, h);
         h
+    }
+
+    fn fingerprint_from(&mut self, root: usize) {
+        // (A type's node, and the next of its kids to look at.)
+        let mut calls: Vec<(usize, usize)> = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
+        let mut members: Vec<usize> = Vec::new();
+        let mut labels: Vec<u64> = Vec::new();
+        let mut outs: Vec<u64> = Vec::new();
+        let mut b: Vec<u8> = Vec::with_capacity(256);
+        self.scc_count += 1;
+        self.scc_index[root] = self.scc_count;
+        self.scc_low[root] = self.scc_count;
+        self.scc_on[root] = true;
+        open.push(root);
+        calls.push((root, 0));
+        while calls.len() > 0 {
+            let (v, i) = calls[calls.len() - 1];
+            if i < self.shallow_kids[v].len() {
+                let last = calls.len() - 1;
+                calls[last].1 = i + 1;
+                let k = self.shallow_kids[v][i];
+                let (_, w) = self.shallow_type(k);
+                if self.fp_done[w] {
+                    continue;
+                }
+                if self.scc_index[w] == 0 {
+                    self.scc_count += 1;
+                    self.scc_index[w] = self.scc_count;
+                    self.scc_low[w] = self.scc_count;
+                    self.scc_on[w] = true;
+                    open.push(w);
+                    calls.push((w, 0));
+                } else if self.scc_on[w] && self.scc_index[w] < self.scc_low[v] {
+                    self.scc_low[v] = self.scc_index[w];
+                }
+                continue;
+            }
+            calls.pop();
+            if calls.len() > 0 {
+                let parent = calls[calls.len() - 1].0;
+                if self.scc_low[v] < self.scc_low[parent] {
+                    self.scc_low[parent] = self.scc_low[v];
+                }
+            }
+            if self.scc_low[v] != self.scc_index[v] {
+                continue;
+            }
+            // v's component: what is open from v on.
+            members.clear();
+            loop {
+                let w = open.pop().unwrap();
+                self.scc_on[w] = false;
+                members.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            labels.clear();
+            outs.clear();
+            for mi in 0..members.len() {
+                let m = members[mi];
+                b.clear();
+                push_u64(&mut b, self.shallow_hs[m]);
+                for ki in 0..self.shallow_kids[m].len() {
+                    let k = self.shallow_kids[m][ki];
+                    let (kh, w) = self.shallow_type(k);
+                    push_u64(&mut b, kh);
+                    if self.fp_done[w] {
+                        outs.push(self.fps[w]);
+                    }
+                }
+                labels.push(hash64(b.as_slice()));
+            }
+            // (In an order of their own: not the one they were met in,
+            // which depends on where the walk came from.)
+            let mut sorted = labels.clone();
+            sorted.sort();
+            outs.sort();
+            outs.dedup();
+            b.clear();
+            push_u32(&mut b, sorted.len() as u32);
+            for h in sorted.iter() {
+                push_u64(&mut b, *h);
+            }
+            push_u32(&mut b, outs.len() as u32);
+            for h in outs.iter() {
+                push_u64(&mut b, *h);
+            }
+            let ch = hash64(b.as_slice());
+            for mi in 0..members.len() {
+                let m = members[mi];
+                b.clear();
+                push_u64(&mut b, ch);
+                push_u64(&mut b, labels[mi]);
+                self.fps[m] = hash64(b.as_slice());
+                self.fp_done[m] = true;
+            }
+        }
     }
 
     fn hash_pos(&mut self, b: &mut Vec<u8>, f: Mut<Func>, start_line: u32, pos: Pos) {
@@ -868,66 +984,44 @@ impl WorkerHasher {
                     push_u8(&mut b, 1);
                     push_u32(&mut b, *t as u32);
                 }
-                Term::Switch {
-                    x,
-                    ty,
-                    vals,
-                    targets,
-                    els,
-                } => {
+                Term::Switch(switch_t) => {
                     push_u8(&mut b, 2);
-                    self.hash_op(&mut b, x, by_id, by_def, syms, &mut callees);
-                    let th = self.type_fingerprint(*ty);
+                    self.hash_op(&mut b, &switch_t.x, by_id, by_def, syms, &mut callees);
+                    let th = self.type_fingerprint(switch_t.ty);
                     push_u64(&mut b, th);
-                    push_u32(&mut b, vals.len() as u32);
-                    for i in 0..vals.len() {
-                        push_i64(&mut b, vals[i]);
-                        push_u32(&mut b, targets[i] as u32);
+                    push_u32(&mut b, switch_t.vals.len() as u32);
+                    for i in 0..switch_t.vals.len() {
+                        push_i64(&mut b, switch_t.vals[i]);
+                        push_u32(&mut b, switch_t.targets[i] as u32);
                     }
-                    push_u32(&mut b, *els as u32);
+                    push_u32(&mut b, switch_t.els as u32);
                 }
                 Term::Return => push_u8(&mut b, 3),
                 Term::Unreachable => push_u8(&mut b, 4),
-                Term::Call {
-                    fn_op,
-                    args,
-                    dest,
-                    target,
-                    pos,
-                } => {
+                Term::Call(call_t) => {
                     push_u8(&mut b, 5);
-                    self.hash_op(&mut b, fn_op, by_id, by_def, syms, &mut callees);
-                    push_u32(&mut b, args.len() as u32);
-                    for a in args.iter() {
+                    self.hash_op(&mut b, &call_t.fn_op, by_id, by_def, syms, &mut callees);
+                    push_u32(&mut b, call_t.args.len() as u32);
+                    for a in call_t.args.iter() {
                         self.hash_op(&mut b, a, by_id, by_def, syms, &mut callees);
                     }
-                    self.hash_place(&mut b, dest);
-                    push_i64(&mut b, *target);
-                    self.hash_pos(&mut b, f, start_line, *pos);
+                    self.hash_place(&mut b, &call_t.dest);
+                    push_i64(&mut b, call_t.target);
+                    self.hash_pos(&mut b, f, start_line, call_t.pos);
                 }
-                Term::Drop {
-                    place,
-                    target,
-                    unwind,
-                } => {
+                Term::Drop(drop_t) => {
                     push_u8(&mut b, 6);
-                    self.hash_place(&mut b, place);
-                    push_u32(&mut b, *target as u32);
-                    push_u32(&mut b, unwind.map_or(0, |u| u as u32 + 1));
+                    self.hash_place(&mut b, &drop_t.place);
+                    push_u32(&mut b, drop_t.target as u32);
+                    push_u32(&mut b, drop_t.unwind.map_or(0, |u| u as u32 + 1));
                 }
-                Term::Assert {
-                    cond,
-                    msg,
-                    target,
-                    pos,
-                    bounds,
-                } => {
+                Term::Assert(assert_t) => {
                     push_u8(&mut b, 7);
-                    self.hash_op(&mut b, cond, by_id, by_def, syms, &mut callees);
-                    push_str(&mut b, msg.as_str());
-                    push_u32(&mut b, *target as u32);
-                    self.hash_pos(&mut b, f, start_line, *pos);
-                    if let Some((x, y)) = bounds {
+                    self.hash_op(&mut b, &assert_t.cond, by_id, by_def, syms, &mut callees);
+                    push_str(&mut b, assert_t.msg.as_str());
+                    push_u32(&mut b, assert_t.target as u32);
+                    self.hash_pos(&mut b, f, start_line, assert_t.pos);
+                    if let Some((x, y)) = &assert_t.bounds {
                         push_u8(&mut b, 1);
                         self.hash_op(&mut b, x, by_id, by_def, syms, &mut callees);
                         self.hash_op(&mut b, y, by_id, by_def, syms, &mut callees);

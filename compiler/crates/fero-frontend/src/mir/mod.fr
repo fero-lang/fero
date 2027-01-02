@@ -280,7 +280,9 @@ pub struct UnwindDrop {
     pub glue: Option<Operand>,
 }
 
-/// A local variable or temporary.
+/// A local variable or temporary. (Not changed once its function is
+/// built: a function a call is inlined into shares the callee's locals
+/// that would be the same in it, crate::mir::inline.)
 pub struct Local {
     pub ty: Ref<Type>,
     /// "" for temporaries.
@@ -375,17 +377,81 @@ pub fn proj(kind: ProjKind) -> Proj {
     }
 }
 
+/// A place's projection steps: a slice of them, in one word (most places
+/// are a local alone, and every statement and operand holds places: none
+/// is the empty list, which takes no memory).
+#[derive(Clone)]
+pub struct Projs {
+    steps: Option<Box<Vec<Proj>>>,
+}
+
+impl Projs {
+    pub fn new() -> Projs {
+        Projs { steps: None }
+    }
+
+    pub fn from_slice(ps: &[Proj]) -> Projs {
+        if ps.len() == 0 {
+            return Projs { steps: None };
+        }
+        Projs {
+            steps: Some(Box::new(ps.to_vec())),
+        }
+    }
+
+    pub fn push(&mut self, pr: Proj) {
+        match &mut self.steps {
+            Some(v) => v.push(pr),
+            None => {
+                let mut v = Vec::with_capacity(1);
+                v.push(pr);
+                self.steps = Some(Box::new(v));
+            }
+        }
+    }
+}
+
+impl From<Vec<Proj>> for Projs {
+    fn from(ps: Vec<Proj>) -> Projs {
+        if ps.len() == 0 {
+            return Projs { steps: None };
+        }
+        Projs {
+            steps: Some(Box::new(ps)),
+        }
+    }
+}
+
+impl std::ops::Deref for Projs {
+    type Target = [Proj];
+    fn deref(&self) -> &[Proj] {
+        match &self.steps {
+            Some(v) => v.as_slice(),
+            None => &[],
+        }
+    }
+}
+
+impl std::ops::DerefMut for Projs {
+    fn deref_mut(&mut self) -> &mut [Proj] {
+        match &mut self.steps {
+            Some(v) => v.as_mut_slice(),
+            None => &mut [],
+        }
+    }
+}
+
 /// A memory location: a local followed by projections.
 #[derive(Clone)]
 pub struct Place {
     pub local: usize,
-    pub proj: Vec<Proj>,
+    pub proj: Projs,
 }
 
 pub fn local_place(l: usize) -> Place {
     Place {
         local: l,
-        proj: Vec::new(),
+        proj: Projs::new(),
     }
 }
 
@@ -404,14 +470,12 @@ impl Place {
 
     /// p extended by a projection.
     pub fn with(&self, pr: Proj) -> Place {
-        let mut ps = Vec::new();
-        for x in self.proj.iter() {
-            ps.push(x.clone());
-        }
+        let mut ps = Vec::with_capacity(self.proj.len() + 1);
+        ps.extend_from_slice(&self.proj);
         ps.push(pr);
         Place {
             local: self.local,
-            proj: ps,
+            proj: Projs::from(ps),
         }
     }
     pub fn deref(&self) -> Place {
@@ -685,17 +749,11 @@ pub const BK_SHALLOW: BorrowKind = 3;
 /// may be written through whatever is_mut is.
 pub const BK_RAW: BorrowKind = 4;
 
-/// Computes a value.
+/// Computes a value. (The variants are in the order that makes the value
+/// smallest: a variant's fields go where the ones before it left room for
+/// their kind, a pointer or not; crate::layout.)
 #[derive(Clone)]
 pub enum Rvalue {
-    /// A plain operand.
-    Use(Operand),
-    /// The address of a place (&, &mut and raw pointers); kind: BK_*.
-    Ref {
-        is_mut: bool,
-        place: Place,
-        kind: BorrowKind,
-    },
     /// A primitive binary operation on operands of type ty; pos is the
     /// operator, for panics; checked: + - * (and unary -) panic on
     /// overflow (what the program wrote), else they cannot overflow (what
@@ -708,6 +766,12 @@ pub enum Rvalue {
         pos: Pos,
         checked: bool,
     },
+    Cast {
+        kind: CastKind,
+        x: Operand,
+        from: Ref<Type>,
+        to: Ref<Type>,
+    },
     Un {
         op: UnOp,
         x: Operand,
@@ -715,24 +779,6 @@ pub enum Rvalue {
         pos: Pos,
         checked: bool,
     },
-    Cast {
-        kind: CastKind,
-        x: Operand,
-        from: Ref<Type>,
-        to: Ref<Type>,
-    },
-    /// A tuple, struct, enum variant, array or closure.
-    Aggregate {
-        kind: AggKind,
-        ty: Ref<Type>,
-        variant: usize,
-        ops: Vec<Operand>,
-        closure: Option<Mut<Func>>,
-    },
-    /// The variant index of an enum place.
-    Discr(Place),
-    /// The length of a slice or array place.
-    Len(Place),
     /// A pointer to an array as a slice pointer.
     Unsize { x: Operand, len: i64, to: Ref<Type> },
     /// &T as &dyn Trait (pointer plus vtable for T).
@@ -740,6 +786,26 @@ pub enum Rvalue {
         x: Operand,
         concrete: Ref<Type>,
         to: Ref<Type>,
+    },
+    /// A plain operand.
+    Use(Operand),
+    /// The address of a place (&, &mut and raw pointers); kind: BK_*.
+    Ref {
+        is_mut: bool,
+        place: Place,
+        kind: BorrowKind,
+    },
+    /// The variant index of an enum place.
+    Discr(Place),
+    /// The length of a slice or array place.
+    Len(Place),
+    /// A tuple, struct, enum variant, array or closure.
+    Aggregate {
+        kind: AggKind,
+        ty: Ref<Type>,
+        variant: usize,
+        ops: Vec<Operand>,
+        closure: Option<Mut<Func>>,
     },
 }
 
@@ -825,53 +891,72 @@ pub enum Stmt {
         place: Place,
         variant: usize,
     },
-    /// Where a local starts a new life.
+    /// Where a local starts a new life. (This and StorageDead are for the
+    /// checks, the coroutine transformation and the planning of landing
+    /// pads: a concrete function has neither once monomorphization is done
+    /// (build::finish_mono_inc), and the code generator makes nothing for
+    /// them.)
     StorageLive(usize),
     /// Where a local's life ends (what is borrowed from it must be dead by then).
     StorageDead(usize),
 }
 
-/// Ends a basic block.
+/// Ends a basic block. (What a switch, a call, a drop and an assertion
+/// hold is on the heap: a block is as large as its terminator, most blocks
+/// end with a jump or a return, and a block's memory, the arena's, is not
+/// reused when inlining or simplification leaves the block behind.)
 #[derive(Clone)]
 pub enum Term {
     None,
     Goto(usize),
     /// Jumps on an integer (or bool/char) value.
-    Switch {
-        x: Operand,
-        ty: Ref<Type>,
-        vals: Vec<i64>,
-        targets: Vec<usize>,
-        els: usize,
-    },
+    Switch(Box<SwitchTerm>),
     /// Returns from the function (after running defers).
     Return,
     Unreachable,
     /// Calls fn_op and stores the result in dest, then continues at target
     /// (-1 if the callee never returns).
-    Call {
-        fn_op: Operand,
-        args: Vec<Operand>,
-        dest: Place,
-        target: i64,
-        pos: Pos,
-    },
+    Call(Box<CallTerm>),
     /// Drops the value at place if it holds one (docs/borrowck.md), then
     /// continues at target, or at unwind if the drop panics.
-    Drop {
-        place: Place,
-        target: usize,
-        unwind: Option<usize>,
-    },
+    Drop(Box<DropTerm>),
     /// Panics with msg unless cond is true, else continues at target. A
     /// bounds check has the length and the index (the message names them).
-    Assert {
-        cond: Operand,
-        msg: String,
-        target: usize,
-        pos: Pos,
-        bounds: Option<(Operand, Operand)>,
-    },
+    Assert(Box<AssertTerm>),
+}
+
+#[derive(Clone)]
+pub struct SwitchTerm {
+    pub x: Operand,
+    pub ty: Ref<Type>,
+    pub vals: Vec<i64>,
+    pub targets: Vec<usize>,
+    pub els: usize,
+}
+
+#[derive(Clone)]
+pub struct CallTerm {
+    pub fn_op: Operand,
+    pub args: Vec<Operand>,
+    pub dest: Place,
+    pub target: i64,
+    pub pos: Pos,
+}
+
+#[derive(Clone)]
+pub struct DropTerm {
+    pub place: Place,
+    pub target: usize,
+    pub unwind: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct AssertTerm {
+    pub cond: Operand,
+    pub msg: String,
+    pub target: usize,
+    pub pos: Pos,
+    pub bounds: Option<(Operand, Operand)>,
 }
 
 // --- Printing ----------------------------------------------------------------
@@ -1080,45 +1165,29 @@ pub fn stmt_string(s: &Stmt) -> String {
 pub fn term_string(t: &Term) -> String {
     match t {
         Term::Goto(target) => format!("goto bb{}", target),
-        Term::Switch {
-            x,
-            vals,
-            targets,
-            els,
-            ..
-        } => {
+        Term::Switch(switch_t) => {
             let mut parts: Vec<String> = Vec::new();
-            for i in 0..vals.len() {
-                parts.push(format!("{}: bb{}", vals[i], targets[i]));
+            for i in 0..switch_t.vals.len() {
+                parts.push(format!("{}: bb{}", switch_t.vals[i], switch_t.targets[i]));
             }
-            format!("switch {} [{}, else: bb{}]", operand_string(x), parts.join(", "), els)
+            format!("switch {} [{}, else: bb{}]", operand_string(&switch_t.x), parts.join(", "), &switch_t.els)
         }
         Term::Return => "return".to_string(),
         Term::Unreachable => "unreachable".to_string(),
-        Term::Call {
-            fn_op,
-            args,
-            dest,
-            target,
-            ..
-        } => {
-            if *target < 0 {
-                return format!("{} = {}({}) -> !", place_string(dest), operand_string(fn_op), ops_string(args));
+        Term::Call(call_t) => {
+            if call_t.target < 0 {
+                return format!("{} = {}({}) -> !", place_string(&call_t.dest), operand_string(&call_t.fn_op), ops_string(&call_t.args));
             }
-            format!("{} = {}({}) -> bb{}", place_string(dest), operand_string(fn_op), ops_string(args), target)
+            format!("{} = {}({}) -> bb{}", place_string(&call_t.dest), operand_string(&call_t.fn_op), ops_string(&call_t.args), &call_t.target)
         }
-        Term::Assert {
-            cond, msg, target, ..
-        } => {
-            format!("assert {} {} -> bb{}", operand_string(cond), util::quote(msg.as_str()), target)
+        Term::Assert(assert_t) => {
+            format!("assert {} {} -> bb{}", operand_string(&assert_t.cond), util::quote(assert_t.msg.as_str()), &assert_t.target)
         }
-        Term::Drop {
-            place,
-            target,
-            unwind,
-        } => match unwind {
-            Some(u) => format!("drop({}) -> [bb{}, unwind bb{}]", place_string(place), target, u),
-            None => format!("drop({}) -> bb{}", place_string(place), target),
+        Term::Drop(drop_t) => match &drop_t.unwind {
+            Some(u) => {
+                format!("drop({}) -> [bb{}, unwind bb{}]", place_string(&drop_t.place), &drop_t.target, u)
+            }
+            None => format!("drop({}) -> bb{}", place_string(&drop_t.place), &drop_t.target),
         },
         Term::None => "<no terminator>".to_string(),
     }
