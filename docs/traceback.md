@@ -8,12 +8,12 @@ A panic prints a blank line, its thread, location and message, and, the first ti
 
 thread 'main' (4711) panicked at src/main.fr:1:34:
 index out of bounds: the len is 1 but the index is 5
-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+note: run with `FERO_BACKTRACE=1` environment variable to display a backtrace
 ```
 
 - The location is compiled into the panic's call site (and `#[track_caller]` passes the caller's), so it is printed in every build, `-s` included.
-- With `RUST_BACKTRACE` set to anything but `0`, `stack backtrace:` and the frames follow the message (`report_backtrace` in `lib/std/src/panicking.fr`): it walks the frame pointers and prints each return address, with the function's name where the dynamic linker knows it. There are no files and lines, calls inlined into a function are not shown, and in a build with `-s`, which has no symbols, a name can be that of another function before the address. On Windows and `js-wasm32` no frames are printed.
-- `std::backtrace::Backtrace` holds the same frames as a value (`capture` when `RUST_LIB_BACKTRACE`, else `RUST_BACKTRACE`, asks for it; `force_capture` always). On Windows and `js-wasm32` its status is `Unsupported`.
+- With `FERO_BACKTRACE` set to anything but `0`, `stack backtrace:` and the frames follow the message (`report_backtrace` in `lib/std/src/panicking.fr`): it walks the frame pointers and prints each return address, with the function's name where the dynamic linker knows it. There are no files and lines, calls inlined into a function are not shown, and in a build with `-s`, which has no symbols, a name can be that of another function before the address. On Windows and `js-wasm32` no frames are printed.
+- `std::backtrace::Backtrace` holds the same frames as a value (`capture` when `FERO_LIB_BACKTRACE`, else `FERO_BACKTRACE`, asks for it; `force_capture` always). On Windows and `js-wasm32` its status is `Unsupported`.
 - There are **no fault handlers**: a hardware fault (`SIGSEGV`, `SIGBUS`, `SIGFPE`; an access violation on Windows) ends the process as the operating system ends it (on Unix, killed by the signal), with nothing printed.
 - Under `fero test`, panic output is captured per test and displayed only on failure.
 
